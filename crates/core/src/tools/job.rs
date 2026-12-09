@@ -75,6 +75,13 @@ impl Tool for JobTool {
         }
     }
 
+    fn is_parallel_safe(&self, args: &Value, _: &Path) -> bool {
+        matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list" | "runs")
+        )
+    }
+
     fn approval_summary(&self, args: &Value) -> Option<String> {
         let g = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("?");
         Some(match g("action") {

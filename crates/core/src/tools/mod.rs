@@ -121,6 +121,11 @@ pub trait Tool: Send + Sync {
     fn risk(&self, _args: &Value, _workspace: &Path) -> Risk {
         Risk::Other
     }
+    /// Whether this call is safe to run concurrently with other parallel-safe calls in the same
+    /// batch (no shared mutable side effects and no interactive user prompt).
+    fn is_parallel_safe(&self, _args: &Value, _workspace: &Path) -> bool {
+        false
+    }
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult>;
 }
 

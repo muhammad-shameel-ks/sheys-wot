@@ -83,6 +83,13 @@ impl Tool for SkillTool {
         Risk::ReadOnly
     }
 
+    fn is_parallel_safe(&self, args: &Value, _: &Path) -> bool {
+        matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list" | "load")
+        )
+    }
+
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult> {
         Box::pin(async move {
             let Some(mem) = ctx.memory.as_ref() else {

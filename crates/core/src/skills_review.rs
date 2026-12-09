@@ -47,6 +47,7 @@ pub fn digest(events: &[(u64, SessionEvent)]) -> TurnDigest {
     let mut d = TurnDigest::default();
     let mut out = String::new();
     let mut assistant = String::new();
+    let mut call_names: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     let flush = |out: &mut String, assistant: &mut String| {
         if !assistant.trim().is_empty() {
             out.push_str(&format!("ASSISTANT: {}\n", truncate(assistant.trim(), 600)));
@@ -60,8 +61,11 @@ pub fn digest(events: &[(u64, SessionEvent)]) -> TurnDigest {
             }
             SessionEvent::AssistantTextDelta { text, .. } => assistant.push_str(text),
             SessionEvent::AssistantMessageDone { .. } => flush(&mut out, &mut assistant),
-            SessionEvent::ToolCallStarted { tool, args, .. } => {
+            SessionEvent::ToolCallStarted {
+                call, tool, args, ..
+            } => {
                 flush(&mut out, &mut assistant);
+                call_names.insert(call.0.as_str(), tool.as_str());
                 if tool == "skill" {
                     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
                     let name = args.get("name").and_then(Value::as_str).unwrap_or("");
@@ -87,9 +91,15 @@ pub fn digest(events: &[(u64, SessionEvent)]) -> TurnDigest {
                     truncate(&args.to_string(), 300)
                 ));
             }
-            SessionEvent::ToolCallFinished { ok, output, .. } => {
+            SessionEvent::ToolCallFinished {
+                call, ok, output, ..
+            } => {
+                let prefix = match call_names.remove(call.0.as_str()) {
+                    Some(t) => format!("{t} "),
+                    None => String::new(),
+                };
                 out.push_str(&format!(
-                    "  -> {}: {}\n",
+                    "  -> {prefix}{}: {}\n",
                     if *ok { "ok" } else { "error" },
                     truncate(&output.replace('\n', " "), 300)
                 ));
