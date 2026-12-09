@@ -1,6 +1,6 @@
 //! Serializing history for a summarizer (or the snap renderer), and the model-written summary.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use wot_protocol::SessionEvent;
 
@@ -28,6 +28,7 @@ pub(crate) fn head_tail(s: &str, cap: usize) -> String {
 pub fn serialize(events: &Events, tool_cap: usize) -> String {
     let mut out = String::new();
     let mut assistant = String::new();
+    let mut call_names: HashMap<&str, &str> = HashMap::new();
     let flush = |a: &mut String, out: &mut String| {
         if !a.trim().is_empty() {
             out.push_str("[Assistant]: ");
@@ -43,19 +44,23 @@ pub fn serialize(events: &Events, tool_cap: usize) -> String {
                 out.push_str(&format!("[User]: {text}\n\n"));
             }
             SessionEvent::AssistantTextDelta { text, .. } => assistant.push_str(text),
-            SessionEvent::ToolCallStarted { tool, args, .. } => {
+            SessionEvent::ToolCallStarted {
+                call, tool, args, ..
+            } => {
                 flush(&mut assistant, &mut out);
+                call_names.insert(call.0.as_str(), tool.as_str());
                 out.push_str(&format!(
                     "[Assistant tool calls]: {tool}({})\n\n",
                     head_tail(&args.to_string(), ARGS_CAP)
                 ));
             }
-            SessionEvent::ToolCallFinished { output, .. } => {
+            SessionEvent::ToolCallFinished { call, output, .. } => {
                 flush(&mut assistant, &mut out);
-                out.push_str(&format!(
-                    "[Tool result]: {}\n\n",
-                    head_tail(output, tool_cap)
-                ));
+                let label = match call_names.remove(call.0.as_str()) {
+                    Some(t) => format!("[Tool result ({t})]: "),
+                    None => "[Tool result]: ".to_owned(),
+                };
+                out.push_str(&format!("{label}{}\n\n", head_tail(output, tool_cap)));
             }
             _ => {}
         }

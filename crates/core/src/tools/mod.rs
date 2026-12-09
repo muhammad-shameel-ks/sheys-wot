@@ -123,6 +123,11 @@ pub trait Tool: Send + Sync {
     fn risk(&self, _args: &Value, _workspace: &Path) -> Risk {
         Risk::Other
     }
+    /// Whether this call is safe to run concurrently with other parallel-safe calls in the same
+    /// batch (no shared mutable side effects and no interactive user prompt).
+    fn is_parallel_safe(&self, _args: &Value, _workspace: &Path) -> bool {
+        false
+    }
     /// Whether "approve for this session" may cover later calls of this tool. Tools whose every
     /// call is its own decision (adding an MCP server) say no.
     fn session_approvable(&self, _args: &Value) -> bool {

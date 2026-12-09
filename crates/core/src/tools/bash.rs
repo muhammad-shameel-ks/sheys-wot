@@ -134,6 +134,10 @@ impl Tool for BashTool {
         }
     }
 
+    fn is_parallel_safe(&self, args: &Value, workspace: &Path) -> bool {
+        self.risk(args, workspace) == Risk::ReadOnly
+    }
+
     fn approval_summary(&self, args: &Value) -> Option<String> {
         let cmd = args.get("command").and_then(Value::as_str).unwrap_or("?");
         let with = match args.get("secrets").and_then(Value::as_array) {

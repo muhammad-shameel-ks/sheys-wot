@@ -119,6 +119,10 @@ impl Tool for MemoryTool {
         Risk::ReadOnly
     }
 
+    fn is_parallel_safe(&self, args: &Value, _: &Path) -> bool {
+        args.get("action").and_then(Value::as_str) == Some("recall")
+    }
+
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult> {
         Box::pin(async move {
             let Some(mem) = ctx.memory.as_ref() else {

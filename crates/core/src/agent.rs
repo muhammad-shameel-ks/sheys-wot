@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
+use futures_util::stream::FuturesUnordered;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use wot_protocol::{
@@ -862,25 +864,145 @@ impl Agent {
             self.append(session, SessionEvent::TurnCompleted { turn: turn.clone() })?;
             return Ok(StepResult::Done(TurnOutcome::Completed));
         }
-        for (id, name, args) in calls {
-            match self
-                .exec_call(session, turn, id, &name, args, cancel)
-                .await?
-            {
-                CallFlow::Proceed => {}
-                CallFlow::Cancelled => return self.finish_cancelled(session, turn),
-                CallFlow::Blocked(detail) => {
-                    self.append(
-                        session,
-                        SessionEvent::Paused {
-                            reason: PauseReason::NeedsApproval { detail },
-                        },
-                    )?;
-                    return Ok(StepResult::Done(TurnOutcome::Paused));
-                }
+        match self.exec_calls(session, turn, calls, cancel).await? {
+            CallFlow::Proceed => {}
+            CallFlow::Cancelled => return self.finish_cancelled(session, turn),
+            CallFlow::Blocked(detail) => {
+                self.append(
+                    session,
+                    SessionEvent::Paused {
+                        reason: PauseReason::NeedsApproval { detail },
+                    },
+                )?;
+                return Ok(StepResult::Done(TurnOutcome::Paused));
             }
         }
         Ok(StepResult::Continue)
+    }
+
+    fn tool_ctx(&self) -> ToolCtx {
+        ToolCtx {
+            workspace: self.cfg.workspace.clone(),
+            global_access: self.cfg.global_access,
+            memory: self.cfg.memory.clone(),
+            vault: self.cfg.vault.clone(),
+            jobs: self.cfg.jobs.clone(),
+            delegator: self.cfg.delegator.clone(),
+            background: self.cfg.background.clone(),
+        }
+    }
+
+    fn scrub_output(&self, output: String) -> String {
+        match &self.cfg.vault {
+            Some(v) => v.vault.scrub(&v.bot, &output),
+            None => output,
+        }
+    }
+
+    fn is_parallel_call(&self, name: &str, args: &Value) -> bool {
+        args.is_object()
+            && self
+                .tools
+                .get(name)
+                .is_some_and(|t| t.is_parallel_safe(args, &self.cfg.workspace))
+    }
+
+    /// Run a batch of calls, executing contiguous parallel-safe runs concurrently and keeping
+    /// mutating or approval-gated calls sequential.
+    async fn exec_calls(
+        &self,
+        session: &SessionId,
+        turn: &TurnId,
+        calls: Vec<(ToolCallId, String, Value)>,
+        cancel: &CancellationToken,
+    ) -> Result<CallFlow, AgentError> {
+        let mut wave: Vec<(ToolCallId, String, Value)> = Vec::new();
+        for (id, name, args) in calls {
+            if self.is_parallel_call(&name, &args) {
+                wave.push((id, name, args));
+                continue;
+            }
+            if !wave.is_empty() {
+                let flow = self
+                    .exec_parallel_wave(session, turn, std::mem::take(&mut wave), cancel)
+                    .await?;
+                if flow != CallFlow::Proceed {
+                    return Ok(flow);
+                }
+            }
+            let flow = self
+                .exec_call(session, turn, id, &name, args, cancel)
+                .await?;
+            if flow != CallFlow::Proceed {
+                return Ok(flow);
+            }
+        }
+        if !wave.is_empty() {
+            return self.exec_parallel_wave(session, turn, wave, cancel).await;
+        }
+        Ok(CallFlow::Proceed)
+    }
+
+    async fn exec_parallel_wave(
+        &self,
+        session: &SessionId,
+        turn: &TurnId,
+        mut wave: Vec<(ToolCallId, String, Value)>,
+        cancel: &CancellationToken,
+    ) -> Result<CallFlow, AgentError> {
+        if wave.len() == 1 {
+            let (id, name, args) = wave.pop().expect("len == 1");
+            return self.exec_call(session, turn, id, &name, args, cancel).await;
+        }
+        let ctx = self.tool_ctx();
+        let mut pending_ids: Vec<ToolCallId> = wave.iter().map(|(id, _, _)| id.clone()).collect();
+        let mut futs = FuturesUnordered::new();
+        for (id, name, args) in wave {
+            let Some(tool) = self.tools.get(&name) else {
+                continue;
+            };
+            let ctx_ref = &ctx;
+            futs.push(async move {
+                let result = tool.call(ctx_ref, args).await;
+                (id, result)
+            });
+        }
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    drop(futs);
+                    for id in pending_ids {
+                        self.append(
+                            session,
+                            SessionEvent::ToolCallFinished {
+                                turn: turn.clone(),
+                                call: id,
+                                ok: false,
+                                output: "cancelled".into(),
+                            },
+                        )?;
+                    }
+                    return Ok(CallFlow::Cancelled);
+                }
+                res = futs.next() => res,
+            };
+            let Some((id, result)) = next else {
+                break;
+            };
+            pending_ids.retain(|p| p != &id);
+            let output = self.scrub_output(result.output);
+            self.append(
+                session,
+                SessionEvent::ToolCallFinished {
+                    turn: turn.clone(),
+                    call: id,
+                    ok: result.ok,
+                    output,
+                },
+            )?;
+        }
+        Ok(CallFlow::Proceed)
     }
 
     fn is_allowed(&self, session: &SessionId, tool: &str) -> bool {
@@ -1066,15 +1188,7 @@ impl Agent {
             }
         }
 
-        let ctx = ToolCtx {
-            workspace: self.cfg.workspace.clone(),
-            global_access: self.cfg.global_access,
-            memory: self.cfg.memory.clone(),
-            vault: self.cfg.vault.clone(),
-            jobs: self.cfg.jobs.clone(),
-            delegator: self.cfg.delegator.clone(),
-            background: self.cfg.background.clone(),
-        };
+        let ctx = self.tool_ctx();
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -1084,10 +1198,7 @@ impl Agent {
             r = tool.call(&ctx, args) => r,
         };
         // Nothing a tool prints may carry a stored secret into the model or the log.
-        let output = match &self.cfg.vault {
-            Some(v) => v.vault.scrub(&v.bot, &result.output),
-            None => result.output,
-        };
+        let output = self.scrub_output(result.output);
         self.append(session, finished(result.ok, output))?;
         Ok(CallFlow::Proceed)
     }
@@ -1843,6 +1954,190 @@ mod tests {
         assert!(is_context_overflow(&e(413, "Request too large")));
         assert!(!is_context_overflow(&e(400, "invalid tool schema")));
         assert!(!is_context_overflow(&e(500, "context length")));
+    }
+
+    #[tokio::test]
+    async fn parallel_safe_tools_run_concurrently_and_barriers_wait() {
+        use std::path::Path;
+        use tokio::sync::Barrier;
+
+        struct BarrierTool(Arc<Barrier>);
+        impl crate::tools::Tool for BarrierTool {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn spec(&self) -> crate::llm::ToolSpec {
+                crate::llm::ToolSpec {
+                    name: "probe".into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+            fn approval_summary(&self, _: &Value) -> Option<String> {
+                None
+            }
+            fn risk(&self, _: &Value, _: &Path) -> Risk {
+                Risk::ReadOnly
+            }
+            fn is_parallel_safe(&self, _: &Value, _: &Path) -> bool {
+                true
+            }
+            fn call<'a>(
+                &'a self,
+                _: &'a ToolCtx,
+                args: Value,
+            ) -> BoxFuture<'a, crate::tools::ToolResult> {
+                Box::pin(async move {
+                    let tag = args["tag"].as_str().unwrap_or("?").to_owned();
+                    self.0.wait().await;
+                    crate::tools::ToolResult::ok(format!("done:{tag}"))
+                })
+            }
+        }
+
+        let batch = Ok(vec![
+            LlmEvent::ToolCallDelta {
+                index: 0,
+                id: Some("p1".into()),
+                name: Some("probe".into()),
+                arguments: Some(json!({"tag": "a"}).to_string()),
+            },
+            LlmEvent::ToolCallDelta {
+                index: 1,
+                id: Some("p2".into()),
+                name: Some("probe".into()),
+                arguments: Some(json!({"tag": "b"}).to_string()),
+            },
+            LlmEvent::ToolCallDelta {
+                index: 2,
+                id: Some("w1".into()),
+                name: Some("write".into()),
+                arguments: Some(json!({"path": "out.txt", "content": "hi"}).to_string()),
+            },
+            LlmEvent::Finish("tool_calls".into()),
+        ]);
+
+        let mut h = harness(
+            vec![batch, say("all good")],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |_| {},
+        );
+        h.agent.tools = std::mem::replace(&mut h.agent.tools, ToolRegistry::standard())
+            .with(Box::new(BarrierTool(Arc::new(Barrier::new(2)))));
+
+        let out = tokio::time::timeout(
+            Duration::from_secs(3),
+            h.agent
+                .run_turn(&h.session, "run", "k1", &CancellationToken::new()),
+        )
+        .await
+        .expect("parallel tools must not deadlock on barrier")
+        .unwrap();
+        assert_eq!(out, TurnOutcome::Completed);
+
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        let finished: Vec<(String, bool, String)> = events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                SessionEvent::ToolCallFinished {
+                    call, ok, output, ..
+                } => Some((call.0.clone(), *ok, output.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished.len(), 3);
+        // The sequential `write` ran only after both parallel `probe` calls finished.
+        assert_eq!(finished[2].0, "w1");
+        assert!(finished[2].1);
+        assert_eq!(
+            std::fs::read_to_string(h.dir.path().join("out.txt")).unwrap(),
+            "hi"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_parallel_wave_closes_all_unfinished_calls() {
+        use std::path::Path;
+
+        struct HangTool;
+        impl crate::tools::Tool for HangTool {
+            fn name(&self) -> &str {
+                "hang"
+            }
+            fn spec(&self) -> crate::llm::ToolSpec {
+                crate::llm::ToolSpec {
+                    name: "hang".into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+            fn approval_summary(&self, _: &Value) -> Option<String> {
+                None
+            }
+            fn risk(&self, _: &Value, _: &Path) -> Risk {
+                Risk::ReadOnly
+            }
+            fn is_parallel_safe(&self, _: &Value, _: &Path) -> bool {
+                true
+            }
+            fn call<'a>(
+                &'a self,
+                _: &'a ToolCtx,
+                _: Value,
+            ) -> BoxFuture<'a, crate::tools::ToolResult> {
+                Box::pin(async move { std::future::pending::<crate::tools::ToolResult>().await })
+            }
+        }
+
+        let batch = Ok(vec![
+            LlmEvent::ToolCallDelta {
+                index: 0,
+                id: Some("h1".into()),
+                name: Some("hang".into()),
+                arguments: Some("{}".into()),
+            },
+            LlmEvent::ToolCallDelta {
+                index: 1,
+                id: Some("h2".into()),
+                name: Some("hang".into()),
+                arguments: Some("{}".into()),
+            },
+            LlmEvent::Finish("tool_calls".into()),
+        ]);
+        let mut h = harness(
+            vec![batch],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |_| {},
+        );
+        h.agent.tools = std::mem::replace(&mut h.agent.tools, ToolRegistry::standard())
+            .with(Box::new(HangTool));
+
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            c2.cancel();
+        });
+        let out = h
+            .agent
+            .run_turn(&h.session, "go", "k1", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(out, TurnOutcome::Cancelled);
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        let finished: Vec<_> = events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                SessionEvent::ToolCallFinished {
+                    call, ok, output, ..
+                } => Some((call.0.as_str(), *ok, output.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            finished,
+            vec![("h1", false, "cancelled"), ("h2", false, "cancelled")]
+        );
     }
 
     // ---- MCP ----

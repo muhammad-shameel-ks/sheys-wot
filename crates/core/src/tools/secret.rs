@@ -55,6 +55,10 @@ impl Tool for SecretTool {
         Risk::ReadOnly
     }
 
+    fn is_parallel_safe(&self, args: &Value, _: &std::path::Path) -> bool {
+        args.get("action").and_then(Value::as_str) == Some("list")
+    }
+
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult> {
         Box::pin(async move {
             let Some(v) = &ctx.vault else {
