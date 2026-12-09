@@ -1,0 +1,25 @@
+[package]
+name = "wot-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures-util = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time", "process", "io-util", "fs"] }
+tokio-util = "0.7.20"
+tracing = "0.1.44"
+wot-protocol = { version = "0.1.0", path = "../protocol" }
+xxhash-rust = { version = "0.8.21", features = ["xxh32"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["net", "io-util", "rt-multi-thread"] }

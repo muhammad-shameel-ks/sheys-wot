@@ -1,0 +1,188 @@
+//! Rebuild the LLM conversation from the event log.
+
+use serde_json::Value;
+use wot_protocol::SessionEvent;
+
+use crate::llm::{ChatMessage, FunctionCall, ToolCallMsg};
+
+const INTERRUPTED: &str = "[interrupted: no result was recorded for this call]";
+
+#[derive(Default)]
+struct PendingAssistant {
+    text: String,
+    calls: Vec<ToolCallMsg>,
+}
+
+impl PendingAssistant {
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.calls.is_empty()
+    }
+}
+
+fn flush(pending: &mut PendingAssistant, out: &mut Vec<ChatMessage>) {
+    if pending.is_empty() {
+        return;
+    }
+    let p = std::mem::take(pending);
+    let text = (!p.text.is_empty()).then_some(p.text);
+    out.push(if p.calls.is_empty() {
+        ChatMessage::assistant(text.unwrap_or_default())
+    } else {
+        ChatMessage::assistant_tool_calls(text, p.calls)
+    });
+}
+
+/// `system` first, then the conversation. Tool calls that never got a result
+/// (crash, cancel) are closed with a synthetic result so providers accept the history.
+pub fn build_messages(system: &str, events: &[SessionEvent]) -> Vec<ChatMessage> {
+    let mut out = vec![ChatMessage::system(system)];
+    let mut pending = PendingAssistant::default();
+    let mut unresolved: Vec<String> = Vec::new();
+
+    let close_unresolved = |unresolved: &mut Vec<String>, out: &mut Vec<ChatMessage>| {
+        for id in unresolved.drain(..) {
+            out.push(ChatMessage::tool_result(id, INTERRUPTED));
+        }
+    };
+
+    for ev in events {
+        match ev {
+            SessionEvent::UserMessage { text, .. } => {
+                flush(&mut pending, &mut out);
+                close_unresolved(&mut unresolved, &mut out);
+                out.push(ChatMessage::user(text.clone()));
+            }
+            SessionEvent::Resumed => {
+                flush(&mut pending, &mut out);
+                close_unresolved(&mut unresolved, &mut out);
+            }
+            SessionEvent::AssistantTextDelta { text, .. } => {
+                if !pending.calls.is_empty() {
+                    flush(&mut pending, &mut out);
+                }
+                pending.text.push_str(text);
+            }
+            SessionEvent::ToolCallStarted {
+                call, tool, args, ..
+            } => {
+                let arguments = match args {
+                    Value::String(raw) => raw.clone(), // unparsable args are kept verbatim
+                    v => v.to_string(),
+                };
+                pending.calls.push(ToolCallMsg {
+                    id: call.0.clone(),
+                    kind: "function",
+                    function: FunctionCall {
+                        name: tool.clone(),
+                        arguments,
+                    },
+                });
+                unresolved.push(call.0.clone());
+            }
+            SessionEvent::AssistantMessageDone { .. } => flush(&mut pending, &mut out),
+            SessionEvent::ToolCallFinished { call, output, .. } => {
+                flush(&mut pending, &mut out);
+                unresolved.retain(|id| id != &call.0);
+                out.push(ChatMessage::tool_result(call.0.clone(), output.clone()));
+            }
+            _ => {}
+        }
+    }
+    flush(&mut pending, &mut out);
+    close_unresolved(&mut unresolved, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wot_protocol::{ToolCallId, TurnId};
+
+    #[test]
+    fn rebuilds_tool_round_trip_and_closes_interrupted_calls() {
+        let t = TurnId::new();
+        let (c1, c2) = (ToolCallId("c1".into()), ToolCallId("c2".into()));
+        let events = vec![
+            SessionEvent::UserMessage {
+                turn: t.clone(),
+                text: "go".into(),
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t.clone(),
+                text: "ok".into(),
+            },
+            SessionEvent::ToolCallStarted {
+                turn: t.clone(),
+                call: c1.clone(),
+                tool: "read".into(),
+                args: json!({"path": "a"}),
+            },
+            SessionEvent::ToolCallStarted {
+                turn: t.clone(),
+                call: c2.clone(),
+                tool: "bash".into(),
+                args: Value::String("{bad".into()),
+            },
+            SessionEvent::AssistantMessageDone { turn: t.clone() },
+            SessionEvent::ToolCallFinished {
+                turn: t.clone(),
+                call: c1,
+                ok: true,
+                output: "data".into(),
+            },
+            // c2 never finished (crash), then the user speaks again
+            SessionEvent::UserMessage {
+                turn: TurnId::new(),
+                text: "again".into(),
+            },
+        ];
+        let m = build_messages("sys", &events);
+        let roles: Vec<_> = m.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "tool", "tool", "user"]
+        );
+        let calls = m[2].tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.arguments, r#"{"path":"a"}"#);
+        assert_eq!(calls[1].function.arguments, "{bad");
+        assert_eq!(m[2].content.as_deref(), Some("ok"));
+        assert_eq!(m[4].tool_call_id.as_deref(), Some("c2"));
+        assert!(m[4].content.as_deref().unwrap().contains("interrupted"));
+    }
+
+    #[test]
+    fn second_step_text_starts_a_new_assistant_message() {
+        let t = TurnId::new();
+        let c = ToolCallId("c".into());
+        let events = vec![
+            SessionEvent::UserMessage {
+                turn: t.clone(),
+                text: "x".into(),
+            },
+            SessionEvent::ToolCallStarted {
+                turn: t.clone(),
+                call: c.clone(),
+                tool: "read".into(),
+                args: json!({}),
+            },
+            SessionEvent::AssistantMessageDone { turn: t.clone() },
+            SessionEvent::ToolCallFinished {
+                turn: t.clone(),
+                call: c,
+                ok: true,
+                output: "r".into(),
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t.clone(),
+                text: "final".into(),
+            },
+            SessionEvent::AssistantMessageDone { turn: t },
+        ];
+        let m = build_messages("sys", &events);
+        let roles: Vec<_> = m.iter().map(|m| m.role).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant"]);
+        assert_eq!(m[4].content.as_deref(), Some("final"));
+    }
+}

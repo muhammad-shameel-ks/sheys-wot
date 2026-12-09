@@ -1,0 +1,199 @@
+//! The four core tools: `read`, `write`, `edit`, `bash`. Everything else loads lazily.
+
+pub mod bash;
+pub mod fs;
+pub mod hashline;
+
+use std::path::{Component, Path, PathBuf};
+
+use futures_util::future::BoxFuture;
+use serde_json::Value;
+
+use crate::llm::ToolSpec;
+
+/// Upper bound on any single tool output that enters the model context.
+pub const MAX_OUTPUT_BYTES: usize = 16 * 1024;
+
+pub struct ToolCtx {
+    pub workspace: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResult {
+    pub ok: bool,
+    pub output: String,
+}
+
+impl ToolResult {
+    pub fn ok(output: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            output: output.into(),
+        }
+    }
+    pub fn err(output: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            output: output.into(),
+        }
+    }
+}
+
+pub trait Tool: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn spec(&self) -> ToolSpec;
+    /// `Some(summary)` if this call needs human approval under the `Ask` policy.
+    fn approval_summary(&self, args: &Value) -> Option<String>;
+    fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult>;
+}
+
+pub struct ToolRegistry {
+    tools: Vec<Box<dyn Tool>>,
+}
+
+impl ToolRegistry {
+    pub fn standard() -> Self {
+        Self {
+            tools: vec![
+                Box::new(fs::ReadTool),
+                Box::new(fs::WriteTool),
+                Box::new(fs::EditTool),
+                Box::new(bash::BashTool),
+            ],
+        }
+    }
+
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        self.tools.iter().map(|t| t.spec()).collect()
+    }
+
+    pub fn get(&self, name: &str) -> Option<&dyn Tool> {
+        self.tools
+            .iter()
+            .find(|t| t.name() == name)
+            .map(|t| t.as_ref())
+    }
+}
+
+/// Keep the head and tail of oversized output, dropping the middle.
+pub fn bound(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut head_end = max * 6 / 10;
+    while !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len() - (max - max * 6 / 10);
+    while !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    format!(
+        "{}\n[... {} bytes omitted ...]\n{}",
+        &text[..head_end],
+        tail_start - head_end,
+        &text[tail_start..]
+    )
+}
+
+/// Resolve `p` inside `workspace`, rejecting `..` escapes and symlink escapes.
+/// Defense in depth only; the OS sandbox is the real boundary.
+pub fn resolve_path(workspace: &Path, p: &str) -> Result<PathBuf, String> {
+    let ws = workspace
+        .canonicalize()
+        .map_err(|e| format!("workspace unavailable: {e}"))?;
+    let raw = Path::new(p);
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        ws.join(raw)
+    };
+
+    let mut norm = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::ParentDir => {
+                norm.pop();
+            }
+            Component::CurDir => {}
+            other => norm.push(other.as_os_str()),
+        }
+    }
+
+    let mut existing = norm.clone();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(n) => {
+                rest.push(n.to_owned());
+                existing.pop();
+            }
+            None => break,
+        }
+    }
+    let mut real = existing
+        .canonicalize()
+        .map_err(|e| format!("bad path {p}: {e}"))?;
+    for part in rest.iter().rev() {
+        real.push(part);
+    }
+    if real.starts_with(&ws) {
+        Ok(real)
+    } else {
+        Err(format!("path escapes the workspace: {p}"))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    use std::path::{Path, PathBuf};
+
+    pub struct TempDir(pub PathBuf);
+
+    impl TempDir {
+        pub fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("wot-test-{}", wot_protocol::TurnId::new()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        pub fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::TempDir;
+    use super::*;
+
+    #[test]
+    fn bound_keeps_head_and_tail() {
+        let s = "a".repeat(100) + &"b".repeat(100);
+        let b = bound(&s, 50);
+        assert!(b.starts_with("aaa") && b.ends_with("bbb") && b.contains("bytes omitted"));
+        assert_eq!(bound("short", 50), "short");
+        // multibyte boundaries must not panic
+        let _ = bound(&"é".repeat(100), 51);
+    }
+
+    #[test]
+    fn resolve_blocks_escapes() {
+        let d = TempDir::new();
+        assert!(resolve_path(d.path(), "a/b.txt").is_ok());
+        assert!(resolve_path(d.path(), "../x").is_err());
+        assert!(resolve_path(d.path(), "/etc/passwd").is_err());
+        assert!(resolve_path(d.path(), "a/../../x").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc", d.path().join("link")).unwrap();
+            assert!(resolve_path(d.path(), "link/passwd").is_err());
+        }
+    }
+}
