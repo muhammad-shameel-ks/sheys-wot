@@ -83,6 +83,8 @@ pub struct AgentConfig {
     pub models: Vec<String>,
     pub system_prompt: String,
     pub workspace: PathBuf,
+    /// File tools may leave the workspace (quick chats run in a scratch directory).
+    pub global_access: bool,
     pub approval: ApprovalPolicy,
     /// Model steps allowed per turn before the session is paused.
     pub max_steps: u32,
@@ -117,6 +119,7 @@ impl AgentConfig {
             models,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_owned(),
             workspace: workspace.into(),
+            global_access: false,
             approval: ApprovalPolicy::Ask,
             max_steps: 40,
             max_tokens: None,
@@ -913,6 +916,7 @@ impl Agent {
 
         let ctx = ToolCtx {
             workspace: self.cfg.workspace.clone(),
+            global_access: self.cfg.global_access,
             memory: self.cfg.memory.clone(),
             vault: self.cfg.vault.clone(),
             jobs: self.cfg.jobs.clone(),

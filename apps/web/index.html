@@ -33,7 +33,22 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 #side h1 { font-size: 16px; margin: 0; padding: 14px 16px 8px; }
 #conn { font-size: 12px; color: var(--dim); padding: 0 16px 10px; }
 #conn.off { color: var(--err); }
-#bots { flex: 1; overflow: auto; padding: 0 8px; }
+#lists { flex: 1; overflow: auto; padding: 0 8px; }
+.sec { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--dim); padding: 10px 8px 4px; }
+.sec:first-child { padding-top: 2px; }
+.sec .none { text-transform: none; letter-spacing: 0; font-size: 12px; display: block; padding: 2px 0; }
+#newchat { margin: 0 8px 6px; width: calc(100% - 16px); }
+.chat { position: relative; }
+.chat .tt { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.chat .tt .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat .tt .w { font-size: 11px; color: var(--dim); }
+.chat .del { display: none; background: none; border: 0; color: var(--dim); padding: 0 4px; border-radius: 4px; }
+.chat:hover .del, .chat.sel .del { display: block; }
+.chat .del:hover { color: var(--err); }
+#who { display: flex; align-items: center; gap: 8px; padding: 0 0 6px; font-size: 13px; color: var(--dim); flex-wrap: wrap; }
+#who[hidden] { display: none; }
+#who select { border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 8px; padding: 3px 8px; font: inherit; }
+#who .btn { padding: 2px 8px; font-size: 12px; }
 .bot { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: none; border: 0; border-radius: 8px; padding: 8px; }
 .bot:hover { background: var(--bg); }
 .bot.sel { background: var(--user); }
@@ -157,7 +172,11 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 <aside id="side" aria-label="wots">
   <h1>wots</h1>
   <div id="conn" role="status">connecting…</div>
-  <nav id="bots"></nav>
+  <button class="btn primary" id="newchat">+ New chat</button>
+  <div id="lists">
+    <div class="sec">Chats</div><nav id="chats"></nav>
+    <div class="sec">Wots</div><nav id="bots"></nav>
+  </div>
   <div class="foot"><button class="btn" id="newbot">+ New wot</button></div>
 </aside>
 <section id="main">
@@ -174,6 +193,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
   <div id="queue" hidden></div>
   <div id="comp">
     <div id="pop" hidden role="listbox"></div>
+    <div id="who" hidden><span id="whoLbl">Chat with</span><select id="chatBot" aria-label="Wot to chat with"></select><button class="btn" id="mkDefault" hidden>Make default</button></div>
     <textarea id="input" rows="1" aria-label="Message" placeholder="Message this wot…" disabled></textarea>
     <div id="err" role="alert"></div>
     <div id="help">Mention another wot (@name) to have this wot talk to them.</div>
@@ -232,6 +252,10 @@ const pending = new Map();          // req_id -> {resolve, reject}
 let bots = [];                      // BotInfo[]
 const sessions = new Map();         // id -> {id, bot, status, peer, updated, items, approvals, spend, seq, subscribed}
 let selBot = load("bot"), selTab = load("tab");   // selTab: session id (or null = main chat)
+// The app opens in quick-chat mode: an empty draft for the default wot, a new session on the first
+// message. Wot sessions (the sidebar's "Wots") are the other mode. Neither is remembered.
+let chatMode = true, selChat = null, draftBot = null;   // selChat: chat session id; null = the draft
+const unreadChats = new Set();
 const unread = new Set();           // bot ids with unseen activity
 let modal = null;                   // {mode: "new"|"edit", bot}
 
@@ -296,18 +320,28 @@ async function refresh() {
   try {
     const [b, s] = await Promise.all([request({ type: "list_bots" }), request({ type: "list_sessions" })]);
     bots = b.bots.sort((x, y) => x.id.localeCompare(y.id));
+    const live = new Set();
     for (const sum of s.sessions) {
-      if (sum.kind) continue;   // sub-agent / job runs are shown under their job or run, not as chats
+      if (sum.kind && sum.kind !== "chat") continue;   // sub-agent / job runs are shown under their job or run, not as chats
+      live.add(sum.id);
       let ses = sessions.get(sum.id);
       if (!ses) {
         ses = { id: sum.id, items: [], approvals: [], spend: null, seq: 0, subscribed: false };
         sessions.set(sum.id, ses);
       }
       ses.bot = sum.bot; ses.peer = sum.peer || null; ses.updated = sum.updated_at_ms;
+      ses.kind = sum.kind || null; if (sum.title) ses.title = sum.title;
       if (ses.status === undefined) ses.status = sum.status;
       if (!ses.subscribed) subscribe(ses);
     }
+    // Chats deleted elsewhere disappear (a chat made a moment ago may not be in this list yet).
+    for (const [id, ses] of sessions) {
+      if (ses.kind === "chat" && !live.has(id) && !(ses.local && Date.now() - ses.local < 10000)) {
+        sessions.delete(id); if (selChat === id) selChat = null;
+      }
+    }
     if (!selBot || !bots.some((x) => x.id === selBot)) selBot = bots.length ? bots[0].id : null;
+    if (draftBot && !bots.some((x) => x.id === draftBot)) draftBot = null;
     render();
   } catch (e) { /* connection dropped; reconnect handles it */ }
 }
@@ -348,7 +382,7 @@ function onDelta(m) {
   ses.seq = m.seq;
   const ev = m.event, items = ses.items;
   switch (ev.type) {
-    case "user_message": items.push({ kind: "msg", turn: ev.turn, role: "user", text: ev.text }); ses.status = "running"; break;
+    case "user_message": items.push({ kind: "msg", turn: ev.turn, role: "user", text: ev.text }); ses.status = "running"; if (ses.kind === "chat" && !ses.title) ses.title = titleOf(ev.text); break;
     case "assistant_text_delta": {
       const last = items[items.length - 1];
       if (last && last.kind === "msg" && last.role === "assistant" && last.turn === ev.turn) last.text += ev.text;
@@ -396,12 +430,19 @@ function onDelta(m) {
 
 // Mark unread when the change is not in the visible thread, then redraw.
 function touch(ses) {
-  if (ses.bot !== selBot || ses.id !== currentSession()?.id) unread.add(ses.bot);
+  if (ses.id !== currentSession()?.id) { if (ses.kind === "chat") unreadChats.add(ses.id); else unread.add(ses.bot); }
   render();
+}
+// First non-empty line, cut to 60 characters (the same rule the daemon uses for chat titles).
+function titleOf(text) {
+  const line = (text.split("\n").map((l) => l.trim()).find((l) => l) || "");
+  return line.length > 60 ? line.slice(0, 60) + "…" : line;
 }
 
 // ---------------------------------------------------------------- selectors
-const botSessions = (bot) => [...sessions.values()].filter((s) => s.bot === bot);
+const botSessions = (bot) => [...sessions.values()].filter((s) => s.bot === bot && s.kind !== "chat");
+const chatSessions = () => [...sessions.values()].filter((s) => s.kind === "chat").sort((a, b) => (b.updated || 0) - (a.updated || 0));
+const defaultBotId = () => (bots.find((b) => b.is_default) || bots[0] || {}).id || null;
 function mainSession(bot) {
   return botSessions(bot).filter((s) => !s.peer).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0] || null;
 }
@@ -409,7 +450,14 @@ function threads(bot) {
   const peers = botSessions(bot).filter((s) => s.peer).sort((a, b) => (b.updated || 0) - (a.updated || 0));
   return peers;
 }
+// The wot the composer talks to: the chat's own wot, the draft's pick, or the wot selected in the sidebar.
+function curBot() {
+  if (!chatMode) return selBot;
+  const c = selChat && sessions.get(selChat);
+  return c ? c.bot : draftBot || defaultBotId();
+}
 function currentSession() {
+  if (chatMode) return (selChat && sessions.get(selChat)) || null;
   if (!selBot) return null;
   if (selTab && sessions.get(selTab)?.bot === selBot) return sessions.get(selTab);
   return mainSession(selBot);
@@ -421,25 +469,81 @@ function botStatus(bot) {
 
 // ---------------------------------------------------------------- rendering
 function render() {
-  renderBots(); renderHead(); renderLog(); renderBar(); renderQueue();
-  if (selBot) unread.delete(selBot);
+  renderChats(); renderBots(); renderHead(); renderWho(); renderLog(); renderBar(); renderQueue();
+  if (chatMode) { if (selChat) unreadChats.delete(selChat); } else if (selBot) unread.delete(selBot);
+}
+
+function openChat(id) { chatMode = true; selChat = id; document.body.classList.remove("menu"); render(); if (!id) $("input").focus(); }
+
+function renderChats() {
+  const nav = $("chats"); nav.textContent = "";
+  const list = chatSessions();
+  if (!list.length) { const n = el("div", "sec"); n.append(el("span", "none", "No chats yet")); nav.append(n); }
+  for (const c of list) {
+    const row = el("button", "bot chat" + (chatMode && c.id === selChat ? " sel" : ""));
+    const dot = el("span", "dot " + c.status); dot.title = c.status;
+    const tt = el("span", "tt"); tt.append(el("span", "t", c.title || "New chat"), el("span", "w", "@" + c.bot));
+    row.append(dot, tt);
+    if (unreadChats.has(c.id) && !(chatMode && c.id === selChat)) { const u = el("span", "unread"); u.title = "new activity"; row.append(u); }
+    const del = el("span", "del", "✕"); del.title = "Delete this chat"; del.setAttribute("role", "button");
+    del.onclick = (e) => { e.stopPropagation(); deleteChat(c); };
+    row.append(del);
+    row.onclick = () => openChat(c.id);
+    nav.append(row);
+  }
+}
+
+async function deleteChat(c) {
+  if (!confirm("Delete this chat and its scratch directory? What the wot remembered from it is kept.")) return;
+  try {
+    await request({ type: "delete_chat", session: c.id });
+    sessions.delete(c.id); unreadChats.delete(c.id);
+    if (selChat === c.id) selChat = null;
+    render();
+  } catch (e) { showErr(e.message); }
+}
+
+// The wot switcher: pick who the *next* new chat is with. Once a chat has started its wot is fixed.
+let whoSig = "";
+function renderWho() {
+  const box = $("who"), sel = $("chatBot");
+  box.hidden = !chatMode || !bots.length;
+  if (box.hidden) return;
+  const started = !!(selChat && sessions.get(selChat));
+  const cur = curBot(), def = defaultBotId();
+  const sig = bots.map((b) => b.id).join(",") + "|" + def + "|" + cur + "|" + started;
+  if (sig !== whoSig) {
+    whoSig = sig; sel.textContent = "";
+    for (const b of bots) { const o = el("option", "", "@" + b.id + (b.id === def ? " (default)" : "")); o.value = b.id; sel.append(o); }
+    sel.value = cur;
+  }
+  sel.disabled = started;
+  $("whoLbl").textContent = started ? "Chat with" : "New chat with";
+  $("mkDefault").hidden = started || cur === def;
 }
 
 function renderBots() {
   const nav = $("bots"); nav.textContent = "";
   for (const b of bots) {
     const el = document.createElement("button");
-    el.className = "bot" + (b.id === selBot ? " sel" : "");
+    el.className = "bot" + (!chatMode && b.id === selBot ? " sel" : "");
     const dot = document.createElement("span"); dot.className = "dot " + botStatus(b.id); dot.title = botStatus(b.id);
     const name = document.createElement("span"); name.className = "name"; name.textContent = "@" + b.id;
     el.append(dot, name);
-    if (unread.has(b.id) && b.id !== selBot) { const u = document.createElement("span"); u.className = "unread"; u.title = "new activity"; el.append(u); }
-    el.onclick = () => { selBot = b.id; selTab = null; save("bot", selBot); save("tab", null); document.body.classList.remove("menu"); render(); };
+    if (unread.has(b.id) && (chatMode || b.id !== selBot)) { const u = document.createElement("span"); u.className = "unread"; u.title = "new activity"; el.append(u); }
+    el.onclick = () => { chatMode = false; selBot = b.id; selTab = null; save("bot", selBot); save("tab", null); document.body.classList.remove("menu"); render(); };
     nav.append(el);
   }
 }
 
 function renderHead() {
+  if (chatMode) {
+    const c = currentSession();
+    $("title").textContent = c ? (c.title || "New chat") + " · @" + c.bot : "New chat";
+    $("edit").hidden = $("memBtn").hidden = $("skBtn").hidden = true;
+    $("tabs").textContent = "";
+    return;
+  }
   $("title").textContent = selBot ? "@" + selBot : "wots";
   $("edit").hidden = !selBot; $("memBtn").hidden = !selBot; $("skBtn").hidden = !selBot;
   const nb = bots.find((x) => x.id === selBot), nsk = nb ? nb.skill_count || 0 : 0;
@@ -514,11 +618,14 @@ function renderLog() {
   log.textContent = "";
   const ses = currentSession();
   const input = $("input");
-  input.disabled = !selBot || !ready;
-  input.placeholder = selBot ? "Message @" + selBot + "…" : "Create a wot to start";
-  if (!selBot) { log.append(emptyNote("No wots yet. Create one with “+ New wot”.")); return; }
+  const bot = curBot();
+  input.disabled = !bot || !ready;
+  input.placeholder = bot ? "Message @" + bot + "…" : "Create a wot to start";
+  if (!bot) { log.append(emptyNote("No wots yet. Create one with “+ New wot”.")); return; }
   if (!ses || (!ses.items.length && !ses.approvals.length && !(ses.secrets || []).length)) {
-    log.append(emptyNote("Say something to @" + selBot + ". Mention @another-wot and " + selBot + " will message them.")); return;
+    log.append(emptyNote(chatMode
+      ? "Ask @" + bot + " anything. This starts a new chat with its own scratch directory; @" + bot + " keeps the same memory as in its other sessions."
+      : "Say something to @" + bot + ". Mention @another-wot and " + bot + " will message them.")); return;
   }
   for (const it of ses.items) {
     if (it.kind === "msg") {
@@ -642,10 +749,21 @@ function showErr(t) { $("err").textContent = t || ""; if (t) setTimeout(() => { 
 
 async function send() {
   const input = $("input"), text = input.value.trim();
-  if (!text || !selBot || !ready) return;
+  if (!text || !curBot() || !ready) return;
   showErr("");
   try {
     let ses = currentSession();
+    if (chatMode && !ses) {
+      // The first message creates the chat (no empty sessions are left behind by merely opening the app).
+      if (/^\/compact\b/.test(text)) { showErr("Nothing to compact yet."); return; }
+      const bot = curBot();
+      const r = await request({ type: "start_chat", bot, text, idempotency_key: uid(), options: {} });
+      ses = { id: r.session, bot, kind: "chat", title: titleOf(text), peer: null, status: "running", updated: Date.now(), local: Date.now(), items: [], approvals: [], spend: null, seq: 0, subscribed: false };
+      sessions.set(ses.id, ses); selChat = ses.id; draftBot = null;
+      input.value = ""; autosize();
+      subscribe(ses); render();
+      return;
+    }
     // Replies in a peer thread go to that session; otherwise lazily create the main chat.
     if (!ses) {
       const r = await request({ type: "create_session", bot: selBot, workspace: null });
@@ -679,7 +797,7 @@ function mentionAt() {
 }
 function updatePop() {
   const mt = mentionAt(), pop = $("pop");
-  popItems = mt ? bots.map((b) => b.id).filter((id) => id !== selBot && id.startsWith(mt.query)) : [];
+  popItems = mt ? bots.map((b) => b.id).filter((id) => id !== curBot() && id.startsWith(mt.query)) : [];
   pop.hidden = !popItems.length; pop.textContent = "";
   if (popSel >= popItems.length) popSel = 0;
   popItems.forEach((id, n) => {
@@ -713,6 +831,13 @@ $("input").addEventListener("blur", () => { $("pop").hidden = true; });
 
 $("stop").onclick = () => { const s = currentSession(); if (s) request({ type: "cancel", session: s.id }).catch((e) => showErr(e.message)); };
 $("resume").onclick = () => { const s = currentSession(); if (s) request({ type: "resume", session: s.id }).catch((e) => showErr(e.message)); };
+$("newchat").onclick = () => { draftBot = null; openChat(null); };
+$("chatBot").onchange = (e) => { draftBot = e.target.value; render(); $("input").focus(); };
+$("mkDefault").onclick = async () => {
+  const bot = curBot();
+  try { await request({ type: "set_default_bot", bot }); draftBot = null; await refresh(); }
+  catch (e) { showErr(e.message); }
+};
 $("menu").onclick = () => document.body.classList.toggle("menu");
 $("main").addEventListener("click", () => document.body.classList.remove("menu"));
 
@@ -743,7 +868,7 @@ $("mform").onsubmit = async (e) => {
   const name = $("mname").value.trim(), md = $("mmd").value;
   if (modal.mode === "new" && !NAME_RE.test(name)) { $("merr").textContent = "Name: lowercase letters, digits, - and _ (max 32), starting with a letter or digit."; return; }
   try {
-    if (modal.mode === "new") { await request({ type: "create_bot", name, agents_md: md }); selBot = name; selTab = null; save("bot", name); save("tab", null); }
+    if (modal.mode === "new") { await request({ type: "create_bot", name, agents_md: md }); chatMode = false; selBot = name; selTab = null; save("bot", name); save("tab", null); }
     else await request({ type: "update_bot", bot: modal.bot, agents_md: md });
     closeModal(); await refresh();
   } catch (err) { $("merr").textContent = err.message; }

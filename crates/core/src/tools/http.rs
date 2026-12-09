@@ -240,6 +240,7 @@ mod tests {
             .unwrap();
         ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: Some(VaultCtx {
                 vault,
                 bot: "ada".into(),

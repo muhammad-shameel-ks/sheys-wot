@@ -3176,3 +3176,269 @@ async fn a_wot_creates_its_own_job_after_one_approval_and_can_read_back_what_hap
         ("cleanup", "script", "default")
     );
 }
+
+// ---------------------------------------------------------------- quick chats
+
+async fn start_chat(
+    c: &mut Client,
+    bot: Option<&str>,
+    text: &str,
+    options: TurnOptions,
+) -> Result<SessionId, ClientError> {
+    match c
+        .request(Op::StartChat {
+            bot: bot.map(|b| BotId(b.into())),
+            text: text.into(),
+            idempotency_key: TurnId::new().0,
+            options,
+        })
+        .await?
+    {
+        ServerMessage::SessionCreated { session, .. } => Ok(session),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+async fn list_sessions(c: &mut Client) -> Vec<SessionSummary> {
+    match c.request(Op::ListSessions).await.unwrap() {
+        ServerMessage::Sessions { sessions, .. } => sessions,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_quick_chat_opens_with_the_default_wot_in_its_own_scratch_directory() {
+    let env = start_with(
+        vec![say("hello there")],
+        Settings {
+            default_bot: Some("ops".into()),
+            ..Settings::default()
+        },
+        None,
+    )
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ops", "# ops\nYou run operations.").await;
+
+    match c.request(Op::ListBots).await.unwrap() {
+        ServerMessage::Bots { bots, .. } => {
+            let defaults: Vec<_> = bots.iter().filter(|b| b.is_default).collect();
+            assert_eq!(defaults.len(), 1);
+            assert_eq!(defaults[0].id.0, "ops");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let s = start_chat(
+        &mut c,
+        None,
+        "what is up?\nsecond line",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    // Replaying from 0 sees the whole turn even though it started before we subscribed.
+    subscribe(&mut c, &s, Some(0)).await;
+    let events = drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    assert_eq!(kind(&events[0].1), "user_message");
+    assert_eq!(kind(&events.last().unwrap().1), "turn_completed");
+
+    let sessions = list_sessions(&mut c).await;
+    assert_eq!(sessions.len(), 1);
+    let chat = &sessions[0];
+    assert_eq!(chat.id, s);
+    assert_eq!(chat.bot.0, "ops");
+    assert_eq!(chat.kind.as_deref(), Some("chat"));
+    assert_eq!(chat.title.as_deref(), Some("what is up?"));
+    let ws = PathBuf::from(chat.workspace.as_deref().unwrap());
+    assert!(ws.is_dir(), "the scratch directory exists");
+    assert_eq!(ws, env._dir.0.join("chats").join(&s.0));
+    // Quick chats are conversations: the first request still carries the wot's own identity.
+    let first = &env.llm.requests()[0];
+    let system = serde_json::to_string(&first.messages[0]).unwrap();
+    assert!(system.contains("You run operations") && system.contains("Quick chat"));
+}
+
+#[tokio::test]
+async fn an_explicit_wot_overrides_the_default_and_each_chat_is_its_own_session() {
+    let env = start(vec![say("one"), say("two")]).await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ops", "# ops").await;
+    let a = start_chat(&mut c, Some("ops"), "first", TurnOptions::default())
+        .await
+        .unwrap();
+    let b = start_chat(&mut c, None, "second", TurnOptions::default())
+        .await
+        .unwrap();
+    assert_ne!(a, b);
+    let sessions = list_sessions(&mut c).await;
+    let bot_of = |id: &SessionId| sessions.iter().find(|s| s.id == *id).unwrap().bot.0.clone();
+    assert_eq!(bot_of(&a), "ops");
+    assert_eq!(
+        bot_of(&b),
+        "default",
+        "falls back to the built-in default wot"
+    );
+    assert!(sessions.iter().all(|s| s.kind.as_deref() == Some("chat")));
+}
+
+#[tokio::test]
+async fn a_bad_first_message_leaves_no_chat_behind() {
+    let env = start(vec![]).await;
+    let mut c = connect(&env).await;
+    let code = |e: ClientError| match e {
+        ClientError::Server { code, .. } => code,
+        other => panic!("{other:?}"),
+    };
+    let e = start_chat(&mut c, None, "   ", TurnOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(code(e), ErrorCode::BadRequest);
+    let e = start_chat(&mut c, Some("nobody"), "hi", TurnOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(code(e), ErrorCode::NotFound);
+    // Too large: created, then removed again together with its scratch directory.
+    let big = "x".repeat(300 * 1024);
+    let e = start_chat(&mut c, None, &big, TurnOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(code(e), ErrorCode::BadRequest);
+    assert!(list_sessions(&mut c).await.is_empty());
+    let chats = env._dir.0.join("chats");
+    assert!(!chats.exists() || std::fs::read_dir(chats).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn a_chat_can_work_outside_its_directory_but_auto_mode_still_asks_there() {
+    let outside = std::env::temp_dir().join(format!("wot-out-{}", TurnId::new().0));
+    let env = start(vec![
+        call("c1", "write", json!({"path": "inside.txt", "content": "a"})),
+        call(
+            "c2",
+            "write",
+            json!({"path": outside.to_string_lossy(), "content": "b"}),
+        ),
+        say("done"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = start_chat(
+        &mut c,
+        None,
+        "write two files",
+        TurnOptions {
+            mode: Some(ApprovalMode::Auto),
+            ..TurnOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    subscribe(&mut c, &s, Some(0)).await;
+    let events = drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    // The write inside the scratch directory ran freely; the one elsewhere asked first.
+    assert_eq!(approval_count(&events), 1);
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "b");
+    let _ = std::fs::remove_file(&outside);
+    assert_eq!(
+        std::fs::read_to_string(env._dir.0.join("chats").join(&s.0).join("inside.txt")).unwrap(),
+        "a"
+    );
+}
+
+#[tokio::test]
+async fn an_ordinary_session_stays_confined_to_its_workspace() {
+    let outside = std::env::temp_dir().join(format!("wot-out-{}", TurnId::new().0));
+    let env = start(vec![
+        call(
+            "c1",
+            "write",
+            json!({"path": outside.to_string_lossy(), "content": "x"}),
+        ),
+        say("done"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "go", "k", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    assert!(
+        !outside.exists(),
+        "an ordinary session cannot write outside its workspace"
+    );
+}
+
+#[tokio::test]
+async fn only_idle_chats_can_be_deleted() {
+    let env = start(vec![say("ok")]).await;
+    let mut c = connect(&env).await;
+    let ordinary = new_session(&mut c, &env.ws).await;
+    let e = c
+        .request(Op::DeleteChat {
+            session: ordinary.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        e,
+        ClientError::Server {
+            code: ErrorCode::BadRequest,
+            ..
+        }
+    ));
+
+    let s = start_chat(&mut c, None, "hi", TurnOptions::default())
+        .await
+        .unwrap();
+    subscribe(&mut c, &s, Some(0)).await;
+    drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    let dir = env._dir.0.join("chats").join(&s.0);
+    assert!(dir.is_dir());
+    c.request(Op::DeleteChat { session: s.clone() })
+        .await
+        .unwrap();
+    assert!(!dir.exists());
+    let left: Vec<_> = list_sessions(&mut c)
+        .await
+        .into_iter()
+        .map(|x| x.id)
+        .collect();
+    assert_eq!(left, [ordinary]);
+}
+
+#[tokio::test]
+async fn the_default_wot_can_be_chosen_and_cleared() {
+    let env = start(vec![]).await;
+    let store = wot_core::settings::SettingsStore::at(env._dir.0.join("cfg"));
+    env.daemon
+        .set_settings_store(wot_core::settings::SettingsStore::at(
+            env._dir.0.join("cfg"),
+        ));
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ops", "# ops").await;
+
+    let e = c
+        .request(Op::SetDefaultBot {
+            bot: Some(BotId("ghost".into())),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        e,
+        ClientError::Server {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    ));
+    c.request(Op::SetDefaultBot {
+        bot: Some(BotId("ops".into())),
+    })
+    .await
+    .unwrap();
+    assert_eq!(store.load().unwrap().default_bot.as_deref(), Some("ops"));
+    c.request(Op::SetDefaultBot { bot: None }).await.unwrap();
+    assert_eq!(store.load().unwrap().default_bot, None);
+}

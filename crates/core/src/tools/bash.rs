@@ -258,6 +258,7 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: None,
             jobs: None,
             delegator: None,
@@ -282,6 +283,7 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: None,
             jobs: None,
             delegator: None,
@@ -307,6 +309,7 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: None,
             jobs: None,
             delegator: None,
@@ -329,6 +332,7 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: None,
             jobs: None,
             delegator: None,

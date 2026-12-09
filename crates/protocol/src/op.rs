@@ -35,6 +35,27 @@ pub enum Op {
         agents_md: String,
     },
     ListSessions,
+    /// Choose the wot quick chats open with (`None` clears it).
+    SetDefaultBot {
+        #[serde(default)]
+        bot: Option<BotId>,
+    },
+    /// Start a quick chat: create a `chat` session (its own scratch directory, file tools not
+    /// confined to it) and send its first message in one step. `bot` defaults to the default wot.
+    /// Replies `SessionCreated`; subscribe to it afterwards.
+    StartChat {
+        #[serde(default)]
+        bot: Option<BotId>,
+        text: String,
+        idempotency_key: String,
+        #[serde(default)]
+        options: TurnOptions,
+    },
+    /// Delete a quick chat (and its scratch directory). Other sessions cannot be deleted; a
+    /// running chat is refused.
+    DeleteChat {
+        session: SessionId,
+    },
     /// A wot's memory: core notes, archival memories (newest/most important first, or the best
     /// matches for `query`) and, with a query, matching past conversations.
     ListMemory {
