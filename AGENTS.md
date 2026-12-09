@@ -117,7 +117,26 @@ It runs primarily on Linux, is developed on macOS, and talks to an OpenCode Go s
   `Paused{needs_approval}`). Ops: `list_jobs`, `create_job`, `set_job`, `delete_job`, `run_job`,
   `list_runs`, `cancel_run` (replies `jobs`, `runs`). CLI: `wot job list|add|runs|pause|resume|run|cancel|rm`.
 
+- **Quick chats** (`sessions.kind = "chat"`): the app opens straight into a draft chat with the
+  *default wot* (`Settings.default_bot`, falls back to the built-in `default` wot; `BotInfo.is_default`;
+  `Op::SetDefaultBot`, `wot default-bot`). Nothing exists until the first message: `Op::StartChat{bot?,
+  text, idempotency_key, options}` creates the session and sends it in one step (replies
+  `SessionCreated`; subscribe with `since_seq: 0` or a snapshot afterwards). `bot` lets the composer's
+  switcher chat with any wot; the wot is fixed once the chat has started. A chat is an ordinary
+  attended session (own memory read/write, jobs, delegation) with two differences: its workspace is a
+  scratch directory `<data>/chats/<session id>/`, and its file tools are **not confined** to it
+  (`AgentConfig.global_access`; the vault dir stays off limits; a write outside the workspace is
+  `Risk::Other`, so `auto` mode still asks). Memory is the wot's own, so chats and the wot's other
+  sessions share it. `SessionSummary.title` = first line of the opening message. `Op::DeleteChat`
+  removes an idle chat and its directory (what the wot remembered stays); empty chats left by a crash
+  are swept at startup. Only `sub`/`job` kinds are unattended runs (`is_run_kind`).
+
 ## UI contract (for whoever builds the real UI)
+
+- App start = quick chat: read `is_default` from `list_bots`, show an empty composer with a wot
+  dropdown (default preselected, "make default" -> `set_default_bot`), call `start_chat` on send.
+  List `kind = chat` sessions in their own "Chats" section (title + wot tag, delete = `delete_chat`);
+  wot sessions (`kind` absent) stay under their wot. Do not remember the last-used wot for new chats.
 
 The current web UI is throwaway. The real one must handle these durable events (all arrive as
 `SessionEvent`s and, for late joiners, as `SessionSnapshot.notices`):
@@ -145,6 +164,7 @@ just check | test | lint | fmt     # cargo check / test / clippy -D warnings / f
 just types                          # regenerate TS bindings (cargo test -p wot-protocol)
 just install                        # install wot + wotd to ~/.cargo/bin
 wot daemon restart                  # needed after installing a new wotd
+wot chat "..." [--bot b]            # quick chat from the terminal; wot default-bot [name]
 wot web                             # open the UI (default 127.0.0.1:7777)
 ```
 
