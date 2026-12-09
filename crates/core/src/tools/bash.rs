@@ -1,0 +1,282 @@
+//! `bash` tool: run a shell command in the workspace with a timeout and bounded output.
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+
+use super::{MAX_OUTPUT_BYTES, Tool, ToolCtx, ToolResult, bound};
+use crate::llm::ToolSpec;
+
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const MAX_TIMEOUT_SECS: u64 = 900;
+
+pub struct BashTool;
+
+#[derive(Deserialize)]
+struct BashArgs {
+    command: String,
+    timeout_secs: Option<u64>,
+}
+
+/// Head + tail of a stream, so memory stays bounded however much a command prints.
+struct Captured {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: usize,
+}
+
+async fn capture<R: AsyncRead + Unpin>(mut r: R, cap: usize) -> Captured {
+    let half = cap / 2;
+    let mut c = Captured {
+        head: Vec::new(),
+        tail: Vec::new(),
+        total: 0,
+    };
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match r.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        c.total += n;
+        let mut data = &buf[..n];
+        if c.head.len() < half {
+            let take = (half - c.head.len()).min(n);
+            c.head.extend_from_slice(&data[..take]);
+            data = &data[take..];
+        }
+        if !data.is_empty() {
+            c.tail.extend_from_slice(data);
+            if c.tail.len() > half * 2 {
+                let cut = c.tail.len() - half;
+                c.tail.drain(..cut);
+            }
+        }
+    }
+    if c.tail.len() > half {
+        let cut = c.tail.len() - half;
+        c.tail.drain(..cut);
+    }
+    c
+}
+
+impl Captured {
+    fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+    fn render(&self) -> String {
+        let omitted = self.total - self.head.len() - self.tail.len();
+        let mut s = String::from_utf8_lossy(&self.head).into_owned();
+        if omitted > 0 {
+            s.push_str(&format!("\n[... {omitted} bytes omitted ...]\n"));
+        }
+        s.push_str(&String::from_utf8_lossy(&self.tail));
+        s
+    }
+}
+
+impl Tool for BashTool {
+    fn name(&self) -> &'static str {
+        "bash"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "bash".into(),
+            description:
+                "Run a shell command in the workspace root. Returns exit status, stdout and \
+                          stderr (long output is truncated in the middle). Commands time out after \
+                          120s by default."
+                    .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout_secs": {"type": "integer", "description": "Default 120, max 900"}
+                },
+                "required": ["command"]
+            }),
+        }
+    }
+
+    fn approval_summary(&self, args: &Value) -> Option<String> {
+        let cmd = args.get("command").and_then(Value::as_str).unwrap_or("?");
+        Some(bound(&format!("$ {cmd}"), 500))
+    }
+
+    fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult> {
+        Box::pin(async move {
+            let a: BashArgs = match serde_json::from_value(args) {
+                Ok(a) => a,
+                Err(e) => return ToolResult::err(format!("invalid arguments: {e}")),
+            };
+            let timeout = Duration::from_secs(
+                a.timeout_secs
+                    .unwrap_or(DEFAULT_TIMEOUT_SECS)
+                    .clamp(1, MAX_TIMEOUT_SECS),
+            );
+
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg(&a.command)
+                .current_dir(&ctx.workspace)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .env_clear()
+                .env("TERM", "dumb");
+            for key in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"] {
+                if let Ok(v) = std::env::var(key) {
+                    cmd.env(key, v);
+                }
+            }
+            #[cfg(unix)]
+            cmd.process_group(0);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => return ToolResult::err(format!("failed to start shell: {e}")),
+            };
+            let pid = child.id();
+            let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+                return ToolResult::err("failed to capture output");
+            };
+
+            let run = async {
+                let (out, err, status) = tokio::join!(
+                    capture(stdout, MAX_OUTPUT_BYTES),
+                    capture(stderr, MAX_OUTPUT_BYTES),
+                    child.wait()
+                );
+                (out, err, status)
+            };
+
+            match tokio::time::timeout(timeout, run).await {
+                Ok((out, err, status)) => {
+                    let code = match status {
+                        Ok(s) => s
+                            .code()
+                            .map_or_else(|| "killed by signal".to_owned(), |c| c.to_string()),
+                        Err(e) => return ToolResult::err(format!("wait failed: {e}")),
+                    };
+                    let mut text = format!("exit: {code}\n");
+                    if !out.is_empty() {
+                        text.push_str(&format!("--- stdout ---\n{}\n", out.render()));
+                    }
+                    if !err.is_empty() {
+                        text.push_str(&format!("--- stderr ---\n{}\n", err.render()));
+                    }
+                    ToolResult {
+                        ok: code == "0",
+                        output: bound(&text, MAX_OUTPUT_BYTES),
+                    }
+                }
+                Err(_) => {
+                    // Kill the whole process group, not just the shell.
+                    #[cfg(unix)]
+                    if let Some(pid) = pid {
+                        let _ = Command::new("kill")
+                            .args(["-KILL", "--", &format!("-{pid}")])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .await;
+                    }
+                    let _ = child.start_kill();
+                    ToolResult::err(format!(
+                        "timed out after {}s and was killed",
+                        timeout.as_secs()
+                    ))
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::testutil::TempDir;
+
+    #[tokio::test]
+    async fn runs_in_workspace_and_reports_exit() {
+        let d = TempDir::new();
+        let c = ToolCtx {
+            workspace: d.path().to_path_buf(),
+        };
+        let r = BashTool
+            .call(&c, json!({"command": "echo hi; echo oops >&2; pwd"}))
+            .await;
+        assert!(r.ok, "{}", r.output);
+        assert!(
+            r.output.contains("hi")
+                && r.output.contains("--- stderr ---")
+                && r.output.contains("wot-test-")
+        );
+
+        let r = BashTool.call(&c, json!({"command": "exit 3"})).await;
+        assert!(!r.ok && r.output.starts_with("exit: 3"));
+    }
+
+    #[tokio::test]
+    async fn child_sees_only_allowlisted_env() {
+        let d = TempDir::new();
+        let c = ToolCtx {
+            workspace: d.path().to_path_buf(),
+        };
+        let r = BashTool.call(&c, json!({"command": "env"})).await;
+        assert!(r.ok);
+        // Anything beyond these (API keys, tokens, ...) would be a leak. The rest is set by sh itself.
+        let allowed = [
+            "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TERM", "PWD", "OLDPWD", "SHLVL", "_",
+        ];
+        for line in r.output.lines().filter(|l| l.contains('=')) {
+            let key = line.split('=').next().unwrap();
+            assert!(
+                allowed.contains(&key),
+                "unexpected env var leaked to child: {key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounds_huge_output() {
+        let d = TempDir::new();
+        let c = ToolCtx {
+            workspace: d.path().to_path_buf(),
+        };
+        let r = BashTool
+            .call(&c, json!({"command": "yes line | head -c 5000000"}))
+            .await;
+        assert!(r.ok);
+        assert!(
+            r.output.len() < MAX_OUTPUT_BYTES + 200,
+            "{}",
+            r.output.len()
+        );
+        assert!(r.output.contains("bytes omitted"));
+    }
+
+    #[tokio::test]
+    async fn times_out_and_kills_children() {
+        let d = TempDir::new();
+        let c = ToolCtx {
+            workspace: d.path().to_path_buf(),
+        };
+        let started = std::time::Instant::now();
+        let r = BashTool
+            .call(
+                &c,
+                json!({"command": "sleep 30 & sleep 30", "timeout_secs": 1}),
+            )
+            .await;
+        assert!(!r.ok && r.output.contains("timed out"), "{}", r.output);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+}
