@@ -3,6 +3,7 @@ import type { BotInfo } from "./BotInfo";
 import type { DreamSummary } from "./DreamSummary";
 import type { ErrorCode } from "./ErrorCode";
 import type { JobInfo } from "./JobInfo";
+import type { McpServerInfo } from "./McpServerInfo";
 import type { MemoryBlockInfo } from "./MemoryBlockInfo";
 import type { MemoryFact } from "./MemoryFact";
 import type { MemoryMessage } from "./MemoryMessage";
@@ -22,7 +23,7 @@ import type { SkillInfo } from "./SkillInfo";
  *
  * Handshake: `Hello` -> (client sends `Op::Hello`) -> `Snapshot` -> `Delta`...
  */
-export type ServerMessage = { "type": "hello", protocol_version: number, server_version: string, } | { "type": "snapshot", session: SessionSnapshot, seq: bigint, } | { "type": "delta", seq: bigint, session: SessionId, event: SessionEvent, } | { "type": "bots", req_id: ReqId, bots: Array<BotInfo>, } | { "type": "sessions", req_id: ReqId, sessions: Array<SessionSummary>, } | { "type": "ack", req_id: ReqId, } | { "type": "jobs", req_id: ReqId, jobs: Array<JobInfo>, } | { "type": "runs", req_id: ReqId, runs: Array<RunInfo>, } | { "type": "secrets", req_id: ReqId, secrets: Array<SecretInfo>, } | { "type": "memory", req_id: ReqId, blocks: Array<MemoryBlockInfo>, facts: Array<MemoryFact>, 
+export type ServerMessage = { "type": "hello", protocol_version: number, server_version: string, } | { "type": "snapshot", session: SessionSnapshot, seq: bigint, } | { "type": "delta", seq: bigint, session: SessionId, event: SessionEvent, } | { "type": "bots", req_id: ReqId, bots: Array<BotInfo>, } | { "type": "sessions", req_id: ReqId, sessions: Array<SessionSummary>, } | { "type": "ack", req_id: ReqId, } | { "type": "jobs", req_id: ReqId, jobs: Array<JobInfo>, } | { "type": "runs", req_id: ReqId, runs: Array<RunInfo>, } | { "type": "mcp", req_id: ReqId, servers: Array<McpServerInfo>, } | { "type": "mcp_auth", req_id: ReqId, url: string, } | { "type": "secrets", req_id: ReqId, secrets: Array<SecretInfo>, } | { "type": "memory", req_id: ReqId, blocks: Array<MemoryBlockInfo>, facts: Array<MemoryFact>, 
 /**
  * Matching past conversation snippets (only when a query was given).
  */

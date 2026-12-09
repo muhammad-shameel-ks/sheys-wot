@@ -27,6 +27,17 @@ pub const SHARED: &str = "*";
 const MIN_SCRUB_LEN: usize = 4;
 const MAX_VALUE_BYTES: usize = 8 * 1024;
 const MAX_SECRETS: usize = 200;
+/// Longest internal value (an OAuth credential blob).
+const MAX_INTERNAL_BYTES: usize = 64 * 1024;
+
+/// Names the vault keeps for itself: the OAuth credentials of MCP servers. A wot can neither
+/// list, store, request nor reference them (`{{secret:..}}`, `secrets: [..]`); only the daemon's
+/// MCP code reads them.
+pub const INTERNAL_PREFIX: &str = "MCP_OAUTH_";
+
+pub fn is_internal(name: &str) -> bool {
+    name.starts_with(INTERNAL_PREFIX)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum VaultError {
@@ -177,6 +188,11 @@ impl Vault {
                 "a secret name uses capital letters, digits and `_`, e.g. GITHUB_TOKEN".into(),
             ));
         }
+        if is_internal(name) {
+            return Err(VaultError::Invalid(format!(
+                "names starting with {INTERNAL_PREFIX} are reserved"
+            )));
+        }
         let hosts = clean_hosts(&policy.hosts)?;
         if policy.autonomous && hosts.is_empty() {
             return Err(VaultError::Invalid(
@@ -192,6 +208,51 @@ impl Vault {
         if value.contains('\0') {
             return Err(VaultError::Invalid("a secret cannot contain NUL".into()));
         }
+        self.put(scope, name, value, policy, hosts, now_ms)
+    }
+
+    /// Store an internal value (see `INTERNAL_PREFIX`) such as an OAuth credential blob.
+    pub fn set_internal(
+        &self,
+        scope: &str,
+        name: &str,
+        value: &str,
+        now_ms: i64,
+    ) -> Result<(), VaultError> {
+        if !valid_name(name) || !is_internal(name) {
+            return Err(VaultError::Invalid("not an internal name".into()));
+        }
+        if value.is_empty() || value.len() > MAX_INTERNAL_BYTES {
+            return Err(VaultError::Invalid("internal value has a bad size".into()));
+        }
+        self.put(scope, name, value, &Policy::default(), Vec::new(), now_ms)
+    }
+
+    /// Read an internal value back (no "used" bookkeeping).
+    pub fn get_internal(&self, scope: &str, name: &str) -> Result<Option<String>, VaultError> {
+        if !is_internal(name) {
+            return Err(VaultError::Invalid("not an internal name".into()));
+        }
+        let _g = self.lock.lock().expect("vault poisoned");
+        let store = self.load()?;
+        let Some(entry) = store.get(scope).and_then(|m| m.get(name)) else {
+            return Ok(None);
+        };
+        let Some(cipher) = self.cipher(false)? else {
+            return Ok(None);
+        };
+        self.decrypt(&cipher, entry).map(Some)
+    }
+
+    fn put(
+        &self,
+        scope: &str,
+        name: &str,
+        value: &str,
+        policy: &Policy,
+        hosts: Vec<String>,
+        now_ms: i64,
+    ) -> Result<(), VaultError> {
         let _g = self.lock.lock().expect("vault poisoned");
         let cipher = self.cipher(true)?.ok_or(VaultError::Crypto)?;
         let nonce_bytes: [u8; 12] = random()?;
@@ -254,6 +315,9 @@ impl Vault {
         let mut out = Vec::new();
         for (scope, shared) in [(bot, false), (SHARED, true)] {
             for (name, e) in store.get(scope).into_iter().flatten() {
+                if is_internal(name) {
+                    continue;
+                }
                 if !shared || !out.iter().any(|o: &SecretInfo| &o.name == name) {
                     out.push(SecretInfo {
                         name: name.clone(),
@@ -303,6 +367,9 @@ impl Vault {
         };
         let mut out = Vec::new();
         for name in names {
+            if is_internal(name) {
+                return Err(VaultError::Invalid(format!("no secret named {name}")));
+            }
             let scope = [bot, SHARED]
                 .into_iter()
                 .find(|s| store.get(*s).is_some_and(|m| m.contains_key(name)));
@@ -563,5 +630,48 @@ mod tests {
             let m = std::fs::metadata(d.path().join("vault").join(f)).unwrap();
             assert_eq!(m.permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn internal_values_are_invisible_and_unusable_to_wots() {
+        let d = TempDir::new();
+        let v = Vault::open(d.path());
+        v.set_internal(
+            "ada",
+            "MCP_OAUTH_GITHUB",
+            "{\"access_token\":\"abc123456\"}",
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            v.get_internal("ada", "MCP_OAUTH_GITHUB")
+                .unwrap()
+                .as_deref(),
+            Some("{\"access_token\":\"abc123456\"}")
+        );
+        assert_eq!(v.get_internal("bob", "MCP_OAUTH_GITHUB").unwrap(), None);
+        assert!(v.list("ada").unwrap().is_empty(), "not listed");
+        assert!(v.policy("ada", "MCP_OAUTH_GITHUB").is_none());
+        assert!(!v.exists("ada", "MCP_OAUTH_GITHUB"));
+        // a wot cannot reference it, nor store one under a reserved name
+        assert!(v.resolve("ada", &["MCP_OAUTH_GITHUB".into()], 1).is_err());
+        assert!(
+            v.set(
+                "ada",
+                "MCP_OAUTH_X",
+                "some-value-1234",
+                &Policy::default(),
+                1
+            )
+            .is_err()
+        );
+        // and ordinary names cannot be read through the internal door
+        v.set("ada", "TOKEN", "plain-secret-1", &Policy::default(), 1)
+            .unwrap();
+        assert!(v.get_internal("ada", "TOKEN").is_err());
+        // the blob is encrypted at rest
+        let on_disk = std::fs::read_to_string(d.path().join("vault.json")).unwrap();
+        assert!(!on_disk.contains("abc123456"));
+        assert!(v.delete("ada", "MCP_OAUTH_GITHUB").unwrap());
     }
 }

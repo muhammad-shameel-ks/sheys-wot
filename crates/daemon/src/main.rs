@@ -97,6 +97,7 @@ async fn main() -> Result<()> {
         match web::bind(addr).await {
             Ok(listener) => {
                 tracing::info!(url = %format!("http://{addr}"), "web UI ready");
+                daemon.set_web_addr(addr);
                 Some(tokio::spawn(web::serve(listener, daemon.clone())))
             }
             // A busy port must not take the daemon (and every CLI session) down with it.

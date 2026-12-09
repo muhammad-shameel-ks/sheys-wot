@@ -37,6 +37,7 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/ws", get(ws))
+        .route("/oauth/callback", get(oauth_callback))
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .with_state(daemon)
 }
@@ -50,6 +51,58 @@ pub async fn serve(listener: TcpListener, daemon: Arc<Daemon>) {
     {
         tracing::warn!(error = %e, "web server stopped");
     }
+}
+
+/// Where an OAuth provider sends the browser after the user signs in to an MCP server. The
+/// pending sign-in is matched by its unguessable `state`, so a forged request does nothing; the
+/// page says only whether it worked (never anything the request supplied).
+async fn oauth_callback(
+    State(daemon): State<Arc<Daemon>>,
+    headers: HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Response {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    };
+    if !loopback_host(host) {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    let url = format!("http://{host}/oauth/callback?{}", query.unwrap_or_default());
+    let (status, title, body) = match daemon.mcp_auth_callback(&url).await {
+        Ok((_, server)) => (
+            StatusCode::OK,
+            "Signed in",
+            format!(
+                "Signed in to {}. You can close this tab.",
+                html_escape(&server)
+            ),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            "Sign-in failed",
+            html_escape(&e.message),
+        ),
+    };
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Html(format!(
+            "<!doctype html><meta charset=utf-8><title>{title}</title>\
+             <body style=\"font:16px system-ui;margin:3rem auto;max-width:32rem\"><h2>{title}</h2><p>{body}</p>"
+        )),
+    )
+        .into_response()
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 async fn index() -> Response {

@@ -119,16 +119,26 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 #merr { color: var(--err); font-size: 13px; min-height: 18px; }
 
 /* memory panel */
-#mem, #sk { position: fixed; inset: 0; background: #0006; display: flex; justify-content: flex-end; z-index: 10; }
-#mem[hidden], #sk[hidden] { display: none; }
-#mem .panel, #sk .panel { background: var(--panel); width: min(640px, 100%); height: 100%; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
-#mem h3, #mem h4, #sk h3, #sk h4 { margin: 0; }
-#mem h4, #sk h4 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim); }
-#mem .top, #sk .top { display: flex; align-items: center; gap: 8px; }
-#mem .top h3, #sk .top h3 { flex: 1; }
+#mem, #sk, #mc { position: fixed; inset: 0; background: #0006; display: flex; justify-content: flex-end; z-index: 10; }
+
+#mem[hidden], #sk[hidden], #mc[hidden] { display: none; }
+
+#mem .panel, #sk .panel, #mc .panel { background: var(--panel); width: min(640px, 100%); height: 100%; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+
+#mem h3, #mem h4, #sk h3, #sk h4, #mc h3, #mc h4 { margin: 0; }
+
+#mem h4, #sk h4, #mc h4 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim); }
+
+#mem .top, #sk .top, #mc .top { display: flex; align-items: center; gap: 8px; }
+
+#mem .top h3, #sk .top h3, #mc .top h3 { flex: 1; }
+
 #mem .stats, #sk .stats { font-size: 13px; color: var(--dim); flex: 1; }
-#mem .line, #sk .line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-#mem .hint, #sk .hint { font-size: 12px; color: var(--dim); }
+
+#mem .line, #sk .line, #mc .line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+#mem .hint, #sk .hint, #mc .hint { font-size: 12px; color: var(--dim); }
+
 #mem textarea, #mem input[type=search], #sk textarea, #sk input[type=search] { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; padding: 8px; font: inherit; width: 100%; }
 #mem textarea, #sk textarea { min-height: 110px; font: 13px/1.4 ui-monospace, monospace; }
 #mem .count, #sk .count { font-size: 12px; color: var(--dim); margin-left: auto; }
@@ -185,6 +195,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
     <h2 id="title">wots</h2>
     <button class="btn" id="memBtn" hidden>Memory</button>
     <button class="btn" id="skBtn" hidden>Skills</button>
+    <button class="btn" id="mcBtn" hidden>MCP</button>
     <button class="btn" id="edit" hidden>AGENTS.md</button>
   </header>
   <div id="tabs" role="tablist"></div>
@@ -238,6 +249,15 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
     <div class="list" id="skActive"></div>
     <h4>Recent changes</h4>
     <div class="list" id="skChanges"></div>
+  </div>
+</div>
+
+<div id="mc" hidden role="dialog" aria-modal="true" aria-labelledby="mcTitle">
+  <div class="panel">
+    <div class="top"><h3 id="mcTitle">MCP</h3><button class="btn" id="mcRefresh" title="Reconnect and re-read every server's tools">Refresh</button><button class="btn" id="mcClose">Close</button></div>
+    <div class="msgline" id="mcMsg" role="status"></div>
+    <div class="hint">MCP servers give a wot extra tools. <strong>Global</strong> ones serve every wot; the rest belong to this wot. Changes apply at once, no restart. To add one, just ask the wot ("add this MCP server: …") and approve the card, or use <code>wot mcp add</code>.</div>
+    <div class="list" id="mcList"></div>
   </div>
 </div>
 
@@ -298,7 +318,7 @@ function onServer(m) {
       // Handshake first; nothing else may be sent until it is acked.
       ws.send(JSON.stringify({ req_id: "hello", op: { type: "hello", client: "web", protocol_version: PROTOCOL, token: null } }));
       return;
-    case "ack": case "bots": case "sessions": case "session_created": case "memory": case "dreamed": case "skills": case "tidied": case "error": {
+    case "ack": case "bots": case "sessions": case "session_created": case "memory": case "dreamed": case "skills": case "tidied": case "mcp": case "mcp_auth": case "error": {
       if (m.req_id === "hello") {
         if (m.type === "error") { setConn("handshake failed: " + m.message, true); return; }
         ready = true; backoff = 500; setConn("connected", false);
@@ -418,6 +438,7 @@ function onDelta(m) {
       break;
     }
     case "shaken": items.push({ kind: "note", text: "Freed context: " + ev.calls.length + " old tool output" + (ev.calls.length === 1 ? "" : "s") + " stubbed (" + ev.tokens_before + " → " + ev.tokens_after + " tokens)" }); break;
+    case "mcp_tools_changed": items.push({ kind: "note", text: "MCP tools changed" + (ev.added.length ? ": +" + ev.added.join(", ") : "") + (ev.removed.length ? (ev.added.length ? " " : ": ") + "−" + ev.removed.join(", ") : "") }); break;
     case "skill_learned": items.push({ kind: "mark", mark: "learned", title: (ev.kind === "create" ? "Learned" : "Improved") + " skill " + ev.name + " (" + ev.scope + ")", text: ev.reason + "\n\nOpen Skills → Recent changes to see the diff or revert." }); break;
     case "message_queued": ses.queue = (ses.queue || []).concat([{ id: ev.id, text: ev.text }]); break;
     case "message_dequeued": ses.queue = (ses.queue || []).filter((q) => q.id !== ev.id); break;
@@ -545,7 +566,7 @@ function renderHead() {
     return;
   }
   $("title").textContent = selBot ? "@" + selBot : "wots";
-  $("edit").hidden = !selBot; $("memBtn").hidden = !selBot; $("skBtn").hidden = !selBot;
+  $("edit").hidden = !selBot; $("memBtn").hidden = !selBot; $("skBtn").hidden = !selBot; $("mcBtn").hidden = !selBot;
   const nb = bots.find((x) => x.id === selBot), nsk = nb ? nb.skill_count || 0 : 0;
   $("skBtn").textContent = nsk ? "Skills (" + nsk + ")" : "Skills";
   const tabs = $("tabs"); tabs.textContent = "";
@@ -1091,6 +1112,63 @@ $("skTidy").onclick = async () => {
 };
 $("sk").addEventListener("keydown", (e) => { if (e.key === "Escape") closeSkills(); });
 $("sk").addEventListener("mousedown", (e) => { if (e.target === $("sk")) closeSkills(); });
+
+// ---------------------------------------------------------------- MCP servers
+const mc = { bot: null, seq: 0 };
+function mcMsg(text, bad) { const e = $("mcMsg"); e.textContent = text || ""; e.className = "msgline" + (bad ? " bad" : ""); }
+async function mcAct(req, okMsg) {
+  try { const r = await request(req); mcMsg(okMsg || ""); renderMcp(r.servers); } catch (e) { mcMsg(e.message, true); }
+}
+function mcpCard(s) {
+  const row = el("div", "fact" + (s.status === "off" ? " old" : "")), meta = el("div", "meta");
+  meta.append(el("strong", null, s.name), el("span", "chip", s.scope === "global" ? "global" : "this wot"));
+  const st = el("span", "chip", s.status === "needs_auth" ? "needs sign-in" : s.status);
+  if (s.status === "failed") st.style.color = "var(--bad, #c33)";
+  meta.append(st);
+  if (s.status === "connected") meta.append(el("span", null, s.tools.length + " tool" + (s.tools.length === 1 ? "" : "s")));
+  const sp = el("span"); sp.style.marginLeft = "auto"; meta.append(sp);
+  const scope = s.scope;
+  if (s.status === "needs_auth") {
+    const b = el("button", "btn primary", "Sign in");
+    b.onclick = async () => {
+      try { const r = await request({ type: "mcp_auth", bot: mc.bot, name: s.name }); window.open(r.url, "_blank", "noopener"); mcMsg("Finish signing in in the new tab; the server connects by itself."); }
+      catch (e) { mcMsg(e.message, true); }
+    };
+    meta.append(b);
+  }
+  const on = s.status !== "off";
+  const tog = el("button", "btn", on ? "Switch off" : "Switch on");
+  tog.onclick = () => mcAct({ type: "set_mcp_enabled", bot: mc.bot, scope, name: s.name, enabled: !on }, s.name + (on ? " is off." : " is on."));
+  const del = el("button", "btn danger", "Remove");
+  del.onclick = () => {
+    if (!confirm("Remove MCP server “" + s.name + "”" + (scope === "global" ? " for every wot" : "") + "?")) return;
+    mcAct({ type: "remove_mcp", bot: mc.bot, scope, name: s.name }, "Removed " + s.name + ".");
+  };
+  meta.append(tog, del);
+  row.append(meta, el("div", "hint", s.target));
+  if (s.detail && s.status !== "connected") row.append(el("div", "txt", s.detail));
+  if (s.tools.length) { const d = el("details"); d.append(el("summary", null, "tools"), el("pre", "diff", s.tools.join("\n"))); row.append(d); }
+  return row;
+}
+function renderMcp(servers) {
+  const L = $("mcList"); L.textContent = "";
+  if (!servers.length) L.append(el("div", "hint", "No MCP servers yet."));
+  for (const s of servers) L.append(mcpCard(s));
+}
+async function loadMcp() {
+  const my = ++mc.seq;
+  try {
+    const r = await request({ type: "list_mcp", bot: mc.bot });
+    if (my === mc.seq && !$("mc").hidden) renderMcp(r.servers);
+  } catch (e) { if (my === mc.seq) mcMsg(e.message, true); }
+}
+function openMcp() { mc.bot = selBot; $("mcTitle").textContent = "@" + selBot + " · MCP"; mcMsg(""); $("mc").hidden = false; $("mcClose").focus(); loadMcp(); }
+function closeMcp() { $("mc").hidden = true; mc.seq++; $("mcBtn").focus(); }
+$("mcBtn").onclick = openMcp;
+$("mcClose").onclick = closeMcp;
+$("mcRefresh").onclick = () => mcAct({ type: "refresh_mcp", bot: mc.bot, force: false }, "Refreshed.");
+$("mc").addEventListener("keydown", (e) => { if (e.key === "Escape") closeMcp(); });
+$("mc").addEventListener("mousedown", (e) => { if (e.target === $("mc")) closeMcp(); });
 
 // ---------------------------------------------------------------- boot
 setInterval(refresh, 3000);   // picks up bots/sessions created by @-routing or other clients

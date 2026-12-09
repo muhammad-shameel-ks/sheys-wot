@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{ApprovalId, BotId, ReqId, SecretValue, SessionId};
+use crate::{ApprovalId, BotId, McpScope, McpServerSpec, ReqId, SecretValue, SessionId};
 
 /// Everything a client sends to the daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -197,6 +197,50 @@ pub enum Op {
         name: String,
         #[serde(default)]
         shared: bool,
+    },
+    /// MCP servers `bot` runs (global ones and its own) and how each is doing.
+    ListMcp {
+        bot: BotId,
+    },
+    /// Add or replace an MCP server. Takes effect at once (the wot's next step); no restart.
+    SetMcp {
+        bot: BotId,
+        scope: McpScope,
+        name: String,
+        spec: McpServerSpec,
+    },
+    RemoveMcp {
+        bot: BotId,
+        scope: McpScope,
+        name: String,
+    },
+    /// Switch a server off or on. For a global server, `scope: wot` switches it for that wot only.
+    SetMcpEnabled {
+        bot: BotId,
+        scope: McpScope,
+        name: String,
+        enabled: bool,
+    },
+    /// Start an OAuth sign-in for a remote MCP server. Replies with the link to open in a browser.
+    McpAuth {
+        bot: BotId,
+        name: String,
+    },
+    /// Finish a sign-in by hand: the address the browser was sent to after the provider's page
+    /// (for when the daemon is not on the machine with the browser, so the redirect did not arrive).
+    McpAuthCallback {
+        url: String,
+    },
+    /// Forget a server's stored sign-in.
+    McpSignOut {
+        bot: BotId,
+        name: String,
+    },
+    /// Reconnect and re-read tool lists; `force` restarts every server.
+    RefreshMcp {
+        bot: BotId,
+        #[serde(default)]
+        force: bool,
     },
     /// Jobs (all, or one wot's).
     ListJobs {

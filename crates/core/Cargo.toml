@@ -10,6 +10,7 @@ publish.workspace = true
 testing = []
 
 [dependencies]
+async-trait = "0.1"
 base64 = "0.23.1"
 chacha20poly1305 = "0.11.0"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
@@ -18,6 +19,7 @@ font8x8 = "0.3.1"
 futures-util = "0.3.34"
 png = "0.18.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["auth", "client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -26,7 +28,7 @@ tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time", "proce
 tokio-util = "0.7.20"
 tracing = "0.1.44"
 wot-protocol = { version = "0.1.0", path = "../protocol" }
-xxhash-rust = { version = "0.8.21", features = ["xxh32"] }
+xxhash-rust = { version = "0.8.21", features = ["xxh32", "xxh64"] }
 
 [lints]
 workspace = true

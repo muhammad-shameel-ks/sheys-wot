@@ -71,7 +71,7 @@ fn describe(m: &Memory) -> String {
 }
 
 impl Tool for MemoryTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "memory"
     }
 
