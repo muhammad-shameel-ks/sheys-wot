@@ -24,6 +24,11 @@ pub const MAX_INDEX_SKILLS: usize = 40;
 pub const MAX_CHANGES_PER_DAY: u32 = 30;
 const DAY_MS: i64 = 86_400_000;
 const SKILL_FILE: &str = "SKILL.md";
+const PINNED_FILE: &str = ".pinned";
+/// A skill nobody has used for this long is left out of the prompt index (still loadable).
+pub const STALE_DAYS: i64 = 30;
+/// ...and after this long it is archived (restorable with a revert).
+pub const ARCHIVE_DAYS: i64 = 90;
 const MAX_DIFF_LINES: usize = 1500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +63,8 @@ pub struct SkillInfo {
     pub scope: Scope,
     pub bytes: usize,
     pub updated_ms: i64,
+    /// The user locked it: wots (and background passes) may not change or archive it.
+    pub pinned: bool,
 }
 
 /// What happened to a skill.
@@ -65,6 +72,8 @@ pub struct SkillInfo {
 pub enum ChangeKind {
     Create,
     Update,
+    /// Housekeeping moved an unused skill out of the way (revert restores it).
+    Archive,
 }
 
 impl ChangeKind {
@@ -72,6 +81,7 @@ impl ChangeKind {
         match self {
             ChangeKind::Create => "create",
             ChangeKind::Update => "update",
+            ChangeKind::Archive => "archive",
         }
     }
 }
@@ -92,6 +102,9 @@ pub struct Change {
     pub reverted: bool,
     pub created_ms: i64,
     pub source: Option<String>,
+    /// The skill's ratings when this change was made.
+    pub base_wins: u32,
+    pub base_fails: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -99,6 +112,7 @@ pub struct Stats {
     pub loads: u32,
     pub wins: u32,
     pub fails: u32,
+    pub last_used_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -330,6 +344,7 @@ impl Skills {
                     scope,
                     bytes: content.len(),
                     updated_ms,
+                    pinned: e.path().join(PINNED_FILE).exists(),
                 })
             })
             .collect()
@@ -363,6 +378,33 @@ impl Skills {
         let tmp = dir.join("SKILL.md.tmp");
         std::fs::write(&tmp, content).map_err(io)?;
         std::fs::rename(&tmp, &file).map_err(io)
+    }
+
+    pub fn is_pinned(&self, name: &str) -> bool {
+        self.scope_of(name)
+            .and_then(|s| self.dir_of(s))
+            .is_some_and(|d| d.join(name).join(PINNED_FILE).exists())
+    }
+
+    /// Lock a skill against changes by wots and background passes (the user's call).
+    pub fn set_pinned(&self, name: &str, pinned: bool) -> Result<()> {
+        let Some(scope) = self.scope_of(name) else {
+            return Err(MemoryError::Invalid(format!("no skill named '{name}'")));
+        };
+        let marker = self
+            .dir_of(scope)
+            .expect("scope exists")
+            .join(name)
+            .join(PINNED_FILE);
+        let res = if pinned {
+            std::fs::write(&marker, "")
+        } else {
+            match std::fs::remove_file(&marker) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        };
+        res.map_err(|e| MemoryError::Invalid(format!("skills: {e}")))
     }
 
     /// Take a skill out of use; its files move to `.removed/` so it can be restored by hand.
@@ -413,6 +455,22 @@ impl Skills {
 
     /// The system-prompt section: how skills work plus the one-line index. Deterministic.
     pub fn prompt_section(&self) -> String {
+        self.prompt_section_hiding(&std::collections::HashSet::new())
+    }
+
+    /// `(name, description)` of the skills shown in the index, without the hidden (stale) ones.
+    pub fn index_entries(
+        &self,
+        hidden: &std::collections::HashSet<String>,
+    ) -> Vec<(String, String)> {
+        self.list()
+            .into_iter()
+            .filter(|s| !hidden.contains(&s.name))
+            .map(|s| (s.name, s.description))
+            .collect()
+    }
+
+    pub fn prompt_section_hiding(&self, hidden: &std::collections::HashSet<String>) -> String {
         let mut out = String::from(
             "# Skills\n\nSkills are reusable procedures you write and maintain yourself, and they get better \
              the more you use them. Use the `skill` tool.\n\
@@ -425,9 +483,14 @@ impl Skills {
              on what went wrong). Failures are what you and the nightly review use to improve it.\n\
              - A skill is private to you unless it would help your teammates too; then save it with \
              shared=true so every wot gets it. If the user asks you to share (or keep private) a skill, do so.\n\
+             - A background review may also improve skills after your tasks. A skill the user pinned cannot be changed.\n\
              - Skills are procedures, never secrets. Everything you change is recorded and the user can revert it.",
         );
-        let skills = self.list();
+        let skills: Vec<SkillInfo> = self
+            .list()
+            .into_iter()
+            .filter(|s| !hidden.contains(&s.name))
+            .collect();
         if skills.is_empty() {
             out.push_str("\n\nNo skills saved yet.");
         } else {
@@ -472,6 +535,12 @@ pub fn save(
     now: i64,
 ) -> Result<Change> {
     validate(&new.name, &new.description, &new.body)?;
+    if skills.is_pinned(&new.name) {
+        return Err(MemoryError::Invalid(format!(
+            "skill '{}' is pinned by the user and cannot be changed; tell the user what you would change instead",
+            new.name
+        )));
+    }
     let reason = new.reason.trim();
     let existing_scope = skills.scope_of(&new.name);
     let scope = existing_scope.unwrap_or(if new.shared {
@@ -653,6 +722,140 @@ pub fn stats(
         .scope_of(name)
         .and_then(|scope| store.get_stats(owner(bot, scope), name).ok())
         .unwrap_or_default()
+}
+
+/// A short note for the model when the skill index changed after its session started: the
+/// system prompt stays frozen (prompt caching) and this rides along with the next user message.
+pub fn index_delta(known: &[(String, String)], current: &[(String, String)]) -> Option<String> {
+    let added: Vec<String> = current
+        .iter()
+        .filter(|(n, _)| !known.iter().any(|(k, _)| k == n))
+        .map(|(n, d)| format!("{n} — {d}"))
+        .collect();
+    let changed: Vec<String> = current
+        .iter()
+        .filter(|(n, d)| known.iter().any(|(k, kd)| k == n && kd != d))
+        .map(|(n, d)| format!("{n} — {d}"))
+        .collect();
+    let removed: Vec<&str> = known
+        .iter()
+        .filter(|(n, _)| !current.iter().any(|(c, _)| c == n))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    if added.is_empty() && changed.is_empty() && removed.is_empty() {
+        return None;
+    }
+    let mut out = String::from("[Skills changed since this session started.");
+    if !added.is_empty() {
+        out.push_str(&format!(" New: {}.", added.join("; ")));
+    }
+    if !changed.is_empty() {
+        out.push_str(&format!(" Updated: {}.", changed.join("; ")));
+    }
+    if !removed.is_empty() {
+        out.push_str(&format!(" No longer available: {}.", removed.join(", ")));
+    }
+    out.push_str(" Use the `skill` tool to load one.]");
+    Some(out)
+}
+
+fn idle_days(store: &MemoryStore, bot: &str, skills: &Skills, info: &SkillInfo, now: i64) -> i64 {
+    let (st, _) = stats(store, bot, skills, &info.name);
+    let last = info.updated_ms.max(st.last_used_ms.unwrap_or(0));
+    (now - last).max(0) / DAY_MS
+}
+
+/// Skills nobody has used for [`STALE_DAYS`]: left out of the prompt index (still loadable).
+/// Pinned skills never go stale.
+pub fn stale_names(
+    store: &MemoryStore,
+    bot: &str,
+    skills: &Skills,
+    now: i64,
+) -> std::collections::HashSet<String> {
+    skills
+        .list()
+        .into_iter()
+        .filter(|s| !s.pinned && idle_days(store, bot, skills, s, now) >= STALE_DAYS)
+        .map(|s| s.name)
+        .collect()
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Housekeeping {
+    /// Skills currently hidden from the index as stale.
+    pub stale: u32,
+    pub archived: Vec<String>,
+    /// `(skill, change id)` of passive edits that were undone because the skill got worse.
+    pub reverted: Vec<(String, i64)>,
+}
+
+/// Model-free upkeep: archive skills unused for [`ARCHIVE_DAYS`] and undo background edits
+/// that made a skill fail more often. Nothing is deleted; every action can be reverted.
+pub fn housekeeping(
+    store: &MemoryStore,
+    skills: &Skills,
+    bot: &str,
+    now: i64,
+) -> Result<Housekeeping> {
+    let mut report = Housekeeping::default();
+    for info in skills.list() {
+        if info.pinned || idle_days(store, bot, skills, &info, now) < ARCHIVE_DAYS {
+            continue;
+        }
+        let Some(content) = skills.read_in(info.scope, &info.name) else {
+            continue;
+        };
+        let (_, body) = parse(&content);
+        store.add_change(
+            bot,
+            &info.name,
+            info.scope,
+            ChangeKind::Archive,
+            &info.description,
+            &body,
+            Some(&content),
+            &format!("unused for {ARCHIVE_DAYS}+ days"),
+            Some("housekeeping"),
+            now,
+        )?;
+        skills.delete(&info.name, now)?;
+        report.archived.push(info.name);
+    }
+    report.stale = u32::try_from(stale_names(store, bot, skills, now).len()).unwrap_or(0);
+
+    // Judge the latest background edit of each skill by how its ratings moved afterwards.
+    let mut seen = std::collections::HashSet::new();
+    for c in store.passive_changes(bot, now - 14 * DAY_MS)? {
+        if !seen.insert((c.name.clone(), c.scope.as_str())) || skills.is_pinned(&c.name) {
+            continue;
+        }
+        let (st, _) = store.get_stats(owner(bot, c.scope), &c.name)?;
+        let base = c.base_wins + c.base_fails;
+        let since = (st.wins + st.fails).saturating_sub(base);
+        let fails_since = st.fails.saturating_sub(c.base_fails);
+        if since < 3 || fails_since < 2 {
+            continue;
+        }
+        let before = if base == 0 {
+            0.0
+        } else {
+            f64::from(c.base_fails) / f64::from(base)
+        };
+        let after = f64::from(fails_since) / f64::from(since);
+        if after >= 0.5 && after > before + 0.15 {
+            revert(store, skills, bot, c.id, now)?;
+            store.append_reason(
+                c.id,
+                &format!(
+                    " [auto-reverted: {fails_since} of {since} rated uses failed after this edit, vs {:.0}% before]",
+                    before * 100.0
+                ),
+            )?;
+            report.reverted.push((c.name, c.id));
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -944,5 +1147,117 @@ mod tests {
         assert!(d.contains("- line 15") && d.contains("+ LINE 15"));
         assert!(d.contains("  …"), "far-away unchanged lines are elided");
         assert!(!d.contains("line 3\n"));
+    }
+
+    #[test]
+    fn pinned_skills_cannot_be_changed_by_wots() {
+        let (store, skills, dir) = setup();
+        save(&store, &skills, "ada", ns("deploy", "v1"), T0).unwrap();
+        skills.set_pinned("deploy", true).unwrap();
+        assert!(skills.list()[0].pinned);
+        let err = save(&store, &skills, "ada", ns("deploy", "v2"), T0 + 1).unwrap_err();
+        assert!(err.to_string().contains("pinned"), "{err}");
+        assert!(patch(&store, &skills, "ada", "deploy", "v1", "v2", "r", None, T0).is_err());
+        // The pin travels with the skill when it is shared.
+        skills.move_skill("deploy", Scope::Shared, T0).unwrap();
+        assert!(skills.is_pinned("deploy"));
+        skills.set_pinned("deploy", false).unwrap();
+        assert!(save(&store, &skills, "ada", ns("deploy", "v2"), T0 + 2).is_ok());
+        assert!(skills.set_pinned("missing", true).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_index_change_is_described_once() {
+        let known = vec![
+            ("a".to_owned(), "does a".to_owned()),
+            ("b".to_owned(), "does b".to_owned()),
+        ];
+        assert_eq!(index_delta(&known, &known), None);
+        let now = vec![
+            ("a".to_owned(), "does a better".to_owned()),
+            ("c".to_owned(), "does c".to_owned()),
+        ];
+        let note = index_delta(&known, &now).unwrap();
+        assert!(note.contains("New: c — does c"), "{note}");
+        assert!(note.contains("Updated: a — does a better"), "{note}");
+        assert!(note.contains("No longer available: b"), "{note}");
+    }
+
+    #[test]
+    fn unused_skills_go_stale_then_archive_and_can_be_restored() {
+        let (store, skills, dir) = setup();
+        save(&store, &skills, "ada", ns("old", "x"), T0).unwrap();
+        save(&store, &skills, "ada", ns("pinned", "x"), T0).unwrap();
+        skills.set_pinned("pinned", true).unwrap();
+        // File mtimes are real time, so judge "now" relative to them.
+        let real_now = crate::memory::now_ms() + 1;
+        let d35 = real_now + 35 * DAY_MS;
+        let stale = stale_names(&store, "ada", &skills, d35);
+        assert!(stale.contains("old") && !stale.contains("pinned"));
+        assert!(!skills.prompt_section_hiding(&stale).contains("- old"));
+        assert!(skills.exists("old"), "stale skills stay loadable");
+        // Using it resets the clock.
+        record_load(&store, "ada", &skills, "old");
+        assert!(stale_names(&store, "ada", &skills, real_now + 20 * DAY_MS).is_empty());
+
+        let d100 = real_now + 100 * DAY_MS;
+        let report = housekeeping(&store, &skills, "ada", d100).unwrap();
+        assert_eq!(report.archived, vec!["old".to_owned()]);
+        assert!(!skills.exists("old") && skills.exists("pinned"));
+        let c = store
+            .list_changes("ada", 5)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.kind == ChangeKind::Archive)
+            .unwrap();
+        revert(&store, &skills, "ada", c.id, d100).unwrap();
+        assert!(skills.exists("old"), "an archive can be reverted");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_passive_edit_that_makes_the_skill_fail_more_is_reverted() {
+        let (store, skills, dir) = setup();
+        save(&store, &skills, "ada", ns("deploy", "v1"), T0).unwrap();
+        for _ in 0..4 {
+            record_feedback(&store, "ada", &skills, "deploy", true, None).unwrap();
+        }
+        let mut edit = ns("deploy", "v2 from the review");
+        edit.source = Some("review".into());
+        let c = save(&store, &skills, "ada", edit, T0 + 10).unwrap();
+        assert_eq!((c.base_wins, c.base_fails), (4, 0));
+        // Too early to judge.
+        record_feedback(&store, "ada", &skills, "deploy", false, Some("broke")).unwrap();
+        assert!(
+            housekeeping(&store, &skills, "ada", T0 + 20)
+                .unwrap()
+                .reverted
+                .is_empty()
+        );
+        record_feedback(&store, "ada", &skills, "deploy", false, Some("broke again")).unwrap();
+        record_feedback(&store, "ada", &skills, "deploy", true, None).unwrap();
+        let report = housekeeping(&store, &skills, "ada", T0 + 30).unwrap();
+        assert_eq!(report.reverted, vec![("deploy".to_owned(), c.id)]);
+        assert!(skills.read("deploy").unwrap().contains("v1"));
+        let after = store.get_change(c.id).unwrap().unwrap();
+        assert!(
+            after.reverted && after.reason.contains("auto-reverted"),
+            "{}",
+            after.reason
+        );
+        // A foreground edit by the wot is never judged this way.
+        let fg = save(&store, &skills, "ada", ns("deploy", "v3 by hand"), T0 + 40).unwrap();
+        for _ in 0..4 {
+            record_feedback(&store, "ada", &skills, "deploy", false, None).unwrap();
+        }
+        assert!(
+            housekeeping(&store, &skills, "ada", T0 + 50)
+                .unwrap()
+                .reverted
+                .is_empty()
+        );
+        assert!(!store.get_change(fg.id).unwrap().unwrap().reverted);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

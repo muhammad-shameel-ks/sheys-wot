@@ -37,6 +37,8 @@ enum Cmd {
     Effort(auth::EffortCmdArgs),
     /// Choose how much the agent may do without asking (ask / auto / yolo)
     Mode(auth::ModeCmdArgs),
+    /// Turn background learning (skill review, idle dreaming, skill upkeep) on or off
+    Passive(auth::PassiveArgs),
     /// Inspect a wot's long-term memory, or run a dream pass
     Memory(memory::MemoryArgs),
     /// Review a wot's skills and the proposals waiting for approval
@@ -61,6 +63,7 @@ async fn main() -> ExitCode {
         Cmd::Models(a) => auth::models(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Effort(a) => auth::effort(a).map(|_| ExitCode::SUCCESS),
         Cmd::Mode(a) => auth::mode(a).map(|_| ExitCode::SUCCESS),
+        Cmd::Passive(a) => auth::passive(a).map(|_| ExitCode::SUCCESS),
         Cmd::Memory(a) => memory::memory(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Skills(a) => skills::skills(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Web(a) => web::web(a).await.map(|_| ExitCode::SUCCESS),

@@ -568,3 +568,21 @@ mod tests {
         assert!(lines[1].contains("rate-limited") && lines[1].contains("resets soon"));
     }
 }
+
+#[derive(Args)]
+pub struct PassiveArgs {
+    /// `on` or `off`; omit to show the current setting
+    #[arg(value_parser = ["on", "off"])]
+    state: Option<String>,
+}
+
+/// `wot passive [on|off]`: background learning (the daemon reads the setting on every pass).
+pub fn passive(args: PassiveArgs) -> Result<()> {
+    let settings = SettingsStore::default_location();
+    if let Some(state) = args.state {
+        settings.set_passive_learning(state == "on")?;
+    }
+    let on = settings.load()?.passive_enabled();
+    outln!("Background learning is {}.", if on { "on" } else { "off" });
+    Ok(())
+}

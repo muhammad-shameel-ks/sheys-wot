@@ -556,6 +556,7 @@ async fn model_and_effort_come_from_options_then_saved_settings() {
         default_model: Some("saved-model".into()),
         default_effort: Some(wot_core::llm::Effort::Low),
         default_mode: None,
+        ..Settings::default()
     };
     let env = start_with(vec![say("1"), say("2"), say("3")], settings, None).await;
     let mut c = connect(&env).await;
@@ -1806,4 +1807,269 @@ async fn shared_memories_and_the_user_note_are_seen_by_every_wot_private_ones_ar
     .unwrap();
     let events = drain(&mut c, ApprovalDecision::Deny).await;
     assert!(recalled(&events), "now shared: {:?}", kinds(&events));
+}
+
+#[tokio::test]
+async fn a_running_session_learns_about_new_skills_without_its_prompt_changing() {
+    let env = start(vec![
+        say("hi"),
+        call(
+            "c1",
+            "skill",
+            json!({"action":"save","name":"deploy","description":"Deploy a service with Docker",
+                   "body":"1. build\n2. push","reason":"r","shared":true}),
+        ),
+        say("saved"),
+        say("ok, I see it"),
+        say("and again"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    create_bot(&mut c, "bob", "# bob").await;
+    let sa = session_for(&mut c, "ada", &env.ws).await;
+    let sb = session_for(&mut c, "bob", &env.ws).await;
+    subscribe(&mut c, &sa, None).await;
+    subscribe(&mut c, &sb, None).await;
+    send(&mut c, &sa, "hello", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    send(
+        &mut c,
+        &sb,
+        "save our deploy steps",
+        "k2",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    send(
+        &mut c,
+        &sa,
+        "what can you do now?",
+        "k3",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    send(&mut c, &sa, "anything else?", "k4", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    let reqs = env.llm.requests();
+    let system = |i: usize| reqs[i].messages[0].content.clone().unwrap();
+    assert_eq!(
+        system(0),
+        system(3),
+        "ada's system prompt never changes mid-session"
+    );
+    assert!(system(0).contains("No skills saved yet"));
+    let users = |i: usize| -> Vec<String> {
+        reqs[i]
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.content.clone())
+            .collect()
+    };
+    let second = &users(3)[1];
+    assert!(
+        second.starts_with("what can you do now?")
+            && second.contains("Skills changed")
+            && second.contains("New: deploy — Deploy a service with Docker"),
+        "{second}"
+    );
+    // The note is told once; later turns carry it only where it was attached.
+    let all = users(4).join("\n");
+    assert_eq!(all.matches("Skills changed").count(), 1, "{all}");
+}
+
+#[tokio::test]
+async fn a_failing_skill_is_patched_by_the_background_review_and_pins_are_respected() {
+    let env = start(vec![
+        call(
+            "c1",
+            "skill",
+            json!({"action":"save","name":"deploy","description":"Deploy a service",
+                   "body":"1. build\n2. push","reason":"r"}),
+        ),
+        say("saved"),
+        call("c2", "skill", json!({"action":"load","name":"deploy"})),
+        call(
+            "c3",
+            "skill",
+            json!({"action":"feedback","name":"deploy","worked":false,"note":"login step missing"}),
+        ),
+        say("that skill was missing a step"),
+        // the background review's answer
+        say(r#"{"skills":[{"action":"patch","name":"deploy","find":"2. push","with":"2. docker login\n3. push","reason":"login was missing"}]}"#),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    let s = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "save deploy", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    send(
+        &mut c,
+        &s,
+        "deploy the service",
+        "k2",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    let mut patched = false;
+    for _ in 0..100 {
+        let ServerMessage::Skills {
+            skills, changes, ..
+        } = c
+            .request(Op::ListSkills {
+                bot: BotId("ada".into()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        if skills[0].body.contains("docker login") {
+            assert_eq!(changes[0].source.as_deref(), Some("review"));
+            assert_eq!(changes[0].kind, "update");
+            patched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(patched, "the background review patched the skill");
+}
+
+#[tokio::test]
+async fn idle_wots_dream_by_themselves_and_housekeeping_runs_daily() {
+    let env = start(vec![
+        say("Nice to meet you."),
+        say("Lisbon is lovely."),
+        // the idle dream's answer
+        say(r#"{"add":[{"text":"The user lives in Lisbon","kind":"fact","importance":4,"shared":true}],"forget":[],"skills":[]}"#),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    let s = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "Hi, I'm Shameel", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    send(&mut c, &s, "I live in Lisbon", "k2", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    let now = wot_core::memory::now_ms();
+    // Just talked: not idle yet, so no model call.
+    env.daemon.passive_tick(now).await;
+    assert_eq!(env.llm.requests().len(), 2);
+    // An hour later it has gone quiet: it dreams and learns the fact.
+    env.daemon.passive_tick(now + 3_600_000).await;
+    assert_eq!(env.llm.requests().len(), 3);
+    let ServerMessage::Memory { facts, stats, .. } = c
+        .request(Op::ListMemory {
+            bot: BotId("ada".into()),
+            query: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(facts.iter().any(|f| f.text.contains("Lisbon") && f.shared));
+    assert_eq!(stats.undigested, 0);
+    // Nothing new: no further model calls, however often it ticks.
+    env.daemon.passive_tick(now + 2 * 3_600_000).await;
+    assert_eq!(env.llm.requests().len(), 3);
+
+    // The manual tidy op reports what it did (nothing to do on a fresh wot).
+    let ServerMessage::Tidied {
+        stale,
+        archived,
+        reverted,
+        ..
+    } = c
+        .request(Op::TidySkills {
+            bot: BotId("ada".into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!((stale, archived.len(), reverted.len()), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn passive_learning_can_be_switched_off_and_pinned_skills_are_untouchable() {
+    let env = start_with(
+        vec![
+            call(
+                "c1",
+                "skill",
+                json!({"action":"save","name":"deploy","description":"d","body":"v1","reason":"r"}),
+            ),
+            say("saved"),
+            call(
+                "c2",
+                "skill",
+                json!({"action":"patch","name":"deploy","find":"v1","with":"v2"}),
+            ),
+            say("tried"),
+        ],
+        Settings {
+            passive_learning: Some(false),
+            ..Settings::default()
+        },
+        None,
+    )
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    let s = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "save", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    c.request(Op::PinSkill {
+        bot: BotId("ada".into()),
+        name: "deploy".into(),
+        pinned: true,
+    })
+    .await
+    .unwrap();
+    send(&mut c, &s, "improve it", "k2", TurnOptions::default())
+        .await
+        .unwrap();
+    let events = drain(&mut c, ApprovalDecision::Deny).await;
+    let refused = events.iter().any(|(_, e)| {
+        matches!(e, SessionEvent::ToolCallFinished { ok: false, output, .. } if output.contains("pinned"))
+    });
+    assert!(refused, "{:?}", kinds(&events));
+    let ServerMessage::Skills { skills, .. } = c
+        .request(Op::ListSkills {
+            bot: BotId("ada".into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(skills[0].pinned && skills[0].body == "v1");
 }

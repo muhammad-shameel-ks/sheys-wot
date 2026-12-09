@@ -19,4 +19,12 @@ wins: number, fails: number,
 /**
  * The latest note about what went wrong or right.
  */
-last_note: string | null, };
+last_note: string | null, 
+/**
+ * Locked by the user: wots cannot change it.
+ */
+pinned: boolean, 
+/**
+ * Unused for a month: left out of the wot's prompt index (still loadable).
+ */
+stale: boolean, };

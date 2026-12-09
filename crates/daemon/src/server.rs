@@ -222,6 +222,19 @@ impl Conn {
                         .await
                 }
                 Ok(Reply::Bots(bots)) => self.send(ServerMessage::Bots { req_id, bots }).await,
+                Ok(Reply::Tidied {
+                    stale,
+                    archived,
+                    reverted,
+                }) => {
+                    self.send(ServerMessage::Tidied {
+                        req_id,
+                        stale,
+                        archived,
+                        reverted,
+                    })
+                    .await
+                }
                 Ok(Reply::Skills { skills, changes }) => {
                     self.send(ServerMessage::Skills {
                         req_id,

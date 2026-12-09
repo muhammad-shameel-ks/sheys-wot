@@ -45,12 +45,45 @@ enum SkillsCmd {
         #[arg(short, long, default_value = "default")]
         bot: String,
     },
+    /// Lock a skill so wots and background passes cannot change or archive it
+    Pin {
+        name: String,
+        #[arg(short, long, default_value = "default")]
+        bot: String,
+    },
+    /// Let wots change a pinned skill again
+    Unpin {
+        name: String,
+        #[arg(short, long, default_value = "default")]
+        bot: String,
+    },
+    /// Run housekeeping now: archive long-unused skills, undo background edits that hurt
+    Tidy {
+        #[arg(short, long, default_value = "default")]
+        bot: String,
+    },
     /// Remove a skill (kept on disk under skills/.removed/)
     Delete {
         name: String,
         #[arg(short, long, default_value = "default")]
         bot: String,
     },
+}
+
+async fn pin(
+    client: &mut wot_client::Client,
+    bot: String,
+    name: String,
+    pinned: bool,
+) -> Result<()> {
+    client
+        .request(Op::PinSkill {
+            bot: BotId(bot),
+            name,
+            pinned,
+        })
+        .await?;
+    Ok(())
 }
 
 async fn fetch(
@@ -221,6 +254,43 @@ pub async fn skills(args: SkillsArgs) -> Result<()> {
                 })
                 .await?;
             outln!("'{name}' is now private to @{bot}.");
+            Ok(())
+        }
+        SkillsCmd::Pin { name, bot } => {
+            pin(&mut client, bot, name.clone(), true).await?;
+            outln!("'{name}' is pinned: nobody changes it but you.");
+            Ok(())
+        }
+        SkillsCmd::Unpin { name, bot } => {
+            pin(&mut client, bot, name.clone(), false).await?;
+            outln!("'{name}' is unpinned.");
+            Ok(())
+        }
+        SkillsCmd::Tidy { bot } => {
+            let ServerMessage::Tidied {
+                stale,
+                archived,
+                reverted,
+                ..
+            } = client.request(Op::TidySkills { bot: BotId(bot) }).await?
+            else {
+                bail!("unexpected reply from the daemon");
+            };
+            outln!(
+                "{stale} stale (hidden from the prompt), {} archived{}, {} background edits undone{}",
+                archived.len(),
+                if archived.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", archived.join(", "))
+                },
+                reverted.len(),
+                if reverted.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", reverted.join(", "))
+                },
+            );
             Ok(())
         }
         SkillsCmd::Delete { name, bot } => {

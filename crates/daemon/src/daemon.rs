@@ -5,9 +5,10 @@
 //! things that must outlive a turn (approvals, "approve for session" memory, the log)
 //! live here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use wot_core::agent::{
@@ -21,6 +22,7 @@ use wot_core::memory::blocks::{Block, Blocks};
 use wot_core::memory::{self, MemoryCtx, MemoryStore, SearchOpts};
 use wot_core::settings::{Settings, SettingsStore};
 use wot_core::skills::{self, Skills};
+use wot_core::skills_review;
 use wot_core::store::StoreError;
 use wot_protocol::{
     ApprovalMode, BotId, BotInfo, DreamSummary, EffortChoice, ErrorCode, MemoryBlockInfo,
@@ -111,6 +113,11 @@ impl From<StoreError> for OpError {
 
 pub enum Reply {
     Ack,
+    Tidied {
+        stale: u32,
+        archived: Vec<String>,
+        reverted: Vec<String>,
+    },
     Skills {
         skills: Vec<SkillInfo>,
         changes: Vec<SkillChange>,
@@ -133,6 +140,19 @@ enum Work {
 
 type SettingsFn = Arc<dyn Fn() -> Settings + Send + Sync>;
 
+/// What a session's system prompt was built with, kept so it never changes mid-session.
+struct Frozen {
+    text: String,
+    /// The skill index inside `text`; the agent attaches later changes to user messages.
+    known_skills: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+const DAY_MS: i64 = 86_400_000;
+/// A wot must have been quiet this long before its transcript is dreamed over.
+const IDLE_BEFORE_DREAM_MS: i64 = 20 * 60 * 1000;
+const DREAM_EVERY_MS: i64 = 6 * 60 * 60 * 1000;
+const MIN_MESSAGES_TO_DREAM: u32 = 4;
+
 pub struct Daemon {
     journal: Arc<Journal>,
     llm: Arc<dyn LlmProvider>,
@@ -142,7 +162,12 @@ pub struct Daemon {
     shared_dir: PathBuf,
     memory: Arc<MemoryStore>,
     /// Core-note text frozen per session, so edits never change a running session's prompt prefix.
-    frozen_notes: Mutex<HashMap<SessionId, String>>,
+    frozen_notes: Mutex<HashMap<SessionId, Frozen>>,
+    /// Wots with a background skill review in flight (one at a time per wot).
+    reviewing: Mutex<HashSet<String>>,
+    /// When each wot last dreamed / had its skills tidied (passive scheduling).
+    last_dream: Mutex<HashMap<String, i64>>,
+    last_tidy: Mutex<HashMap<String, i64>>,
     /// Wots with a dream pass in flight (one at a time per wot).
     dreaming: Mutex<std::collections::HashSet<String>>,
     /// Consecutive wot-to-wot hops that led to each session (reset by human messages).
@@ -181,6 +206,9 @@ impl Daemon {
             shared_dir,
             memory,
             frozen_notes: Mutex::new(HashMap::new()),
+            reviewing: Mutex::new(HashSet::new()),
+            last_dream: Mutex::new(HashMap::new()),
+            last_tidy: Mutex::new(HashMap::new()),
             dreaming: Mutex::new(std::collections::HashSet::new()),
             hops: Mutex::new(HashMap::new()),
             approvals: Arc::new(ApprovalHub::default()),
@@ -238,6 +266,27 @@ impl Daemon {
         match op {
             Op::ListBots => Ok(Reply::Bots(self.bots_info())),
             Op::ListSkills { bot } => self.list_skills(&bot),
+            Op::PinSkill { bot, name, pinned } => {
+                self.require_bot(&bot)?;
+                self.skills(&bot)
+                    .set_pinned(&name, pinned)
+                    .map_err(|e| OpError::new(ErrorCode::BadRequest, e.to_string()))?;
+                Ok(Reply::Ack)
+            }
+            Op::TidySkills { bot } => {
+                self.require_bot(&bot)?;
+                let r = skills::housekeeping(
+                    &self.memory,
+                    &self.skills(&bot),
+                    &bot.0,
+                    memory::now_ms(),
+                )?;
+                Ok(Reply::Tidied {
+                    stale: r.stale,
+                    archived: r.archived,
+                    reverted: r.reverted.into_iter().map(|(n, _)| n).collect(),
+                })
+            }
             Op::RevertSkillChange { bot, id } => {
                 self.require_bot(&bot)?;
                 skills::revert(
@@ -371,12 +420,15 @@ impl Daemon {
     fn list_skills(&self, bot: &BotId) -> Result<Reply, OpError> {
         self.require_bot(bot)?;
         let store = self.skills(bot);
+        let stale = skills::stale_names(&self.memory, &bot.0, &store, memory::now_ms());
         let skills_list = store
             .list()
             .into_iter()
             .map(|s| {
                 let (st, note) = skills::stats(&self.memory, &bot.0, &store, &s.name);
                 SkillInfo {
+                    pinned: s.pinned,
+                    stale: stale.contains(&s.name),
                     body: store
                         .read(&s.name)
                         .map(|c| skills::parse(&c).1)
@@ -555,19 +607,169 @@ impl Daemon {
     /// Core-note text for a session, read once and then frozen for the session's lifetime.
     fn core_notes(&self, session: &SessionId, bot: &BotId) -> String {
         let mut frozen = self.frozen_notes.lock().expect("frozen notes poisoned");
-        if let Some(text) = frozen.get(session) {
-            return text.clone();
+        if let Some(f) = frozen.get(session) {
+            return f.text.clone();
         }
         if frozen.len() > 512 {
             frozen.clear();
         }
+        let skills = self.skills(bot);
+        let hidden = skills::stale_names(&self.memory, &bot.0, &skills, memory::now_ms());
         let text = format!(
             "{}\n\n{}",
-            self.skills(bot).prompt_section(),
+            skills.prompt_section_hiding(&hidden),
             self.blocks(bot).prompt_section()
         );
-        frozen.insert(session.clone(), text.clone());
+        frozen.insert(
+            session.clone(),
+            Frozen {
+                text: text.clone(),
+                known_skills: Arc::new(Mutex::new(skills.index_entries(&hidden))),
+            },
+        );
         text
+    }
+
+    /// After a turn that did real work (or rated a skill as failing), review it in the background
+    /// and let the wot's skills learn from it. Never blocks or alters the conversation.
+    fn maybe_review(
+        self: &Arc<Self>,
+        session: &SessionId,
+        start_seq: u64,
+        backend: Arc<dyn LlmBackend>,
+    ) {
+        let settings = (self.settings)();
+        if !settings.passive_enabled() {
+            return;
+        }
+        let Ok((bot, _)) = self.journal.store().session_info(session) else {
+            return;
+        };
+        let Ok(events) = self.journal.store().events_since(session, start_seq) else {
+            return;
+        };
+        let digest = skills_review::digest(&events);
+        if !digest.worth_reviewing() {
+            return;
+        }
+        if !self
+            .reviewing
+            .lock()
+            .expect("reviewing poisoned")
+            .insert(bot.0.clone())
+        {
+            return;
+        }
+        let me = self.clone();
+        let model = settings.model_or_fallback();
+        tokio::spawn(async move {
+            let result = skills_review::review(
+                &me.memory,
+                &me.skills(&bot),
+                backend.as_ref(),
+                &model,
+                &bot.0,
+                &digest,
+                memory::now_ms(),
+            )
+            .await;
+            me.reviewing
+                .lock()
+                .expect("reviewing poisoned")
+                .remove(&bot.0);
+            match result {
+                Ok(n) if n > 0 => {
+                    tracing::info!(bot = %bot, changed = n, "background skill review")
+                }
+                Ok(_) => {}
+                Err(e) => tracing::debug!(bot = %bot, error = %e, "background skill review failed"),
+            }
+        });
+    }
+
+    /// One round of passive upkeep: dream over idle wots' transcripts, and (daily, no model)
+    /// tidy skills. `now` is explicit so tests can drive it.
+    pub async fn passive_tick(self: &Arc<Self>, now: i64) {
+        if !(self.settings)().passive_enabled() {
+            return;
+        }
+        let idle_ms = std::env::var("WOT_IDLE_SECS")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .map_or(IDLE_BEFORE_DREAM_MS, |s| s * 1000);
+        for (name, _) in self.bots.list() {
+            let bot = BotId(name);
+            // Skill housekeeping, at most daily and without a model call.
+            let tidy_due = {
+                let mut last = self.last_tidy.lock().expect("last_tidy poisoned");
+                let due = last.get(&bot.0).is_none_or(|t| now - t >= DAY_MS);
+                if due {
+                    last.insert(bot.0.clone(), now);
+                }
+                due
+            };
+            if tidy_due {
+                match skills::housekeeping(&self.memory, &self.skills(&bot), &bot.0, now) {
+                    Ok(r) if !r.archived.is_empty() || !r.reverted.is_empty() => {
+                        tracing::info!(bot = %bot, archived = ?r.archived, reverted = ?r.reverted, "skill housekeeping");
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(bot = %bot, error = %e, "skill housekeeping failed"),
+                }
+            }
+            // Dream when there is enough unread conversation and the wot has gone quiet.
+            let Ok((count, newest)) = self.memory.undigested_summary(&bot.0) else {
+                continue;
+            };
+            if count < MIN_MESSAGES_TO_DREAM || now - newest < idle_ms || self.is_busy(&bot) {
+                continue;
+            }
+            {
+                let mut last = self.last_dream.lock().expect("last_dream poisoned");
+                if last.get(&bot.0).is_some_and(|t| now - t < DREAM_EVERY_MS) {
+                    continue;
+                }
+                last.insert(bot.0.clone(), now);
+            }
+            match self.dream(&bot).await {
+                Ok(r) => tracing::info!(
+                    bot = %bot, added = r.added, skills = r.skills_changed, "idle dream"
+                ),
+                Err(e) => tracing::debug!(bot = %bot, error = %e.message, "idle dream skipped"),
+            }
+        }
+    }
+
+    /// Does any session of `bot` have a turn running?
+    fn is_busy(&self, bot: &BotId) -> bool {
+        let running: Vec<SessionId> = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        running.iter().any(|s| {
+            self.journal
+                .store()
+                .session_info(s)
+                .is_ok_and(|(b, _)| b == *bot)
+        })
+    }
+
+    /// Start the passive loop (checks every few minutes until shutdown).
+    pub fn start_background(self: &Arc<Self>) {
+        let me = self.clone();
+        let stop = self.shutdown.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(300));
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    _ = tick.tick() => me.passive_tick(memory::now_ms()).await,
+                }
+            }
+        });
     }
 
     /// Index a session's messages so they can be recalled across sessions and dreamed over.
@@ -660,6 +862,12 @@ impl Daemon {
             store: self.memory.clone(),
             blocks: self.blocks(&bot),
             skills: self.skills(&bot),
+            known_skills: self
+                .frozen_notes
+                .lock()
+                .expect("frozen notes poisoned")
+                .get(session)
+                .map(|f| f.known_skills.clone()),
             bot: bot.0.clone(),
             session: session.0.clone(),
             embedder: None,
@@ -901,7 +1109,9 @@ impl Daemon {
 
         let me = self.clone();
         tokio::spawn(async move {
+            let start_seq = me.journal.store().last_seq(&session).unwrap_or(0);
             let approver: Arc<dyn Approver> = me.approvals.clone();
+            let review_backend = backend.clone();
             let agent = Agent::new(me.journal.clone(), backend, approver, cfg)
                 .with_allow_list(me.allow.clone());
             let result = match &work {
@@ -929,6 +1139,7 @@ impl Daemon {
                 .expect("running map poisoned")
                 .remove(&session);
             if completed {
+                me.maybe_review(&session, start_seq, review_backend);
                 me.route_reply(&session);
             }
         });

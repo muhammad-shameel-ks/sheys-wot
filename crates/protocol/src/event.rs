@@ -52,6 +52,13 @@ pub enum ServerMessage {
         skills: Vec<SkillInfo>,
         changes: Vec<SkillChange>,
     },
+    /// Reply to `Op::TidySkills`.
+    Tidied {
+        req_id: ReqId,
+        stale: u32,
+        archived: Vec<String>,
+        reverted: Vec<String>,
+    },
     /// Reply to `Op::Dream`.
     Dreamed {
         req_id: ReqId,
@@ -112,6 +119,12 @@ pub struct SkillInfo {
     pub fails: u32,
     /// The latest note about what went wrong or right.
     pub last_note: Option<String>,
+    /// Locked by the user: wots cannot change it.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Unused for a month: left out of the wot's prompt index (still loadable).
+    #[serde(default)]
+    pub stale: bool,
 }
 
 /// One change a wot made to a skill. It is already live; it can be reverted.
@@ -319,6 +332,12 @@ pub enum SessionEvent {
         turn: TurnId,
         text: String,
         count: u32,
+    },
+    /// The skill index changed after this session started. Like `MemoryRecalled`, it rides along
+    /// with the turn's user message so the system prompt (and its cache) stays untouched.
+    SkillsChanged {
+        turn: TurnId,
+        text: String,
     },
     AssistantTextDelta {
         turn: TurnId,

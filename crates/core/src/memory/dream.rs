@@ -110,7 +110,7 @@ Reply with ONLY a JSON object, no prose:
 {\"add\":[{\"text\":\"...\",\"kind\":\"fact\",\"tags\":[\"...\"],\"importance\":3,\"shared\":false,\"supersedes\":[]}],\"forget\":[],\"skills\":[{\"name\":\"kebab-name\",\"description\":\"one line: what and when\",\"body\":\"markdown steps\",\"reason\":\"why\",\"shared\":false}]}
 Use {\"add\":[],\"forget\":[],\"skills\":[]} when nothing is worth keeping.";
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_owned()
     } else {
@@ -120,7 +120,7 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 /// The JSON object inside a model reply, tolerating code fences and stray prose.
-fn extract_json(reply: &str) -> Option<&str> {
+pub(crate) fn extract_json(reply: &str) -> Option<&str> {
     let start = reply.find('{')?;
     let end = reply.rfind('}')?;
     (end > start).then(|| &reply[start..=end])
