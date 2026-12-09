@@ -12,7 +12,7 @@ import type { TurnId } from "./TurnId";
  * The append-only event log entry. The log is the single source of truth;
  * snapshots are derived by folding events.
  */
-export type SessionEvent = { "type": "user_message", turn: TurnId, text: string, } | { "type": "memory_recalled", turn: TurnId, text: string, count: number, } | { "type": "skills_changed", turn: TurnId, text: string, } | { "type": "skill_learned", bot: string, name: string, 
+export type SessionEvent = { "type": "user_message", turn: TurnId, text: string, } | { "type": "memory_recalled", turn: TurnId, text: string, count: number, } | { "type": "skills_changed", turn: TurnId, text: string, } | { "type": "mcp_tools_changed", hash: string, tools: Array<string>, added: Array<string>, removed: Array<string>, } | { "type": "skill_learned", bot: string, name: string, 
 /**
  * `create` or `update`.
  */

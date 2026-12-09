@@ -40,7 +40,7 @@ struct Args {
 }
 
 impl Tool for SkillTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "skill"
     }
 
@@ -265,6 +265,7 @@ mod tests {
     fn ctx(d: &TempDir, bot: &str, store: Arc<MemoryStore>) -> ToolCtx {
         ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: None,
             jobs: None,
             delegator: None,

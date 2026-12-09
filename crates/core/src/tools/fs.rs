@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use super::hashline::{self, EditError, EditOp};
 use std::path::Path;
 
-use super::{MAX_OUTPUT_BYTES, Risk, Tool, ToolCtx, ToolResult, bound, resolve_path};
+use super::{
+    MAX_OUTPUT_BYTES, Risk, Tool, ToolCtx, ToolResult, bound, resolve_path, resolve_path_for,
+};
 use crate::llm::ToolSpec;
 
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
@@ -51,7 +53,7 @@ struct ReadArgs {
 }
 
 impl Tool for ReadTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "read"
     }
 
@@ -91,7 +93,7 @@ impl Tool for ReadTool {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let path = match resolve_path(&ctx.workspace, &a.path) {
+            let path = match resolve_path_for(&ctx.workspace, &a.path, ctx.global_access) {
                 Ok(p) => p,
                 Err(e) => return ToolResult::err(e),
             };
@@ -133,7 +135,7 @@ struct WriteArgs {
 }
 
 impl Tool for WriteTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "write"
     }
 
@@ -154,8 +156,8 @@ impl Tool for WriteTool {
         }
     }
 
-    fn risk(&self, _: &Value, _: &Path) -> Risk {
-        Risk::WorkspaceWrite
+    fn risk(&self, args: &Value, workspace: &Path) -> Risk {
+        write_risk(args, workspace)
     }
 
     fn approval_summary(&self, args: &Value) -> Option<String> {
@@ -173,7 +175,7 @@ impl Tool for WriteTool {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let path = match resolve_path(&ctx.workspace, &a.path) {
+            let path = match resolve_path_for(&ctx.workspace, &a.path, ctx.global_access) {
                 Ok(p) => p,
                 Err(e) => return ToolResult::err(e),
             };
@@ -206,7 +208,7 @@ struct EditArgs {
 }
 
 impl Tool for EditTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "edit"
     }
 
@@ -241,8 +243,8 @@ impl Tool for EditTool {
         }
     }
 
-    fn risk(&self, _: &Value, _: &Path) -> Risk {
-        Risk::WorkspaceWrite
+    fn risk(&self, args: &Value, workspace: &Path) -> Risk {
+        write_risk(args, workspace)
     }
 
     fn approval_summary(&self, args: &Value) -> Option<String> {
@@ -260,7 +262,7 @@ impl Tool for EditTool {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let path = match resolve_path(&ctx.workspace, &a.path) {
+            let path = match resolve_path_for(&ctx.workspace, &a.path, ctx.global_access) {
                 Ok(p) => p,
                 Err(e) => return ToolResult::err(e),
             };
@@ -290,6 +292,15 @@ impl Tool for EditTool {
     }
 }
 
+/// A write inside the workspace is `WorkspaceWrite`; anywhere else (only reachable with global
+/// access) it is `Other`, so `auto` mode still asks first.
+fn write_risk(args: &Value, workspace: &Path) -> Risk {
+    match args.get("path").and_then(Value::as_str) {
+        Some(p) if resolve_path(workspace, p).is_ok() => Risk::WorkspaceWrite,
+        _ => Risk::Other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +309,7 @@ mod tests {
     fn ctx(d: &TempDir) -> ToolCtx {
         ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: None,
             jobs: None,
             delegator: None,

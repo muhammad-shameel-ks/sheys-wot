@@ -35,7 +35,7 @@ const MIN_MINUTES: i64 = 15;
 pub struct JobTool;
 
 impl Tool for JobTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "job"
     }
 

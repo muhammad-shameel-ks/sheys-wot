@@ -29,7 +29,16 @@ pub struct SubSpec {
 
 /// Expand tool presets (`read_only`) and validate names against what a sub-agent can ever have.
 pub fn expand_tools(requested: &[String]) -> Result<Vec<String>, String> {
-    const KNOWN: [&str; 7] = ["read", "write", "edit", "bash", "memory", "skill", "http"];
+    const KNOWN: [&str; 8] = [
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "memory",
+        "skill",
+        "http",
+        "mcp_tools",
+    ];
     let mut out: Vec<String> = Vec::new();
     for t in requested {
         let t = t.trim().to_lowercase();
@@ -37,6 +46,13 @@ pub fn expand_tools(requested: &[String]) -> Result<Vec<String>, String> {
             "read_only" | "readonly" => vec!["read", "memory", "skill"],
             "all" => KNOWN.to_vec(),
             n if KNOWN.contains(&n) => vec![KNOWN[KNOWN.iter().position(|k| *k == n).unwrap()]],
+            // One MCP server (`mcp__github`) or one MCP tool (`mcp__github__create_issue`).
+            n if n.starts_with("mcp__") => {
+                if !out.iter().any(|o| o == n) {
+                    out.push(n.to_owned());
+                }
+                continue;
+            }
             other => {
                 return Err(format!(
                     "unknown tool `{other}`. Use read_only, all, or any of: {}",
@@ -105,7 +121,7 @@ pub fn render_run(r: &RunInfo, full: bool) -> String {
 pub struct DelegateTool;
 
 impl Tool for DelegateTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "delegate"
     }
 
@@ -134,7 +150,7 @@ impl Tool for DelegateTool {
                     "wait": {"type": "boolean", "description": "start: wait for the report (default true)"},
                     "model": {"type": "string", "description": "start: model id for the sub-agent (default: yours)"},
                     "effort": {"type": "string", "enum": ["auto", "low", "medium", "high"], "description": "start: thinking effort (default: yours)"},
-                    "tools": {"type": "array", "items": {"type": "string"}, "description": "start: tools it may use: read_only (preset) or any of read, write, edit, bash, memory, skill, http. Default: all"},
+                    "tools": {"type": "array", "items": {"type": "string"}, "description": "start: tools it may use: read_only (preset) or any of read, write, edit, bash, memory, skill, http, mcp_tools (all your MCP tools), mcp__<server> (one server's tools). Default: all"},
                     "id": {"type": "string", "description": "get / cancel: the run id"}
                 },
                 "required": ["action"]
@@ -253,3 +269,19 @@ impl Tool for DelegateTool {
 
 /// How often waiters poll (used by daemon implementations).
 pub const POLL: Duration = Duration::from_millis(250);
+
+#[cfg(test)]
+mod mcp_tool_tests {
+    use super::expand_tools;
+
+    #[test]
+    fn mcp_tools_are_opt_in_when_narrowing() {
+        let ro = expand_tools(&["read_only".into()]).unwrap();
+        assert!(!ro.iter().any(|t| t.starts_with("mcp")));
+        let all = expand_tools(&["all".into()]).unwrap();
+        assert!(all.contains(&"mcp_tools".to_owned()));
+        let one = expand_tools(&["read".into(), "mcp__github".into()]).unwrap();
+        assert_eq!(one, ["read", "mcp__github"]);
+        assert!(expand_tools(&["nonsense".into()]).is_err());
+    }
+}
