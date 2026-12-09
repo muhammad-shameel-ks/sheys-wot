@@ -248,6 +248,10 @@ impl Conn {
                     self.send(ServerMessage::Secrets { req_id, secrets }).await
                 }
                 Ok(Reply::Bots(bots)) => self.send(ServerMessage::Bots { req_id, bots }).await,
+                Ok(Reply::GlobalPrompt(prompt)) => {
+                    self.send(ServerMessage::GlobalPrompt { req_id, prompt })
+                        .await
+                }
                 Ok(Reply::Tidied {
                     stale,
                     archived,

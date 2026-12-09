@@ -3288,6 +3288,127 @@ async fn a_wot_creates_its_own_job_after_one_approval_and_can_read_back_what_hap
     );
 }
 
+#[tokio::test]
+async fn three_layer_system_prompts_apply_to_all_bots_and_sub_agents() {
+    let env = start(vec![
+        say("ok default"),
+        call(
+            "c1",
+            "delegate",
+            json!({"action": "start", "name": "worker", "task": "check the workspace"}),
+        ),
+        say("Checked.\nSTATUS: success"),
+        say("sub-agent done"),
+        say("ok ada"),
+        say("ok cleared"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada\nYou handle design reviews.").await;
+
+    // Starts empty by default; built-in prompt is not returned here.
+    match c.request(Op::GetGlobalPrompt).await.unwrap() {
+        ServerMessage::GlobalPrompt { prompt, .. } => assert_eq!(prompt, ""),
+        other => panic!("{other:?}"),
+    }
+
+    // Set a user global prompt and verify roundtrip.
+    c.request(Op::SetGlobalPrompt {
+        prompt: "  Keep answers short and avoid jargon.  ".into(),
+    })
+    .await
+    .unwrap();
+    match c.request(Op::GetGlobalPrompt).await.unwrap() {
+        ServerMessage::GlobalPrompt { prompt, .. } => {
+            assert_eq!(prompt, "Keep answers short and avoid jargon.");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // Oversized global prompt is rejected.
+    let err = c
+        .request(Op::SetGlobalPrompt {
+            prompt: "x".repeat(wot_core::settings::MAX_GLOBAL_PROMPT_BYTES + 1),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ClientError::Server {
+            code: ErrorCode::BadRequest,
+            ..
+        }
+    ));
+
+    // Default bot gets built-in + user global + its own persona, and so does its sub-agent.
+    let s_def = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s_def, None).await;
+    send(&mut c, &s_def, "hi", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    send(
+        &mut c,
+        &s_def,
+        "delegate this",
+        "k2",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    // Custom bot also gets built-in + user global + its own persona.
+    let s_ada = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &s_ada, None).await;
+    send(&mut c, &s_ada, "hi ada", "k3", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    // Clearing removes the shared instructions section.
+    c.request(Op::SetGlobalPrompt {
+        prompt: "   ".into(),
+    })
+    .await
+    .unwrap();
+    send(&mut c, &s_ada, "again", "k4", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    let reqs = env.llm.requests();
+    let sys = |i: usize| reqs[i].messages[0].content.clone().unwrap();
+
+    // Request 0: default bot
+    let def_sys = sys(0);
+    let builtin_pos = def_sys.find("dependable teammate").unwrap();
+    let global_pos = def_sys
+        .find("Keep answers short and avoid jargon.")
+        .unwrap();
+    let persona_pos = def_sys.find("# You are @default").unwrap();
+    assert!(builtin_pos < global_pos && global_pos < persona_pos);
+
+    // Request 2: sub-agent of default bot (after request 1 calls delegate)
+    let sub_sys = sys(2);
+    assert!(sub_sys.contains("dependable teammate"));
+    assert!(sub_sys.contains("Keep answers short and avoid jargon."));
+    assert!(sub_sys.contains("# You are a sub-agent of @default"));
+
+    // Request 4: ada bot (request 3 was default bot summarizing sub-agent result)
+    let ada_sys = sys(4);
+    assert!(ada_sys.contains("dependable teammate"));
+    assert!(ada_sys.contains("Keep answers short and avoid jargon."));
+    assert!(ada_sys.contains("You handle design reviews."));
+
+    // Request 5: cleared global prompt
+    let cleared_sys = sys(5);
+    assert!(cleared_sys.contains("dependable teammate"));
+    assert!(!cleared_sys.contains("Keep answers short and avoid jargon."));
+    assert!(!cleared_sys.contains("# Shared instructions"));
+}
+
 // ---------------------------------------------------------------- quick chats
 
 async fn start_chat(
