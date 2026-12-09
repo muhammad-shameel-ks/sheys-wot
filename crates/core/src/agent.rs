@@ -97,6 +97,18 @@ pub struct AgentConfig {
     pub stuck_detection: bool,
     /// Pause when one run has used this many input+output tokens; `None` = no cap.
     pub max_run_tokens: Option<u64>,
+    /// Secret vault for this wot; adds the `secret` tool and scrubs tool output.
+    pub vault: Option<crate::vault::VaultCtx>,
+    /// Lets the wot manage its own jobs (adds the `job` tool).
+    pub jobs: Option<crate::tools::job::JobCtx>,
+    /// Lets the wot start sub-agents (adds the `delegate` tool).
+    pub delegator: Option<crate::tools::delegate::DelegateCtx>,
+    /// Nobody is watching (a sub-agent or job run): approvals are never requested. Safe calls run;
+    /// risky or credentialed ones are judged by the guardian; if it is unsure the run stops with
+    /// `PauseReason::NeedsApproval`.
+    pub unattended: bool,
+    /// Restrict the run to these tools; `None` = all of them.
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 impl AgentConfig {
@@ -113,6 +125,11 @@ impl AgentConfig {
             compaction: None,
             stuck_detection: true,
             max_run_tokens: None,
+            vault: None,
+            jobs: None,
+            delegator: None,
+            unattended: false,
+            allowed_tools: None,
         }
     }
 }
@@ -147,10 +164,22 @@ enum StepResult {
     Done(TurnOutcome),
 }
 
+/// What the guardian decided about a call that uses credentials.
+enum Gate {
+    /// Not an autonomous secret: the normal approval rules apply.
+    Skip,
+    Allow,
+    Block(String),
+    Ask(String),
+    Cancelled,
+}
+
 #[derive(PartialEq, Eq)]
 enum CallFlow {
     Proceed,
     Cancelled,
+    /// An unattended run needs the owner and cannot go on (the detail says why).
+    Blocked(String),
 }
 
 /// Tools a user approved "for this session", keyed by session.
@@ -176,12 +205,28 @@ impl Agent {
         Self {
             journal,
             llm,
-            tools: if cfg.memory.is_some() {
-                ToolRegistry::standard()
-                    .with(Box::new(crate::tools::memory::MemoryTool))
-                    .with(Box::new(crate::tools::skill::SkillTool))
-            } else {
-                ToolRegistry::standard()
+            tools: {
+                let mut t = ToolRegistry::standard();
+                if cfg.memory.is_some() {
+                    t = t
+                        .with(Box::new(crate::tools::memory::MemoryTool))
+                        .with(Box::new(crate::tools::skill::SkillTool));
+                }
+                if cfg.jobs.is_some() {
+                    t = t.with(Box::new(crate::tools::job::JobTool));
+                }
+                if cfg.delegator.is_some() {
+                    t = t.with(Box::new(crate::tools::delegate::DelegateTool));
+                }
+                if cfg.vault.is_some() {
+                    t = t
+                        .with(Box::new(crate::tools::secret::SecretTool))
+                        .with(Box::new(crate::tools::http::HttpTool));
+                }
+                if let Some(names) = &cfg.allowed_tools {
+                    t.retain(names);
+                }
+                t
             },
             approver,
             cfg,
@@ -673,12 +718,21 @@ impl Agent {
             return Ok(StepResult::Done(TurnOutcome::Completed));
         }
         for (id, name, args) in calls {
-            if self
+            match self
                 .exec_call(session, turn, id, &name, args, cancel)
                 .await?
-                == CallFlow::Cancelled
             {
-                return self.finish_cancelled(session, turn);
+                CallFlow::Proceed => {}
+                CallFlow::Cancelled => return self.finish_cancelled(session, turn),
+                CallFlow::Blocked(detail) => {
+                    self.append(
+                        session,
+                        SessionEvent::Paused {
+                            reason: PauseReason::NeedsApproval { detail },
+                        },
+                    )?;
+                    return Ok(StepResult::Done(TurnOutcome::Paused));
+                }
             }
         }
         Ok(StepResult::Continue)
@@ -729,17 +783,95 @@ impl Agent {
             return Ok(CallFlow::Proceed);
         }
 
+        if name == "secret" && args.get("action").and_then(Value::as_str) == Some("request") {
+            return self.secret_request(session, turn, &id, &args, cancel).await;
+        }
+
         let free = matches!(
             (self.cfg.approval, tool.risk(&args, &self.cfg.workspace)),
             (ApprovalPolicy::Yolo, _)
                 | (_, Risk::ReadOnly)
                 | (ApprovalPolicy::Auto, Risk::WorkspaceWrite)
         );
-        let needs_approval = if free || self.is_allowed(session, name) {
-            None
-        } else {
-            tool.approval_summary(&args)
-        };
+        // Credentials: "approve for session" never covers them. An autonomous secret is reviewed
+        // by the guardian instead of asking; anything else asks as usual.
+        let used = crate::tools::secrets_in_call(name, &args);
+        let holds_secrets = !used.is_empty();
+        let mut guardian_ok = false;
+        let mut guardian_concern = None;
+        if holds_secrets && self.cfg.approval != ApprovalPolicy::Yolo {
+            match self
+                .guardian_gate(session, name, &args, &used, &id, cancel)
+                .await?
+            {
+                Gate::Skip => {}
+                Gate::Allow => guardian_ok = true,
+                Gate::Block(reason) => {
+                    self.append(
+                        session,
+                        finished(false, format!("blocked by the guardian: {reason}")),
+                    )?;
+                    return Ok(CallFlow::Proceed);
+                }
+                Gate::Ask(reason) => guardian_concern = Some(reason),
+                Gate::Cancelled => return Ok(CallFlow::Cancelled),
+            }
+        }
+        let mut needs_approval =
+            if guardian_ok || free || (self.is_allowed(session, name) && !holds_secrets) {
+                None
+            } else {
+                tool.approval_summary(&args)
+                    .map(|s| match &guardian_concern {
+                        Some(why) => format!("Guardian wants your OK: {why}\n{s}"),
+                        None => s,
+                    })
+            };
+        // Unattended: nobody can be asked. The guardian decides; if it is not sure, the run stops.
+        if self.cfg.unattended
+            && let Some(summary) = &needs_approval
+        {
+            let stop = if holds_secrets {
+                Some(guardian_concern.clone().unwrap_or_else(|| {
+                    "it uses a secret the owner has not marked autonomous".into()
+                }))
+            } else {
+                match self
+                    .guardian_check(session, name, &args, Vec::new(), &id, cancel)
+                    .await?
+                {
+                    Gate::Allow => None,
+                    Gate::Block(reason) => {
+                        self.append(
+                            session,
+                            finished(false, format!("blocked by the guardian: {reason}")),
+                        )?;
+                        return Ok(CallFlow::Proceed);
+                    }
+                    Gate::Ask(reason) => Some(reason),
+                    Gate::Skip => Some("it needs approval".into()),
+                    Gate::Cancelled => return Ok(CallFlow::Cancelled),
+                }
+            };
+            if let Some(why) = stop {
+                self.append(
+                    session,
+                    finished(
+                        false,
+                        format!("not run: it needs the owner's approval ({why})"),
+                    ),
+                )?;
+                let first = summary
+                    .lines()
+                    .last()
+                    .unwrap_or("")
+                    .chars()
+                    .take(160)
+                    .collect::<String>();
+                return Ok(CallFlow::Blocked(format!("{name}: {first} — {why}")));
+            }
+            needs_approval = None;
+        }
         if let Some(summary) = needs_approval {
             let pending = PendingApproval {
                 id: ApprovalId::new(),
@@ -774,7 +906,7 @@ impl Agent {
                 self.append(session, finished(false, "denied by the user".into()))?;
                 return Ok(CallFlow::Proceed);
             }
-            if decision == ApprovalDecision::ApproveForSession {
+            if decision == ApprovalDecision::ApproveForSession && !holds_secrets {
                 self.allow(session, name);
             }
         }
@@ -782,6 +914,9 @@ impl Agent {
         let ctx = ToolCtx {
             workspace: self.cfg.workspace.clone(),
             memory: self.cfg.memory.clone(),
+            vault: self.cfg.vault.clone(),
+            jobs: self.cfg.jobs.clone(),
+            delegator: self.cfg.delegator.clone(),
         };
         let result = tokio::select! {
             biased;
@@ -791,7 +926,208 @@ impl Agent {
             }
             r = tool.call(&ctx, args) => r,
         };
-        self.append(session, finished(result.ok, result.output))?;
+        // Nothing a tool prints may carry a stored secret into the model or the log.
+        let output = match &self.cfg.vault {
+            Some(v) => v.vault.scrub(&v.bot, &result.output),
+            None => result.output,
+        };
+        self.append(session, finished(result.ok, output))?;
+        Ok(CallFlow::Proceed)
+    }
+
+    /// Autonomous secrets skip the approval card if the guardian agrees the call fits what the
+    /// owner asked for.
+    async fn guardian_gate(
+        &self,
+        session: &SessionId,
+        tool: &str,
+        args: &Value,
+        used: &[String],
+        call: &ToolCallId,
+        cancel: &CancellationToken,
+    ) -> Result<Gate, AgentError> {
+        let Some(v) = &self.cfg.vault else {
+            return Ok(Gate::Skip);
+        };
+        let mut uses = Vec::new();
+        for name in used {
+            match v.vault.policy(&v.bot, name) {
+                Some(p) if p.autonomous => uses.push(crate::guardian::SecretUse {
+                    name: name.clone(),
+                    description: p.description,
+                    hosts: p.hosts,
+                }),
+                // Not autonomous (or unknown): the user is asked, as before.
+                _ => return Ok(Gate::Skip),
+            }
+        }
+        self.guardian_check(session, tool, args, uses, call, cancel)
+            .await
+    }
+
+    /// Ask the guardian about one call. `uses` are the credentials it involves (may be empty).
+    async fn guardian_check(
+        &self,
+        session: &SessionId,
+        tool: &str,
+        args: &Value,
+        uses: Vec<crate::guardian::SecretUse>,
+        call: &ToolCallId,
+        cancel: &CancellationToken,
+    ) -> Result<Gate, AgentError> {
+        let bot = self
+            .cfg
+            .vault
+            .as_ref()
+            .map(|v| v.bot.clone())
+            .or_else(|| self.cfg.memory.as_ref().map(|m| m.bot.clone()))
+            .unwrap_or_default();
+        let events = self.journal.store().events_since(session, 0)?;
+        let instructions = crate::guardian::recent_instructions(&events);
+        let summary = self
+            .tools
+            .get(tool)
+            .and_then(|t| t.approval_summary(args))
+            .unwrap_or_default();
+        let model = self
+            .compaction_on()
+            .map(|c| c.summary_model.clone())
+            .or_else(|| self.cfg.models.first().cloned())
+            .unwrap_or_default();
+        let review = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(Gate::Cancelled),
+            r = crate::guardian::review(
+                self.llm.as_ref(), &model, &bot, &summary, &uses, &instructions,
+            ) => r,
+        };
+        self.append(
+            session,
+            SessionEvent::GuardianReview {
+                call: call.clone(),
+                verdict: review.verdict.as_str().to_owned(),
+                reason: review.reason.clone(),
+            },
+        )?;
+        Ok(match review.verdict {
+            crate::guardian::Verdict::Allow => Gate::Allow,
+            crate::guardian::Verdict::Deny => Gate::Block(review.reason),
+            crate::guardian::Verdict::Ask => Gate::Ask(review.reason),
+        })
+    }
+
+    /// `secret request`: show the user an input field and wait. The daemon stores the value in
+    /// the vault when it arrives; this loop only ever learns whether it was stored.
+    async fn secret_request(
+        &self,
+        session: &SessionId,
+        turn: &TurnId,
+        id: &ToolCallId,
+        args: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<CallFlow, AgentError> {
+        let finished = |ok: bool, output: String| SessionEvent::ToolCallFinished {
+            turn: turn.clone(),
+            call: id.clone(),
+            ok,
+            output,
+        };
+        let Some(v) = &self.cfg.vault else {
+            self.append(
+                session,
+                finished(false, "the secret vault is not available".into()),
+            )?;
+            return Ok(CallFlow::Proceed);
+        };
+        let name = args.get("name").and_then(Value::as_str).unwrap_or("");
+        if !crate::vault::valid_name(name) {
+            self.append(
+                session,
+                finished(
+                    false,
+                    "`name` must be UPPER_SNAKE_CASE (letters, digits, `_`), e.g. GITHUB_TOKEN"
+                        .into(),
+                ),
+            )?;
+            return Ok(CallFlow::Proceed);
+        }
+        let replace = args.get("replace").and_then(Value::as_bool) == Some(true);
+        if v.vault.exists(&v.bot, name) && !replace {
+            self.append(
+                session,
+                finished(
+                    true,
+                    format!("{name} is already stored. Use it with bash `secrets: [\"{name}\"]`."),
+                ),
+            )?;
+            return Ok(CallFlow::Proceed);
+        }
+        let request = wot_protocol::SecretRequest {
+            id: id.0.clone(),
+            turn: turn.clone(),
+            call: id.clone(),
+            name: name.to_owned(),
+            description: args
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(300)
+                .collect(),
+            shared: args.get("shared").and_then(Value::as_bool) == Some(true),
+            hosts: args
+                .get("hosts")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .take(10)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        let asked = self.journal.append(
+            session,
+            &SessionEvent::SecretRequested {
+                request: request.clone(),
+            },
+            None,
+        )?;
+        let mut since = asked.seq;
+        let stored = loop {
+            let events = self.journal.store().events_since(session, since)?;
+            if let Some((seq, _)) = events.last() {
+                since = *seq;
+            }
+            let answer = events.iter().find_map(|(_, e)| match e {
+                SessionEvent::SecretResolved { id, stored } if *id == request.id => Some(*stored),
+                _ => None,
+            });
+            if let Some(s) = answer {
+                break s;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    self.append(session, SessionEvent::SecretResolved { id: request.id.clone(), stored: false })?;
+                    self.append(session, finished(false, "cancelled".into()))?;
+                    return Ok(CallFlow::Cancelled);
+                }
+                () = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+        };
+        let (ok, text) = if stored {
+            (
+                true,
+                format!(
+                    "{name} is stored. Use it with bash `secrets: [\"{name}\"]`; you cannot read its value."
+                ),
+            )
+        } else {
+            (false, "the user declined to provide it".to_owned())
+        };
+        self.append(session, finished(ok, text))?;
         Ok(CallFlow::Proceed)
     }
 }

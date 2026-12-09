@@ -46,6 +46,8 @@ pub struct MemoryCtx {
     /// The skill index this session's system prompt was built with; when the real index drifts
     /// from it, the difference is attached to the next user message (see `SkillsChanged`).
     pub known_skills: Option<KnownSkills>,
+    /// A sub-agent may look things up (recall, load skills) but not change anything.
+    pub read_only: bool,
 }
 
 impl std::fmt::Debug for MemoryCtx {

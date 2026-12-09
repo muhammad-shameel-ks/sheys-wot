@@ -128,6 +128,9 @@ impl Tool for MemoryTool {
                 Ok(a) => a,
                 Err(e) => return ToolResult::err(format!("invalid arguments: {e}")),
             };
+            if mem.read_only && a.action != "recall" {
+                return ToolResult::err("memory is read-only in a sub-agent (use `recall`)");
+            }
             match a.action.as_str() {
                 "recall" => recall(mem, a).await,
                 "remember" => remember(mem, a).await,
@@ -340,6 +343,9 @@ mod tests {
     fn ctx(d: &TempDir) -> ToolCtx {
         ToolCtx {
             workspace: d.path().to_path_buf(),
+            vault: None,
+            jobs: None,
+            delegator: None,
             memory: Some(MemoryCtx {
                 store: Arc::new(MemoryStore::open_in_memory().unwrap()),
                 blocks: Blocks::new(d.path().join("memory")),
@@ -348,6 +354,7 @@ mod tests {
                 session: "s1".into(),
                 embedder: None,
                 known_skills: None,
+                read_only: false,
             }),
         }
     }
@@ -502,6 +509,9 @@ mod tests {
         }
         let no_mem = ToolCtx {
             workspace: d.path().to_path_buf(),
+            vault: None,
+            jobs: None,
+            delegator: None,
             memory: None,
         };
         assert!(

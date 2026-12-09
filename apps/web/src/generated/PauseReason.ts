@@ -3,4 +3,4 @@
 /**
  * Why a session was auto-paused.
  */
-export type PauseReason = { "kind": "stuck", detail: string, } | { "kind": "spend_cap", detail: string, } | { "kind": "user" };
+export type PauseReason = { "kind": "stuck", detail: string, } | { "kind": "spend_cap", detail: string, } | { "kind": "needs_approval", detail: string, } | { "kind": "user" };

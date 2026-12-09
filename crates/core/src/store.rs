@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wot_protocol::{
-    BotId, SessionEvent, SessionId, SessionSnapshot, SessionStatus, SessionSummary,
+    BotId, RunInfo, RunStatus, SessionEvent, SessionId, SessionSnapshot, SessionStatus,
+    SessionSummary,
 };
 
 use crate::state;
@@ -45,8 +46,25 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_ms INTEGER NOT NULL,
     updated_ms INTEGER NOT NULL,
     workspace  TEXT,
-    origin     TEXT
+    origin     TEXT,
+    kind       TEXT
 );
+CREATE TABLE IF NOT EXISTS runs (
+    id             TEXT PRIMARY KEY,
+    bot            TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    job_id         TEXT,
+    name           TEXT NOT NULL,
+    task           TEXT NOT NULL,
+    status         TEXT NOT NULL,
+    report         TEXT NOT NULL DEFAULT '',
+    session_id     TEXT,
+    parent_session TEXT,
+    started_ms     INTEGER NOT NULL,
+    finished_ms    INTEGER
+);
+CREATE INDEX IF NOT EXISTS runs_job ON runs(job_id, started_ms);
+CREATE INDEX IF NOT EXISTS runs_bot ON runs(bot, started_ms);
 CREATE TABLE IF NOT EXISTS events (
     session_id TEXT NOT NULL REFERENCES sessions(id),
     seq        INTEGER NOT NULL,
@@ -80,6 +98,15 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has_origin {
         conn.execute_batch("ALTER TABLE sessions ADD COLUMN origin TEXT;")?;
     }
+    let has_kind = conn
+        .prepare("PRAGMA table_info(sessions)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .iter()
+        .any(|c| c == "kind");
+    if !has_kind {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN kind TEXT;")?;
+    }
     Ok(())
 }
 
@@ -95,6 +122,17 @@ fn status_to_str(s: SessionStatus) -> String {
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| "idle".into())
+}
+
+fn run_status_to_str(s: RunStatus) -> String {
+    serde_json::to_value(s)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "failed".into())
+}
+
+fn run_status_from_str(s: &str) -> RunStatus {
+    serde_json::from_value(serde_json::Value::String(s.to_owned())).unwrap_or(RunStatus::Failed)
 }
 
 fn status_from_str(s: &str) -> SessionStatus {
@@ -154,6 +192,128 @@ impl Store {
             ],
         )?;
         Ok(id)
+    }
+
+    /// Mark a session as a sub-agent (`sub`) or job (`job`) run.
+    pub fn set_session_kind(&self, session: &SessionId, kind: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE sessions SET kind = ?2 WHERE id = ?1",
+            params![session.0, kind],
+        )?;
+        Ok(())
+    }
+
+    /// `sub` / `job` for sub-agent and job-run sessions, `None` for ordinary chats.
+    pub fn session_kind(&self, session: &SessionId) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT kind FROM sessions WHERE id = ?1",
+                params![session.0],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn create_run(&self, r: &RunInfo) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO runs (id, bot, kind, job_id, name, task, status, report, session_id, parent_session, started_ms, finished_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                r.id,
+                r.bot,
+                r.kind,
+                r.job_id,
+                r.name,
+                r.task,
+                run_status_to_str(r.status),
+                r.report,
+                r.session,
+                r.parent_session,
+                r.started_ms,
+                r.finished_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_run(&self, id: &str, status: RunStatus, report: &str, now: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE runs SET status = ?2, report = ?3, finished_ms = ?4 WHERE id = ?1",
+            params![id, run_status_to_str(status), report, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_run(&self, id: &str) -> Result<Option<RunInfo>> {
+        Ok(self
+            .list_runs_where("WHERE id = ?1", params![id], 1)?
+            .into_iter()
+            .next())
+    }
+
+    /// Newest first. `job` and `bot` narrow the list.
+    pub fn list_runs(
+        &self,
+        job: Option<&str>,
+        bot: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<RunInfo>> {
+        self.list_runs_where(
+            "WHERE (?1 IS NULL OR job_id = ?1) AND (?2 IS NULL OR bot = ?2)",
+            params![job, bot],
+            limit,
+        )
+    }
+
+    fn list_runs_where(
+        &self,
+        filter: &str,
+        args: impl rusqlite::Params,
+        limit: u32,
+    ) -> Result<Vec<RunInfo>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, bot, kind, job_id, name, task, status, report, session_id, parent_session, started_ms, finished_ms
+             FROM runs {filter} ORDER BY started_ms DESC, id DESC LIMIT {limit}"
+        ))?;
+        let rows = stmt.query_map(args, |r| {
+            Ok(RunInfo {
+                id: r.get(0)?,
+                bot: r.get(1)?,
+                kind: r.get(2)?,
+                job_id: r.get(3)?,
+                name: r.get(4)?,
+                task: r.get(5)?,
+                status: run_status_from_str(&r.get::<_, String>(6)?),
+                report: r.get(7)?,
+                session: r.get(8)?,
+                parent_session: r.get(9)?,
+                started_ms: r.get(10)?,
+                finished_ms: r.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Keep only the newest `keep` runs of a job.
+    pub fn prune_runs(&self, job_id: &str, keep: u32) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM runs WHERE job_id = ?1 AND id NOT IN
+             (SELECT id FROM runs WHERE job_id = ?1 ORDER BY started_ms DESC, id DESC LIMIT ?2)",
+            params![job_id, keep],
+        )?;
+        Ok(())
+    }
+
+    /// Runs left `running` by a daemon that died: they cannot finish any more.
+    pub fn fail_orphaned_runs(&self, now: i64) -> Result<usize> {
+        Ok(self.conn().execute(
+            "UPDATE runs SET status = 'failed', report = 'interrupted: the daemon restarted', finished_ms = ?1
+             WHERE status = 'running'",
+            params![now],
+        )?)
     }
 
     /// The session that opened `session`, if it was opened by another wot.
@@ -311,7 +471,7 @@ impl Store {
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT s.id, s.bot, s.status, s.workspace, s.updated_ms, o.bot
+            "SELECT s.id, s.bot, s.status, s.workspace, s.updated_ms, o.bot, s.kind
              FROM sessions s LEFT JOIN sessions o ON o.id = s.origin
              ORDER BY s.updated_ms DESC, s.id DESC",
         )?;
@@ -323,6 +483,7 @@ impl Store {
                 workspace: r.get(3)?,
                 peer: r.get::<_, Option<String>>(5)?.map(BotId),
                 updated_at_ms: r.get(4)?,
+                kind: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)

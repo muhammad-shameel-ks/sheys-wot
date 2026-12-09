@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{ApprovalId, BotId, ReqId, SessionId, ToolCallId, TurnId};
+use crate::{
+    ApprovalId, BotId, JobInfo, ReqId, RunInfo, SecretInfo, SecretRequest, SessionId, ToolCallId,
+    TurnId,
+};
 
 /// Everything the daemon sends to a client.
 ///
@@ -36,6 +39,21 @@ pub enum ServerMessage {
     },
     Ack {
         req_id: ReqId,
+    },
+    /// Reply to the job ops: every job that matched, after the change.
+    Jobs {
+        req_id: ReqId,
+        jobs: Vec<JobInfo>,
+    },
+    /// Reply to `Op::ListRuns`, newest first.
+    Runs {
+        req_id: ReqId,
+        runs: Vec<RunInfo>,
+    },
+    /// Reply to `Op::ListSecrets` (names and descriptions only).
+    Secrets {
+        req_id: ReqId,
+        secrets: Vec<SecretInfo>,
     },
     /// Reply to `Op::ListMemory`.
     Memory {
@@ -234,6 +252,10 @@ pub struct SessionSummary {
     pub peer: Option<BotId>,
     #[ts(type = "number")]
     pub updated_at_ms: i64,
+    /// `sub` (delegated sub-agent) or `job` (a job run); absent for ordinary chats. UIs show
+    /// these under their job or run rather than in the chat list.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -249,6 +271,9 @@ pub struct SessionSnapshot {
     /// client that connects later can show them where they happened.
     #[serde(default)]
     pub notices: Vec<Notice>,
+    /// Secrets the wot is waiting for the user to enter.
+    #[serde(default)]
+    pub pending_secrets: Vec<SecretRequest>,
     /// Messages waiting for the running turn to end, oldest first.
     #[serde(default)]
     pub queue: Vec<QueuedMessage>,
@@ -337,6 +362,10 @@ pub enum PauseReason {
     SpendCap {
         detail: String,
     },
+    /// An unattended run needed approval for something the guardian was not sure about.
+    NeedsApproval {
+        detail: String,
+    },
     User,
 }
 
@@ -391,6 +420,22 @@ pub enum SessionEvent {
         source: String,
         #[ts(type = "number")]
         change_id: i64,
+    },
+    /// The wot asked the user for a secret (an API key). The turn waits for the answer.
+    SecretRequested {
+        request: SecretRequest,
+    },
+    /// The request was answered: `stored`, or declined. The value is never logged.
+    SecretResolved {
+        id: String,
+        stored: bool,
+    },
+    /// The guardian reviewed a call that uses an autonomous secret. Kept for audit and shown in
+    /// the chat: `allowed` (it ran), `blocked` (it did not), or `asked` (the user was consulted).
+    GuardianReview {
+        call: ToolCallId,
+        verdict: String,
+        reason: String,
     },
     /// A message sent while a turn was running was put in the queue; it runs when the turn ends.
     /// `id` is the idempotency key the client sent, so it also names the message later.

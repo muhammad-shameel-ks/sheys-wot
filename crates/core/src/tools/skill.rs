@@ -92,6 +92,11 @@ impl Tool for SkillTool {
                 Ok(a) => a,
                 Err(e) => return ToolResult::err(format!("invalid arguments: {e}")),
             };
+            if mem.read_only && !matches!(a.action.as_str(), "list" | "load" | "feedback") {
+                return ToolResult::err(
+                    "skills are read-only in a sub-agent (use `list` or `load`)",
+                );
+            }
             let (store, sk, bot, now) = (&mem.store, &mem.skills, mem.bot.as_str(), now_ms());
             let source = Some(mem.session.clone());
             let name = a.name.as_deref().unwrap_or_default();
@@ -253,6 +258,9 @@ mod tests {
     fn ctx(d: &TempDir, bot: &str, store: Arc<MemoryStore>) -> ToolCtx {
         ToolCtx {
             workspace: d.path().to_path_buf(),
+            vault: None,
+            jobs: None,
+            delegator: None,
             memory: Some(MemoryCtx {
                 store,
                 blocks: Blocks::new(d.path().join(bot).join("memory")),
@@ -262,6 +270,7 @@ mod tests {
                 session: "s1".into(),
                 embedder: None,
                 known_skills: None,
+                read_only: false,
             }),
         }
     }

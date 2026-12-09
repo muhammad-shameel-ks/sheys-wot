@@ -8,6 +8,10 @@ use wot_protocol::{SessionEvent, SessionStatus, TurnId};
 /// and record the turn as failed. Orphaned tool calls are closed when the history is
 /// next rebuilt. Returns how many sessions were repaired.
 pub fn recover_interrupted(journal: &Journal) -> Result<usize, StoreError> {
+    // Sub-agent and script runs cannot finish after a restart.
+    let _ = journal
+        .store()
+        .fail_orphaned_runs(wot_core::memory::now_ms());
     let mut repaired = 0;
     for summary in journal.store().list_sessions()? {
         if !matches!(
@@ -23,6 +27,16 @@ pub fn recover_interrupted(journal: &Journal) -> Result<usize, StoreError> {
                 &SessionEvent::ApprovalResolved {
                     approval: approval.id,
                     approved: false,
+                },
+                None,
+            )?;
+        }
+        for req in snapshot.pending_secrets {
+            journal.append(
+                &summary.id,
+                &SessionEvent::SecretResolved {
+                    id: req.id,
+                    stored: false,
                 },
                 None,
             )?;

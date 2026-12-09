@@ -10,10 +10,12 @@
 mod event;
 mod ids;
 mod op;
+mod secret;
 
 pub use event::*;
 pub use ids::*;
 pub use op::*;
+pub use secret::*;
 
 /// Bumped on any breaking wire change. Checked during the `Hello` handshake.
 pub const PROTOCOL_VERSION: u32 = 1;

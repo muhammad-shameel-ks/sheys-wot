@@ -123,6 +123,9 @@ pub enum Reply {
         changes: Vec<SkillChange>,
     },
     SessionCreated(SessionId),
+    Secrets(Vec<wot_protocol::SecretInfo>),
+    Jobs(Vec<wot_protocol::JobInfo>),
+    Runs(Vec<wot_protocol::RunInfo>),
     Bots(Vec<BotInfo>),
     Sessions(Vec<SessionSummary>),
     Memory {
@@ -154,10 +157,10 @@ const DREAM_EVERY_MS: i64 = 6 * 60 * 60 * 1000;
 const MIN_MESSAGES_TO_DREAM: u32 = 4;
 
 pub struct Daemon {
-    journal: Arc<Journal>,
-    llm: Arc<dyn LlmProvider>,
+    pub(crate) journal: Arc<Journal>,
+    pub(crate) llm: Arc<dyn LlmProvider>,
     settings: SettingsFn,
-    bots: Bots,
+    pub(crate) bots: Bots,
     /// Notes and skills every wot shares (`<data>/shared`).
     shared_dir: PathBuf,
     memory: Arc<MemoryStore>,
@@ -171,17 +174,23 @@ pub struct Daemon {
     /// Wots with a dream pass in flight (one at a time per wot).
     dreaming: Mutex<std::collections::HashSet<String>>,
     /// Consecutive wot-to-wot hops that led to each session (reset by human messages).
-    hops: Mutex<HashMap<SessionId, u32>>,
+    pub(crate) hops: Mutex<HashMap<SessionId, u32>>,
     approvals: Arc<ApprovalHub>,
+    /// Recurring jobs (`<data>/jobs.json`).
+    pub(crate) jobs: Arc<wot_core::jobs::Jobs>,
+    /// This daemon, for the sub-agent tool (set when the `Arc` is built).
+    me: std::sync::Weak<Daemon>,
+    /// API keys entrusted to wots (`<data>/vault`); values never leave the daemon.
+    pub(crate) vault: Arc<wot_core::vault::Vault>,
     allow: AllowList,
     /// Background-compaction summaries waiting to be committed, per session.
     precompact: wot_core::compact::PreCache,
-    running: Mutex<HashMap<SessionId, CancellationToken>>,
+    pub(crate) running: Mutex<HashMap<SessionId, CancellationToken>>,
     /// Per-turn options of queued messages (in memory; a restart falls back to the defaults).
     queue_options: Mutex<HashMap<(SessionId, String), TurnOptions>>,
     /// Queued message that must run next, set by "send immediately" while the turn is stopping.
     urgent: Mutex<HashMap<SessionId, String>>,
-    shutdown: CancellationToken,
+    pub(crate) shutdown: CancellationToken,
 }
 
 impl Daemon {
@@ -195,6 +204,7 @@ impl Daemon {
         let shared_dir = bots_root
             .parent()
             .map_or_else(|| bots_root.join(".shared"), |p| p.join("shared"));
+        let shared_dir_for_vault = shared_dir.with_file_name("vault");
         let bots = Bots::new(bots_root);
         bots.ensure_default();
         // `USER.md` used to be per wot; it is shared now.
@@ -204,7 +214,7 @@ impl Daemon {
             .map(|(n, _)| bots.dir(&n).join("memory"))
             .collect();
         wot_core::memory::blocks::migrate_user_notes(&old_notes, &shared_dir);
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
             journal,
             llm,
             settings: Arc::new(settings),
@@ -218,6 +228,11 @@ impl Daemon {
             dreaming: Mutex::new(std::collections::HashSet::new()),
             hops: Mutex::new(HashMap::new()),
             approvals: Arc::new(ApprovalHub::default()),
+            jobs: Arc::new(wot_core::jobs::Jobs::open(
+                shared_dir_for_vault.with_file_name("jobs.json"),
+            )),
+            me: me.clone(),
+            vault: Arc::new(wot_core::vault::Vault::open(shared_dir_for_vault)),
             allow: AllowList::default(),
             precompact: wot_core::compact::PreCache::default(),
             running: Mutex::new(HashMap::new()),
@@ -378,6 +393,129 @@ impl Daemon {
                 idempotency_key,
                 options,
             } => self.send_message(session, text, idempotency_key, options),
+            Op::ListJobs { bot } => self.job_reply(bot.as_ref().map(|b| b.0.as_str())),
+            Op::CreateJob {
+                bot,
+                name,
+                kind,
+                cron,
+                task,
+                script,
+                secrets,
+            } => {
+                self.require_bot(&bot)?;
+                self.jobs
+                    .add(
+                        &wot_core::jobs::NewJob {
+                            bot: &bot.0,
+                            name: &name,
+                            kind: &kind,
+                            cron: &cron,
+                            task: &task,
+                            script: &script,
+                            secrets: &secrets,
+                        },
+                        1,
+                        memory::now_ms(),
+                    )
+                    .map_err(|e| OpError::new(ErrorCode::BadRequest, e.to_string()))?;
+                self.job_reply(Some(&bot.0))
+            }
+            Op::SetJob { id, enabled } => {
+                match self.jobs.set_enabled(&id, None, enabled, memory::now_ms()) {
+                    Ok(true) => self.job_reply(None),
+                    Ok(false) => Err(OpError::new(ErrorCode::NotFound, "no such job")),
+                    Err(e) => Err(OpError::new(ErrorCode::BadRequest, e.to_string())),
+                }
+            }
+            Op::DeleteJob { id } => match self.jobs.remove(&id, None) {
+                Ok(true) => self.job_reply(None),
+                Ok(false) => Err(OpError::new(ErrorCode::NotFound, "no such job")),
+                Err(e) => Err(OpError::new(ErrorCode::Internal, e.to_string())),
+            },
+            Op::RunJob { id } => {
+                let found = self
+                    .jobs
+                    .get(&id, None)
+                    .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
+                let Some(job) = found else {
+                    return Err(OpError::new(ErrorCode::NotFound, "no such job"));
+                };
+                self.run_job(&job, 0)?;
+                self.job_reply(Some(&job.bot))
+            }
+            Op::ListRuns { job, bot, limit } => Ok(Reply::Runs(
+                self.journal
+                    .store()
+                    .list_runs(
+                        job.as_deref(),
+                        bot.as_ref().map(|b| b.0.as_str()),
+                        limit.unwrap_or(20).min(200),
+                    )
+                    .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?,
+            )),
+            Op::CancelRun { id } => {
+                if self.cancel_run(None, &id) {
+                    Ok(Reply::Ack)
+                } else {
+                    Err(OpError::new(
+                        ErrorCode::NotFound,
+                        "no such running sub-agent",
+                    ))
+                }
+            }
+            Op::ListSecrets { bot } => {
+                self.require_bot(&bot)?;
+                self.vault
+                    .list(&bot.0)
+                    .map(Reply::Secrets)
+                    .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))
+            }
+            Op::SetSecret {
+                bot,
+                name,
+                value,
+                description,
+                shared,
+                autonomous,
+                hosts,
+            } => {
+                self.require_bot(&bot)?;
+                let scope = if shared {
+                    wot_core::vault::SHARED
+                } else {
+                    &bot.0
+                };
+                let policy = wot_core::vault::Policy {
+                    description,
+                    autonomous,
+                    hosts,
+                };
+                self.vault
+                    .set(scope, &name, &value.0, &policy, memory::now_ms())
+                    .map_err(|e| OpError::new(ErrorCode::BadRequest, e.to_string()))?;
+                Ok(Reply::Ack)
+            }
+            Op::DeleteSecret { bot, name, shared } => {
+                self.require_bot(&bot)?;
+                let scope = if shared {
+                    wot_core::vault::SHARED
+                } else {
+                    &bot.0
+                };
+                match self.vault.delete(scope, &name) {
+                    Ok(true) => Ok(Reply::Ack),
+                    Ok(false) => Err(OpError::new(ErrorCode::NotFound, "no such secret")),
+                    Err(e) => Err(OpError::new(ErrorCode::Internal, e.to_string())),
+                }
+            }
+            Op::SubmitSecret {
+                session,
+                request,
+                value,
+                autonomous,
+                hosts,
+            } => self.submit_secret(&session, &request, value, autonomous, hosts),
             Op::SendQueuedNow { session, id } => self.send_queued_now(&session, &id),
             Op::RemoveQueued { session, id } => {
                 self.queue_options
@@ -425,7 +563,7 @@ impl Daemon {
         }
     }
 
-    fn require_bot(&self, bot: &BotId) -> Result<(), OpError> {
+    pub(crate) fn require_bot(&self, bot: &BotId) -> Result<(), OpError> {
         if self.bots.exists(&bot.0) {
             Ok(())
         } else {
@@ -633,7 +771,7 @@ impl Daemon {
     }
 
     /// Core-note text for a session, read once and then frozen for the session's lifetime.
-    fn core_notes(&self, session: &SessionId, bot: &BotId) -> String {
+    pub(crate) fn core_notes(&self, session: &SessionId, bot: &BotId) -> String {
         let mut frozen = self.frozen_notes.lock().expect("frozen notes poisoned");
         if let Some(f) = frozen.get(session) {
             return f.text.clone();
@@ -815,6 +953,17 @@ impl Daemon {
         let me = self.clone();
         let stop = self.shutdown.clone();
         tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(20));
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    _ = tick.tick() => me.job_tick(memory::now_ms()),
+                }
+            }
+        });
+        let me = self.clone();
+        let stop = self.shutdown.clone();
+        tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(300));
             loop {
                 tokio::select! {
@@ -826,7 +975,7 @@ impl Daemon {
     }
 
     /// Index a session's messages so they can be recalled across sessions and dreamed over.
-    fn index_session(&self, session: &SessionId) {
+    pub(crate) fn index_session(&self, session: &SessionId) {
         let Ok((bot, _)) = self.journal.store().session_info(session) else {
             return;
         };
@@ -849,7 +998,11 @@ impl Daemon {
         }
     }
 
-    fn create_session(&self, bot: BotId, workspace: Option<String>) -> Result<Reply, OpError> {
+    pub(crate) fn create_session(
+        &self,
+        bot: BotId,
+        workspace: Option<String>,
+    ) -> Result<Reply, OpError> {
         if !self.bots.exists(&bot.0) {
             return Err(OpError::new(
                 ErrorCode::NotFound,
@@ -885,7 +1038,7 @@ impl Daemon {
     }
 
     /// Resolve model / effort / workspace for one turn from options, then saved settings.
-    fn turn_config(
+    pub(crate) fn turn_config(
         &self,
         session: &SessionId,
         options: &TurnOptions,
@@ -924,10 +1077,35 @@ impl Daemon {
             bot: bot.0.clone(),
             session: session.0.clone(),
             embedder: None,
+            read_only: false,
         });
         if let Some(first) = cfg.models.first() {
             cfg.compaction = Some(settings.compaction_for(first));
         }
+        let kind = self.journal.store().session_kind(session).ok().flatten();
+        if kind.is_some() {
+            // A sub-agent or job run: unattended, no jobs or further delegation, memory read-only.
+            cfg.unattended = true;
+            cfg.approval = ApprovalMode::Auto;
+            cfg.max_steps = 60;
+            if let Some(m) = cfg.memory.as_mut() {
+                m.read_only = true;
+            }
+        } else {
+            cfg.jobs = Some(wot_core::tools::job::JobCtx {
+                store: self.jobs.clone(),
+                bot: bot.0.clone(),
+            });
+            cfg.delegator = Some(wot_core::tools::delegate::DelegateCtx {
+                delegator: Arc::new(crate::jobs::Handle(self.me.clone())),
+                bot: bot.0.clone(),
+                session: session.0.clone(),
+            });
+        }
+        cfg.vault = Some(wot_core::vault::VaultCtx {
+            vault: self.vault.clone(),
+            bot: bot.0.clone(),
+        });
         let guard = settings.guard.clone().unwrap_or_default();
         cfg.stuck_detection = guard.stuck.unwrap_or(true);
         cfg.max_run_tokens = guard.max_run_tokens;
@@ -938,17 +1116,19 @@ impl Daemon {
             Some(EffortChoice::High) => Some(Effort::High),
             None => settings.default_effort,
         };
-        cfg.approval = options
-            .mode
-            .or(settings.default_mode)
-            .unwrap_or(ApprovalMode::Ask);
+        if !cfg.unattended {
+            cfg.approval = options
+                .mode
+                .or(settings.default_mode)
+                .unwrap_or(ApprovalMode::Ask);
+        }
         if let Some(n) = options.max_steps {
             cfg.max_steps = n.clamp(1, 200);
         }
         Ok(cfg)
     }
 
-    fn send_message(
+    pub(crate) fn send_message(
         self: &Arc<Self>,
         session: SessionId,
         text: String,
@@ -1002,6 +1182,53 @@ impl Daemon {
         }
         self.hops.lock().expect("hops poisoned").remove(&session);
         self.spawn_turn(session, Work::Send { text, key }, backend, cfg)?;
+        Ok(Reply::Ack)
+    }
+
+    /// The user answered a wot's request for a secret. The value goes into the vault and nowhere
+    /// else; the log only learns whether it was stored.
+    fn submit_secret(
+        &self,
+        session: &SessionId,
+        request: &str,
+        value: Option<wot_protocol::SecretValue>,
+        autonomous: bool,
+        hosts: Option<Vec<String>>,
+    ) -> Result<Reply, OpError> {
+        let (snapshot, _) = self.journal.store().snapshot(session)?;
+        let Some(req) = snapshot.pending_secrets.iter().find(|r| r.id == request) else {
+            return Err(OpError::new(ErrorCode::NotFound, "no such pending request"));
+        };
+        let stored = match value {
+            Some(v) => {
+                let scope = if req.shared {
+                    wot_core::vault::SHARED
+                } else {
+                    &snapshot.bot.0
+                };
+                // An invalid value is refused and the request stays open so they can retry.
+                let policy = wot_core::vault::Policy {
+                    description: req.description.clone(),
+                    autonomous,
+                    hosts: hosts.unwrap_or_else(|| req.hosts.clone()),
+                };
+                self.vault
+                    .set(scope, &req.name, &v.0, &policy, memory::now_ms())
+                    .map_err(|e| OpError::new(ErrorCode::BadRequest, e.to_string()))?;
+                true
+            }
+            None => false,
+        };
+        self.journal
+            .append(
+                session,
+                &SessionEvent::SecretResolved {
+                    id: request.to_owned(),
+                    stored,
+                },
+                None,
+            )
+            .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
         Ok(Reply::Ack)
     }
 
@@ -1104,7 +1331,17 @@ impl Daemon {
 
     /// System prompt = the base prompt + this wot's `AGENTS.md` + how to reach the other wots.
     /// Kept byte-stable between turns so provider prompt caching keeps working.
-    fn system_prompt(&self, bot: &BotId, session: &SessionId) -> String {
+    pub(crate) fn system_prompt(&self, bot: &BotId, session: &SessionId) -> String {
+        if self
+            .journal
+            .store()
+            .session_kind(session)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return self.sub_agent_prompt(bot, session);
+        }
         let mut prompt = String::from(DEFAULT_SYSTEM_PROMPT);
         prompt.push_str(&format!("\n\n# You are @{bot}\n\n"));
         prompt.push_str(self.bots.agents_md(&bot.0).trim());

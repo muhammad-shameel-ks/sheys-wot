@@ -1,10 +1,14 @@
 //! The four core tools: `read`, `write`, `edit`, `bash`. Everything else loads lazily.
 
 pub mod bash;
+pub mod delegate;
 pub mod fs;
 pub mod hashline;
+pub mod http;
+pub mod job;
 pub mod memory;
 pub mod safe_bash;
+pub mod secret;
 pub mod skill;
 
 use std::path::{Component, Path, PathBuf};
@@ -21,6 +25,12 @@ pub struct ToolCtx {
     pub workspace: PathBuf,
     /// Present when the wot has long-term memory.
     pub memory: Option<crate::memory::MemoryCtx>,
+    /// Present when secrets are available; tools may inject them but never show them.
+    pub vault: Option<crate::vault::VaultCtx>,
+    /// Present when the wot may manage its own jobs.
+    pub jobs: Option<job::JobCtx>,
+    /// Present when the wot may start sub-agents.
+    pub delegator: Option<delegate::DelegateCtx>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +52,50 @@ impl ToolResult {
             output: output.into(),
         }
     }
+}
+
+/// The vault secrets a call would use: `bash` lists them in `secrets`, `http` names them with
+/// `{{secret:NAME}}` placeholders anywhere in its arguments.
+pub fn secrets_in_call(tool: &str, args: &Value) -> Vec<String> {
+    fn scan(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                let mut rest = s.as_str();
+                while let Some(i) = rest.find("{{secret:") {
+                    rest = &rest[i + 9..];
+                    if let Some(j) = rest.find("}}") {
+                        let name = &rest[..j];
+                        if !out.iter().any(|n| n == name) {
+                            out.push(name.to_owned());
+                        }
+                        rest = &rest[j..];
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| scan(x, out)),
+            Value::Object(o) => o.values().for_each(|x| scan(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    match tool {
+        "bash" => {
+            for n in args
+                .get("secrets")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !out.iter().any(|x| x == n) {
+                    out.push(n.to_owned());
+                }
+            }
+        }
+        "http" => scan(args, &mut out),
+        _ => {}
+    }
+    out
 }
 
 /// How dangerous one call is, for deciding whether to ask.
@@ -87,6 +141,11 @@ impl ToolRegistry {
     pub fn with(mut self, tool: Box<dyn Tool>) -> Self {
         self.tools.push(tool);
         self
+    }
+
+    /// Keep only the named tools (a sub-agent's allowlist).
+    pub fn retain(&mut self, names: &[String]) {
+        self.tools.retain(|t| names.iter().any(|n| n == t.name()));
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {

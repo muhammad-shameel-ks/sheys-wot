@@ -57,6 +57,15 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .msg { max-width: min(720px, 92%); padding: 8px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--bot); white-space: pre-wrap; overflow-wrap: anywhere; }
 .msg.user { align-self: flex-end; background: var(--user); }
 .msg.peer { background: var(--peer); }
+.msg.md { white-space: normal; }
+.md p { margin: 0 0 8px; white-space: pre-wrap; } .md > :last-child { margin-bottom: 0; }
+.md h3, .md h4, .md h5, .md h6 { margin: 10px 0 4px; line-height: 1.3; } .md h3 { font-size: 17px; } .md h4 { font-size: 15px; } .md h5, .md h6 { font-size: 14px; }
+.md ul, .md ol { margin: 0 0 8px; padding-left: 22px; } .md li { margin: 2px 0; }
+.md code { background: var(--code); border-radius: 4px; padding: 1px 5px; font: 13px ui-monospace, monospace; } .md pre code { padding: 0; background: none; }
+.md blockquote { margin: 0 0 8px; padding: 2px 10px; border-left: 3px solid var(--line); color: var(--dim); }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
+.md a { color: inherit; text-decoration: underline; }
+.md table { border-collapse: collapse; margin: 0 0 8px; display: block; overflow-x: auto; } .md th, .md td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; }
 .msg .who { display: block; font-size: 12px; color: var(--dim); margin-bottom: 2px; }
 .msg pre { background: var(--code); border-radius: 6px; padding: 8px; overflow: auto; margin: 6px 0; white-space: pre; font: 13px/1.4 ui-monospace, monospace; }
 .tool { align-self: flex-start; max-width: min(720px, 92%); font: 13px/1.4 ui-monospace, monospace; color: var(--dim); }
@@ -288,6 +297,7 @@ async function refresh() {
     const [b, s] = await Promise.all([request({ type: "list_bots" }), request({ type: "list_sessions" })]);
     bots = b.bots.sort((x, y) => x.id.localeCompare(y.id));
     for (const sum of s.sessions) {
+      if (sum.kind) continue;   // sub-agent / job runs are shown under their job or run, not as chats
       let ses = sessions.get(sum.id);
       if (!ses) {
         ses = { id: sum.id, items: [], approvals: [], spend: null, seq: 0, subscribed: false };
@@ -317,6 +327,7 @@ function onSnapshot(m) {
   sessions.set(sn.id, ses);
   ses.bot = sn.bot; ses.status = sn.status; ses.seq = m.seq; ses.spend = sn.spend;
   ses.approvals = sn.pending_approvals.slice();
+  ses.secrets = (sn.pending_secrets || []).slice();
   ses.queue = (sn.queue || []).slice();
   // Snapshots carry messages only; tool lines reappear for live activity.
   ses.items = [];
@@ -351,6 +362,9 @@ function onDelta(m) {
       break;
     }
     case "approval_requested": ses.approvals.push(ev.approval); ses.status = "awaiting_approval"; break;
+    case "secret_requested": ses.secrets = (ses.secrets || []).concat([ev.request]); ses.status = "awaiting_approval"; break;
+    case "guardian_review": items.push({ kind: "note", text: "Guardian " + ev.verdict + ": " + ev.reason }); break;
+    case "secret_resolved": ses.secrets = (ses.secrets || []).filter((r) => r.id !== ev.id); ses.status = "running"; break;
     case "approval_resolved": ses.approvals = ses.approvals.filter((a) => a.id !== ev.approval); ses.status = "running"; break;
     case "usage": {
       const s = ses.spend || (ses.spend = { input_tokens: 0, output_tokens: 0, cached_tokens: 0, cost_micro_usd: 0 });
@@ -444,12 +458,53 @@ function renderHead() {
   for (const s of threads(selBot)) mk("↔ @" + s.peer, s.id, cur && cur.id === s.id);
 }
 
-// Split text into plain runs and ``` fenced blocks, safely (textContent only).
+// Markdown, built with DOM nodes only (no innerHTML): fenced code, headings, lists, quotes, rules, tables, inline code/bold/italic/links.
+function inlineMd(el, text) {
+  const re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(?<![\w*])\*([^*\n]+)\*(?![\w*])|(?<![\w_])_([^_\n]+)_(?![\w_])/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) el.append(document.createTextNode(text.slice(last, m.index)));
+    let n;
+    if (m[1] != null) { n = document.createElement("code"); n.textContent = m[1]; }
+    else if (m[2] != null || m[3] != null) { n = document.createElement("strong"); inlineMd(n, m[2] ?? m[3]); }
+    else if (m[4] != null) { n = document.createElement("a"); n.href = m[5]; n.target = "_blank"; n.rel = "noopener noreferrer"; inlineMd(n, m[4]); }
+    else { n = document.createElement("em"); inlineMd(n, m[6] ?? m[7]); }
+    el.append(n); last = re.lastIndex;
+  }
+  if (last < text.length) el.append(document.createTextNode(text.slice(last)));
+}
+function blocksMd(el, text) {
+  const lines = text.split("\n"); let i = 0;
+  const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+  const special = (l) => /^(#{1,6}\s|>|\s*([-*+]|\d+[.)])\s|\s*([-*_]\s*){3,}$|\|)/.test(l);
+  while (i < lines.length) {
+    const l = lines[i];
+    if (!l.trim()) { i++; continue; }
+    let m;
+    if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { const h = document.createElement("h" + Math.min(m[1].length + 2, 6)); inlineMd(h, m[2]); el.append(h); i++; }
+    else if (/^\s*([-*_]\s*){3,}$/.test(l)) { el.append(document.createElement("hr")); i++; }
+    else if (/^>/.test(l)) { const q = []; while (i < lines.length && /^>/.test(lines[i])) q.push(lines[i++].replace(/^>\s?/, "")); const b = document.createElement("blockquote"); blocksMd(b, q.join("\n")); el.append(b); }
+    else if (/^\s*([-*+]|\d+[.)])\s/.test(l)) {
+      const ord = /^\s*\d/.test(l); const list = document.createElement(ord ? "ol" : "ul");
+      while (i < lines.length && /^\s*([-*+]|\d+[.)])\s/.test(lines[i])) { const li = document.createElement("li"); inlineMd(li, lines[i++].replace(/^\s*([-*+]|\d+[.)])\s+/, "")); list.append(li); }
+      el.append(list);
+    }
+    else if (/^\|/.test(l) && i + 1 < lines.length && /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(lines[i + 1])) {
+      const t = document.createElement("table"); const hr = document.createElement("tr");
+      for (const c of cells(l)) { const th = document.createElement("th"); inlineMd(th, c); hr.append(th); }
+      t.append(hr); i += 2;
+      while (i < lines.length && /^\|/.test(lines[i])) { const tr = document.createElement("tr"); for (const c of cells(lines[i++])) { const td = document.createElement("td"); inlineMd(td, c); tr.append(td); } t.append(tr); }
+      el.append(t);
+    }
+    else { const buf = []; while (i < lines.length && lines[i].trim() && (buf.length === 0 || !special(lines[i]))) buf.push(lines[i++]); const p = document.createElement("p"); inlineMd(p, buf.join("\n")); el.append(p); }
+  }
+}
 function renderText(el, text) {
+  el.classList.add("md");
   const parts = text.split(/```[^\n]*\n?/);
   parts.forEach((p, i) => {
     if (i % 2 === 1) { const pre = document.createElement("pre"); pre.textContent = p.replace(/\n$/, ""); el.append(pre); }
-    else if (p) el.append(document.createTextNode(i > 0 ? p.replace(/^\n/, "") : p));
+    else if (p) blocksMd(el, p);
   });
 }
 
@@ -462,7 +517,7 @@ function renderLog() {
   input.disabled = !selBot || !ready;
   input.placeholder = selBot ? "Message @" + selBot + "…" : "Create a wot to start";
   if (!selBot) { log.append(emptyNote("No wots yet. Create one with “+ New wot”.")); return; }
-  if (!ses || (!ses.items.length && !ses.approvals.length)) {
+  if (!ses || (!ses.items.length && !ses.approvals.length && !(ses.secrets || []).length)) {
     log.append(emptyNote("Say something to @" + selBot + ". Mention @another-wot and " + selBot + " will message them.")); return;
   }
   for (const it of ses.items) {
@@ -497,6 +552,7 @@ function renderLog() {
     }
   }
   for (const a of ses.approvals) log.append(approvalCard(ses, a));
+  for (const r of ses.secrets || []) log.append(secretCard(ses, r));
   if (nearBottom) log.scrollTop = log.scrollHeight;
 }
 
@@ -504,6 +560,45 @@ function emptyNote(t) { const d = document.createElement("div"); d.className = "
 function toolBrief(args) {
   const a = args || {}; const v = a.command || a.path || JSON.stringify(a);
   return String(v).replace(/\s+/g, " ").slice(0, 120);
+}
+
+// A wot asked for an API key. The value goes straight to the daemon's vault: it is not a chat
+// message, not in the event log, and the wot never sees it.
+const secretDrafts = new Map();
+function secretCard(ses, r) {
+  const c = el("div", "card"), h = el("div", "", "🔑 " + r.name + (r.shared ? " (for every wot)" : ""));
+  h.style.fontWeight = "600";
+  const why = el("div", "", r.description || "A wot needs this key to continue."); why.style.cssText = "font-size:13px;color:var(--dim);margin:4px 0 8px";
+  const input = el("input"); input.type = "password"; input.autocomplete = "off"; input.spellcheck = false;
+  input.placeholder = "Paste the value. It is stored encrypted and the wot never sees it.";
+  input.style.cssText = "width:100%;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:13px ui-monospace,monospace";
+  input.value = secretDrafts.get(r.id) || "";
+  input.oninput = () => secretDrafts.set(r.id, input.value);
+  const err = el("div", "", ""); err.style.cssText = "color:var(--err);font-size:12px;margin-top:4px";
+  // Autonomy is the owner's call: with it, the wot can use the key unattended (e.g. a daily
+  // post), every use is reviewed by a guardian, and it can only be sent to the listed hosts.
+  const autoLabel = el("label", ""); autoLabel.style.cssText = "display:flex;gap:6px;align-items:center;font-size:13px;margin-top:8px";
+  const auto = el("input"); auto.type = "checkbox"; auto.checked = secretDrafts.get(r.id + ":auto") !== false;
+  auto.onchange = () => secretDrafts.set(r.id + ":auto", auto.checked);
+  autoLabel.append(auto, document.createTextNode("Let the wot use it without asking me each time (every use is reviewed)"));
+  const hosts = el("input"); hosts.placeholder = "Allowed hosts, comma separated (e.g. api.linkedin.com)";
+  hosts.style.cssText = input.style.cssText + ";margin-top:6px";
+  hosts.value = secretDrafts.get(r.id + ":hosts") ?? (r.hosts || []).join(", ");
+  hosts.oninput = () => secretDrafts.set(r.id + ":hosts", hosts.value);
+  const row = el("div", "row"); row.style.marginTop = "8px";
+  const answer = (value) => {
+    const list = hosts.value.split(/[,\s]+/).filter(Boolean);
+    if (value && auto.checked && !list.length) { err.textContent = "Autonomous use needs at least one allowed host."; return; }
+    save.disabled = skip.disabled = true;
+    request({ type: "submit_secret", session: ses.id, request: r.id, value, autonomous: !!value && auto.checked, hosts: list.length ? list : null })
+      .then(() => { secretDrafts.delete(r.id); secretDrafts.delete(r.id + ":hosts"); secretDrafts.delete(r.id + ":auto"); })
+      .catch((e) => { err.textContent = e.message; save.disabled = skip.disabled = false; });
+  };
+  const save = el("button", "btn primary", "Save"), skip = el("button", "btn", "Decline");
+  save.onclick = () => { if (input.value.trim()) answer(input.value); };
+  input.onkeydown = (e) => { if (e.key === "Enter") save.click(); };
+  skip.onclick = () => answer(null);
+  row.append(save, skip); c.append(h, why, input, autoLabel, hosts, err, row); return c;
 }
 
 function approvalCard(ses, a) {

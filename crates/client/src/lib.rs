@@ -127,6 +127,9 @@ impl Client {
                 | ServerMessage::Dreamed { req_id: r, .. }
                 | ServerMessage::Skills { req_id: r, .. }
                 | ServerMessage::Tidied { req_id: r, .. }
+                | ServerMessage::Secrets { req_id: r, .. }
+                | ServerMessage::Jobs { req_id: r, .. }
+                | ServerMessage::Runs { req_id: r, .. }
                     if *r == req_id =>
                 {
                     return Ok(msg);

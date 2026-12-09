@@ -69,6 +69,46 @@ It runs primarily on Linux, is developed on macOS, and talks to an OpenCode Go s
   `SessionSnapshot.queue` carries the pending messages. Per-message `TurnOptions` live in memory
   only. Wot-to-wot deliveries to a busy wot are still refused, not queued.
 
+- **Secret vault** (`core/src/vault.rs`, `<data>/vault/`): API keys wots can *use* but never *read*.
+  A wot calls `secret request` (name, description, suggested `hosts`) and the user gets a password
+  field (`secret_requested` → `Op::SubmitSecret{session, request, value|null, autonomous, hosts}`);
+  the daemon writes the value into the vault (ChaCha20-Poly1305, master key `vault.key` 0600 next
+  to `vault.json`) and logs only `secret_resolved{stored}`. Use: `http` (`{{secret:NAME}}` in
+  headers/body; https only, no redirects, no private addresses, host must be in the secret's allowed
+  hosts) or `bash` (`secrets: ["NAME"]` → env vars for that one command). Every tool output is
+  scrubbed of stored values (raw, base64, URL-encoded). Private per wot or `shared`.
+  **Autonomy is per secret and the owner's choice** (needs allowed hosts): an *autonomous* secret
+  is used without an approval card, so unattended jobs (a daily LinkedIn post) work, but every use
+  goes through the **guardian** (`core/src/guardian.rs`): a cheap-model review of the call, the
+  secret's stated purpose and the owner's last instructions (never tool output or web content) that
+  answers allow / deny / ask and is logged as `guardian_review`. Deny blocks the call; ask (or an
+  unreachable/garbled guardian) shows the normal approval card with the guardian's concern. A
+  non-autonomous secret always asks and "approve for session" never covers it; `yolo` skips both.
+  Hard limits that do not depend on the guardian: host allowlist (http), never-readable values,
+  scrubbing. Weak spot: `bash` with an autonomous secret is only judged, not host-pinned. `SecretValue`
+  has a redacting `Debug`; ops are not logged. CLI: `wot secret list|set [--auto --host H]|delete`.
+  Limits: a same-user process can read the key file (the sandbox is the answer).
+
+- **Sub-agents and jobs** (`daemon/src/jobs.rs`, `core/src/jobs.rs`, `core/src/tools/{delegate,job}.rs`):
+  a *sub-agent* is a fresh, **unattended** run of a wot in a session of its own (`sessions.kind` =
+  `sub`/`job`, hidden from chat lists), with the wot's workspace, read-only memory/skills, its
+  autonomous secrets, and no job/delegate/messaging tools (no recursion; max 4 running, 3 per wot).
+  Its outcome is a `runs` row (`RunInfo`: running/succeeded/failed/blocked/incomplete/cancelled +
+  report + transcript session); it ends its report with `STATUS: success|failed - why`. The wot
+  starts one with `delegate`, choosing `model`, `effort` and `tools` per spawn (`tools`: `read_only` preset or any of read/write/edit/bash/memory/skill/http; it can only narrow, never add job/delegate/messaging; unset = the wot's own) (waits for the report, or `wait:false` and the report arrives later as a
+  message). A **job** is cron (5 fields, daemon local time) owned by ONE wot, two kinds, neither
+  reports back to the wot: `agent` (a sub-agent does `task` each run; it is given the summaries of
+  its last 5 runs and a notes file) and `script` (shell, no AI, optional vault secrets as env vars;
+  exit status and output tail recorded). Last 30 runs kept per job; a wot answers "how is job X
+  doing?" with `job list` / `job runs`. The daemon ticks every 20 s, advances `next_run` before
+  starting (no double fire), catches up one run missed under 12 h, skips older, never overlaps a
+  job with its own running run. **Approval model: one approval, at creation** (the wot's `job create`
+  card shows the task or the full script; the CLI confirms scripts). After that, unattended runs
+  never show approval cards: reads/workspace edits run, anything risky or credentialed goes to the
+  guardian (allow / deny → tool error the sub-agent sees / ask → the run stops as `blocked` with
+  `Paused{needs_approval}`). Ops: `list_jobs`, `create_job`, `set_job`, `delete_job`, `run_job`,
+  `list_runs`, `cancel_run` (replies `jobs`, `runs`). CLI: `wot job list|add|runs|pause|resume|run|cancel|rm`.
+
 ## UI contract (for whoever builds the real UI)
 
 The current web UI is throwaway. The real one must handle these durable events (all arrive as
@@ -82,6 +122,11 @@ The current web UI is throwaway. The real one must handle these durable events (
   in the chat, ideally with a small animation, and link to the skill diff / revert.
 - `message_queued` / `message_dequeued` (`sent`: it started running, else removed): show waiting
   messages with "send now" and remove actions; `queue` in the snapshot for late joiners.
+- `paused` with reason `needs_approval`: an unattended run stopped because the guardian was unsure; surface it on the job.
+- Sessions with `kind` `sub`/`job` are runs, not chats: show them under their job / run (`list_runs` gives the session id).
+- `guardian_review` (`verdict` allowed|blocked|asked, `reason`): show it on the tool call, it is the audit trail for autonomous secrets.
+- `secret_requested` (`request`: name, description, shared, hosts) / `secret_resolved`: render a private
+  input (password field), send `submit_secret`; never echo the value, never put it in chat; `pending_secrets` in the snapshot for late joiners.
 - `memory_recalled`, `skills_changed`: collapsed context notes attached to the user message.
 - Frames in `compacted` are large base64 PNGs; do not render them as chat content.
 
@@ -114,7 +159,7 @@ Before finishing a change: `cargo fmt --all`, `cargo clippy --workspace --all-ta
 
 ## Not built yet
 
-Daily per-wot spend caps, sandbox (Seatbelt/Landlock), Anthropic/OpenAI subscription
+Daily per-wot spend caps, a UI to browse/delete secrets (CLI only now), OAuth token vaulting, sandbox (Seatbelt/Landlock), Anthropic/OpenAI subscription
 providers (which should implement `compact_remote` and report image support), auth tokens /
 pairing / push notifications, a real embedding provider, Git-tracked core notes and skills.
 Background dreaming and housekeeping changes are not yet announced in chats (only the post-task

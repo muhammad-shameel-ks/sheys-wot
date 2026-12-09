@@ -294,6 +294,9 @@ mod tests {
     fn ctx(d: &TempDir) -> ToolCtx {
         ToolCtx {
             workspace: d.path().to_path_buf(),
+            vault: None,
+            jobs: None,
+            delegator: None,
             memory: None,
         }
     }
