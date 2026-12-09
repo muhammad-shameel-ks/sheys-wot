@@ -13,7 +13,12 @@ workspace: string | null,
  */
 peer: BotId | null, updated_at_ms: number, 
 /**
- * `sub` (delegated sub-agent) or `job` (a job run); absent for ordinary chats. UIs show
- * these under their job or run rather than in the chat list.
+ * `sub` (delegated sub-agent) or `job` (a job run): shown under their job or run, never in
+ * a chat list. `chat`: a quick chat (own scratch directory, listed under "Chats"). Absent:
+ * an ordinary wot session.
  */
-kind: string | null, };
+kind: string | null, 
+/**
+ * Quick chats (`kind = chat`): the opening message, shortened. Absent for other sessions.
+ */
+title: string | null, };

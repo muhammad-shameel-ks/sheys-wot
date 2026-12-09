@@ -1,6 +1,7 @@
 #[macro_use]
 mod ui;
 mod auth;
+mod chat;
 mod compact;
 mod daemon_ctl;
 mod job;
@@ -58,6 +59,10 @@ enum Cmd {
     Skills(skills::SkillsArgs),
     /// Open the web UI (starts the daemon if needed)
     Web(web::WebArgs),
+    /// Start a quick chat with the default wot (or --bot): a new session, a scratch directory
+    Chat(chat::ChatArgs),
+    /// Choose the wot quick chats open with
+    DefaultBot(chat::DefaultBotArgs),
     /// Run one prompt through the agent in this directory
     Run(run::RunArgs),
     /// List sessions
@@ -85,6 +90,8 @@ async fn main() -> ExitCode {
         Cmd::Memory(a) => memory::memory(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Skills(a) => skills::skills(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Web(a) => web::web(a).await.map(|_| ExitCode::SUCCESS),
+        Cmd::Chat(a) => chat::chat(a).await,
+        Cmd::DefaultBot(a) => chat::default_bot(a).map(|_| ExitCode::SUCCESS),
         Cmd::Run(a) => run::run(a).await,
         Cmd::Sessions => sessions::sessions().await.map(|_| ExitCode::SUCCESS),
         Cmd::Daemon(a) => daemon_ctl::daemon(a).await.map(|_| ExitCode::SUCCESS),
