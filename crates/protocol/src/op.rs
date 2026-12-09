@@ -24,15 +24,22 @@ pub enum Op {
         token: Option<String>,
     },
     ListBots,
-    /// Create a wot: a directory with its own `AGENTS.md`. `name` is `[a-z0-9][a-z0-9_-]{0,31}`.
+    /// Create a wot with its persona (`agents_md` on the wire). `name` is `[a-z0-9][a-z0-9_-]{0,31}`.
     CreateBot {
         name: String,
         agents_md: String,
     },
-    /// Replace a wot's `AGENTS.md`. Takes effect from the next turn.
+    /// Replace a wot's persona. Takes effect from the next turn.
     UpdateBot {
         bot: BotId,
         agents_md: String,
+    },
+    /// Read the user-defined global system prompt (never includes the built-in prompt).
+    GetGlobalPrompt,
+    /// Update (or clear, when empty) the user-defined global system prompt applied to every bot.
+    SetGlobalPrompt {
+        #[serde(default)]
+        prompt: String,
     },
     ListSessions,
     /// A wot's memory: core notes, archival memories (newest/most important first, or the best

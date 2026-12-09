@@ -33,6 +33,12 @@ pub enum ServerMessage {
         req_id: ReqId,
         bots: Vec<BotInfo>,
     },
+    /// Reply to `Op::GetGlobalPrompt` (the user-defined global system prompt; empty when unset).
+    GlobalPrompt {
+        req_id: ReqId,
+        #[serde(default)]
+        prompt: String,
+    },
     Sessions {
         req_id: ReqId,
         sessions: Vec<SessionSummary>,
@@ -111,7 +117,7 @@ pub enum ErrorCode {
 pub struct BotInfo {
     pub id: BotId,
     pub model_role_default: String,
-    /// The wot's `AGENTS.md` (its identity and standing instructions).
+    /// The wot's persona (stored in `AGENTS.md`).
     #[serde(default)]
     pub agents_md: String,
     /// Skills this wot can use (its own plus the shared ones).

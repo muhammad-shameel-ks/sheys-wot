@@ -5,6 +5,7 @@ mod compact;
 mod daemon_ctl;
 mod job;
 mod memory;
+mod prompt;
 mod run;
 mod secret;
 mod sessions;
@@ -42,6 +43,8 @@ enum Cmd {
     Mode(auth::ModeCmdArgs),
     /// Turn background learning (skill review, idle dreaming, skill upkeep) on or off
     Passive(auth::PassiveArgs),
+    /// View or edit the global system prompt applied to every bot
+    Prompt(prompt::PromptArgs),
     /// Recurring jobs a wot owns: a sub-agent does a task, or a script runs (add, list, runs, ...)
     Job(job::JobArgs),
     /// API keys wots can use but never read (list, set, delete)
@@ -77,6 +80,7 @@ async fn main() -> ExitCode {
         Cmd::Effort(a) => auth::effort(a).map(|_| ExitCode::SUCCESS),
         Cmd::Mode(a) => auth::mode(a).map(|_| ExitCode::SUCCESS),
         Cmd::Passive(a) => auth::passive(a).map(|_| ExitCode::SUCCESS),
+        Cmd::Prompt(a) => prompt::prompt(a).map(|_| ExitCode::SUCCESS),
         Cmd::Job(a) => job::job(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Secret(a) => secret::secret(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Guard(a) => auth::guard(a).map(|_| ExitCode::SUCCESS),
