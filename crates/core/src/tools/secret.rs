@@ -13,7 +13,7 @@ use crate::llm::ToolSpec;
 pub struct SecretTool;
 
 impl Tool for SecretTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "secret"
     }
 

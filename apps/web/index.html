@@ -33,7 +33,22 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 #side h1 { font-size: 16px; margin: 0; padding: 14px 16px 8px; }
 #conn { font-size: 12px; color: var(--dim); padding: 0 16px 10px; }
 #conn.off { color: var(--err); }
-#bots { flex: 1; overflow: auto; padding: 0 8px; }
+#lists { flex: 1; overflow: auto; padding: 0 8px; }
+.sec { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--dim); padding: 10px 8px 4px; }
+.sec:first-child { padding-top: 2px; }
+.sec .none { text-transform: none; letter-spacing: 0; font-size: 12px; display: block; padding: 2px 0; }
+#newchat { margin: 0 8px 6px; width: calc(100% - 16px); }
+.chat { position: relative; }
+.chat .tt { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.chat .tt .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat .tt .w { font-size: 11px; color: var(--dim); }
+.chat .del { display: none; background: none; border: 0; color: var(--dim); padding: 0 4px; border-radius: 4px; }
+.chat:hover .del, .chat.sel .del { display: block; }
+.chat .del:hover { color: var(--err); }
+#who { display: flex; align-items: center; gap: 8px; padding: 0 0 6px; font-size: 13px; color: var(--dim); flex-wrap: wrap; }
+#who[hidden] { display: none; }
+#who select { border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 8px; padding: 3px 8px; font: inherit; }
+#who .btn { padding: 2px 8px; font-size: 12px; }
 .bot { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: none; border: 0; border-radius: 8px; padding: 8px; }
 .bot:hover { background: var(--bg); }
 .bot.sel { background: var(--user); }
@@ -111,16 +126,26 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 #merr { color: var(--err); font-size: 13px; min-height: 18px; }
 
 /* memory panel */
-#mem, #sk { position: fixed; inset: 0; background: #0006; display: flex; justify-content: flex-end; z-index: 10; }
-#mem[hidden], #sk[hidden] { display: none; }
-#mem .panel, #sk .panel { background: var(--panel); width: min(640px, 100%); height: 100%; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
-#mem h3, #mem h4, #sk h3, #sk h4 { margin: 0; }
-#mem h4, #sk h4 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim); }
-#mem .top, #sk .top { display: flex; align-items: center; gap: 8px; }
-#mem .top h3, #sk .top h3 { flex: 1; }
+#mem, #sk, #mc { position: fixed; inset: 0; background: #0006; display: flex; justify-content: flex-end; z-index: 10; }
+
+#mem[hidden], #sk[hidden], #mc[hidden] { display: none; }
+
+#mem .panel, #sk .panel, #mc .panel { background: var(--panel); width: min(640px, 100%); height: 100%; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+
+#mem h3, #mem h4, #sk h3, #sk h4, #mc h3, #mc h4 { margin: 0; }
+
+#mem h4, #sk h4, #mc h4 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim); }
+
+#mem .top, #sk .top, #mc .top { display: flex; align-items: center; gap: 8px; }
+
+#mem .top h3, #sk .top h3, #mc .top h3 { flex: 1; }
+
 #mem .stats, #sk .stats { font-size: 13px; color: var(--dim); flex: 1; }
-#mem .line, #sk .line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-#mem .hint, #sk .hint { font-size: 12px; color: var(--dim); }
+
+#mem .line, #sk .line, #mc .line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+#mem .hint, #sk .hint, #mc .hint { font-size: 12px; color: var(--dim); }
+
 #mem textarea, #mem input[type=search], #sk textarea, #sk input[type=search] { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; padding: 8px; font: inherit; width: 100%; }
 #mem textarea, #sk textarea { min-height: 110px; font: 13px/1.4 ui-monospace, monospace; }
 #mem .count, #sk .count { font-size: 12px; color: var(--dim); margin-left: auto; }
@@ -164,7 +189,11 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 <aside id="side" aria-label="wots">
   <h1>wots</h1>
   <div id="conn" role="status">connecting…</div>
-  <nav id="bots"></nav>
+  <button class="btn primary" id="newchat">+ New chat</button>
+  <div id="lists">
+    <div class="sec">Chats</div><nav id="chats"></nav>
+    <div class="sec">Wots</div><nav id="bots"></nav>
+  </div>
   <div class="foot"><button class="btn" id="newbot">+ New wot</button></div>
 </aside>
 <section id="main">
@@ -173,6 +202,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
     <h2 id="title">wots</h2>
     <button class="btn" id="memBtn" hidden>Memory</button>
     <button class="btn" id="skBtn" hidden>Skills</button>
+    <button class="btn" id="mcBtn" hidden>MCP</button>
     <button class="btn" id="edit" hidden>AGENTS.md</button>
   </header>
   <div id="tabs" role="tablist"></div>
@@ -181,6 +211,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
   <div id="queue" hidden></div>
   <div id="comp">
     <div id="pop" hidden role="listbox"></div>
+    <div id="who" hidden><span id="whoLbl">Chat with</span><select id="chatBot" aria-label="Wot to chat with"></select><button class="btn" id="mkDefault" hidden>Make default</button></div>
     <textarea id="input" rows="1" aria-label="Message" placeholder="Message this wot…" disabled></textarea>
     <div id="err" role="alert"></div>
     <div id="help">Mention another wot (@name) to have this wot talk to them.</div>
@@ -228,6 +259,15 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
   </div>
 </div>
 
+<div id="mc" hidden role="dialog" aria-modal="true" aria-labelledby="mcTitle">
+  <div class="panel">
+    <div class="top"><h3 id="mcTitle">MCP</h3><button class="btn" id="mcRefresh" title="Reconnect and re-read every server's tools">Refresh</button><button class="btn" id="mcClose">Close</button></div>
+    <div class="msgline" id="mcMsg" role="status"></div>
+    <div class="hint">MCP servers give a wot extra tools. <strong>Global</strong> ones serve every wot; the rest belong to this wot. Changes apply at once, no restart. To add one, just ask the wot ("add this MCP server: …") and approve the card, or use <code>wot mcp add</code>.</div>
+    <div class="list" id="mcList"></div>
+  </div>
+</div>
+
 <script>
 "use strict";
 // ---------------------------------------------------------------- state
@@ -239,6 +279,10 @@ const pending = new Map();          // req_id -> {resolve, reject}
 let bots = [];                      // BotInfo[]
 const sessions = new Map();         // id -> {id, bot, status, peer, updated, items, approvals, spend, seq, subscribed}
 let selBot = load("bot"), selTab = load("tab");   // selTab: session id (or null = main chat)
+// The app opens in quick-chat mode: an empty draft for the default wot, a new session on the first
+// message. Wot sessions (the sidebar's "Wots") are the other mode. Neither is remembered.
+let chatMode = true, selChat = null, draftBot = null;   // selChat: chat session id; null = the draft
+const unreadChats = new Set();
 const unread = new Set();           // bot ids with unseen activity
 let modal = null;                   // {mode: "new"|"edit", bot}
 
@@ -281,7 +325,7 @@ function onServer(m) {
       // Handshake first; nothing else may be sent until it is acked.
       ws.send(JSON.stringify({ req_id: "hello", op: { type: "hello", client: "web", protocol_version: PROTOCOL, token: null } }));
       return;
-    case "ack": case "bots": case "sessions": case "session_created": case "memory": case "dreamed": case "skills": case "tidied": case "error": {
+    case "ack": case "bots": case "sessions": case "session_created": case "memory": case "dreamed": case "skills": case "tidied": case "mcp": case "mcp_auth": case "error": {
       if (m.req_id === "hello") {
         if (m.type === "error") { setConn("handshake failed: " + m.message, true); return; }
         ready = true; backoff = 500; setConn("connected", false);
@@ -303,18 +347,28 @@ async function refresh() {
   try {
     const [b, s] = await Promise.all([request({ type: "list_bots" }), request({ type: "list_sessions" })]);
     bots = b.bots.sort((x, y) => x.id.localeCompare(y.id));
+    const live = new Set();
     for (const sum of s.sessions) {
-      if (sum.kind) continue;   // sub-agent / job runs are shown under their job or run, not as chats
+      if (sum.kind && sum.kind !== "chat") continue;   // sub-agent / job runs are shown under their job or run, not as chats
+      live.add(sum.id);
       let ses = sessions.get(sum.id);
       if (!ses) {
         ses = { id: sum.id, items: [], approvals: [], spend: null, seq: 0, subscribed: false };
         sessions.set(sum.id, ses);
       }
       ses.bot = sum.bot; ses.peer = sum.peer || null; ses.updated = sum.updated_at_ms;
+      ses.kind = sum.kind || null; if (sum.title) ses.title = sum.title;
       if (ses.status === undefined) ses.status = sum.status;
       if (!ses.subscribed) subscribe(ses);
     }
+    // Chats deleted elsewhere disappear (a chat made a moment ago may not be in this list yet).
+    for (const [id, ses] of sessions) {
+      if (ses.kind === "chat" && !live.has(id) && !(ses.local && Date.now() - ses.local < 10000)) {
+        sessions.delete(id); if (selChat === id) selChat = null;
+      }
+    }
     if (!selBot || !bots.some((x) => x.id === selBot)) selBot = bots.length ? bots[0].id : null;
+    if (draftBot && !bots.some((x) => x.id === draftBot)) draftBot = null;
     render();
   } catch (e) { /* connection dropped; reconnect handles it */ }
 }
@@ -355,7 +409,7 @@ function onDelta(m) {
   ses.seq = m.seq;
   const ev = m.event, items = ses.items;
   switch (ev.type) {
-    case "user_message": items.push({ kind: "msg", turn: ev.turn, role: "user", text: ev.text }); ses.status = "running"; break;
+    case "user_message": items.push({ kind: "msg", turn: ev.turn, role: "user", text: ev.text }); ses.status = "running"; if (ses.kind === "chat" && !ses.title) ses.title = titleOf(ev.text); break;
     case "assistant_text_delta": {
       const last = items[items.length - 1];
       if (last && last.kind === "msg" && last.role === "assistant" && last.turn === ev.turn) last.text += ev.text;
@@ -396,6 +450,7 @@ function onDelta(m) {
       break;
     }
     case "shaken": items.push({ kind: "note", text: "Freed context: " + ev.calls.length + " old tool output" + (ev.calls.length === 1 ? "" : "s") + " stubbed (" + ev.tokens_before + " → " + ev.tokens_after + " tokens)" }); break;
+    case "mcp_tools_changed": items.push({ kind: "note", text: "MCP tools changed" + (ev.added.length ? ": +" + ev.added.join(", ") : "") + (ev.removed.length ? (ev.added.length ? " " : ": ") + "−" + ev.removed.join(", ") : "") }); break;
     case "skill_learned": items.push({ kind: "mark", mark: "learned", title: (ev.kind === "create" ? "Learned" : "Improved") + " skill " + ev.name + " (" + ev.scope + ")", text: ev.reason + "\n\nOpen Skills → Recent changes to see the diff or revert." }); break;
     case "message_queued": ses.queue = (ses.queue || []).concat([{ id: ev.id, text: ev.text }]); break;
     case "message_dequeued": ses.queue = (ses.queue || []).filter((q) => q.id !== ev.id); break;
@@ -408,12 +463,19 @@ function onDelta(m) {
 
 // Mark unread when the change is not in the visible thread, then redraw.
 function touch(ses) {
-  if (ses.bot !== selBot || ses.id !== currentSession()?.id) unread.add(ses.bot);
+  if (ses.id !== currentSession()?.id) { if (ses.kind === "chat") unreadChats.add(ses.id); else unread.add(ses.bot); }
   render();
+}
+// First non-empty line, cut to 60 characters (the same rule the daemon uses for chat titles).
+function titleOf(text) {
+  const line = (text.split("\n").map((l) => l.trim()).find((l) => l) || "");
+  return line.length > 60 ? line.slice(0, 60) + "…" : line;
 }
 
 // ---------------------------------------------------------------- selectors
-const botSessions = (bot) => [...sessions.values()].filter((s) => s.bot === bot);
+const botSessions = (bot) => [...sessions.values()].filter((s) => s.bot === bot && s.kind !== "chat");
+const chatSessions = () => [...sessions.values()].filter((s) => s.kind === "chat").sort((a, b) => (b.updated || 0) - (a.updated || 0));
+const defaultBotId = () => (bots.find((b) => b.is_default) || bots[0] || {}).id || null;
 function mainSession(bot) {
   return botSessions(bot).filter((s) => !s.peer).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0] || null;
 }
@@ -421,7 +483,14 @@ function threads(bot) {
   const peers = botSessions(bot).filter((s) => s.peer).sort((a, b) => (b.updated || 0) - (a.updated || 0));
   return peers;
 }
+// The wot the composer talks to: the chat's own wot, the draft's pick, or the wot selected in the sidebar.
+function curBot() {
+  if (!chatMode) return selBot;
+  const c = selChat && sessions.get(selChat);
+  return c ? c.bot : draftBot || defaultBotId();
+}
 function currentSession() {
+  if (chatMode) return (selChat && sessions.get(selChat)) || null;
   if (!selBot) return null;
   if (selTab && sessions.get(selTab)?.bot === selBot) return sessions.get(selTab);
   return mainSession(selBot);
@@ -433,27 +502,83 @@ function botStatus(bot) {
 
 // ---------------------------------------------------------------- rendering
 function render() {
-  renderBots(); renderHead(); renderLog(); renderBar(); renderQueue();
-  if (selBot) unread.delete(selBot);
+  renderChats(); renderBots(); renderHead(); renderWho(); renderLog(); renderBar(); renderQueue();
+  if (chatMode) { if (selChat) unreadChats.delete(selChat); } else if (selBot) unread.delete(selBot);
+}
+
+function openChat(id) { chatMode = true; selChat = id; document.body.classList.remove("menu"); render(); if (!id) $("input").focus(); }
+
+function renderChats() {
+  const nav = $("chats"); nav.textContent = "";
+  const list = chatSessions();
+  if (!list.length) { const n = el("div", "sec"); n.append(el("span", "none", "No chats yet")); nav.append(n); }
+  for (const c of list) {
+    const row = el("button", "bot chat" + (chatMode && c.id === selChat ? " sel" : ""));
+    const dot = el("span", "dot " + c.status); dot.title = c.status;
+    const tt = el("span", "tt"); tt.append(el("span", "t", c.title || "New chat"), el("span", "w", "@" + c.bot));
+    row.append(dot, tt);
+    if (unreadChats.has(c.id) && !(chatMode && c.id === selChat)) { const u = el("span", "unread"); u.title = "new activity"; row.append(u); }
+    const del = el("span", "del", "✕"); del.title = "Delete this chat"; del.setAttribute("role", "button");
+    del.onclick = (e) => { e.stopPropagation(); deleteChat(c); };
+    row.append(del);
+    row.onclick = () => openChat(c.id);
+    nav.append(row);
+  }
+}
+
+async function deleteChat(c) {
+  if (!confirm("Delete this chat and its scratch directory? What the wot remembered from it is kept.")) return;
+  try {
+    await request({ type: "delete_chat", session: c.id });
+    sessions.delete(c.id); unreadChats.delete(c.id);
+    if (selChat === c.id) selChat = null;
+    render();
+  } catch (e) { showErr(e.message); }
+}
+
+// The wot switcher: pick who the *next* new chat is with. Once a chat has started its wot is fixed.
+let whoSig = "";
+function renderWho() {
+  const box = $("who"), sel = $("chatBot");
+  box.hidden = !chatMode || !bots.length;
+  if (box.hidden) return;
+  const started = !!(selChat && sessions.get(selChat));
+  const cur = curBot(), def = defaultBotId();
+  const sig = bots.map((b) => b.id).join(",") + "|" + def + "|" + cur + "|" + started;
+  if (sig !== whoSig) {
+    whoSig = sig; sel.textContent = "";
+    for (const b of bots) { const o = el("option", "", "@" + b.id + (b.id === def ? " (default)" : "")); o.value = b.id; sel.append(o); }
+    sel.value = cur;
+  }
+  sel.disabled = started;
+  $("whoLbl").textContent = started ? "Chat with" : "New chat with";
+  $("mkDefault").hidden = started || cur === def;
 }
 
 function renderBots() {
   const nav = $("bots"); nav.textContent = "";
   for (const b of bots) {
     const el = document.createElement("button");
-    el.className = "bot" + (b.id === selBot ? " sel" : "");
+    el.className = "bot" + (!chatMode && b.id === selBot ? " sel" : "");
     const dot = document.createElement("span"); dot.className = "dot " + botStatus(b.id); dot.title = botStatus(b.id);
     const name = document.createElement("span"); name.className = "name"; name.textContent = "@" + b.id;
     el.append(dot, name);
-    if (unread.has(b.id) && b.id !== selBot) { const u = document.createElement("span"); u.className = "unread"; u.title = "new activity"; el.append(u); }
-    el.onclick = () => { selBot = b.id; selTab = null; save("bot", selBot); save("tab", null); document.body.classList.remove("menu"); render(); };
+    if (unread.has(b.id) && (chatMode || b.id !== selBot)) { const u = document.createElement("span"); u.className = "unread"; u.title = "new activity"; el.append(u); }
+    el.onclick = () => { chatMode = false; selBot = b.id; selTab = null; save("bot", selBot); save("tab", null); document.body.classList.remove("menu"); render(); };
     nav.append(el);
   }
 }
 
 function renderHead() {
+  if (chatMode) {
+    const c = currentSession();
+    $("title").textContent = c ? (c.title || "New chat") + " · @" + c.bot : "New chat";
+    $("edit").hidden = $("memBtn").hidden = $("skBtn").hidden = true;
+    $("tabs").textContent = "";
+    return;
+  }
   $("title").textContent = selBot ? "@" + selBot : "wots";
-  $("edit").hidden = !selBot; $("memBtn").hidden = !selBot; $("skBtn").hidden = !selBot;
+  $("edit").hidden = !selBot; $("memBtn").hidden = !selBot; $("skBtn").hidden = !selBot; $("mcBtn").hidden = !selBot;
   const nb = bots.find((x) => x.id === selBot), nsk = nb ? nb.skill_count || 0 : 0;
   $("skBtn").textContent = nsk ? "Skills (" + nsk + ")" : "Skills";
   const tabs = $("tabs"); tabs.textContent = "";
@@ -526,11 +651,14 @@ function renderLog() {
   log.textContent = "";
   const ses = currentSession();
   const input = $("input");
-  input.disabled = !selBot || !ready;
-  input.placeholder = selBot ? "Message @" + selBot + "…" : "Create a wot to start";
-  if (!selBot) { log.append(emptyNote("No wots yet. Create one with “+ New wot”.")); return; }
+  const bot = curBot();
+  input.disabled = !bot || !ready;
+  input.placeholder = bot ? "Message @" + bot + "…" : "Create a wot to start";
+  if (!bot) { log.append(emptyNote("No wots yet. Create one with “+ New wot”.")); return; }
   if (!ses || (!ses.items.length && !ses.approvals.length && !(ses.secrets || []).length)) {
-    log.append(emptyNote("Say something to @" + selBot + ". Mention @another-wot and " + selBot + " will message them.")); return;
+    log.append(emptyNote(chatMode
+      ? "Ask @" + bot + " anything. This starts a new chat with its own scratch directory; @" + bot + " keeps the same memory as in its other sessions."
+      : "Say something to @" + bot + ". Mention @another-wot and " + bot + " will message them.")); return;
   }
   for (let idx = 0; idx < ses.items.length; idx++) {
     const it = ses.items[idx];
@@ -580,7 +708,8 @@ function toolCategory(it) {
     case "job": return ["job", "job", "jobs"];
     case "task": return ["task", "task", "tasks"];
     case "secret": return ["secret", "secret", "secrets"];
-    default: return [it.tool, it.tool, it.tool + "s"];
+    case "mcp": return ["mcp", "MCP config", "MCP configs"];
+    default: return it.tool.startsWith("mcp__") ? ["mcp_call", "MCP call", "MCP calls"] : [it.tool, it.tool, it.tool + "s"];
   }
 }
 function toolGroupSummary(group) {
@@ -728,10 +857,21 @@ function showErr(t) { $("err").textContent = t || ""; if (t) setTimeout(() => { 
 
 async function send() {
   const input = $("input"), text = input.value.trim();
-  if (!text || !selBot || !ready) return;
+  if (!text || !curBot() || !ready) return;
   showErr("");
   try {
     let ses = currentSession();
+    if (chatMode && !ses) {
+      // The first message creates the chat (no empty sessions are left behind by merely opening the app).
+      if (/^\/compact\b/.test(text)) { showErr("Nothing to compact yet."); return; }
+      const bot = curBot();
+      const r = await request({ type: "start_chat", bot, text, idempotency_key: uid(), options: {} });
+      ses = { id: r.session, bot, kind: "chat", title: titleOf(text), peer: null, status: "running", updated: Date.now(), local: Date.now(), items: [], approvals: [], spend: null, seq: 0, subscribed: false };
+      sessions.set(ses.id, ses); selChat = ses.id; draftBot = null;
+      input.value = ""; autosize();
+      subscribe(ses); render();
+      return;
+    }
     // Replies in a peer thread go to that session; otherwise lazily create the main chat.
     if (!ses) {
       const r = await request({ type: "create_session", bot: selBot, workspace: null });
@@ -765,7 +905,7 @@ function mentionAt() {
 }
 function updatePop() {
   const mt = mentionAt(), pop = $("pop");
-  popItems = mt ? bots.map((b) => b.id).filter((id) => id !== selBot && id.startsWith(mt.query)) : [];
+  popItems = mt ? bots.map((b) => b.id).filter((id) => id !== curBot() && id.startsWith(mt.query)) : [];
   pop.hidden = !popItems.length; pop.textContent = "";
   if (popSel >= popItems.length) popSel = 0;
   popItems.forEach((id, n) => {
@@ -799,6 +939,13 @@ $("input").addEventListener("blur", () => { $("pop").hidden = true; });
 
 $("stop").onclick = () => { const s = currentSession(); if (s) request({ type: "cancel", session: s.id }).catch((e) => showErr(e.message)); };
 $("resume").onclick = () => { const s = currentSession(); if (s) request({ type: "resume", session: s.id }).catch((e) => showErr(e.message)); };
+$("newchat").onclick = () => { draftBot = null; openChat(null); };
+$("chatBot").onchange = (e) => { draftBot = e.target.value; render(); $("input").focus(); };
+$("mkDefault").onclick = async () => {
+  const bot = curBot();
+  try { await request({ type: "set_default_bot", bot }); draftBot = null; await refresh(); }
+  catch (e) { showErr(e.message); }
+};
 $("menu").onclick = () => document.body.classList.toggle("menu");
 $("main").addEventListener("click", () => document.body.classList.remove("menu"));
 
@@ -829,7 +976,7 @@ $("mform").onsubmit = async (e) => {
   const name = $("mname").value.trim(), md = $("mmd").value;
   if (modal.mode === "new" && !NAME_RE.test(name)) { $("merr").textContent = "Name: lowercase letters, digits, - and _ (max 32), starting with a letter or digit."; return; }
   try {
-    if (modal.mode === "new") { await request({ type: "create_bot", name, agents_md: md }); selBot = name; selTab = null; save("bot", name); save("tab", null); }
+    if (modal.mode === "new") { await request({ type: "create_bot", name, agents_md: md }); chatMode = false; selBot = name; selTab = null; save("bot", name); save("tab", null); }
     else await request({ type: "update_bot", bot: modal.bot, agents_md: md });
     closeModal(); await refresh();
   } catch (err) { $("merr").textContent = err.message; }
@@ -1052,6 +1199,63 @@ $("skTidy").onclick = async () => {
 };
 $("sk").addEventListener("keydown", (e) => { if (e.key === "Escape") closeSkills(); });
 $("sk").addEventListener("mousedown", (e) => { if (e.target === $("sk")) closeSkills(); });
+
+// ---------------------------------------------------------------- MCP servers
+const mc = { bot: null, seq: 0 };
+function mcMsg(text, bad) { const e = $("mcMsg"); e.textContent = text || ""; e.className = "msgline" + (bad ? " bad" : ""); }
+async function mcAct(req, okMsg) {
+  try { const r = await request(req); mcMsg(okMsg || ""); renderMcp(r.servers); } catch (e) { mcMsg(e.message, true); }
+}
+function mcpCard(s) {
+  const row = el("div", "fact" + (s.status === "off" ? " old" : "")), meta = el("div", "meta");
+  meta.append(el("strong", null, s.name), el("span", "chip", s.scope === "global" ? "global" : "this wot"));
+  const st = el("span", "chip", s.status === "needs_auth" ? "needs sign-in" : s.status);
+  if (s.status === "failed") st.style.color = "var(--bad, #c33)";
+  meta.append(st);
+  if (s.status === "connected") meta.append(el("span", null, s.tools.length + " tool" + (s.tools.length === 1 ? "" : "s")));
+  const sp = el("span"); sp.style.marginLeft = "auto"; meta.append(sp);
+  const scope = s.scope;
+  if (s.status === "needs_auth") {
+    const b = el("button", "btn primary", "Sign in");
+    b.onclick = async () => {
+      try { const r = await request({ type: "mcp_auth", bot: mc.bot, name: s.name }); window.open(r.url, "_blank", "noopener"); mcMsg("Finish signing in in the new tab; the server connects by itself."); }
+      catch (e) { mcMsg(e.message, true); }
+    };
+    meta.append(b);
+  }
+  const on = s.status !== "off";
+  const tog = el("button", "btn", on ? "Switch off" : "Switch on");
+  tog.onclick = () => mcAct({ type: "set_mcp_enabled", bot: mc.bot, scope, name: s.name, enabled: !on }, s.name + (on ? " is off." : " is on."));
+  const del = el("button", "btn danger", "Remove");
+  del.onclick = () => {
+    if (!confirm("Remove MCP server “" + s.name + "”" + (scope === "global" ? " for every wot" : "") + "?")) return;
+    mcAct({ type: "remove_mcp", bot: mc.bot, scope, name: s.name }, "Removed " + s.name + ".");
+  };
+  meta.append(tog, del);
+  row.append(meta, el("div", "hint", s.target));
+  if (s.detail && s.status !== "connected") row.append(el("div", "txt", s.detail));
+  if (s.tools.length) { const d = el("details"); d.append(el("summary", null, "tools"), el("pre", "diff", s.tools.join("\n"))); row.append(d); }
+  return row;
+}
+function renderMcp(servers) {
+  const L = $("mcList"); L.textContent = "";
+  if (!servers.length) L.append(el("div", "hint", "No MCP servers yet."));
+  for (const s of servers) L.append(mcpCard(s));
+}
+async function loadMcp() {
+  const my = ++mc.seq;
+  try {
+    const r = await request({ type: "list_mcp", bot: mc.bot });
+    if (my === mc.seq && !$("mc").hidden) renderMcp(r.servers);
+  } catch (e) { if (my === mc.seq) mcMsg(e.message, true); }
+}
+function openMcp() { mc.bot = selBot; $("mcTitle").textContent = "@" + selBot + " · MCP"; mcMsg(""); $("mc").hidden = false; $("mcClose").focus(); loadMcp(); }
+function closeMcp() { $("mc").hidden = true; mc.seq++; $("mcBtn").focus(); }
+$("mcBtn").onclick = openMcp;
+$("mcClose").onclick = closeMcp;
+$("mcRefresh").onclick = () => mcAct({ type: "refresh_mcp", bot: mc.bot, force: false }, "Refreshed.");
+$("mc").addEventListener("keydown", (e) => { if (e.key === "Escape") closeMcp(); });
+$("mc").addEventListener("mousedown", (e) => { if (e.target === $("mc")) closeMcp(); });
 
 // ---------------------------------------------------------------- boot
 setInterval(refresh, 3000);   // picks up bots/sessions created by @-routing or other clients
