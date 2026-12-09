@@ -1,5 +1,6 @@
 //! The four core tools: `read`, `write`, `edit`, `bash`. Everything else loads lazily.
 
+pub mod background;
 pub mod bash;
 pub mod delegate;
 pub mod fs;
@@ -31,6 +32,8 @@ pub struct ToolCtx {
     pub jobs: Option<job::JobCtx>,
     /// Present when the wot may start sub-agents.
     pub delegator: Option<delegate::DelegateCtx>,
+    /// Present when the wot may run commands in the background.
+    pub background: Option<background::BgCtx>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

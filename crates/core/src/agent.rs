@@ -103,6 +103,8 @@ pub struct AgentConfig {
     pub jobs: Option<crate::tools::job::JobCtx>,
     /// Lets the wot start sub-agents (adds the `delegate` tool).
     pub delegator: Option<crate::tools::delegate::DelegateCtx>,
+    /// Lets the wot run commands in the background (adds the `task` tool, enables bash `background`).
+    pub background: Option<crate::tools::background::BgCtx>,
     /// Nobody is watching (a sub-agent or job run): approvals are never requested. Safe calls run;
     /// risky or credentialed ones are judged by the guardian; if it is unsure the run stops with
     /// `PauseReason::NeedsApproval`.
@@ -128,6 +130,7 @@ impl AgentConfig {
             vault: None,
             jobs: None,
             delegator: None,
+            background: None,
             unattended: false,
             allowed_tools: None,
         }
@@ -214,6 +217,9 @@ impl Agent {
                 }
                 if cfg.jobs.is_some() {
                     t = t.with(Box::new(crate::tools::job::JobTool));
+                }
+                if cfg.background.is_some() {
+                    t = t.with(Box::new(crate::tools::background::TaskTool));
                 }
                 if cfg.delegator.is_some() {
                     t = t.with(Box::new(crate::tools::delegate::DelegateTool));
@@ -917,6 +923,7 @@ impl Agent {
             vault: self.cfg.vault.clone(),
             jobs: self.cfg.jobs.clone(),
             delegator: self.cfg.delegator.clone(),
+            background: self.cfg.background.clone(),
         };
         let result = tokio::select! {
             biased;

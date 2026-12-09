@@ -89,6 +89,14 @@ It runs primarily on Linux, is developed on macOS, and talks to an OpenCode Go s
   has a redacting `Debug`; ops are not logged. CLI: `wot secret list|set [--auto --host H]|delete`.
   Limits: a same-user process can read the key file (the sandbox is the answer).
 
+- **Background tasks** (`daemon/src/tasks.rs`, `core/src/tools/background.rs`): `bash` with `background: true`
+  (optional `name`) starts the command detached (same approval as a normal bash call, output to
+  `<data>/tasks/<id>.log`, 12 h cap, max 5 running per wot) and returns a task id at once, so the wot
+  keeps chatting. When it ends, `[Background task "x" (id) finished: exited N]` + the scrubbed output
+  tail is delivered to the session as a message (queued if the wot is busy). The `task` tool lists,
+  reads the output of, and kills a wot's own tasks. In memory only: a daemon restart stops them.
+  Sub-agents and job runs have no background tasks. `delegate` with `wait:false` is the same idea for
+  sub-agents.
 - **Sub-agents and jobs** (`daemon/src/jobs.rs`, `core/src/jobs.rs`, `core/src/tools/{delegate,job}.rs`):
   a *sub-agent* is a fresh, **unattended** run of a wot in a session of its own (`sessions.kind` =
   `sub`/`job`, hidden from chat lists), with the wot's workspace, read-only memory/skills, its

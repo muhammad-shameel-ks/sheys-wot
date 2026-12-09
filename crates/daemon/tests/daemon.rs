@@ -3056,6 +3056,117 @@ async fn a_wot_delegates_to_a_sub_agent_and_gets_the_report_back() {
 }
 
 #[tokio::test]
+async fn a_background_command_runs_while_the_wot_talks_and_its_result_arrives_as_a_message() {
+    let env = start(vec![
+        call(
+            "c1",
+            "bash",
+            json!({"command": "echo finished-in-background", "background": true, "name": "build"}),
+        ),
+        say("It is running in the background, I will tell you when it is done."),
+        say("The build finished."),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "build it", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    let _ = drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    // The result comes back as a message that starts a second turn.
+    let mut found = false;
+    for _ in 0..100 {
+        let events = env.daemon.journal().store().events_since(&s, 0).unwrap();
+        let delivered = events.iter().any(|(_, e)| matches!(
+            e,
+            SessionEvent::UserMessage { text, .. }
+                if text.contains("Background task \"build\"") && text.contains("finished-in-background") && text.contains("exited 0")
+        ));
+        let answered = events.iter().any(|(_, e)| {
+            matches!(
+                e,
+                SessionEvent::AssistantTextDelta { text, .. } if text.contains("The build finished")
+            )
+        });
+        if delivered && answered {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(found, "the finished task was reported back to the wot");
+    let events = env.daemon.journal().store().events_since(&s, 0).unwrap();
+    assert!(events.iter().any(|(_, e)| matches!(
+        e,
+        SessionEvent::ToolCallFinished { ok: true, output, .. } if output.contains("started background task")
+    )));
+}
+
+#[tokio::test]
+async fn background_tasks_can_be_read_and_killed_and_are_private_to_their_wot() {
+    let env = start(vec![
+        call(
+            "c1",
+            "bash",
+            json!({"command": "echo started; sleep 60", "background": true}),
+        ),
+        call("c2", "task", json!({"action": "list"})),
+        say("ok"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "go", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    let _ = drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    let events = env.daemon.journal().store().events_since(&s, 0).unwrap();
+    let list = events
+        .iter()
+        .find_map(|(_, e)| match e {
+            SessionEvent::ToolCallFinished { output, .. } if output.contains("— running") => {
+                Some(output.clone())
+            }
+            _ => None,
+        })
+        .expect("task list shows a running task");
+    let id = list
+        .split(']')
+        .next()
+        .unwrap()
+        .trim_start_matches('[')
+        .to_owned();
+    use wot_core::tools::background::Background;
+    let bg = wot_daemon::tasks::BgHandle(std::sync::Arc::downgrade(&env.daemon));
+    let mut seen = false;
+    for _ in 0..50 {
+        if bg
+            .output("default", &id, 1000)
+            .unwrap()
+            .1
+            .contains("started")
+        {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(seen, "output is readable while the task runs");
+    assert!(bg.output("other", &id, 1000).is_none(), "tasks are per wot");
+    assert!(!bg.kill("other", &id));
+    assert!(bg.kill("default", &id));
+    for _ in 0..50 {
+        if bg.list("default")[0].status == "killed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(bg.list("default")[0].status, "killed");
+}
+
+#[tokio::test]
 async fn the_wot_chooses_the_sub_agents_model_effort_and_tools() {
     let env = start(vec![
         call(
