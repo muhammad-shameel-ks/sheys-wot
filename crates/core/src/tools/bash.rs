@@ -25,6 +25,11 @@ struct BashArgs {
     /// Names of vault secrets to expose as environment variables for this command.
     #[serde(default)]
     secrets: Vec<String>,
+    /// Start the command and return at once; its result arrives later as a message.
+    #[serde(default)]
+    background: bool,
+    /// Label for a background task.
+    name: Option<String>,
 }
 
 /// Head + tail of a stream, so memory stays bounded however much a command prints.
@@ -102,14 +107,17 @@ impl Tool for BashTool {
             description:
                 "Run a shell command in the workspace root. Returns exit status, stdout and \
                           stderr (long output is truncated in the middle). Commands time out after \
-                          120s by default."
+                          120s by default. For anything slow (builds, installs, long scripts, \
+                          servers) pass `background: true` instead of waiting."
                     .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
                     "timeout_secs": {"type": "integer", "description": "Default 120, max 900"},
-                    "secrets": {"type": "array", "items": {"type": "string"}, "description": "Names of stored secrets to expose to this command as environment variables (see the secret tool). Values are hidden from the output."}
+                    "secrets": {"type": "array", "items": {"type": "string"}, "description": "Names of stored secrets to expose to this command as environment variables (see the secret tool). Values are hidden from the output."},
+                    "background": {"type": "boolean", "description": "Run it in the background and return immediately (for builds, servers, long scripts). You keep talking with the user meanwhile and its result arrives later as a message; see the task tool. No timeout applies except a 12 hour cap."},
+                    "name": {"type": "string", "description": "background: a short label"}
                 },
                 "required": ["command"]
             }),
@@ -188,6 +196,28 @@ impl Tool for BashTool {
             #[cfg(unix)]
             cmd.process_group(0);
 
+            if a.background {
+                let Some(b) = &ctx.background else {
+                    return ToolResult::err("background tasks are not available here");
+                };
+                let name = a
+                    .name
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| a.command.chars().take(40).collect());
+                return match b
+                    .background
+                    .spawn(&b.bot, &b.session, &name, &a.command, cmd)
+                {
+                    Ok(id) => ToolResult::ok(format!(
+                        "started background task {id} (\"{name}\"). It keeps running; its result \
+                         arrives as a message when it ends. Tell the user it is running and carry \
+                         on. Use the task tool to peek at its output or stop it."
+                    )),
+                    Err(e) => ToolResult::err(e),
+                };
+            }
+
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => return ToolResult::err(format!("failed to start shell: {e}")),
@@ -261,6 +291,7 @@ mod tests {
             vault: None,
             jobs: None,
             delegator: None,
+            background: None,
             memory: None,
         };
         let r = BashTool
@@ -285,6 +316,7 @@ mod tests {
             vault: None,
             jobs: None,
             delegator: None,
+            background: None,
             memory: None,
         };
         let r = BashTool.call(&c, json!({"command": "env"})).await;
@@ -310,6 +342,7 @@ mod tests {
             vault: None,
             jobs: None,
             delegator: None,
+            background: None,
             memory: None,
         };
         let r = BashTool
@@ -332,6 +365,7 @@ mod tests {
             vault: None,
             jobs: None,
             delegator: None,
+            background: None,
             memory: None,
         };
         let started = std::time::Instant::now();

@@ -247,6 +247,7 @@ mod tests {
             memory: None,
             jobs: None,
             delegator: None,
+            background: None,
         }
     }
 

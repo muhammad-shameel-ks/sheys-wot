@@ -297,6 +297,7 @@ mod tests {
             vault: None,
             jobs: None,
             delegator: None,
+            background: None,
             memory: None,
         }
     }

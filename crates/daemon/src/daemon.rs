@@ -182,6 +182,9 @@ pub struct Daemon {
     me: std::sync::Weak<Daemon>,
     /// API keys entrusted to wots (`<data>/vault`); values never leave the daemon.
     pub(crate) vault: Arc<wot_core::vault::Vault>,
+    /// Background shell tasks, in memory (`<data>/tasks` holds their output).
+    pub(crate) tasks: Mutex<HashMap<String, crate::tasks::Task>>,
+    pub(crate) tasks_dir: PathBuf,
     allow: AllowList,
     /// Background-compaction summaries waiting to be committed, per session.
     precompact: wot_core::compact::PreCache,
@@ -232,6 +235,8 @@ impl Daemon {
                 shared_dir_for_vault.with_file_name("jobs.json"),
             )),
             me: me.clone(),
+            tasks: Mutex::new(HashMap::new()),
+            tasks_dir: shared_dir_for_vault.with_file_name("tasks"),
             vault: Arc::new(wot_core::vault::Vault::open(shared_dir_for_vault)),
             allow: AllowList::default(),
             precompact: wot_core::compact::PreCache::default(),
@@ -1095,6 +1100,11 @@ impl Daemon {
             cfg.jobs = Some(wot_core::tools::job::JobCtx {
                 store: self.jobs.clone(),
                 bot: bot.0.clone(),
+            });
+            cfg.background = Some(wot_core::tools::background::BgCtx {
+                background: Arc::new(crate::tasks::BgHandle(self.me.clone())),
+                bot: bot.0.clone(),
+                session: session.0.clone(),
             });
             cfg.delegator = Some(wot_core::tools::delegate::DelegateCtx {
                 delegator: Arc::new(crate::jobs::Handle(self.me.clone())),

@@ -261,6 +261,7 @@ mod tests {
             vault: None,
             jobs: None,
             delegator: None,
+            background: None,
             memory: Some(MemoryCtx {
                 store,
                 blocks: Blocks::new(d.path().join(bot).join("memory")),

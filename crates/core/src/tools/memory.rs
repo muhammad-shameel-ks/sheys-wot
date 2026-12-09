@@ -346,6 +346,7 @@ mod tests {
             vault: None,
             jobs: None,
             delegator: None,
+            background: None,
             memory: Some(MemoryCtx {
                 store: Arc::new(MemoryStore::open_in_memory().unwrap()),
                 blocks: Blocks::new(d.path().join("memory")),
@@ -512,6 +513,7 @@ mod tests {
             vault: None,
             jobs: None,
             delegator: None,
+            background: None,
             memory: None,
         };
         assert!(
