@@ -84,6 +84,8 @@ pub struct AgentConfig {
     pub models: Vec<String>,
     pub system_prompt: String,
     pub workspace: PathBuf,
+    /// File tools may leave the workspace (quick chats run in a scratch directory).
+    pub global_access: bool,
     pub approval: ApprovalPolicy,
     /// Model steps allowed per turn before the session is paused.
     pub max_steps: u32,
@@ -104,6 +106,8 @@ pub struct AgentConfig {
     pub jobs: Option<crate::tools::job::JobCtx>,
     /// Lets the wot start sub-agents (adds the `delegate` tool).
     pub delegator: Option<crate::tools::delegate::DelegateCtx>,
+    /// Lets the wot run commands in the background (adds the `task` tool, enables bash `background`).
+    pub background: Option<crate::tools::background::BgCtx>,
     /// Nobody is watching (a sub-agent or job run): approvals are never requested. Safe calls run;
     /// risky or credentialed ones are judged by the guardian; if it is unsure the run stops with
     /// `PauseReason::NeedsApproval`.
@@ -134,6 +138,7 @@ impl AgentConfig {
             models,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_owned(),
             workspace: workspace.into(),
+            global_access: false,
             approval: ApprovalPolicy::Ask,
             max_steps: 40,
             max_tokens: None,
@@ -145,6 +150,7 @@ impl AgentConfig {
             vault: None,
             jobs: None,
             delegator: None,
+            background: None,
             unattended: false,
             allowed_tools: None,
             mcp: None,
@@ -236,6 +242,9 @@ impl Agent {
                 }
                 if cfg.jobs.is_some() {
                     t = t.with(Box::new(crate::tools::job::JobTool));
+                }
+                if cfg.background.is_some() {
+                    t = t.with(Box::new(crate::tools::background::TaskTool));
                 }
                 if cfg.delegator.is_some() {
                     t = t.with(Box::new(crate::tools::delegate::DelegateTool));
@@ -1059,10 +1068,12 @@ impl Agent {
 
         let ctx = ToolCtx {
             workspace: self.cfg.workspace.clone(),
+            global_access: self.cfg.global_access,
             memory: self.cfg.memory.clone(),
             vault: self.cfg.vault.clone(),
             jobs: self.cfg.jobs.clone(),
             delegator: self.cfg.delegator.clone(),
+            background: self.cfg.background.clone(),
         };
         let result = tokio::select! {
             biased;

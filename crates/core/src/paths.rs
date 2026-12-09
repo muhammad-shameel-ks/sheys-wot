@@ -66,6 +66,11 @@ pub fn bots_dir() -> PathBuf {
     data_dir().join("bots")
 }
 
+/// Scratch directories of quick chats: `<chats dir>/<session id>/`.
+pub fn chats_dir() -> PathBuf {
+    data_dir().join("chats")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -258,9 +258,11 @@ mod tests {
     fn ctx(d: &TempDir, bot: &str, store: Arc<MemoryStore>) -> ToolCtx {
         ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: None,
             jobs: None,
             delegator: None,
+            background: None,
             memory: Some(MemoryCtx {
                 store,
                 blocks: Blocks::new(d.path().join(bot).join("memory")),
