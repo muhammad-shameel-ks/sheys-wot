@@ -41,7 +41,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--idle); flex: none; }
 .dot.running { background: var(--ok); } .dot.awaiting_approval { background: var(--warn); } .dot.paused { background: var(--err); }
 .unread { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
-#side .foot { padding: 10px; border-top: 1px solid var(--line); }
+#side .foot { padding: 10px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
 #side .foot .btn { width: 100%; }
 
 /* main */
@@ -101,6 +101,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 #modal input, #modal textarea { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; padding: 8px; font: inherit; width: 100%; }
 #modal textarea { min-height: 220px; font: 13px/1.4 ui-monospace, monospace; }
 #modal .row { display: flex; gap: 8px; justify-content: flex-end; }
+#modal .hint { font-size: 12px; color: var(--dim); }
 #merr { color: var(--err); font-size: 13px; min-height: 18px; }
 
 /* memory panel */
@@ -158,7 +159,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
   <h1>wots</h1>
   <div id="conn" role="status">connecting…</div>
   <nav id="bots"></nav>
-  <div class="foot"><button class="btn" id="newbot">+ New wot</button></div>
+  <div class="foot"><button class="btn" id="newbot">+ New wot</button><button class="btn" id="globalPromptBtn">Global prompt</button></div>
 </aside>
 <section id="main">
   <header id="head">
@@ -166,7 +167,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
     <h2 id="title">wots</h2>
     <button class="btn" id="memBtn" hidden>Memory</button>
     <button class="btn" id="skBtn" hidden>Skills</button>
-    <button class="btn" id="edit" hidden>AGENTS.md</button>
+    <button class="btn" id="edit" hidden>Persona</button>
   </header>
   <div id="tabs" role="tablist"></div>
   <div id="log" aria-live="polite"></div>
@@ -182,8 +183,9 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 <div id="modal" hidden>
   <form id="mform">
     <h3 id="mtitle"></h3>
-    <label>Name <input id="mname" autocomplete="off" spellcheck="false"></label>
-    <label>AGENTS.md <textarea id="mmd" spellcheck="false"></textarea></label>
+    <div id="mhint" class="hint" hidden></div>
+    <label id="mnameWrap">Name <input id="mname" autocomplete="off" spellcheck="false"></label>
+    <label><span id="mmdLabel">Persona</span> <textarea id="mmd" spellcheck="false"></textarea></label>
     <div id="merr" role="alert"></div>
     <div class="row"><button type="button" class="btn" id="mcancel">Cancel</button><button class="btn primary" id="msave">Save</button></div>
   </form>
@@ -716,18 +718,32 @@ $("resume").onclick = () => { const s = currentSession(); if (s) request({ type:
 $("menu").onclick = () => document.body.classList.toggle("menu");
 $("main").addEventListener("click", () => document.body.classList.remove("menu"));
 
-// ---------------------------------------------------------------- modal (new / edit wot)
+// ---------------------------------------------------------------- modal (new / edit wot / global prompt)
 function template(name) {
-  return `# ${name || "name"}\n\nYou are @${name || "name"}, a wot: a small, focused agent.\n\n## Role\nDescribe what you are responsible for.\n\n## Style\nBe concise and direct.\n\n## Rules\n- Say what you did and what you found.\n- To ask another wot for help, start a message with @their-name.\n`;
+  return `# ${name || "name"}\n\nYou are @${name || "name"}, a teammate.\n\n## Role\nDescribe what you help with.\n\n## Style\nKeep replies clear, simple, and direct.\n\n## Rules\n- Say what you did and what you found in plain words.\n- To ask another teammate for help, start a message with @their-name.\n`;
 }
-function openModal(mode) {
+async function openModal(mode) {
   modal = { mode, bot: selBot };
-  const edit = mode === "edit", b = bots.find((x) => x.id === selBot);
-  $("mtitle").textContent = edit ? "@" + selBot + " · AGENTS.md" : "New wot";
+  const edit = mode === "edit", global = mode === "global", b = bots.find((x) => x.id === selBot);
+  $("mnameWrap").hidden = global;
+  $("mtitle").textContent = global ? "Global prompt" : (edit ? "@" + selBot + " · Persona" : "New wot");
+  $("mmdLabel").textContent = global ? "Shared instructions" : "Persona";
+  const hint = global
+    ? "Applied to every bot alongside the built-in instructions. Leave blank to clear; takes effect on the next message."
+    : (edit ? "Defines this bot's role and style. Edits take effect on the next message." : "");
+  $("mhint").textContent = hint; $("mhint").hidden = !hint;
   $("mname").value = edit ? selBot : ""; $("mname").readOnly = edit;
-  $("mmd").value = edit ? (b ? b.agents_md : "") : template("");
+  $("mmd").value = global ? "" : (edit ? (b ? b.agents_md : "") : template(""));
   $("merr").textContent = ""; $("modal").hidden = false;
-  (edit ? $("mmd") : $("mname")).focus();
+  if (global) {
+    try {
+      const r = await request({ type: "get_global_prompt" });
+      if (modal && modal.mode === "global") $("mmd").value = r.prompt || "";
+    } catch (err) { $("merr").textContent = err.message; }
+    $("mmd").focus();
+  } else {
+    (edit ? $("mmd") : $("mname")).focus();
+  }
 }
 function closeModal() { $("modal").hidden = true; modal = null; }
 // While creating, keep the starter template's name in sync until the user edits the text.
@@ -735,6 +751,7 @@ $("mname").addEventListener("input", () => {
   if (modal && modal.mode === "new" && $("mmd").value === (modal.last || template(""))) { modal.last = template($("mname").value); $("mmd").value = modal.last; }
 });
 $("newbot").onclick = () => { document.body.classList.remove("menu"); openModal("new"); };
+$("globalPromptBtn").onclick = () => { document.body.classList.remove("menu"); openModal("global"); };
 $("edit").onclick = () => openModal("edit");
 $("mcancel").onclick = closeModal;
 $("modal").addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
@@ -743,7 +760,8 @@ $("mform").onsubmit = async (e) => {
   const name = $("mname").value.trim(), md = $("mmd").value;
   if (modal.mode === "new" && !NAME_RE.test(name)) { $("merr").textContent = "Name: lowercase letters, digits, - and _ (max 32), starting with a letter or digit."; return; }
   try {
-    if (modal.mode === "new") { await request({ type: "create_bot", name, agents_md: md }); selBot = name; selTab = null; save("bot", name); save("tab", null); }
+    if (modal.mode === "global") { await request({ type: "set_global_prompt", prompt: md }); }
+    else if (modal.mode === "new") { await request({ type: "create_bot", name, agents_md: md }); selBot = name; selTab = null; save("bot", name); save("tab", null); }
     else await request({ type: "update_bot", bot: modal.bot, agents_md: md });
     closeModal(); await refresh();
   } catch (err) { $("merr").textContent = err.message; }

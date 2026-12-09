@@ -12,6 +12,24 @@ use crate::llm::Effort;
 /// Used when neither `-m` nor a saved default is given.
 pub const FALLBACK_MODEL: &str = "kimi-k3";
 
+/// Upper bound for the user-defined global system prompt.
+pub const MAX_GLOBAL_PROMPT_BYTES: usize = 64 * 1024;
+
+/// Normalize and validate a user-defined global prompt: blank becomes `None`, oversized errors.
+pub fn normalize_global_prompt(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_GLOBAL_PROMPT_BYTES {
+        return Err(format!(
+            "Global prompt is too large (max {} KiB)",
+            MAX_GLOBAL_PROMPT_BYTES / 1024
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,6 +44,9 @@ pub struct Settings {
     /// `None` = on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passive_learning: Option<bool>,
+    /// User-defined global system prompt applied to every bot (and sub-agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,6 +209,18 @@ impl SettingsStore {
         s.default_model = Some(model.to_owned());
         self.save(&s)
     }
+
+    pub fn set_global_prompt(&self, prompt: Option<&str>) -> io::Result<Option<String>> {
+        let normalized = match prompt {
+            Some(p) => normalize_global_prompt(p)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?,
+            None => None,
+        };
+        let mut s = self.load()?;
+        s.global_prompt = normalized.clone();
+        self.save(&s)?;
+        Ok(normalized)
+    }
 }
 
 #[cfg(test)]
@@ -249,5 +282,35 @@ mod tests {
         let s = SettingsStore::at(d.path());
         std::fs::write(s.path(), r#"{"default_model":"a","future_flag":true}"#).unwrap();
         assert_eq!(s.load().unwrap().default_model.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn global_prompt_roundtrips_clears_and_enforces_cap() {
+        let d = TempDir::new();
+        let s = SettingsStore::at(d.path());
+        assert_eq!(s.load().unwrap().global_prompt, None);
+
+        let saved = s
+            .set_global_prompt(Some("  Always reply in English. \n"))
+            .unwrap();
+        assert_eq!(saved.as_deref(), Some("Always reply in English."));
+        assert_eq!(
+            s.load().unwrap().global_prompt.as_deref(),
+            Some("Always reply in English.")
+        );
+
+        // Blank clears the field cleanly.
+        assert_eq!(s.set_global_prompt(Some("   ")).unwrap(), None);
+        assert_eq!(s.load().unwrap().global_prompt, None);
+        assert!(
+            !std::fs::read_to_string(s.path())
+                .unwrap()
+                .contains("global_prompt")
+        );
+
+        // Oversized prompt is rejected.
+        let big = "x".repeat(MAX_GLOBAL_PROMPT_BYTES + 1);
+        let err = s.set_global_prompt(Some(&big)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }
