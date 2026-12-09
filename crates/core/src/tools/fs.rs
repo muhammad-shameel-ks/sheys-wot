@@ -81,6 +81,10 @@ impl Tool for ReadTool {
         Risk::ReadOnly
     }
 
+    fn is_parallel_safe(&self, _: &Value, _: &Path) -> bool {
+        true
+    }
+
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult> {
         Box::pin(async move {
             let a: ReadArgs = match parse(args) {

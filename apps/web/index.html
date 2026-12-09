@@ -68,9 +68,16 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .md table { border-collapse: collapse; margin: 0 0 8px; display: block; overflow-x: auto; } .md th, .md td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; }
 .msg .who { display: block; font-size: 12px; color: var(--dim); margin-bottom: 2px; }
 .msg pre { background: var(--code); border-radius: 6px; padding: 8px; overflow: auto; margin: 6px 0; white-space: pre; font: 13px/1.4 ui-monospace, monospace; }
-.tool { align-self: flex-start; max-width: min(720px, 92%); font: 13px/1.4 ui-monospace, monospace; color: var(--dim); }
+.tool-group { align-self: flex-start; max-width: min(720px, 92%); font: 13px/1.4 ui-monospace, monospace; color: var(--dim); }
+.tool-group > summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-group.ok > summary .mark { color: var(--ok); }
+.tool-group.err > summary { color: var(--err); }
+.tool-group.running > summary .mark { color: var(--accent); }
+.tool-group .tools { margin: 4px 0 0 8px; padding-left: 10px; border-left: 2px solid var(--line); display: flex; flex-direction: column; gap: 4px; }
+.tool { max-width: 100%; font: 13px/1.4 ui-monospace, monospace; color: var(--dim); }
 .tool summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool.err summary { color: var(--err); } .tool.ok summary .mark { color: var(--ok); }
+.tool .guardian { font-size: 12px; color: var(--dim); margin: 2px 0; }
 .tool pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; max-height: 240px; overflow: auto; background: var(--code); padding: 6px; border-radius: 6px; }
 .card { align-self: flex-start; max-width: min(720px, 92%); border: 1px solid var(--warn); background: var(--panel); border-radius: 12px; padding: 10px 12px; }
 .card pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 8px; font: 13px ui-monospace, monospace; }
@@ -363,7 +370,12 @@ function onDelta(m) {
     }
     case "approval_requested": ses.approvals.push(ev.approval); ses.status = "awaiting_approval"; break;
     case "secret_requested": ses.secrets = (ses.secrets || []).concat([ev.request]); ses.status = "awaiting_approval"; break;
-    case "guardian_review": items.push({ kind: "note", text: "Guardian " + ev.verdict + ": " + ev.reason }); break;
+    case "guardian_review": {
+      const t = items.find((i) => i.kind === "tool" && i.call === ev.call);
+      if (t) t.guardian = { verdict: ev.verdict, reason: ev.reason };
+      else items.push({ kind: "note", text: "Guardian " + ev.verdict + ": " + ev.reason });
+      break;
+    }
     case "secret_resolved": ses.secrets = (ses.secrets || []).filter((r) => r.id !== ev.id); ses.status = "running"; break;
     case "approval_resolved": ses.approvals = ses.approvals.filter((a) => a.id !== ev.approval); ses.status = "running"; break;
     case "usage": {
@@ -520,7 +532,8 @@ function renderLog() {
   if (!ses || (!ses.items.length && !ses.approvals.length && !(ses.secrets || []).length)) {
     log.append(emptyNote("Say something to @" + selBot + ". Mention @another-wot and " + selBot + " will message them.")); return;
   }
-  for (const it of ses.items) {
+  for (let idx = 0; idx < ses.items.length; idx++) {
+    const it = ses.items[idx];
     if (it.kind === "msg") {
       const div = document.createElement("div");
       const from = it.role === "user" && it.text.match(/^From @([a-z0-9_-]+):\s*/);
@@ -530,13 +543,9 @@ function renderLog() {
       else if (it.role === "assistant") { const who = document.createElement("span"); who.className = "who"; who.textContent = "@" + ses.bot; div.append(who); }
       renderText(div, body); log.append(div);
     } else if (it.kind === "tool") {
-      const d = document.createElement("details"); d.className = "tool " + (it.done ? (it.ok ? "ok" : "err") : "");
-      const s = document.createElement("summary");
-      const mark = document.createElement("span"); mark.className = "mark"; mark.textContent = it.done ? (it.ok ? "⏺ " : "✗ ") : "… ";
-      s.append(mark, document.createTextNode(it.tool + " " + toolBrief(it.args))); d.append(s);
-      const pre = document.createElement("pre");
-      pre.textContent = (it.done ? it.output : "running…").slice(0, 4000);
-      d.append(pre); log.append(d);
+      const group = [it];
+      while (idx + 1 < ses.items.length && ses.items[idx + 1].kind === "tool") group.push(ses.items[++idx]);
+      log.append(renderToolGroup(ses, group));
     } else if (it.kind === "mark") {
       const d = document.createElement("details"); d.className = "mark " + it.mark;
       const s = document.createElement("summary"); s.textContent = (it.mark === "learned" ? "★ " : "⇣ ") + it.title;
@@ -554,6 +563,83 @@ function renderLog() {
   for (const a of ses.approvals) log.append(approvalCard(ses, a));
   for (const r of ses.secrets || []) log.append(secretCard(ses, r));
   if (nearBottom) log.scrollTop = log.scrollHeight;
+}
+
+const openGroups = new Set(), openTools = new Set();
+function toolCategory(it) {
+  const a = it.args || {};
+  switch (it.tool) {
+    case "read": return ["file_read", "file read", "files read"];
+    case "edit": return ["edit", "edit", "edits"];
+    case "write": return ["file_written", "file written", "files written"];
+    case "bash": return ["command", "command", "commands"];
+    case "memory": return a.action === "recall" ? ["mem_recall", "memory search", "memory searches"] : ["mem_write", "memory update", "memory updates"];
+    case "skill": return (a.action === "list" || a.action === "load") ? ["skill_read", "skill read", "skills read"] : ["skill_write", "skill update", "skill updates"];
+    case "http": return ["http", "HTTP request", "HTTP requests"];
+    case "delegate": return ["delegate", "sub-agent", "sub-agents"];
+    case "job": return ["job", "job", "jobs"];
+    case "task": return ["task", "task", "tasks"];
+    case "secret": return ["secret", "secret", "secrets"];
+    default: return [it.tool, it.tool, it.tool + "s"];
+  }
+}
+function toolGroupSummary(group) {
+  const total = group.length;
+  const running = group.filter((t) => !t.done).length;
+  const failed = group.filter((t) => t.done && !t.ok).length;
+  const counts = new Map();
+  for (const t of group) {
+    const [k, one, many] = toolCategory(t);
+    const cur = counts.get(k) || { n: 0, one, many };
+    cur.n += 1;
+    counts.set(k, cur);
+  }
+  const parts = [...counts.values()].map((c) => c.n + " " + (c.n === 1 ? c.one : c.many));
+  const head = running ? (total + " " + (total === 1 ? "tool" : "tools")) : (total + " " + (total === 1 ? "tool used" : "tools used"));
+  const tail = running ? (" (" + running + " running…)") : (failed ? (" (" + failed + " failed)") : "");
+  return head + " · " + parts.join(", ") + tail;
+}
+function renderToolGroup(ses, group) {
+  const running = group.some((t) => !t.done);
+  const failed = !running && group.some((t) => !t.ok);
+  const gk = ses.id + ":" + group[0].call;
+  const d = document.createElement("details");
+  d.className = "tool-group " + (running ? "running" : (failed ? "err" : "ok"));
+  d.open = openGroups.has(gk);
+  d.ontoggle = () => { if (d.open) openGroups.add(gk); else openGroups.delete(gk); };
+  const s = document.createElement("summary");
+  const mark = document.createElement("span");
+  mark.className = "mark";
+  mark.textContent = running ? "… " : (failed ? "✗ " : "⏺ ");
+  s.append(mark, document.createTextNode(toolGroupSummary(group)));
+  d.append(s);
+  const list = document.createElement("div");
+  list.className = "tools";
+  for (const it of group) {
+    const tk = ses.id + ":" + it.call;
+    const td = document.createElement("details");
+    td.className = "tool " + (it.done ? (it.ok ? "ok" : "err") : "");
+    td.open = openTools.has(tk);
+    td.ontoggle = () => { if (td.open) openTools.add(tk); else openTools.delete(tk); };
+    const ts = document.createElement("summary");
+    const tm = document.createElement("span");
+    tm.className = "mark";
+    tm.textContent = it.done ? (it.ok ? "⏺ " : "✗ ") : "… ";
+    ts.append(tm, document.createTextNode(it.tool + " " + toolBrief(it.args)));
+    td.append(ts);
+    if (it.guardian) {
+      const g = document.createElement("div");
+      g.className = "guardian";
+      g.textContent = "Guardian " + it.guardian.verdict + ": " + it.guardian.reason;
+      td.append(g);
+    }
+    const pre = document.createElement("pre");
+    pre.textContent = (it.done ? it.output : "running…").slice(0, 4000);
+    td.append(pre);
+    list.append(td);
+  }
+  d.append(list);
+  return d;
 }
 
 function emptyNote(t) { const d = document.createElement("div"); d.className = "empty"; d.textContent = t; return d; }
