@@ -63,6 +63,8 @@ pub struct AgentConfig {
     /// Model steps allowed per turn before the session is paused.
     pub max_steps: u32,
     pub max_tokens: Option<u32>,
+    /// Long-term memory for this wot; adds the `memory` tool when set.
+    pub memory: Option<crate::memory::MemoryCtx>,
     /// Reasoning effort sent with every request; `None` = the model's default.
     pub effort: Option<Effort>,
 }
@@ -76,6 +78,7 @@ impl AgentConfig {
             approval: ApprovalPolicy::Ask,
             max_steps: 40,
             max_tokens: None,
+            memory: None,
             effort: None,
         }
     }
@@ -139,7 +142,13 @@ impl Agent {
         Self {
             journal,
             llm,
-            tools: ToolRegistry::standard(),
+            tools: if cfg.memory.is_some() {
+                ToolRegistry::standard()
+                    .with(Box::new(crate::tools::memory::MemoryTool))
+                    .with(Box::new(crate::tools::skill::SkillTool))
+            } else {
+                ToolRegistry::standard()
+            },
             approver,
             cfg,
             session_allow: AllowList::default(),
@@ -177,6 +186,29 @@ impl Agent {
         )?;
         if appended.duplicate {
             return Ok(TurnOutcome::Duplicate);
+        }
+        if let Some(mem) = &self.cfg.memory {
+            match crate::memory::recall::proactive(
+                &mem.store,
+                &mem.bot,
+                text,
+                crate::memory::now_ms(),
+            ) {
+                Ok(Some(r)) => {
+                    self.append(
+                        session,
+                        SessionEvent::MemoryRecalled {
+                            turn: turn.clone(),
+                            text: r.text,
+                            count: u32::try_from(r.count).unwrap_or(u32::MAX),
+                        },
+                    )?;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "proactive recall failed; continuing without it")
+                }
+            }
         }
         self.run_steps(session, &turn, cancel).await
     }
@@ -512,6 +544,7 @@ impl Agent {
 
         let ctx = ToolCtx {
             workspace: self.cfg.workspace.clone(),
+            memory: self.cfg.memory.clone(),
         };
         let result = tokio::select! {
             biased;

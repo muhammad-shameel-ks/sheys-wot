@@ -217,6 +217,7 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            memory: None,
         };
         let r = BashTool
             .call(&c, json!({"command": "echo hi; echo oops >&2; pwd"}))
@@ -237,6 +238,7 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            memory: None,
         };
         let r = BashTool.call(&c, json!({"command": "env"})).await;
         assert!(r.ok);
@@ -258,6 +260,7 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            memory: None,
         };
         let r = BashTool
             .call(&c, json!({"command": "yes line | head -c 5000000"}))
@@ -276,6 +279,7 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            memory: None,
         };
         let started = std::time::Instant::now();
         let r = BashTool

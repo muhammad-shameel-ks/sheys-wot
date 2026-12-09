@@ -37,6 +37,26 @@ pub enum ServerMessage {
     Ack {
         req_id: ReqId,
     },
+    /// Reply to `Op::ListMemory`.
+    Memory {
+        req_id: ReqId,
+        blocks: Vec<MemoryBlockInfo>,
+        facts: Vec<MemoryFact>,
+        /// Matching past conversation snippets (only when a query was given).
+        history: Vec<MemoryMessage>,
+        stats: MemoryStats,
+    },
+    /// Reply to `Op::ListSkills`.
+    Skills {
+        req_id: ReqId,
+        skills: Vec<SkillInfo>,
+        changes: Vec<SkillChange>,
+    },
+    /// Reply to `Op::Dream`.
+    Dreamed {
+        req_id: ReqId,
+        report: DreamSummary,
+    },
     /// Reply to `Op::CreateSession`.
     SessionCreated {
         req_id: ReqId,
@@ -66,6 +86,126 @@ pub enum ErrorCode {
 pub struct BotInfo {
     pub id: BotId,
     pub model_role_default: String,
+    /// The wot's `AGENTS.md` (its identity and standing instructions).
+    #[serde(default)]
+    pub agents_md: String,
+    /// Skills this wot can use (its own plus the shared ones).
+    #[serde(default)]
+    pub skill_count: u32,
+}
+
+/// An active skill.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct SkillInfo {
+    pub name: String,
+    pub description: String,
+    /// The instructions (without frontmatter).
+    pub body: String,
+    /// `wot` (private to this wot) or `shared` (every wot has it).
+    pub scope: String,
+    #[ts(type = "number")]
+    pub updated_at_ms: i64,
+    pub loads: u32,
+    /// Ratings the wot gave after using it.
+    pub wins: u32,
+    pub fails: u32,
+    /// The latest note about what went wrong or right.
+    pub last_note: Option<String>,
+}
+
+/// One change a wot made to a skill. It is already live; it can be reverted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct SkillChange {
+    #[ts(type = "number")]
+    pub id: i64,
+    /// The wot that made the change.
+    pub bot: String,
+    pub name: String,
+    /// `wot` or `shared`.
+    pub scope: String,
+    /// create | update
+    pub kind: String,
+    pub reverted: bool,
+    pub description: String,
+    pub body: String,
+    pub reason: String,
+    /// Line diff against the previous version (`+`/`-`/space prefixed); empty for new skills.
+    pub diff: String,
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+    /// The session it happened in, or `dream`.
+    pub source: Option<String>,
+}
+
+/// One always-loaded core note (`user` or `memory`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct MemoryBlockInfo {
+    pub name: String,
+    pub text: String,
+    pub cap_bytes: u32,
+    /// Shared by every wot rather than private to this one.
+    #[serde(default)]
+    pub shared: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct MemoryFact {
+    #[ts(type = "number")]
+    pub id: i64,
+    /// fact | preference | procedure | episode
+    pub kind: String,
+    pub text: String,
+    pub tags: Vec<String>,
+    pub importance: u8,
+    #[ts(type = "number")]
+    pub updated_at_ms: i64,
+    pub use_count: u32,
+    /// Shared by every wot rather than private to this one.
+    #[serde(default)]
+    pub shared: bool,
+    /// Set when a newer memory replaced this one (it stays as history).
+    #[ts(type = "number | null")]
+    pub superseded_by: Option<i64>,
+    /// The session it was learned in (or `dream`).
+    pub source: Option<String>,
+    /// Search relevance, when listed by a query.
+    pub score: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct MemoryMessage {
+    pub session: String,
+    pub role: String,
+    pub text: String,
+    #[ts(type = "number")]
+    pub ts_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct MemoryStats {
+    pub active: u32,
+    pub superseded: u32,
+    pub messages: u32,
+    /// Transcript messages the next dream pass will read.
+    pub undigested: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct DreamSummary {
+    #[serde(default)]
+    pub skills_changed: u32,
+    pub added: u32,
+    pub superseded: u32,
+    pub forgotten: u32,
+    pub digested: u32,
+    pub rejected: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -76,6 +216,9 @@ pub struct SessionSummary {
     pub status: SessionStatus,
     /// Directory the agent works in (absent for sessions created before workspaces existed).
     pub workspace: Option<String>,
+    /// Set when another wot opened this session by @-mentioning this one: that wot.
+    #[serde(default)]
+    pub peer: Option<BotId>,
     #[ts(type = "number")]
     pub updated_at_ms: i64,
 }
@@ -168,6 +311,14 @@ pub enum SessionEvent {
     UserMessage {
         turn: TurnId,
         text: String,
+    },
+    /// Memories the daemon looked up for this turn's user message. Not shown as a chat bubble;
+    /// it is attached to that user message whenever the prompt is rebuilt, so the prefix stays
+    /// stable across turns.
+    MemoryRecalled {
+        turn: TurnId,
+        text: String,
+        count: u32,
     },
     AssistantTextDelta {
         turn: TurnId,

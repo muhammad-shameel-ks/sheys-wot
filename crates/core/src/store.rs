@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     status     TEXT NOT NULL,
     created_ms INTEGER NOT NULL,
     updated_ms INTEGER NOT NULL,
-    workspace  TEXT
+    workspace  TEXT,
+    origin     TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
     session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -69,6 +70,15 @@ fn migrate(conn: &Connection) -> Result<()> {
         .any(|c| c == "workspace");
     if !has_workspace {
         conn.execute_batch("ALTER TABLE sessions ADD COLUMN workspace TEXT;")?;
+    }
+    let has_origin = conn
+        .prepare("PRAGMA table_info(sessions)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .iter()
+        .any(|c| c == "origin");
+    if !has_origin {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN origin TEXT;")?;
     }
     Ok(())
 }
@@ -119,13 +129,58 @@ impl Store {
     }
 
     pub fn create_session(&self, bot: &BotId, workspace: Option<&str>) -> Result<SessionId> {
+        self.create_session_from(bot, workspace, None)
+    }
+
+    /// Like `create_session`, recording the session that caused this one to exist
+    /// (the sender, when one wot @-mentions another).
+    pub fn create_session_from(
+        &self,
+        bot: &BotId,
+        workspace: Option<&str>,
+        origin: Option<&SessionId>,
+    ) -> Result<SessionId> {
         let id = SessionId::new();
         let now = now_ms();
         self.conn().execute(
-            "INSERT INTO sessions (id, bot, status, created_ms, updated_ms, workspace) VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
-            params![id.0, bot.0, status_to_str(SessionStatus::Idle), now, workspace],
+            "INSERT INTO sessions (id, bot, status, created_ms, updated_ms, workspace, origin) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)",
+            params![
+                id.0,
+                bot.0,
+                status_to_str(SessionStatus::Idle),
+                now,
+                workspace,
+                origin.map(|o| o.0.clone())
+            ],
         )?;
         Ok(id)
+    }
+
+    /// The session that opened `session`, if it was opened by another wot.
+    pub fn session_origin(&self, session: &SessionId) -> Result<Option<SessionId>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT origin FROM sessions WHERE id = ?1",
+                params![session.0],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .map(SessionId))
+    }
+
+    /// The session `bot` already has with `origin` as its sender, if any.
+    pub fn find_peer_session(&self, bot: &BotId, origin: &SessionId) -> Result<Option<SessionId>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id FROM sessions WHERE bot = ?1 AND origin = ?2 ORDER BY updated_ms DESC LIMIT 1",
+                params![bot.0, origin.0],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(SessionId))
     }
 
     /// The bot and workspace a session was created with.
@@ -256,7 +311,9 @@ impl Store {
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, bot, status, workspace, updated_ms FROM sessions ORDER BY updated_ms DESC, id DESC",
+            "SELECT s.id, s.bot, s.status, s.workspace, s.updated_ms, o.bot
+             FROM sessions s LEFT JOIN sessions o ON o.id = s.origin
+             ORDER BY s.updated_ms DESC, s.id DESC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(SessionSummary {
@@ -264,6 +321,7 @@ impl Store {
                 bot: BotId(r.get(1)?),
                 status: status_from_str(&r.get::<_, String>(2)?),
                 workspace: r.get(3)?,
+                peer: r.get::<_, Option<String>>(5)?.map(BotId),
                 updated_at_ms: r.get(4)?,
             })
         })?;

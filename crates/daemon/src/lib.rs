@@ -2,9 +2,11 @@
 //! running turns. Clients (CLI, TUI, web, mobile) are thin renderers over its socket.
 
 pub mod approvals;
+pub mod bots;
 pub mod daemon;
 pub mod recover;
 pub mod server;
 pub mod socket;
+pub mod web;
 
 pub use daemon::{Daemon, FixedProvider, LlmProvider, OpenCodeProvider};

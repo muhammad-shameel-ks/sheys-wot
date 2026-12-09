@@ -10,7 +10,7 @@ import type { TurnId } from "./TurnId";
  * The append-only event log entry. The log is the single source of truth;
  * snapshots are derived by folding events.
  */
-export type SessionEvent = { "type": "user_message", turn: TurnId, text: string, } | { "type": "assistant_text_delta", turn: TurnId, text: string, } | { "type": "assistant_message_done", turn: TurnId, } | { "type": "tool_call_started", turn: TurnId, call: ToolCallId, tool: string, 
+export type SessionEvent = { "type": "user_message", turn: TurnId, text: string, } | { "type": "memory_recalled", turn: TurnId, text: string, count: number, } | { "type": "assistant_text_delta", turn: TurnId, text: string, } | { "type": "assistant_message_done", turn: TurnId, } | { "type": "tool_call_started", turn: TurnId, call: ToolCallId, tool: string, 
 /**
  * Raw JSON arguments as sent by the model.
  */

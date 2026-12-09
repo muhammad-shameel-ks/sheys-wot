@@ -3,7 +3,9 @@
 pub mod bash;
 pub mod fs;
 pub mod hashline;
+pub mod memory;
 pub mod safe_bash;
+pub mod skill;
 
 use std::path::{Component, Path, PathBuf};
 
@@ -17,6 +19,8 @@ pub const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 pub struct ToolCtx {
     pub workspace: PathBuf,
+    /// Present when the wot has long-term memory.
+    pub memory: Option<crate::memory::MemoryCtx>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +81,12 @@ impl ToolRegistry {
                 Box::new(bash::BashTool),
             ],
         }
+    }
+
+    /// Add a tool (used for tools that depend on per-wot configuration).
+    pub fn with(mut self, tool: Box<dyn Tool>) -> Self {
+        self.tools.push(tool);
+        self
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {

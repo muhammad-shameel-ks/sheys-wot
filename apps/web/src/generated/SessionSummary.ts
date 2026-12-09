@@ -7,4 +7,8 @@ export type SessionSummary = { id: SessionId, bot: BotId, status: SessionStatus,
 /**
  * Directory the agent works in (absent for sessions created before workspaces existed).
  */
-workspace: string | null, updated_at_ms: number, };
+workspace: string | null, 
+/**
+ * Set when another wot opened this session by @-mentioning this one: that wot.
+ */
+peer: BotId | null, updated_at_ms: number, };

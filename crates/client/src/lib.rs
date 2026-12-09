@@ -123,6 +123,9 @@ impl Client {
                 | ServerMessage::SessionCreated { req_id: r, .. }
                 | ServerMessage::Bots { req_id: r, .. }
                 | ServerMessage::Sessions { req_id: r, .. }
+                | ServerMessage::Memory { req_id: r, .. }
+                | ServerMessage::Dreamed { req_id: r, .. }
+                | ServerMessage::Skills { req_id: r, .. }
                     if *r == req_id =>
                 {
                     return Ok(msg);
