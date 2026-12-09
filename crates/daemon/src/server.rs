@@ -1,0 +1,335 @@
+//! Accepts connections and speaks the newline-delimited JSON protocol.
+//!
+//! Handshake: server `Hello` -> client `Op::Hello` -> `Ack`. After that a client can
+//! subscribe to sessions and gets `Snapshot` then `Delta`s (or a `since_seq` replay).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use tokio::io::AsyncWriteExt;
+use tokio::net::unix::OwnedReadHalf;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
+use wot_core::journal::{Committed, Journal};
+use wot_protocol::{
+    ClientMessage, ErrorCode, Op, PROTOCOL_VERSION, ReqId, ServerMessage, SessionId,
+};
+
+use crate::daemon::{Daemon, Reply};
+
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const OUTBOX: usize = 256;
+
+pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) {
+    let shutdown = daemon.shutdown_token();
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => { tokio::spawn(handle_connection(daemon.clone(), stream)); }
+                Err(e) => {
+                    tracing::warn!(error = %e, "accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+        }
+    }
+}
+
+pub async fn handle_connection(daemon: Arc<Daemon>, stream: UnixStream) {
+    let (rd, mut wr) = stream.into_split();
+    let (out, mut out_rx) = mpsc::channel::<ServerMessage>(OUTBOX);
+
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let Ok(mut line) = serde_json::to_string(&msg) else {
+                continue;
+            };
+            line.push('\n');
+            if wr.write_all(line.as_bytes()).await.is_err() || wr.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut conn = Conn {
+        daemon,
+        out,
+        subs: HashMap::new(),
+        greeted: false,
+    };
+    conn.run(rd).await;
+
+    for (_, handle) in conn.subs.drain() {
+        handle.abort();
+    }
+    drop(conn);
+    // Let queued messages flush, but never hang on a dead peer.
+    let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
+}
+
+struct Conn {
+    daemon: Arc<Daemon>,
+    out: mpsc::Sender<ServerMessage>,
+    subs: HashMap<SessionId, JoinHandle<()>>,
+    greeted: bool,
+}
+
+impl Conn {
+    /// `false` once the peer is gone.
+    async fn send(&self, msg: ServerMessage) -> bool {
+        self.out.send(msg).await.is_ok()
+    }
+
+    async fn error(
+        &self,
+        req_id: Option<ReqId>,
+        code: ErrorCode,
+        message: impl Into<String>,
+    ) -> bool {
+        self.send(ServerMessage::Error {
+            req_id,
+            code,
+            message: message.into(),
+        })
+        .await
+    }
+
+    async fn run(&mut self, rd: OwnedReadHalf) {
+        let mut frames = FramedRead::new(rd, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
+        let hello = ServerMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+        };
+        if !self.send(hello).await {
+            return;
+        }
+        let shutdown = self.daemon.shutdown_token();
+        loop {
+            let frame = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                f = frames.next() => f,
+            };
+            let line = match frame {
+                None | Some(Err(LinesCodecError::Io(_))) => return,
+                Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
+                    self.error(None, ErrorCode::BadRequest, "message too large")
+                        .await;
+                    return;
+                }
+                Some(Ok(line)) => line,
+            };
+            let msg: ClientMessage = match serde_json::from_str(&line) {
+                Ok(m) => m,
+                Err(e) => {
+                    if !self
+                        .error(None, ErrorCode::BadRequest, format!("invalid message: {e}"))
+                        .await
+                    {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            if !self.dispatch(msg).await {
+                return;
+            }
+        }
+    }
+
+    /// `false` closes the connection.
+    async fn dispatch(&mut self, msg: ClientMessage) -> bool {
+        let ClientMessage { req_id, op } = msg;
+
+        if !self.greeted {
+            return match op {
+                Op::Hello {
+                    protocol_version, ..
+                } if protocol_version == PROTOCOL_VERSION => {
+                    self.greeted = true;
+                    self.send(ServerMessage::Ack { req_id }).await
+                }
+                Op::Hello {
+                    protocol_version, ..
+                } => {
+                    self.error(
+                        Some(req_id),
+                        ErrorCode::ProtocolMismatch,
+                        format!("daemon speaks protocol v{PROTOCOL_VERSION}, client sent v{protocol_version}"),
+                    )
+                    .await;
+                    false
+                }
+                _ => {
+                    self.error(Some(req_id), ErrorCode::Unauthorized, "send hello first")
+                        .await;
+                    false
+                }
+            };
+        }
+
+        match op {
+            Op::Hello { .. } => self.send(ServerMessage::Ack { req_id }).await,
+            Op::Subscribe { session, since_seq } => {
+                self.subscribe(req_id, session, since_seq).await
+            }
+            Op::Unsubscribe { session } => {
+                if let Some(handle) = self.subs.remove(&session) {
+                    handle.abort();
+                }
+                self.send(ServerMessage::Ack { req_id }).await
+            }
+            other => match self.daemon.handle(other) {
+                Ok(Reply::Ack) => self.send(ServerMessage::Ack { req_id }).await,
+                Ok(Reply::SessionCreated(session)) => {
+                    self.send(ServerMessage::SessionCreated { req_id, session })
+                        .await
+                }
+                Ok(Reply::Bots(bots)) => self.send(ServerMessage::Bots { req_id, bots }).await,
+                Ok(Reply::Sessions(sessions)) => {
+                    self.send(ServerMessage::Sessions { req_id, sessions })
+                        .await
+                }
+                Err(e) => self.error(Some(req_id), e.code, e.message).await,
+            },
+        }
+    }
+
+    async fn subscribe(
+        &mut self,
+        req_id: ReqId,
+        session: SessionId,
+        since_seq: Option<u64>,
+    ) -> bool {
+        let journal = self.daemon.journal().clone();
+        if let Err(e) = journal.store().session_info(&session) {
+            let e: crate::daemon::OpError = e.into();
+            return self.error(Some(req_id), e.code, e.message).await;
+        }
+
+        // Subscribe to the live stream *before* reading the log so nothing falls in the gap;
+        // duplicates are dropped below by sequence number.
+        let live = journal.subscribe();
+
+        let last_seq = match journal.store().last_seq(&session) {
+            Ok(n) => n,
+            Err(e) => {
+                return self
+                    .error(Some(req_id), ErrorCode::Internal, e.to_string())
+                    .await;
+            }
+        };
+        if since_seq.is_some_and(|n| n > last_seq) {
+            return self
+                .error(
+                    Some(req_id),
+                    ErrorCode::BadRequest,
+                    "since_seq is ahead of the log; subscribe without it to get a snapshot",
+                )
+                .await;
+        }
+        if !self.send(ServerMessage::Ack { req_id }).await {
+            return false;
+        }
+
+        let mut sent = match since_seq {
+            None => match journal.store().snapshot(&session) {
+                Ok((snapshot, seq)) => {
+                    if !self
+                        .send(ServerMessage::Snapshot {
+                            session: snapshot,
+                            seq,
+                        })
+                        .await
+                    {
+                        return false;
+                    }
+                    seq
+                }
+                Err(e) => return self.error(None, ErrorCode::Internal, e.to_string()).await,
+            },
+            Some(n) => n,
+        };
+        if since_seq.is_some() {
+            match replay(&journal, &session, sent, &self.out).await {
+                Ok(seq) => sent = seq,
+                Err(()) => return false,
+            }
+        }
+
+        let handle = tokio::spawn(forward(
+            live,
+            journal,
+            session.clone(),
+            sent,
+            self.out.clone(),
+        ));
+        if let Some(old) = self.subs.insert(session, handle) {
+            old.abort();
+        }
+        true
+    }
+}
+
+/// Send every logged event after `after`; returns the last sequence sent.
+async fn replay(
+    journal: &Journal,
+    session: &SessionId,
+    after: u64,
+    out: &mpsc::Sender<ServerMessage>,
+) -> Result<u64, ()> {
+    let events = journal
+        .store()
+        .events_since(session, after)
+        .map_err(|_| ())?;
+    let mut last = after;
+    for (seq, event) in events {
+        let msg = ServerMessage::Delta {
+            seq,
+            session: session.clone(),
+            event,
+        };
+        out.send(msg).await.map_err(|_| ())?;
+        last = seq;
+    }
+    Ok(last)
+}
+
+/// Relay live events for one session. Falls back to re-reading the log when the
+/// broadcast lags or skips, so a slow client never silently loses events.
+async fn forward(
+    mut live: broadcast::Receiver<Committed>,
+    journal: Arc<Journal>,
+    session: SessionId,
+    mut last: u64,
+    out: mpsc::Sender<ServerMessage>,
+) {
+    loop {
+        match live.recv().await {
+            Ok(c) if c.session != session || c.seq <= last => {}
+            Ok(c) if c.seq == last + 1 => {
+                let msg = ServerMessage::Delta {
+                    seq: c.seq,
+                    session: c.session,
+                    event: c.event,
+                };
+                if out.send(msg).await.is_err() {
+                    return;
+                }
+                last = c.seq;
+            }
+            // A gap, or the receiver lagged: catch up from the durable log.
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                match replay(&journal, &session, last, &out).await {
+                    Ok(seq) => last = seq,
+                    Err(()) => return,
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
