@@ -162,6 +162,10 @@ impl Tool for DelegateTool {
         Risk::ReadOnly
     }
 
+    fn is_parallel_safe(&self, _: &Value, _: &Path) -> bool {
+        true
+    }
+
     fn approval_summary(&self, _: &Value) -> Option<String> {
         None
     }

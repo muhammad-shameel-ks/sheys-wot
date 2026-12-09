@@ -87,6 +87,13 @@ impl Tool for TaskTool {
         Risk::ReadOnly
     }
 
+    fn is_parallel_safe(&self, args: &Value, _: &Path) -> bool {
+        matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list" | "output")
+        )
+    }
+
     fn approval_summary(&self, _: &Value) -> Option<String> {
         None
     }
