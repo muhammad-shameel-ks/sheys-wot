@@ -3,6 +3,7 @@
 pub mod bash;
 pub mod fs;
 pub mod hashline;
+pub mod safe_bash;
 
 use std::path::{Component, Path, PathBuf};
 
@@ -39,11 +40,26 @@ impl ToolResult {
     }
 }
 
+/// How dangerous one call is, for deciding whether to ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Risk {
+    /// Cannot change anything.
+    ReadOnly,
+    /// Changes files, but only inside the workspace.
+    WorkspaceWrite,
+    /// Anything else.
+    Other,
+}
+
 pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
     fn spec(&self) -> ToolSpec;
     /// `Some(summary)` if this call needs human approval under the `Ask` policy.
     fn approval_summary(&self, args: &Value) -> Option<String>;
+    /// How risky this call is; decides what `Ask` and `Auto` let through.
+    fn risk(&self, _args: &Value, _workspace: &Path) -> Risk {
+        Risk::Other
+    }
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult>;
 }
 

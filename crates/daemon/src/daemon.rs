@@ -18,8 +18,8 @@ use wot_core::llm::{Effort, LlmBackend, opencode};
 use wot_core::settings::{Settings, SettingsStore};
 use wot_core::store::StoreError;
 use wot_protocol::{
-    BotId, BotInfo, EffortChoice, ErrorCode, Op, SessionId, SessionStatus, SessionSummary, TurnId,
-    TurnOptions,
+    ApprovalMode, BotId, BotInfo, EffortChoice, ErrorCode, Op, SessionId, SessionStatus,
+    SessionSummary, TurnId, TurnOptions,
 };
 
 use crate::approvals::ApprovalHub;
@@ -272,6 +272,10 @@ impl Daemon {
             Some(EffortChoice::High) => Some(Effort::High),
             None => settings.default_effort,
         };
+        cfg.approval = options
+            .mode
+            .or(settings.default_mode)
+            .unwrap_or(ApprovalMode::Ask);
         if let Some(n) = options.max_steps {
             cfg.max_steps = n.clamp(1, 200);
         }

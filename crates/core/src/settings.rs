@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use wot_protocol::ApprovalMode;
+
 use crate::llm::Effort;
 
 /// Used when neither `-m` nor a saved default is given.
@@ -17,6 +19,9 @@ pub struct Settings {
     /// `None` = auto: the model's own default is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<Effort>,
+    /// `None` = `ask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<ApprovalMode>,
 }
 
 impl Settings {
@@ -76,6 +81,12 @@ impl SettingsStore {
     pub fn set_default_effort(&self, effort: Option<Effort>) -> io::Result<()> {
         let mut s = self.load()?;
         s.default_effort = effort;
+        self.save(&s)
+    }
+
+    pub fn set_default_mode(&self, mode: ApprovalMode) -> io::Result<()> {
+        let mut s = self.load()?;
+        s.default_mode = Some(mode);
         self.save(&s)
     }
 

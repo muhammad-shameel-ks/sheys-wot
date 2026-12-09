@@ -16,6 +16,7 @@ use wot_protocol::{
     ApprovalDecision, BotId, Op, ServerMessage, SessionEvent, SessionId, TurnOptions,
 };
 
+use crate::auth::mode_name;
 use crate::{auth, daemon_ctl, ui};
 
 #[derive(Args)]
@@ -29,7 +30,10 @@ pub struct RunArgs {
     /// Thinking effort for this run (defaults to the one saved by `wot models` / `wot effort`)
     #[arg(short, long, value_enum)]
     effort: Option<auth::EffortArg>,
-    /// Approve every tool call without asking
+    /// Approval mode for this run (defaults to the one saved by `wot mode`)
+    #[arg(long, value_enum)]
+    mode: Option<auth::ModeArg>,
+    /// Approve every tool call that still asks, without prompting (for scripts)
     #[arg(short, long)]
     yes: bool,
     /// Max model steps before the session pauses
@@ -267,13 +271,19 @@ pub async fn run(args: RunArgs) -> Result<ExitCode> {
         Some(e) => e.into_effort(),
         None => settings.default_effort,
     };
+    let mode = args
+        .mode
+        .map(auth::ModeArg::into_mode)
+        .or(settings.default_mode)
+        .unwrap_or(wot_protocol::ApprovalMode::Ask);
     outln!(
         "{} {} {}",
         ui::dim("model"),
         models.join(" → "),
         ui::dim(&format!(
-            "{}· {}",
+            "{}· {} · {}",
             effort.map(|e| format!("· effort {e} ")).unwrap_or_default(),
+            mode_name(mode),
             workspace.display()
         ))
     );
@@ -290,6 +300,7 @@ pub async fn run(args: RunArgs) -> Result<ExitCode> {
         models: args.model.clone(),
         effort: args.effort.map(auth::EffortArg::into_choice),
         max_steps: args.max_steps,
+        mode: args.mode.map(auth::ModeArg::into_mode),
     };
     let key = SessionId::new().0; // idempotency key: one per invocation
     match client
