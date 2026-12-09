@@ -115,13 +115,18 @@ pub enum Risk {
 }
 
 pub trait Tool: Send + Sync {
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
     fn spec(&self) -> ToolSpec;
     /// `Some(summary)` if this call needs human approval under the `Ask` policy.
     fn approval_summary(&self, args: &Value) -> Option<String>;
     /// How risky this call is; decides what `Ask` and `Auto` let through.
     fn risk(&self, _args: &Value, _workspace: &Path) -> Risk {
         Risk::Other
+    }
+    /// Whether "approve for this session" may cover later calls of this tool. Tools whose every
+    /// call is its own decision (adding an MCP server) say no.
+    fn session_approvable(&self, _args: &Value) -> bool {
+        true
     }
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult>;
 }

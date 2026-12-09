@@ -45,7 +45,7 @@ fn internal_host(host: &str) -> bool {
 }
 
 impl Tool for HttpTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "http"
     }
 

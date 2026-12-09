@@ -1,0 +1,54 @@
+- generic [active] [ref=f1e1]:
+  - complementary "wots" [ref=f1e2]:
+    - heading "wots" [level=1] [ref=f1e3]
+    - status [ref=f1e4]: connected
+    - navigation [ref=f1e5]:
+      - button "idle @default" [ref=f1e53] [cursor=pointer]:
+        - generic "idle" [ref=f1e54]
+        - generic [ref=f1e55]: "@default"
+    - button "+ New wot" [ref=f1e10] [cursor=pointer]
+  - generic [ref=f1e11]:
+    - generic [ref=f1e12]:
+      - heading "@default" [level=2] [ref=f1e13]
+      - button "Memory" [ref=f1e14] [cursor=pointer]
+      - button "Skills" [ref=f1e15] [cursor=pointer]
+      - button "MCP" [ref=f1e16] [cursor=pointer]
+      - button "AGENTS.md" [ref=f1e17] [cursor=pointer]
+    - tablist [ref=f1e18]:
+      - tab "chat" [selected] [ref=f1e56] [cursor=pointer]
+    - generic [ref=f1e20]: Say something to @default. Mention @another-wot and default will message them.
+    - generic [ref=f1e24]:
+      - textbox "Message" [ref=f1e25]:
+        - /placeholder: Message @default…
+      - alert
+      - generic [ref=f1e26]: Mention another wot (@name) to have this wot talk to them.
+  - dialog "@default · MCP" [ref=f1e27]:
+    - generic [ref=f1e28]:
+      - generic [ref=f1e29]:
+        - heading "@default · MCP" [level=3] [ref=f1e30]
+        - button "Refresh" [ref=f1e31] [cursor=pointer]
+        - button "Close" [ref=f1e32] [cursor=pointer]
+      - status [ref=f1e58]: fake is off.
+      - generic [ref=f1e33]:
+        - text: MCP servers give a wot extra tools.
+        - strong [ref=f1e34]: Global
+        - text: "ones serve every wot; the rest belong to this wot. Changes apply at once, no restart. To add one, just ask the wot (\"add this MCP server: …\") and approve the card, or use"
+        - code [ref=f1e35]: wot mcp add
+        - text: .
+      - generic [ref=f1e36]:
+        - generic [ref=f1e59]:
+          - generic [ref=f1e60]:
+            - strong [ref=f1e61]: shared2
+            - text: globalconnected4 tools
+            - button "Switch off" [ref=f1e62] [cursor=pointer]
+            - button "Remove" [ref=f1e63] [cursor=pointer]
+          - generic [ref=f1e64]: python3 /Users/testuser/.paseo/worktrees/3nrf0udn/pure-moose/crates/core/tests/fake_mcp.py
+          - group [ref=f1e65]:
+            - generic "tools" [ref=f1e66]
+        - generic [ref=f1e67]:
+          - generic [ref=f1e68]:
+            - strong [ref=f1e69]: fake
+            - text: this wotoff
+            - button "Switch on" [ref=f1e70] [cursor=pointer]
+            - button "Remove" [ref=f1e71] [cursor=pointer]
+          - generic [ref=f1e72]: python3 /Users/testuser/.paseo/worktrees/3nrf0udn/pure-moose/crates/core/tests/fake_mcp.py
