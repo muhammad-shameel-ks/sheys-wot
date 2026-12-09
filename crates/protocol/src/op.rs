@@ -92,6 +92,13 @@ pub enum Op {
         bot: BotId,
         name: String,
     },
+    /// Compact a session's history now (`/compact [focus]`): the same tiers as the automatic
+    /// trigger, but forced. Refused while a turn is running.
+    Compact {
+        session: SessionId,
+        #[serde(default)]
+        focus: Option<String>,
+    },
     /// Run a consolidation ("dream") pass over the transcript the wot has not digested yet.
     Dream {
         bot: BotId,

@@ -16,7 +16,7 @@ It runs primarily on Linux, is developed on macOS, and talks to an OpenCode Go s
 | `crates/daemon` | `wotd`: Unix-socket server (NDJSON), WebSocket + web UI server, approvals, wots, @-routing, passive background work. |
 | `crates/client` | Daemon connection (handshake, request matching) used by the CLI. |
 | `crates/cli` | `wot`: login, models, mode, passive, memory, skills, web, run, daemon control. |
-| `apps/web/index.html` | The whole web UI, one vanilla-JS file embedded in `wotd` via `include_str!`. |
+| `apps/web/index.html` | The whole web UI, one vanilla-JS file embedded in `wotd` via `include_str!`. **A testing/debugging UI only, not the final design** (see "UI contract" below). |
 
 ## Core ideas
 
@@ -40,6 +40,37 @@ It runs primarily on Linux, is developed on macOS, and talks to an OpenCode Go s
 - **Passive learning** (on by default, `wot passive off`): a background review after heavy or
   failed turns, idle dreaming, daily model-free housekeeping (stale at 30 days, archive at 90),
   and auto-revert of background edits that make a skill fail more.
+
+- **Compaction** (`crates/core/src/compact/`): long sessions keep going. Trigger: last reported
+  prompt size ≥ window − reserve (max(15% of window, 16k)), or a provider "context too long"
+  error (compact, retry once), or `/compact [focus]` / `wot compact <session>`. Tiers, cheapest
+  first: **shake** (old tool outputs become stubs, no model; `Shaken` event) → **remote**
+  (provider-native compaction through `LlmBackend::compact_remote`; none today, the seam for
+  Claude/Codex subscriptions) → **snap** (discarded history rendered onto 1568 px bitmap pages and
+  replayed as images, no model call, vision models only) → **summary** (pi-style template, updated
+  incrementally). Cut points are only at user messages or finished tool results. Before anything
+  is discarded, one cheap-model call saves durable facts/skills to memory
+  (`memory::dream::curate`). The summary model is `compaction.summary_model` (the cheapest model
+  you set) or the default model. A summary is prepared in the background at ~85% of the
+  threshold (`PreCache`) so compaction is instant. Settings: `wot compaction ...`.
+  Measured on OpenCode Go: image pages cost a fixed ~1.1k (DeepSeek V4.1 Flash) to ~3.3k (Kimi)
+  tokens; at 1x glyph size DeepSeek misread digits ("0042"→"0842"), at 2x (default) it read
+  everything correctly. Snap is skipped when pages would cost more than ~60% of the text.
+  Not built on purpose: branch summaries, idle compaction.
+
+## UI contract (for whoever builds the real UI)
+
+The current web UI is throwaway. The real one must handle these durable events (all arrive as
+`SessionEvent`s and, for late joiners, as `SessionSnapshot.notices`):
+
+- `compacted` (method `remote|snap|summary`, `tokens_before/after`, `summary`, `frames`, `manual`,
+  `saved_memories`, `focus`): show a clear "context compacted" marker where it happened, with the
+  summary expandable and the token drop; `/compact [focus]` is sent as `Op::Compact`, not a chat
+  message. `shaken`: a quiet "freed context" note.
+- `skill_learned` (background review created/improved a skill, `change_id` is revertible): show it
+  in the chat, ideally with a small animation, and link to the skill diff / revert.
+- `memory_recalled`, `skills_changed`: collapsed context notes attached to the user message.
+- Frames in `compacted` are large base64 PNGs; do not render them as chat content.
 
 ## Commands
 
@@ -70,6 +101,8 @@ Before finishing a change: `cargo fmt --all`, `cargo clippy --workspace --all-ta
 
 ## Not built yet
 
-Auto-compaction of long sessions, stuck detector and spend caps, sandbox (Seatbelt/Landlock),
-Anthropic provider, auth tokens / pairing / push notifications, a real embedding provider,
-Git-tracked core notes and skills.
+Stuck detector and spend caps, sandbox (Seatbelt/Landlock), Anthropic/OpenAI subscription
+providers (which should implement `compact_remote` and report image support), auth tokens /
+pairing / push notifications, a real embedding provider, Git-tracked core notes and skills.
+Background dreaming and housekeeping changes are not yet announced in chats (only the post-task
+skill review is, via `skill_learned`).

@@ -245,6 +245,21 @@ pub struct SessionSnapshot {
     pub messages: Vec<Message>,
     pub pending_approvals: Vec<PendingApproval>,
     pub spend: Spend,
+    /// Durable moments in the chat that are not messages (compactions, skills learned), so a
+    /// client that connects later can show them where they happened.
+    #[serde(default)]
+    pub notices: Vec<Notice>,
+}
+
+/// A non-message moment in the conversation, positioned after `at_message` messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct Notice {
+    pub at_message: u32,
+    /// `compacted` | `skill_learned`.
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -315,6 +330,19 @@ pub enum PauseReason {
     User,
 }
 
+/// How a compaction replaced older history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub enum CompactMethod {
+    /// A provider-native (server-side) compaction.
+    Remote,
+    /// The discarded history rendered onto bitmap frames and replayed as images (no model call).
+    Snap,
+    /// A model-written summary.
+    Summary,
+}
+
 /// The append-only event log entry. The log is the single source of truth;
 /// snapshots are derived by folding events.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -338,6 +366,63 @@ pub enum SessionEvent {
     SkillsChanged {
         turn: TurnId,
         text: String,
+    },
+    /// A skill was created or improved by background learning (post-task review), not by the
+    /// wot's own tool call. Shown in the chat so the user can see the wot learning.
+    SkillLearned {
+        bot: String,
+        name: String,
+        /// `create` or `update`.
+        kind: String,
+        /// `wot` (private) or `shared`.
+        scope: String,
+        reason: String,
+        /// `review` today; the id is the revertible change in the skill log.
+        source: String,
+        #[ts(type = "number")]
+        change_id: i64,
+    },
+    /// Old tool outputs were replaced by short stubs to free context (no model call). Prompt
+    /// rebuilds apply the same stubs, so the history stays byte-identical afterwards.
+    Shaken {
+        calls: Vec<ToolCallId>,
+        #[ts(type = "number")]
+        tokens_before: u64,
+        #[ts(type = "number")]
+        tokens_after: u64,
+    },
+    /// History before `first_kept_seq` was compacted. Everything before it stays in the log (so
+    /// clients can still scroll back) but is no longer sent to the model; instead the model sees
+    /// `summary` (and `frames`, for snap) followed by the events from `first_kept_seq` on.
+    Compacted {
+        method: CompactMethod,
+        /// Summary text, or for `snap` the reading guide + the plain-text edges of the archive.
+        summary: String,
+        #[ts(type = "number")]
+        first_kept_seq: u64,
+        #[ts(type = "number")]
+        tokens_before: u64,
+        #[ts(type = "number")]
+        tokens_after: u64,
+        #[serde(default)]
+        files_read: Vec<String>,
+        #[serde(default)]
+        files_modified: Vec<String>,
+        /// `snap` only: base64 PNG frames (middle of the archive).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        frames: Vec<String>,
+        /// `snap` only: the archive's full text, so a later compaction can re-render it.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        archive: String,
+        /// Durable facts/skills saved to memory just before compacting.
+        #[serde(default)]
+        saved_memories: u32,
+        /// What the user asked it to focus on (`/compact <focus>`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
+        /// `true` when triggered by `/compact`, `false` when automatic.
+        #[serde(default)]
+        manual: bool,
     },
     AssistantTextDelta {
         turn: TurnId,

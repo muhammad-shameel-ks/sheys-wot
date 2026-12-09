@@ -127,6 +127,12 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .recalled { font-size: 12px; color: var(--dim); margin: 2px 0; }
 .recalled summary { cursor: pointer; }
 .recalled pre { white-space: pre-wrap; margin: 4px 0; font-size: 12px; }
+/* Durable chat moments that are not messages (compaction, skills learned). Testing UI only. */
+.mark { font-size: 12px; margin: 10px 0; padding: 6px 10px; border: 1px dashed var(--line, #888); border-radius: 6px; color: var(--dim); }
+.mark summary { cursor: pointer; }
+.mark pre { white-space: pre-wrap; margin: 6px 0 0; font-size: 12px; max-height: 320px; overflow: auto; }
+.mark.compacted { border-style: solid; }
+.mark.learned { border-color: #2e7d32; color: #2e7d32; }
 @media (max-width: 720px) {
   #side { position: fixed; z-index: 5; inset: 0 auto 0 0; transform: translateX(-100%); transition: transform .15s; }
   body.menu #side { transform: none; box-shadow: 0 0 40px #0006; }
@@ -307,8 +313,16 @@ function onSnapshot(m) {
   ses.bot = sn.bot; ses.status = sn.status; ses.seq = m.seq; ses.spend = sn.spend;
   ses.approvals = sn.pending_approvals.slice();
   // Snapshots carry messages only; tool lines reappear for live activity.
-  ses.items = sn.messages.map((x) => ({ kind: "msg", turn: x.turn, role: x.role, text: x.text }));
+  ses.items = [];
+  const notices = (sn.notices || []).slice();
+  const putNotices = (n) => { while (notices.length && notices[0].at_message <= n) ses.items.push(markItem(notices.shift())); };
+  sn.messages.forEach((x, i) => { putNotices(i); ses.items.push({ kind: "msg", turn: x.turn, role: x.role, text: x.text }); });
+  putNotices(Infinity);
   render();   // initial snapshots are not "new activity", so no unread marker
+}
+
+function markItem(n) {
+  return { kind: "mark", mark: n.kind === "skill_learned" ? "learned" : n.kind, title: n.title, text: n.detail };
 }
 
 function onDelta(m) {
@@ -340,6 +354,17 @@ function onDelta(m) {
     case "paused": ses.status = "paused"; items.push({ kind: "note", text: "Paused: " + (ev.reason.detail || ev.reason.kind) }); break;
     case "memory_recalled": items.push({ kind: "recalled", count: ev.count, text: ev.text }); break;
     case "skills_changed": items.push({ kind: "recalled", label: "skills updated", text: ev.text }); break;
+    case "compacted": {
+      // Frames (snap) are big image payloads: keep only a count in the chat item.
+      const how = { summary: "summary", snap: "snap", remote: "provider" }[ev.method] || ev.method;
+      const parts = ["Compacted (" + how + (ev.manual ? ", manual" : "") + "): " + ev.tokens_before + " → " + ev.tokens_after + " tokens"];
+      if (ev.saved_memories) parts.push("saved " + ev.saved_memories + " to memory");
+      if (ev.frames && ev.frames.length) parts.push(ev.frames.length + " page" + (ev.frames.length === 1 ? "" : "s"));
+      items.push({ kind: "mark", mark: "compacted", title: parts.join(" · "), text: ev.summary });
+      break;
+    }
+    case "shaken": items.push({ kind: "note", text: "Freed context: " + ev.calls.length + " old tool output" + (ev.calls.length === 1 ? "" : "s") + " stubbed (" + ev.tokens_before + " → " + ev.tokens_after + " tokens)" }); break;
+    case "skill_learned": items.push({ kind: "mark", mark: "learned", title: (ev.kind === "create" ? "Learned" : "Improved") + " skill " + ev.name + " (" + ev.scope + ")", text: ev.reason + "\n\nOpen Skills → Recent changes to see the diff or revert." }); break;
     case "resumed": ses.status = "running"; break;
     case "turn_completed": ses.status = "idle"; break;
     case "turn_failed": ses.status = "idle"; items.push({ kind: "note", text: ev.message }); break;
@@ -449,6 +474,11 @@ function renderLog() {
       const pre = document.createElement("pre");
       pre.textContent = (it.done ? it.output : "running…").slice(0, 4000);
       d.append(pre); log.append(d);
+    } else if (it.kind === "mark") {
+      const d = document.createElement("details"); d.className = "mark " + it.mark;
+      const s = document.createElement("summary"); s.textContent = (it.mark === "learned" ? "★ " : "⇣ ") + it.title;
+      const pre = document.createElement("pre"); pre.textContent = it.text || "";
+      d.append(s, pre); log.append(d);
     } else if (it.kind === "recalled") {
       const d = document.createElement("details"); d.className = "recalled";
       const s = document.createElement("summary"); s.textContent = it.label || ("recalled " + it.count + " memor" + (it.count === 1 ? "y" : "ies"));
@@ -506,6 +536,15 @@ async function send() {
       await request({ type: "subscribe", session: ses.id, since_seq: null }); ses.subscribed = true;
     }
     input.value = ""; autosize();
+    const cmd = text.match(/^\/compact(?:\s+([\s\S]*))?$/);
+    if (cmd) {
+      // Not a chat message: compact this session now.
+      ses.items.push({ kind: "note", text: "Compacting…" }); render();
+      try { await request({ type: "compact", session: ses.id, focus: cmd[1] ? cmd[1].trim() : null }); }
+      catch (e) { showErr(e.message); }
+      ses.items = ses.items.filter((i) => i.text !== "Compacting…"); render();
+      return;
+    }
     await request({ type: "send_message", session: ses.id, text, idempotency_key: uid(), options: {} });
     ses.updated = Date.now();
   } catch (e) { showErr(e.message); }

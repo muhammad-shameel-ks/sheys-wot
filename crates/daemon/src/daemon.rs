@@ -174,6 +174,8 @@ pub struct Daemon {
     hops: Mutex<HashMap<SessionId, u32>>,
     approvals: Arc<ApprovalHub>,
     allow: AllowList,
+    /// Background-compaction summaries waiting to be committed, per session.
+    precompact: wot_core::compact::PreCache,
     running: Mutex<HashMap<SessionId, CancellationToken>>,
     shutdown: CancellationToken,
 }
@@ -213,6 +215,7 @@ impl Daemon {
             hops: Mutex::new(HashMap::new()),
             approvals: Arc::new(ApprovalHub::default()),
             allow: AllowList::default(),
+            precompact: wot_core::compact::PreCache::default(),
             running: Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
         })
@@ -391,9 +394,11 @@ impl Daemon {
                 }
             }
             Op::Resume { session } => self.resume(session),
-            Op::Hello { .. } | Op::Subscribe { .. } | Op::Unsubscribe { .. } | Op::Dream { .. } => {
-                Err(OpError::new(ErrorCode::BadRequest, "not valid here"))
-            }
+            Op::Hello { .. }
+            | Op::Subscribe { .. }
+            | Op::Unsubscribe { .. }
+            | Op::Compact { .. }
+            | Op::Dream { .. } => Err(OpError::new(ErrorCode::BadRequest, "not valid here")),
         }
     }
 
@@ -661,9 +666,10 @@ impl Daemon {
             return;
         }
         let me = self.clone();
+        let session = session.clone();
         let model = settings.model_or_fallback();
         tokio::spawn(async move {
-            let result = skills_review::review(
+            let result = skills_review::review_changes(
                 &me.memory,
                 &me.skills(&bot),
                 backend.as_ref(),
@@ -678,8 +684,32 @@ impl Daemon {
                 .expect("reviewing poisoned")
                 .remove(&bot.0);
             match result {
-                Ok(n) if n > 0 => {
-                    tracing::info!(bot = %bot, changed = n, "background skill review")
+                Ok(changes) if !changes.is_empty() => {
+                    tracing::info!(bot = %bot, changed = changes.len(), "background skill review");
+                    // Tell the user in the chat that this wot just learned something.
+                    for c in changes {
+                        let _ = me.journal.append(
+                            &session,
+                            &wot_protocol::SessionEvent::SkillLearned {
+                                bot: bot.0.clone(),
+                                name: c.name,
+                                kind: match c.kind {
+                                    skills::ChangeKind::Create => "create",
+                                    _ => "update",
+                                }
+                                .into(),
+                                scope: match c.scope {
+                                    skills::Scope::Shared => "shared",
+                                    skills::Scope::Wot => "wot",
+                                }
+                                .into(),
+                                reason: c.reason,
+                                source: "review".into(),
+                                change_id: c.id,
+                            },
+                            None,
+                        );
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => tracing::debug!(bot = %bot, error = %e, "background skill review failed"),
@@ -872,6 +902,9 @@ impl Daemon {
             session: session.0.clone(),
             embedder: None,
         });
+        if let Some(first) = cfg.models.first() {
+            cfg.compaction = Some(settings.compaction_for(first));
+        }
         cfg.effort = match options.effort {
             Some(EffortChoice::Auto) => None,
             Some(EffortChoice::Low) => Some(Effort::Low),
@@ -1069,6 +1102,41 @@ impl Daemon {
         }
     }
 
+    /// `/compact [focus]`: compact a session now. Holds the session's turn slot while it runs.
+    pub async fn compact(
+        self: &Arc<Self>,
+        session: SessionId,
+        focus: Option<String>,
+    ) -> Result<(), OpError> {
+        self.journal.store().session_info(&session)?;
+        let backend = self
+            .llm
+            .backend()
+            .map_err(|m| OpError::new(ErrorCode::Unauthorized, m))?;
+        let cfg = self.turn_config(&session, &TurnOptions::default())?;
+        let token = {
+            let mut running = self.running.lock().expect("running map poisoned");
+            if running.contains_key(&session) {
+                return Err(OpError::new(
+                    ErrorCode::Busy,
+                    "a turn is running in that session; wait for it to finish",
+                ));
+            }
+            let token = self.shutdown.child_token();
+            running.insert(session.clone(), token.clone());
+            token
+        };
+        let agent = Agent::new(self.journal.clone(), backend, self.approvals.clone(), cfg)
+            .with_precompact(self.precompact.clone());
+        let result = agent.compact_now(&session, focus.as_deref()).await;
+        drop(token);
+        self.running
+            .lock()
+            .expect("running map poisoned")
+            .remove(&session);
+        result.map_err(|e| OpError::new(ErrorCode::BadRequest, e.to_string()))
+    }
+
     fn resume(self: &Arc<Self>, session: SessionId) -> Result<Reply, OpError> {
         let (snapshot, _) = self.journal.store().snapshot(&session)?;
         if snapshot.status != SessionStatus::Paused {
@@ -1113,7 +1181,8 @@ impl Daemon {
             let approver: Arc<dyn Approver> = me.approvals.clone();
             let review_backend = backend.clone();
             let agent = Agent::new(me.journal.clone(), backend, approver, cfg)
-                .with_allow_list(me.allow.clone());
+                .with_allow_list(me.allow.clone())
+                .with_precompact(me.precompact.clone());
             let result = match &work {
                 Work::Send { text, key } => agent.run_turn(&session, text, key, &token).await,
                 Work::Resume => agent.resume(&session, &token).await,
