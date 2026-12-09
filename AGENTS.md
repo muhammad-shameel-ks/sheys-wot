@@ -117,7 +117,49 @@ It runs primarily on Linux, is developed on macOS, and talks to an OpenCode Go s
   `Paused{needs_approval}`). Ops: `list_jobs`, `create_job`, `set_job`, `delete_job`, `run_job`,
   `list_runs`, `cancel_run` (replies `jobs`, `runs`). CLI: `wot job list|add|runs|pause|resume|run|cancel|rm`.
 
+- **MCP servers** (`core/src/mcp/`, `daemon/src/mcp.rs`, `cli/src/mcp.rs`): wots get extra tools from MCP
+  servers, **global** (`<config>/mcp.json`, every wot) or **per wot** (`<data>/mcp/<wot>.json`; a wot's entry
+  wins, `enabled:false` there opts out of a global one). Claude Code's `mcpServers` format is accepted. A server
+  is local (`command`/`args`/`env`, stdio child with a scrubbed environment) or remote (`url`/`headers`,
+  streamable HTTP, https or localhost), via `rmcp`. The per-wot file lives **outside the workspace** on purpose:
+  a wot can edit workspace files unasked, and a server definition is code execution. Env/header values hold
+  `{{secret:NAME}}` placeholders resolved from the vault only at connect (HTTP: the secret's allowed hosts must
+  include the server's host); literal credentials are refused (`mcp::manage::vet`, shared by tool, daemon, CLI).
+  The `core/mcp/hub.rs` `Hub` (one in the daemon) keeps connections per wot and a synchronous `snapshot`;
+  `Agent::sync_mcp` runs before **every model step**, so adds, removals, edits to the files, other sessions'
+  changes and a server's `tools/list_changed` reach the very next request with **no session restart**. Each change
+  is logged as `McpToolsChanged` (costs one prompt-cache miss; list order is stable otherwise). Tools are named
+  `mcp__<server>__<tool>`, output is labelled untrusted, risk is `Other` (asks in `ask`/`auto`, guardian when
+  unattended) unless the server sets `trust_read_only` *and* marks the tool read-only. The wot's `mcp` tool
+  (`list|add|remove|enable|disable|refresh|auth|sign_out`) lets the user say "add this MCP server" loosely: the
+  wot works out the definition and scope; **every add/change shows one card with the exact command/URL and is never
+  covered by "approve for session"** (`Tool::session_approvable`); not offered to unattended runs. Sub-agents
+  get MCP tools via `tools: [mcp_tools]` or `mcp__<server>`. **OAuth** (`mcp/oauth.rs`, rmcp's flow): a 401 or
+  `oauth:true` makes the server `needs_auth`; `mcp auth` / `Op::McpAuth` returns a link, the browser returns to the
+  loopback web server's `/oauth/callback` (matched by `state`, Host-checked) or the user pastes the address
+  (`wot mcp auth-callback`, for a daemon on another machine). Tokens are vault values under the reserved
+  `MCP_OAUTH_` prefix: encrypted, never listable, usable or readable by a wot; refresh is automatic; a global
+  server shares one sign-in. CLI: `wot mcp list|add|rm|enable|disable|refresh|auth|auth-callback|sign-out`.
+- **Quick chats** (`sessions.kind = "chat"`): the app opens straight into a draft chat with the
+  *default wot* (`Settings.default_bot`, falls back to the built-in `default` wot; `BotInfo.is_default`;
+  `Op::SetDefaultBot`, `wot default-bot`). Nothing exists until the first message: `Op::StartChat{bot?,
+  text, idempotency_key, options}` creates the session and sends it in one step (replies
+  `SessionCreated`; subscribe with `since_seq: 0` or a snapshot afterwards). `bot` lets the composer's
+  switcher chat with any wot; the wot is fixed once the chat has started. A chat is an ordinary
+  attended session (own memory read/write, jobs, delegation) with two differences: its workspace is a
+  scratch directory `<data>/chats/<session id>/`, and its file tools are **not confined** to it
+  (`AgentConfig.global_access`; the vault dir stays off limits; a write outside the workspace is
+  `Risk::Other`, so `auto` mode still asks). Memory is the wot's own, so chats and the wot's other
+  sessions share it. `SessionSummary.title` = first line of the opening message. `Op::DeleteChat`
+  removes an idle chat and its directory (what the wot remembered stays); empty chats left by a crash
+  are swept at startup. Only `sub`/`job` kinds are unattended runs (`is_run_kind`).
+
 ## UI contract (for whoever builds the real UI)
+
+- App start = quick chat: read `is_default` from `list_bots`, show an empty composer with a wot
+  dropdown (default preselected, "make default" -> `set_default_bot`), call `start_chat` on send.
+  List `kind = chat` sessions in their own "Chats" section (title + wot tag, delete = `delete_chat`);
+  wot sessions (`kind` absent) stay under their wot. Do not remember the last-used wot for new chats.
 
 The current web UI is throwaway. The real one must handle these durable events (all arrive as
 `SessionEvent`s and, for late joiners, as `SessionSnapshot.notices`):
@@ -135,6 +177,7 @@ The current web UI is throwaway. The real one must handle these durable events (
 - `guardian_review` (`verdict` allowed|blocked|asked, `reason`): show it on the tool call, it is the audit trail for autonomous secrets.
 - `secret_requested` (`request`: name, description, shared, hosts) / `secret_resolved`: render a private
   input (password field), send `submit_secret`; never echo the value, never put it in chat; `pending_secrets` in the snapshot for late joiners.
+- `mcp_tools_changed` (`added`, `removed`, `tools`): a quiet note that the wot's MCP tool list changed. Server state/management is `Op::ListMcp`/`SetMcp`/... (reply `mcp`); show `needs_auth` with a sign-in button (`Op::McpAuth` → open the returned link).
 - `memory_recalled`, `skills_changed`: collapsed context notes attached to the user message.
 - Frames in `compacted` are large base64 PNGs; do not render them as chat content.
 
@@ -145,6 +188,7 @@ just check | test | lint | fmt     # cargo check / test / clippy -D warnings / f
 just types                          # regenerate TS bindings (cargo test -p wot-protocol)
 just install                        # install wot + wotd to ~/.cargo/bin
 wot daemon restart                  # needed after installing a new wotd
+wot chat "..." [--bot b]            # quick chat from the terminal; wot default-bot [name]
 wot web                             # open the UI (default 127.0.0.1:7777)
 ```
 
@@ -167,7 +211,7 @@ Before finishing a change: `cargo fmt --all`, `cargo clippy --workspace --all-ta
 
 ## Not built yet
 
-Daily per-wot spend caps, a UI to browse/delete secrets (CLI only now), OAuth token vaulting, sandbox (Seatbelt/Landlock), Anthropic/OpenAI subscription
+Daily per-wot spend caps, a UI to browse/delete secrets (CLI only now), sandbox (Seatbelt/Landlock), Anthropic/OpenAI subscription
 providers (which should implement `compact_remote` and report image support), auth tokens /
 pairing / push notifications, a real embedding provider, Git-tracked core notes and skills.
 Background dreaming and housekeeping changes are not yet announced in chats (only the post-task

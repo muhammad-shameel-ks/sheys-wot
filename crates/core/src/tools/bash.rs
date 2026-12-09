@@ -97,7 +97,7 @@ pub fn uses_secrets(args: &Value) -> bool {
 }
 
 impl Tool for BashTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "bash"
     }
 
@@ -288,6 +288,7 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: None,
             jobs: None,
             delegator: None,
@@ -313,6 +314,7 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: None,
             jobs: None,
             delegator: None,
@@ -339,6 +341,7 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: None,
             jobs: None,
             delegator: None,
@@ -362,6 +365,7 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: None,
             jobs: None,
             delegator: None,

@@ -211,14 +211,121 @@ async fn pick_session(
             ui::dim("no earlier session for this directory; starting a new one")
         );
     }
+    let bot = default_bot(client).await?;
     match client
         .request(Op::CreateSession {
-            bot: BotId("default".into()),
+            bot,
             workspace: Some(workspace.to_owned()),
         })
         .await?
     {
         ServerMessage::SessionCreated { session, .. } => Ok((session, false)),
+        other => bail!("unexpected reply from the daemon: {other:?}"),
+    }
+}
+
+/// Print the live event stream of `session` until its turn ends, answering approval and secret
+/// requests. `yes` approves every request without asking.
+pub(crate) async fn follow(
+    client: &mut Client,
+    session: &SessionId,
+    yes: bool,
+) -> Result<ExitCode> {
+    let interactive = std::io::stdin().is_terminal();
+    if !yes && !interactive {
+        eprintln!(
+            "{}",
+            ui::yellow(
+                "stdin is not a terminal and --yes was not given: tool calls will be denied."
+            )
+        );
+    }
+
+    let mut printer = Printer::new();
+    let mut interrupts = 0;
+    let code = loop {
+        let msg = tokio::select! {
+            m = client.recv() => m,
+            _ = tokio::signal::ctrl_c() => {
+                interrupts += 1;
+                if interrupts > 1 {
+                    return Ok(ExitCode::from(130));
+                }
+                eprintln!("{}", ui::dim("cancelling… (press Ctrl-C again to quit now)"));
+                client.send(Op::Cancel { session: session.clone() }).await?;
+                continue;
+            }
+        };
+        match msg {
+            Ok(ServerMessage::Delta { event, .. }) => {
+                if let SessionEvent::ApprovalRequested { approval } = &event {
+                    let decision = if yes {
+                        ApprovalDecision::ApproveOnce
+                    } else if interactive {
+                        let (tool, summary) = (approval.tool.clone(), approval.summary.clone());
+                        tokio::task::spawn_blocking(move || prompt_approval(&tool, &summary))
+                            .await
+                            .unwrap_or(ApprovalDecision::Deny)
+                    } else {
+                        ApprovalDecision::Deny
+                    };
+                    client
+                        .send(Op::Approve {
+                            approval: approval.id.clone(),
+                            decision,
+                        })
+                        .await?;
+                }
+                if let SessionEvent::SecretRequested { request } = &event {
+                    // Typed hidden, sent to the daemon, never printed or logged.
+                    let value = if interactive {
+                        let (name, why) = (request.name.clone(), request.description.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let _ = cliclack::log::info(format!("The wot needs {name}: {why}"));
+                            cliclack::password(format!("Value for {name} (empty to decline)"))
+                                .mask('▪')
+                                .allow_empty()
+                                .interact()
+                                .ok()
+                                .filter(|v| !v.trim().is_empty())
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    client
+                        .send(Op::SubmitSecret {
+                            session: session.clone(),
+                            request: request.id.clone(),
+                            value: value.map(wot_protocol::SecretValue),
+                            autonomous: false,
+                            hosts: None,
+                        })
+                        .await?;
+                }
+                if let Some(code) = printer.handle(event) {
+                    break code;
+                }
+            }
+            Ok(ServerMessage::Error { message, .. }) => bail!("{message}"),
+            Ok(_) => {}
+            Err(ClientError::Closed) => bail!("the daemon closed the connection"),
+            Err(e) => return Err(e.into()),
+        }
+    };
+    printer.footer(session);
+    Ok(code)
+}
+
+/// The wot quick chats and `wot run` use: the one chosen with `wot default-bot`.
+pub(crate) async fn default_bot(client: &mut Client) -> Result<BotId> {
+    match client.request(Op::ListBots).await? {
+        ServerMessage::Bots { bots, .. } => Ok(bots
+            .into_iter()
+            .find(|b| b.is_default)
+            .map_or_else(|| BotId("default".into()), |b| b.id)),
         other => bail!("unexpected reply from the daemon: {other:?}"),
     }
 }
@@ -317,92 +424,7 @@ pub async fn run(args: RunArgs) -> Result<ExitCode> {
         Err(e) => return Err(e.into()),
     }
 
-    let interactive = std::io::stdin().is_terminal();
-    if !args.yes && !interactive {
-        eprintln!(
-            "{}",
-            ui::yellow(
-                "stdin is not a terminal and --yes was not given: tool calls will be denied."
-            )
-        );
-    }
-
-    let mut printer = Printer::new();
-    let mut interrupts = 0;
-    let code = loop {
-        let msg = tokio::select! {
-            m = client.recv() => m,
-            _ = tokio::signal::ctrl_c() => {
-                interrupts += 1;
-                if interrupts > 1 {
-                    return Ok(ExitCode::from(130));
-                }
-                eprintln!("{}", ui::dim("cancelling… (press Ctrl-C again to quit now)"));
-                client.send(Op::Cancel { session: session.clone() }).await?;
-                continue;
-            }
-        };
-        match msg {
-            Ok(ServerMessage::Delta { event, .. }) => {
-                if let SessionEvent::ApprovalRequested { approval } = &event {
-                    let decision = if args.yes {
-                        ApprovalDecision::ApproveOnce
-                    } else if interactive {
-                        let (tool, summary) = (approval.tool.clone(), approval.summary.clone());
-                        tokio::task::spawn_blocking(move || prompt_approval(&tool, &summary))
-                            .await
-                            .unwrap_or(ApprovalDecision::Deny)
-                    } else {
-                        ApprovalDecision::Deny
-                    };
-                    client
-                        .send(Op::Approve {
-                            approval: approval.id.clone(),
-                            decision,
-                        })
-                        .await?;
-                }
-                if let SessionEvent::SecretRequested { request } = &event {
-                    // Typed hidden, sent to the daemon, never printed or logged.
-                    let value = if interactive {
-                        let (name, why) = (request.name.clone(), request.description.clone());
-                        tokio::task::spawn_blocking(move || {
-                            let _ = cliclack::log::info(format!("The wot needs {name}: {why}"));
-                            cliclack::password(format!("Value for {name} (empty to decline)"))
-                                .mask('▪')
-                                .allow_empty()
-                                .interact()
-                                .ok()
-                                .filter(|v| !v.trim().is_empty())
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                    } else {
-                        None
-                    };
-                    client
-                        .send(Op::SubmitSecret {
-                            session: session.clone(),
-                            request: request.id.clone(),
-                            value: value.map(wot_protocol::SecretValue),
-                            autonomous: false,
-                            hosts: None,
-                        })
-                        .await?;
-                }
-                if let Some(code) = printer.handle(event) {
-                    break code;
-                }
-            }
-            Ok(ServerMessage::Error { message, .. }) => bail!("{message}"),
-            Ok(_) => {}
-            Err(ClientError::Closed) => bail!("the daemon closed the connection"),
-            Err(e) => return Err(e.into()),
-        }
-    };
-    printer.footer(&session);
-    Ok(code)
+    follow(&mut client, &session, args.yes).await
 }
 
 #[cfg(test)]

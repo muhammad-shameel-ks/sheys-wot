@@ -24,6 +24,8 @@ pub const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 pub struct ToolCtx {
     pub workspace: PathBuf,
+    /// File tools may reach outside the workspace (quick chats work in a scratch directory).
+    pub global_access: bool,
     /// Present when the wot has long-term memory.
     pub memory: Option<crate::memory::MemoryCtx>,
     /// Present when secrets are available; tools may inject them but never show them.
@@ -113,13 +115,18 @@ pub enum Risk {
 }
 
 pub trait Tool: Send + Sync {
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
     fn spec(&self) -> ToolSpec;
     /// `Some(summary)` if this call needs human approval under the `Ask` policy.
     fn approval_summary(&self, args: &Value) -> Option<String>;
     /// How risky this call is; decides what `Ask` and `Auto` let through.
     fn risk(&self, _args: &Value, _workspace: &Path) -> Risk {
         Risk::Other
+    }
+    /// Whether "approve for this session" may cover later calls of this tool. Tools whose every
+    /// call is its own decision (adding an MCP server) say no.
+    fn session_approvable(&self, _args: &Value) -> bool {
+        true
     }
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult>;
 }
@@ -187,6 +194,15 @@ pub fn bound(text: &str, max: usize) -> String {
 /// Resolve `p` inside `workspace`, rejecting `..` escapes and symlink escapes.
 /// Defense in depth only; the OS sandbox is the real boundary.
 pub fn resolve_path(workspace: &Path, p: &str) -> Result<PathBuf, String> {
+    resolve(workspace, p, false)
+}
+
+/// Like `resolve_path`, but with `global` any location is allowed except the secret vault.
+pub fn resolve_path_for(workspace: &Path, p: &str, global: bool) -> Result<PathBuf, String> {
+    resolve(workspace, p, global)
+}
+
+fn resolve(workspace: &Path, p: &str, global: bool) -> Result<PathBuf, String> {
     let ws = workspace
         .canonicalize()
         .map_err(|e| format!("workspace unavailable: {e}"))?;
@@ -227,8 +243,38 @@ pub fn resolve_path(workspace: &Path, p: &str) -> Result<PathBuf, String> {
     }
     if real.starts_with(&ws) {
         Ok(real)
+    } else if global {
+        // Never hand out the vault (master key + ciphertext), even with global access.
+        let vault = crate::paths::data_dir().join("vault");
+        let vault = vault.canonicalize().unwrap_or(vault);
+        if real.starts_with(&vault) {
+            Err(format!("the secret vault is off limits: {p}"))
+        } else {
+            Ok(real)
+        }
     } else {
         Err(format!("path escapes the workspace: {p}"))
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use testutil::TempDir;
+
+    #[test]
+    fn global_access_reaches_outside_the_workspace_but_not_the_vault() {
+        let ws = TempDir::new();
+        let other = TempDir::new();
+        let target = other.path().join("a.txt").to_string_lossy().into_owned();
+        assert!(resolve_path_for(ws.path(), &target, false).is_err());
+        assert!(resolve_path_for(ws.path(), &target, true).is_ok());
+        assert!(resolve_path_for(ws.path(), "../x", true).is_ok());
+        // Inside the workspace works either way.
+        assert!(resolve_path_for(ws.path(), "sub/new.txt", false).is_ok());
+        let vault = crate::paths::data_dir().join("vault").join("vault.key");
+        let err = resolve_path_for(ws.path(), &vault.to_string_lossy(), true);
+        assert!(err.is_err_and(|e| e.contains("vault")));
     }
 }
 

@@ -35,6 +35,9 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
     /// `None` = auto: the model's own default is used.
+    /// The wot the app opens a quick chat with. `None` = not chosen yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_bot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<Effort>,
     /// `None` = `ask`.
@@ -204,6 +207,13 @@ impl SettingsStore {
         self.save(&s)
     }
 
+    /// `None` clears the default wot.
+    pub fn set_default_bot(&self, bot: Option<&str>) -> io::Result<()> {
+        let mut s = self.load()?;
+        s.default_bot = bot.map(str::to_owned);
+        self.save(&s)
+    }
+
     pub fn set_default_model(&self, model: &str) -> io::Result<()> {
         let mut s = self.load()?;
         s.default_model = Some(model.to_owned());
@@ -227,6 +237,17 @@ impl SettingsStore {
 mod tests {
     use super::*;
     use crate::tools::testutil::TempDir;
+
+    #[test]
+    fn default_bot_roundtrips_and_clears() {
+        let d = TempDir::new();
+        let s = SettingsStore::at(d.path());
+        assert_eq!(s.load().unwrap().default_bot, None);
+        s.set_default_bot(Some("ops")).unwrap();
+        assert_eq!(s.load().unwrap().default_bot.as_deref(), Some("ops"));
+        s.set_default_bot(None).unwrap();
+        assert_eq!(s.load().unwrap().default_bot, None);
+    }
 
     #[test]
     fn missing_file_means_defaults_and_roundtrips() {

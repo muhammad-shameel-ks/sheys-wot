@@ -110,6 +110,20 @@ fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// First line of the opening message, cut to a list-friendly length.
+fn chat_title(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let mut title: String = line.chars().take(60).collect();
+    if line.chars().count() > 60 {
+        title.push('…');
+    }
+    title
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -192,6 +206,50 @@ impl Store {
             ],
         )?;
         Ok(id)
+    }
+
+    /// Create a quick chat (`kind = chat`) working in `workspace`.
+    /// Its working directory is `<chats_root>/<session id>` (the caller creates it).
+    pub fn create_chat_session(&self, bot: &BotId, chats_root: &Path) -> Result<SessionId> {
+        let id = SessionId::new();
+        let workspace = chats_root.join(&id.0);
+        self.conn().execute(
+            "INSERT INTO sessions (id, bot, status, created_ms, updated_ms, workspace, kind) VALUES (?1, ?2, ?3, ?4, ?4, ?5, 'chat')",
+            params![
+                id.0,
+                bot.0,
+                status_to_str(SessionStatus::Idle),
+                now_ms(),
+                workspace.to_string_lossy()
+            ],
+        )?;
+        Ok(id)
+    }
+
+    /// Remove a session and its whole event log. Only for sessions nobody needs any more
+    /// (an abandoned quick chat); returns whether a row existed.
+    pub fn delete_session(&self, session: &SessionId) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM events WHERE session_id = ?1",
+            params![session.0],
+        )?;
+        let n = tx.execute("DELETE FROM sessions WHERE id = ?1", params![session.0])?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Quick chats that never received a message, with their scratch directories.
+    pub fn empty_chats(&self) -> Result<Vec<(SessionId, Option<String>)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.workspace FROM sessions s
+             WHERE s.kind = 'chat'
+               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.session_id = s.id)",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((SessionId(r.get(0)?), r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Mark a session as a sub-agent (`sub`) or job (`job`) run.
@@ -471,7 +529,11 @@ impl Store {
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT s.id, s.bot, s.status, s.workspace, s.updated_ms, o.bot, s.kind
+            "SELECT s.id, s.bot, s.status, s.workspace, s.updated_ms, o.bot, s.kind,
+                    CASE WHEN s.kind = 'chat' THEN
+                      (SELECT json_extract(e.payload, '$.text') FROM events e
+                        WHERE e.session_id = s.id AND e.kind = 'user_message'
+                        ORDER BY e.seq LIMIT 1) END
              FROM sessions s LEFT JOIN sessions o ON o.id = s.origin
              ORDER BY s.updated_ms DESC, s.id DESC",
         )?;
@@ -484,6 +546,10 @@ impl Store {
                 peer: r.get::<_, Option<String>>(5)?.map(BotId),
                 updated_at_ms: r.get(4)?,
                 kind: r.get(6)?,
+                title: r
+                    .get::<_, Option<String>>(7)?
+                    .map(|t| chat_title(&t))
+                    .filter(|t| !t.is_empty()),
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -497,6 +563,44 @@ mod tests {
 
     fn bot() -> BotId {
         BotId("test".into())
+    }
+
+    #[test]
+    fn quick_chats_have_a_kind_a_title_and_can_be_swept_when_empty() {
+        let s = Store::open_in_memory().unwrap();
+        let root = Path::new("/data/chats");
+        let empty = s.create_chat_session(&bot(), root).unwrap();
+        let used = s.create_chat_session(&bot(), root).unwrap();
+        let plain = s.create_session(&bot(), None).unwrap();
+        s.append(
+            &used,
+            &SessionEvent::UserMessage {
+                turn: TurnId::new(),
+                text: "\n  plan my week\nsecond line".into(),
+            },
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(s.session_kind(&used).unwrap().as_deref(), Some("chat"));
+        let (_, ws) = s.session_info(&used).unwrap();
+        assert_eq!(ws.unwrap(), format!("/data/chats/{}", used.0));
+        let list = s.list_sessions().unwrap();
+        let title = |id: &SessionId| list.iter().find(|x| x.id == *id).unwrap().title.clone();
+        assert_eq!(title(&used).as_deref(), Some("plan my week"));
+        assert_eq!(title(&empty), None);
+        assert_eq!(title(&plain), None);
+
+        let swept: Vec<_> = s
+            .empty_chats()
+            .unwrap()
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(swept, std::slice::from_ref(&empty));
+        assert!(s.delete_session(&empty).unwrap());
+        assert!(!s.delete_session(&empty).unwrap());
+        assert!(s.snapshot(&empty).is_err());
     }
 
     #[test]

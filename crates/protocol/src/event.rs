@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::{
-    ApprovalId, BotId, JobInfo, ReqId, RunInfo, SecretInfo, SecretRequest, SessionId, ToolCallId,
-    TurnId,
+    ApprovalId, BotId, JobInfo, McpServerInfo, ReqId, RunInfo, SecretInfo, SecretRequest,
+    SessionId, ToolCallId, TurnId,
 };
 
 /// Everything the daemon sends to a client.
@@ -55,6 +55,16 @@ pub enum ServerMessage {
     Runs {
         req_id: ReqId,
         runs: Vec<RunInfo>,
+    },
+    /// Reply to every MCP op: the servers `bot` runs, after the change.
+    Mcp {
+        req_id: ReqId,
+        servers: Vec<McpServerInfo>,
+    },
+    /// Reply to `Op::McpAuth`: open this link in a browser to sign in.
+    McpAuth {
+        req_id: ReqId,
+        url: String,
     },
     /// Reply to `Op::ListSecrets` (names and descriptions only).
     Secrets {
@@ -123,6 +133,9 @@ pub struct BotInfo {
     /// Skills this wot can use (its own plus the shared ones).
     #[serde(default)]
     pub skill_count: u32,
+    /// The wot quick chats open with (see `Op::SetDefaultBot`).
+    #[serde(default)]
+    pub is_default: bool,
 }
 
 /// An active skill.
@@ -258,10 +271,14 @@ pub struct SessionSummary {
     pub peer: Option<BotId>,
     #[ts(type = "number")]
     pub updated_at_ms: i64,
-    /// `sub` (delegated sub-agent) or `job` (a job run); absent for ordinary chats. UIs show
-    /// these under their job or run rather than in the chat list.
+    /// `sub` (delegated sub-agent) or `job` (a job run): shown under their job or run, never in
+    /// a chat list. `chat`: a quick chat (own scratch directory, listed under "Chats"). Absent:
+    /// an ordinary wot session.
     #[serde(default)]
     pub kind: Option<String>,
+    /// Quick chats (`kind = chat`): the opening message, shortened. Absent for other sessions.
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -411,6 +428,15 @@ pub enum SessionEvent {
     SkillsChanged {
         turn: TurnId,
         text: String,
+    },
+    /// The MCP tools offered to the wot changed (a server was added, removed, refreshed or went
+    /// away). Informational: it records when the tool list the model sees changed, which costs
+    /// one prompt-cache miss. `tools` is the full list of tool names now offered.
+    McpToolsChanged {
+        hash: String,
+        tools: Vec<String>,
+        added: Vec<String>,
+        removed: Vec<String>,
     },
     /// A skill was created or improved by background learning (post-task review), not by the
     /// wot's own tool call. Shown in the chat so the user can see the wot learning.
