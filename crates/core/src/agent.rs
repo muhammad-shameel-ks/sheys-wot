@@ -25,7 +25,7 @@ use crate::llm::{
     ChatRequest, Effort, LlmBackend, LlmError, LlmEvent, LlmStream, ToolCallAssembler,
 };
 use crate::store::StoreError;
-use crate::tools::{ToolCtx, ToolRegistry};
+use crate::tools::{Risk, ToolCtx, ToolRegistry};
 
 /// Short on purpose: ~4 primitives, everything else loads on demand.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
@@ -50,13 +50,8 @@ pub enum AgentError {
     Store(#[from] StoreError),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovalPolicy {
-    /// Ask before every write/edit/bash call (reads are free).
-    Ask,
-    /// Never ask. Only for sandboxed, disposable workspaces.
-    Yolo,
-}
+/// The approval policy is the wire-level mode: `Ask`, `Auto` or `Yolo`.
+pub type ApprovalPolicy = wot_protocol::ApprovalMode;
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -465,12 +460,17 @@ impl Agent {
             return Ok(CallFlow::Proceed);
         }
 
-        let needs_approval =
-            if self.cfg.approval == ApprovalPolicy::Yolo || self.is_allowed(session, name) {
-                None
-            } else {
-                tool.approval_summary(&args)
-            };
+        let free = matches!(
+            (self.cfg.approval, tool.risk(&args, &self.cfg.workspace)),
+            (ApprovalPolicy::Yolo, _)
+                | (_, Risk::ReadOnly)
+                | (ApprovalPolicy::Auto, Risk::WorkspaceWrite)
+        );
+        let needs_approval = if free || self.is_allowed(session, name) {
+            None
+        } else {
+            tool.approval_summary(&args)
+        };
         if let Some(summary) = needs_approval {
             let pending = PendingApproval {
                 id: ApprovalId::new(),

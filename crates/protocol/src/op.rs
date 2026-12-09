@@ -85,6 +85,19 @@ pub enum EffortChoice {
     High,
 }
 
+/// How much the agent may do without asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub enum ApprovalMode {
+    /// Reads and read-only shell commands run freely; edits and other commands ask.
+    Ask,
+    /// Like `Ask`, plus file writes/edits inside the workspace run freely.
+    Auto,
+    /// Never ask. Only for sandboxed, disposable workspaces.
+    Yolo,
+}
+
 /// Per-turn overrides. Anything left unset falls back to the user's saved settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../apps/web/src/generated/")]
@@ -96,4 +109,6 @@ pub struct TurnOptions {
     pub effort: Option<EffortChoice>,
     #[serde(default)]
     pub max_steps: Option<u32>,
+    #[serde(default)]
+    pub mode: Option<ApprovalMode>,
 }

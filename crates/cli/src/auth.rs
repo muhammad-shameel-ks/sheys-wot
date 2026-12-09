@@ -10,6 +10,7 @@ use wot_core::credentials::{
 use wot_core::llm::Effort;
 use wot_core::llm::opencode::{self, KeyCheckError, UsageReport};
 use wot_core::settings::SettingsStore;
+use wot_protocol::ApprovalMode;
 
 use crate::ui;
 
@@ -414,6 +415,85 @@ fn pick_model(settings: &SettingsStore, ids: &[String], current: Option<&str>) -
         ui::dim(&format!("· effort {}", effort_label(effort))),
         ui::dim("· used by `wot run`")
     ))?;
+    Ok(())
+}
+
+/// Approval modes accepted on the command line.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum ModeArg {
+    /// Read-only commands run freely; edits and other commands ask
+    Ask,
+    /// Also let file edits inside the workspace run freely
+    Auto,
+    /// Never ask (disposable, sandboxed workspaces only)
+    Yolo,
+}
+
+impl ModeArg {
+    pub fn into_mode(self) -> ApprovalMode {
+        match self {
+            ModeArg::Ask => ApprovalMode::Ask,
+            ModeArg::Auto => ApprovalMode::Auto,
+            ModeArg::Yolo => ApprovalMode::Yolo,
+        }
+    }
+}
+
+pub fn mode_name(mode: ApprovalMode) -> &'static str {
+    match mode {
+        ApprovalMode::Ask => "ask",
+        ApprovalMode::Auto => "auto",
+        ApprovalMode::Yolo => "yolo",
+    }
+}
+
+#[derive(Args)]
+pub struct ModeCmdArgs {
+    /// Set directly (ask, auto, yolo); omit to choose interactively
+    #[arg(value_enum)]
+    mode: Option<ModeArg>,
+}
+
+/// `wot mode [mode]`: choose how much the agent may do without asking.
+pub fn mode(args: ModeCmdArgs) -> Result<()> {
+    let settings = SettingsStore::default_location();
+    let current = settings.load()?.default_mode.unwrap_or(ApprovalMode::Ask);
+    let chosen = match args.mode {
+        Some(m) => m.into_mode(),
+        None => {
+            if !std::io::stdin().is_terminal() {
+                bail!("stdin is not a terminal; pass a mode: wot mode ask|auto|yolo");
+            }
+            cliclack::intro(ui::bold(" sheys-wot · approval mode "))?;
+            let chosen = cliclack::select("How much may the agent do without asking?")
+                .initial_value(current)
+                .item(
+                    ApprovalMode::Ask,
+                    "ask",
+                    "read-only commands run freely; edits and other commands ask",
+                )
+                .item(
+                    ApprovalMode::Auto,
+                    "auto",
+                    "also edits files in the workspace freely; other commands ask",
+                )
+                .item(
+                    ApprovalMode::Yolo,
+                    "yolo",
+                    "never asks — only for disposable, sandboxed workspaces",
+                )
+                .interact()?;
+            settings
+                .set_default_mode(chosen)
+                .context("saving the approval mode")?;
+            cliclack::outro(format!("Approval mode: {}", ui::bold(mode_name(chosen))))?;
+            return Ok(());
+        }
+    };
+    settings
+        .set_default_mode(chosen)
+        .context("saving the approval mode")?;
+    outln!("Approval mode: {}", mode_name(chosen));
     Ok(())
 }
 

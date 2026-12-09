@@ -5,7 +5,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::hashline::{self, EditError, EditOp};
-use super::{MAX_OUTPUT_BYTES, Tool, ToolCtx, ToolResult, bound, resolve_path};
+use std::path::Path;
+
+use super::{MAX_OUTPUT_BYTES, Risk, Tool, ToolCtx, ToolResult, bound, resolve_path};
 use crate::llm::ToolSpec;
 
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
@@ -75,6 +77,10 @@ impl Tool for ReadTool {
         None
     }
 
+    fn risk(&self, _: &Value, _: &Path) -> Risk {
+        Risk::ReadOnly
+    }
+
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult> {
         Box::pin(async move {
             let a: ReadArgs = match parse(args) {
@@ -142,6 +148,10 @@ impl Tool for WriteTool {
                 "required": ["path", "content"]
             }),
         }
+    }
+
+    fn risk(&self, _: &Value, _: &Path) -> Risk {
+        Risk::WorkspaceWrite
     }
 
     fn approval_summary(&self, args: &Value) -> Option<String> {
@@ -225,6 +235,10 @@ impl Tool for EditTool {
                 "required": ["path", "edits"]
             }),
         }
+    }
+
+    fn risk(&self, _: &Value, _: &Path) -> Risk {
+        Risk::WorkspaceWrite
     }
 
     fn approval_summary(&self, args: &Value) -> Option<String> {

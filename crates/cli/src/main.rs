@@ -32,6 +32,8 @@ enum Cmd {
     Models(auth::ModelsArgs),
     /// Choose how hard the model thinks (low / medium / high / auto)
     Effort(auth::EffortCmdArgs),
+    /// Choose how much the agent may do without asking (ask / auto / yolo)
+    Mode(auth::ModeCmdArgs),
     /// Run one prompt through the agent in this directory
     Run(run::RunArgs),
     /// List sessions
@@ -49,6 +51,7 @@ async fn main() -> ExitCode {
         Cmd::Status => auth::status().await.map(|_| ExitCode::SUCCESS),
         Cmd::Models(a) => auth::models(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Effort(a) => auth::effort(a).map(|_| ExitCode::SUCCESS),
+        Cmd::Mode(a) => auth::mode(a).map(|_| ExitCode::SUCCESS),
         Cmd::Run(a) => run::run(a).await,
         Cmd::Sessions => sessions::sessions().await.map(|_| ExitCode::SUCCESS),
         Cmd::Daemon(a) => daemon_ctl::daemon(a).await.map(|_| ExitCode::SUCCESS),

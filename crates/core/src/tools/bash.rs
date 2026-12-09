@@ -1,5 +1,6 @@
 //! `bash` tool: run a shell command in the workspace with a timeout and bounded output.
 
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use super::{MAX_OUTPUT_BYTES, Tool, ToolCtx, ToolResult, bound};
+use super::{MAX_OUTPUT_BYTES, Risk, Tool, ToolCtx, ToolResult, bound};
 use crate::llm::ToolSpec;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -101,6 +102,13 @@ impl Tool for BashTool {
                 },
                 "required": ["command"]
             }),
+        }
+    }
+
+    fn risk(&self, args: &Value, workspace: &Path) -> Risk {
+        match args.get("command").and_then(Value::as_str) {
+            Some(cmd) if super::safe_bash::is_read_only(cmd, workspace) => Risk::ReadOnly,
+            _ => Risk::Other,
         }
     }
 

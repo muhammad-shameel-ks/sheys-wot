@@ -326,7 +326,7 @@ async fn denial_reaches_the_model() {
 #[tokio::test]
 async fn busy_while_a_turn_waits_and_cancel_ends_it() {
     let env = start(vec![
-        call("c1", "bash", json!({"command": "echo hi"})),
+        call("c1", "bash", json!({"command": "touch hi"})),
         say("never"),
     ])
     .await;
@@ -554,6 +554,7 @@ async fn model_and_effort_come_from_options_then_saved_settings() {
     let settings = Settings {
         default_model: Some("saved-model".into()),
         default_effort: Some(wot_core::llm::Effort::Low),
+        default_mode: None,
     };
     let env = start_with(vec![say("1"), say("2"), say("3")], settings, None).await;
     let mut c = connect(&env).await;
@@ -570,6 +571,7 @@ async fn model_and_effort_come_from_options_then_saved_settings() {
         models: vec!["m-x".into(), "m-y".into()],
         effort: Some(EffortChoice::High),
         max_steps: None,
+        mode: None,
     };
     send(&mut c, &s, "b", "k2", opts).await.unwrap();
     drain(&mut c, ApprovalDecision::Deny).await;
@@ -578,6 +580,7 @@ async fn model_and_effort_come_from_options_then_saved_settings() {
         models: vec![],
         effort: Some(EffortChoice::Auto),
         max_steps: None,
+        mode: None,
     };
     send(&mut c, &s, "c", "k3", opts).await.unwrap();
     drain(&mut c, ApprovalDecision::Deny).await;
@@ -667,7 +670,7 @@ async fn pause_then_resume_over_the_wire() {
 #[tokio::test]
 async fn shutdown_closes_connections_and_cancels_turns() {
     let env = start(vec![
-        call("c1", "bash", json!({"command": "echo hi"})),
+        call("c1", "bash", json!({"command": "touch hi"})),
         say("never"),
     ])
     .await;
@@ -704,4 +707,90 @@ async fn shutdown_closes_connections_and_cancels_turns() {
         .unwrap()
         .1;
     assert!(matches!(last, SessionEvent::TurnFailed { ref message, .. } if message == "cancelled"));
+}
+
+fn approval_count(events: &[(u64, SessionEvent)]) -> usize {
+    kinds(events)
+        .iter()
+        .filter(|k| *k == "approval_requested")
+        .count()
+}
+
+#[tokio::test]
+async fn ask_mode_runs_read_only_commands_without_asking() {
+    let env = start(vec![
+        call("c1", "bash", json!({"command": "pwd && ls | head"})),
+        call("c2", "write", json!({"path": "a", "content": "1"})),
+        say("done"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "go", "k", TurnOptions::default())
+        .await
+        .unwrap();
+    let events = drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    // Only the write asked.
+    assert_eq!(approval_count(&events), 1);
+    assert!(env.ws.join("a").exists());
+}
+
+#[tokio::test]
+async fn auto_mode_skips_edits_but_still_asks_for_other_commands() {
+    let env = start(vec![
+        call("c1", "write", json!({"path": "a", "content": "1"})),
+        call("c2", "bash", json!({"command": "touch b"})),
+        call("c3", "bash", json!({"command": "ls"})),
+        say("done"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    let opts = TurnOptions {
+        mode: Some(ApprovalMode::Auto),
+        ..Default::default()
+    };
+    send(&mut c, &s, "go", "k", opts).await.unwrap();
+    let events = drain(&mut c, ApprovalDecision::Deny).await;
+    assert_eq!(approval_count(&events), 1, "only `touch b` should ask");
+    assert!(env.ws.join("a").exists(), "workspace edit ran unasked");
+    assert!(!env.ws.join("b").exists(), "denied command did not run");
+}
+
+#[tokio::test]
+async fn saved_default_mode_applies_and_options_override_it() {
+    let settings = Settings {
+        default_mode: Some(ApprovalMode::Yolo),
+        ..Default::default()
+    };
+    let env = start_with(
+        vec![
+            call("c1", "bash", json!({"command": "touch y"})),
+            say("one"),
+            call("c2", "bash", json!({"command": "touch z"})),
+            say("two"),
+        ],
+        settings,
+        None,
+    )
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "a", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    let first = drain(&mut c, ApprovalDecision::Deny).await;
+    assert_eq!(approval_count(&first), 0);
+    assert!(env.ws.join("y").exists());
+    let opts = TurnOptions {
+        mode: Some(ApprovalMode::Ask),
+        ..Default::default()
+    };
+    send(&mut c, &s, "b", "k2", opts).await.unwrap();
+    let second = drain(&mut c, ApprovalDecision::Deny).await;
+    assert_eq!(approval_count(&second), 1);
+    assert!(!env.ws.join("z").exists());
 }
