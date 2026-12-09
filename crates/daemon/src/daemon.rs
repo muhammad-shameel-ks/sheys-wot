@@ -152,6 +152,11 @@ struct Frozen {
 }
 
 const DAY_MS: i64 = 86_400_000;
+
+/// `sub` / `job` sessions are unattended runs; `chat` (and no kind) are conversations.
+fn is_run_kind(kind: Option<&str>) -> bool {
+    matches!(kind, Some("sub" | "job"))
+}
 /// A wot must have been quiet this long before its transcript is dreamed over.
 const IDLE_BEFORE_DREAM_MS: i64 = 20 * 60 * 1000;
 const DREAM_EVERY_MS: i64 = 6 * 60 * 60 * 1000;
@@ -161,12 +166,15 @@ pub struct Daemon {
     pub(crate) journal: Arc<Journal>,
     pub(crate) llm: Arc<dyn LlmProvider>,
     settings: SettingsFn,
-    settings_store: Option<SettingsStore>,
-    /// Used when `settings_store` is absent (in-memory tests).
+    /// Used when `settings_store` is unset (in-memory tests).
     global_prompt_override: Mutex<Option<Option<String>>>,
     pub(crate) bots: Bots,
     /// Notes and skills every wot shares (`<data>/shared`).
     shared_dir: PathBuf,
+    /// Scratch directories of quick chats (`<data>/chats`).
+    chats_dir: PathBuf,
+    /// Where `Op::SetDefaultBot` and `Op::SetGlobalPrompt` save choices; unset in tests that only read settings.
+    settings_store: std::sync::OnceLock<SettingsStore>,
     memory: Arc<MemoryStore>,
     /// Core-note text frozen per session, so edits never change a running session's prompt prefix.
     frozen_notes: Mutex<HashMap<SessionId, Frozen>>,
@@ -186,6 +194,8 @@ pub struct Daemon {
     me: std::sync::Weak<Daemon>,
     /// API keys entrusted to wots (`<data>/vault`); values never leave the daemon.
     pub(crate) vault: Arc<wot_core::vault::Vault>,
+    /// MCP servers per wot (global `mcp.json` plus each wot's own); shared by every session.
+    pub(crate) mcp: Arc<wot_core::mcp::hub::Hub>,
     /// Background shell tasks, in memory (`<data>/tasks` holds their output).
     pub(crate) tasks: Mutex<HashMap<String, crate::tasks::Task>>,
     pub(crate) tasks_dir: PathBuf,
@@ -208,33 +218,29 @@ impl Daemon {
         bots_root: PathBuf,
         memory: Arc<MemoryStore>,
     ) -> Arc<Self> {
-        Self::build(journal, llm, Arc::new(settings), None, bots_root, memory)
-    }
-
-    /// Production wiring: OpenCode Go, settings from disk, bot workspaces under the data dir.
-    pub fn with_defaults(journal: Arc<Journal>, memory: Arc<MemoryStore>) -> Arc<Self> {
-        Self::build(
-            journal,
-            Arc::new(OpenCodeProvider),
-            Arc::new(|| SettingsStore::default_location().load().unwrap_or_default()),
-            Some(SettingsStore::default_location()),
-            wot_core::paths::bots_dir(),
-            memory,
-        )
-    }
-
-    fn build(
-        journal: Arc<Journal>,
-        llm: Arc<dyn LlmProvider>,
-        settings: SettingsFn,
-        settings_store: Option<SettingsStore>,
-        bots_root: PathBuf,
-        memory: Arc<MemoryStore>,
-    ) -> Arc<Self> {
         let shared_dir = bots_root
             .parent()
             .map_or_else(|| bots_root.join(".shared"), |p| p.join("shared"));
         let shared_dir_for_vault = shared_dir.with_file_name("vault");
+        // The real layout keeps the global MCP file in the config dir. A daemon built on some
+        // other root (tests, demos) keeps it beside that root, so it never reads the user's own.
+        let mcp_layout = wot_core::mcp::config::Layout {
+            config_dir: if bots_root == wot_core::paths::bots_dir() {
+                wot_core::paths::config_dir()
+            } else {
+                bots_root.with_file_name("config")
+            },
+            wot_dir: if bots_root == wot_core::paths::bots_dir() {
+                wot_core::paths::data_dir().join("mcp")
+            } else {
+                bots_root.with_file_name("mcp")
+            },
+        };
+        let vault = Arc::new(wot_core::vault::Vault::open(shared_dir_for_vault.clone()));
+        let mcp = wot_core::mcp::hub::Hub::new(vault.clone(), mcp_layout);
+        let chats_dir = bots_root
+            .parent()
+            .map_or_else(|| bots_root.join(".chats"), |p| p.join("chats"));
         let bots = Bots::new(bots_root);
         bots.ensure_default();
         // `USER.md` used to be per wot; it is shared now.
@@ -244,14 +250,15 @@ impl Daemon {
             .map(|(n, _)| bots.dir(&n).join("memory"))
             .collect();
         wot_core::memory::blocks::migrate_user_notes(&old_notes, &shared_dir);
-        Arc::new_cyclic(|me| Self {
+        let daemon = Arc::new_cyclic(|me| Self {
             journal,
             llm,
-            settings,
-            settings_store,
+            settings: Arc::new(settings),
             global_prompt_override: Mutex::new(None),
             bots,
             shared_dir,
+            chats_dir,
+            settings_store: std::sync::OnceLock::new(),
             memory,
             frozen_notes: Mutex::new(HashMap::new()),
             reviewing: Mutex::new(HashSet::new()),
@@ -264,18 +271,38 @@ impl Daemon {
                 shared_dir_for_vault.with_file_name("jobs.json"),
             )),
             me: me.clone(),
+            vault,
+            mcp,
             tasks: Mutex::new(HashMap::new()),
             tasks_dir: shared_dir_for_vault.with_file_name("tasks"),
-            vault: Arc::new(wot_core::vault::Vault::open(shared_dir_for_vault)),
             allow: AllowList::default(),
             precompact: wot_core::compact::PreCache::default(),
             running: Mutex::new(HashMap::new()),
             queue_options: Mutex::new(HashMap::new()),
             urgent: Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
-        })
+        });
+        daemon.sweep_empty_chats();
+        daemon
     }
 
+    /// Let `Op::SetDefaultBot` and `Op::SetGlobalPrompt` persist choices (the settings closure must read the same file).
+    pub fn set_settings_store(&self, store: SettingsStore) {
+        let _ = self.settings_store.set(store);
+    }
+
+    /// Production wiring: OpenCode Go, settings from disk, bot workspaces under the data dir.
+    pub fn with_defaults(journal: Arc<Journal>, memory: Arc<MemoryStore>) -> Arc<Self> {
+        let daemon = Self::new(
+            journal,
+            Arc::new(OpenCodeProvider),
+            || SettingsStore::default_location().load().unwrap_or_default(),
+            wot_core::paths::bots_dir(),
+            memory,
+        );
+        daemon.set_settings_store(SettingsStore::default_location());
+        daemon
+    }
     pub fn journal(&self) -> &Arc<Journal> {
         &self.journal
     }
@@ -287,6 +314,7 @@ impl Daemon {
     /// Stop accepting work and cancel every running turn.
     pub fn shutdown(&self) {
         self.shutdown.cancel();
+        self.mcp.shutdown();
     }
 
     pub fn running_turns(&self) -> usize {
@@ -295,10 +323,12 @@ impl Daemon {
 
     fn bots_info(&self) -> Vec<BotInfo> {
         let model = (self.settings)().model_or_fallback();
+        let default = self.default_bot();
         self.bots
             .list()
             .into_iter()
             .map(|(name, agents_md)| BotInfo {
+                is_default: name == default,
                 model_role_default: model.clone(),
                 agents_md,
                 skill_count: u32::try_from(self.skills(&BotId(name.clone())).list().len())
@@ -417,6 +447,14 @@ impl Daemon {
             }
             Op::ListSessions => Ok(Reply::Sessions(self.journal.store().list_sessions()?)),
             Op::CreateSession { bot, workspace } => self.create_session(bot, workspace),
+            Op::SetDefaultBot { bot } => self.set_default_bot(bot),
+            Op::StartChat {
+                bot,
+                text,
+                idempotency_key,
+                options,
+            } => self.start_chat(bot, text, idempotency_key, options),
+            Op::DeleteChat { session } => self.delete_chat(&session),
             Op::SendMessage {
                 session,
                 text,
@@ -589,6 +627,14 @@ impl Daemon {
             | Op::Subscribe { .. }
             | Op::Unsubscribe { .. }
             | Op::Compact { .. }
+            | Op::ListMcp { .. }
+            | Op::SetMcp { .. }
+            | Op::RemoveMcp { .. }
+            | Op::SetMcpEnabled { .. }
+            | Op::RefreshMcp { .. }
+            | Op::McpAuth { .. }
+            | Op::McpAuthCallback { .. }
+            | Op::McpSignOut { .. }
             | Op::Dream { .. } => Err(OpError::new(ErrorCode::BadRequest, "not valid here")),
         }
     }
@@ -1028,6 +1074,126 @@ impl Daemon {
         }
     }
 
+    /// The wot quick chats open with: the saved choice if that wot still exists, else the
+    /// built-in `default` wot, else the first wot there is.
+    pub(crate) fn default_bot(&self) -> String {
+        (self.settings)()
+            .default_bot
+            .filter(|b| self.bots.exists(b))
+            .or_else(|| {
+                self.bots
+                    .exists(crate::bots::DEFAULT_BOT)
+                    .then(|| crate::bots::DEFAULT_BOT.to_owned())
+            })
+            .or_else(|| self.bots.list().into_iter().next().map(|(n, _)| n))
+            .unwrap_or_else(|| crate::bots::DEFAULT_BOT.to_owned())
+    }
+
+    fn set_default_bot(&self, bot: Option<BotId>) -> Result<Reply, OpError> {
+        if let Some(b) = &bot {
+            self.require_bot(b)?;
+        }
+        let store = self
+            .settings_store
+            .get()
+            .ok_or_else(|| OpError::new(ErrorCode::Internal, "this daemon cannot save settings"))?;
+        store
+            .set_default_bot(bot.as_ref().map(|b| b.0.as_str()))
+            .map_err(|e| OpError::new(ErrorCode::Internal, format!("saving settings: {e}")))?;
+        Ok(Reply::Ack)
+    }
+
+    /// Create a quick chat and send its first message in one step. Nothing is left behind if
+    /// the message cannot be sent.
+    fn start_chat(
+        self: &Arc<Self>,
+        bot: Option<BotId>,
+        text: String,
+        key: String,
+        options: TurnOptions,
+    ) -> Result<Reply, OpError> {
+        let bot = bot.unwrap_or_else(|| BotId(self.default_bot()));
+        self.require_bot(&bot)?;
+        if text.trim().is_empty() {
+            return Err(OpError::new(ErrorCode::BadRequest, "the message is empty"));
+        }
+        let id = self
+            .journal
+            .store()
+            .create_chat_session(&bot, &self.chats_dir)?;
+        let dir = self.chats_dir.join(&id.0);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            let _ = self.journal.store().delete_session(&id);
+            return Err(OpError::new(
+                ErrorCode::Internal,
+                format!("creating {}: {e}", dir.display()),
+            ));
+        }
+        match self.send_message(id.clone(), text, key, options) {
+            Ok(_) => Ok(Reply::SessionCreated(id)),
+            Err(e) => {
+                let _ = self.journal.store().delete_session(&id);
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(e)
+            }
+        }
+    }
+
+    fn delete_chat(&self, session: &SessionId) -> Result<Reply, OpError> {
+        let store = self.journal.store();
+        store.session_info(session)?; // NotFound early
+        if store.session_kind(session)?.as_deref() != Some("chat") {
+            return Err(OpError::new(
+                ErrorCode::BadRequest,
+                "only quick chats can be deleted",
+            ));
+        }
+        if self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .contains_key(session)
+        {
+            return Err(OpError::new(
+                ErrorCode::BadRequest,
+                "stop the chat before deleting it",
+            ));
+        }
+        let (_, workspace) = store.session_info(session)?;
+        store.delete_session(session)?;
+        self.frozen_notes
+            .lock()
+            .expect("frozen notes poisoned")
+            .remove(session);
+        self.remove_chat_dir(workspace.as_deref());
+        Ok(Reply::Ack)
+    }
+
+    /// Delete a chat's scratch directory, but only ever something inside the chats directory.
+    fn remove_chat_dir(&self, workspace: Option<&str>) {
+        let (Some(ws), Ok(root)) = (workspace, self.chats_dir.canonicalize()) else {
+            return;
+        };
+        if let Ok(dir) = std::path::Path::new(ws).canonicalize()
+            && dir.starts_with(&root)
+            && dir != root
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Quick chats that never got a message (a crash between creating and sending).
+    fn sweep_empty_chats(&self) {
+        let Ok(empty) = self.journal.store().empty_chats() else {
+            return;
+        };
+        for (id, workspace) in empty {
+            if self.journal.store().delete_session(&id).unwrap_or(false) {
+                self.remove_chat_dir(workspace.as_deref());
+            }
+        }
+    }
+
     pub(crate) fn create_session(
         &self,
         bot: BotId,
@@ -1113,7 +1279,8 @@ impl Daemon {
             cfg.compaction = Some(settings.compaction_for(first));
         }
         let kind = self.journal.store().session_kind(session).ok().flatten();
-        if kind.is_some() {
+        cfg.global_access = kind.as_deref() == Some("chat");
+        if is_run_kind(kind.as_deref()) {
             // A sub-agent or job run: unattended, no jobs or further delegation, memory read-only.
             cfg.unattended = true;
             cfg.approval = ApprovalMode::Auto;
@@ -1137,6 +1304,10 @@ impl Daemon {
                 session: session.0.clone(),
             });
         }
+        cfg.mcp = Some(wot_core::agent::McpCtx {
+            hub: self.mcp.clone(),
+            bot: bot.0.clone(),
+        });
         cfg.vault = Some(wot_core::vault::VaultCtx {
             vault: self.vault.clone(),
             bot: bot.0.clone(),
@@ -1381,7 +1552,7 @@ impl Daemon {
     }
 
     fn set_global_prompt(&self, raw: &str) -> Result<(), OpError> {
-        if let Some(store) = &self.settings_store {
+        if let Some(store) = self.settings_store.get() {
             store.set_global_prompt(Some(raw)).map_err(|e| {
                 let code = if e.kind() == std::io::ErrorKind::InvalidInput {
                     ErrorCode::BadRequest
@@ -1431,14 +1602,8 @@ impl Daemon {
     /// System prompt = built-in global + user global + bot persona + memory/teammates + core notes.
     /// Kept byte-stable between turns so provider prompt caching keeps working.
     pub(crate) fn system_prompt(&self, bot: &BotId, session: &SessionId) -> String {
-        if self
-            .journal
-            .store()
-            .session_kind(session)
-            .ok()
-            .flatten()
-            .is_some()
-        {
+        let kind = self.journal.store().session_kind(session).ok().flatten();
+        if is_run_kind(kind.as_deref()) {
             return self.sub_agent_prompt(bot, session);
         }
         let mut body = String::from(
@@ -1478,6 +1643,15 @@ impl Daemon {
                  Only message a teammate when you need something from it, and stop once the matter is resolved.",
                 others.join(", ")
             ));
+        }
+        if kind.as_deref() == Some("chat") {
+            body.push_str(
+                "\n\n# Quick chat\n\nThis is a quick chat, not one of your long-running projects. \
+                 Your working directory is a scratch directory made for this chat: put files you create \
+                 there unless the user says otherwise. Your file tools can also reach other places on \
+                 this machine when the user asks. Your memory is the same as in your other sessions: \
+                 what you learn here is available there and the other way round.",
+            );
         }
         self.compose_prompt(bot, session, &format!("# You are @{bot}"), &body)
     }

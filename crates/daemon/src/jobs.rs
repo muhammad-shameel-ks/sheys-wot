@@ -486,6 +486,7 @@ impl Daemon {
         tokio::spawn(async move {
             let ctx = ToolCtx {
                 workspace: dir,
+                global_access: false,
                 memory: None,
                 vault: Some(wot_core::vault::VaultCtx {
                     vault: me.vault.clone(),

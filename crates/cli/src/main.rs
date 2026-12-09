@@ -1,9 +1,11 @@
 #[macro_use]
 mod ui;
 mod auth;
+mod chat;
 mod compact;
 mod daemon_ctl;
 mod job;
+mod mcp;
 mod memory;
 mod prompt;
 mod run;
@@ -49,6 +51,8 @@ enum Cmd {
     Job(job::JobArgs),
     /// API keys wots can use but never read (list, set, delete)
     Secret(secret::SecretArgs),
+    /// MCP servers for wots, global or per wot (list, add, rm, enable, disable, refresh)
+    Mcp(mcp::McpArgs),
     /// Runaway protection: stuck detector and per-run token cap
     Guard(auth::GuardArgs),
     /// Configure context compaction (method, window, the cheap summary model)
@@ -61,6 +65,10 @@ enum Cmd {
     Skills(skills::SkillsArgs),
     /// Open the web UI (starts the daemon if needed)
     Web(web::WebArgs),
+    /// Start a quick chat with the default wot (or --bot): a new session, a scratch directory
+    Chat(chat::ChatArgs),
+    /// Choose the wot quick chats open with
+    DefaultBot(chat::DefaultBotArgs),
     /// Run one prompt through the agent in this directory
     Run(run::RunArgs),
     /// List sessions
@@ -83,12 +91,15 @@ async fn main() -> ExitCode {
         Cmd::Prompt(a) => prompt::prompt(a).map(|_| ExitCode::SUCCESS),
         Cmd::Job(a) => job::job(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Secret(a) => secret::secret(a).await.map(|_| ExitCode::SUCCESS),
+        Cmd::Mcp(a) => mcp::mcp(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Guard(a) => auth::guard(a).map(|_| ExitCode::SUCCESS),
         Cmd::Compaction(a) => compact::compaction(a).map(|_| ExitCode::SUCCESS),
         Cmd::Compact(a) => compact::compact(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Memory(a) => memory::memory(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Skills(a) => skills::skills(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Web(a) => web::web(a).await.map(|_| ExitCode::SUCCESS),
+        Cmd::Chat(a) => chat::chat(a).await,
+        Cmd::DefaultBot(a) => chat::default_bot(a).map(|_| ExitCode::SUCCESS),
         Cmd::Run(a) => run::run(a).await,
         Cmd::Sessions => sessions::sessions().await.map(|_| ExitCode::SUCCESS),
         Cmd::Daemon(a) => daemon_ctl::daemon(a).await.map(|_| ExitCode::SUCCESS),

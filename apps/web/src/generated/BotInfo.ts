@@ -9,4 +9,8 @@ agents_md: string,
 /**
  * Skills this wot can use (its own plus the shared ones).
  */
-skill_count: number, };
+skill_count: number, 
+/**
+ * The wot quick chats open with (see `Op::SetDefaultBot`).
+ */
+is_default: boolean, };

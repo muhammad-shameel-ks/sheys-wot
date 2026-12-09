@@ -50,7 +50,11 @@ pub async fn sessions() -> Result<()> {
             s.id,
             ui::dim(&format!("{:<10}", ago(now, s.updated_at_ms))),
             status_word(s.status),
-            ui::dim(s.workspace.as_deref().unwrap_or("-"))
+            match (s.kind.as_deref(), &s.title) {
+                (Some("chat"), Some(t)) => format!("chat @{}: {t}", s.bot),
+                (Some("chat"), None) => format!("chat @{}", s.bot),
+                _ => ui::dim(s.workspace.as_deref().unwrap_or("-")),
+            }
         );
     }
     Ok(())

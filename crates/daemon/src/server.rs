@@ -209,6 +209,23 @@ impl Conn {
                 Ok(report) => self.send(ServerMessage::Dreamed { req_id, report }).await,
                 Err(e) => self.error(Some(req_id), e.code, e.message).await,
             },
+            op @ (Op::ListMcp { .. }
+            | Op::SetMcp { .. }
+            | Op::RemoveMcp { .. }
+            | Op::SetMcpEnabled { .. }
+            | Op::McpSignOut { .. }
+            | Op::RefreshMcp { .. }) => match self.daemon.mcp_op(op).await {
+                Ok(servers) => self.send(ServerMessage::Mcp { req_id, servers }).await,
+                Err(e) => self.error(Some(req_id), e.code, e.message).await,
+            },
+            Op::McpAuth { bot, name } => match self.daemon.mcp_auth(&bot, &name).await {
+                Ok(url) => self.send(ServerMessage::McpAuth { req_id, url }).await,
+                Err(e) => self.error(Some(req_id), e.code, e.message).await,
+            },
+            Op::McpAuthCallback { url } => match self.daemon.mcp_auth_callback(&url).await {
+                Ok(_) => self.send(ServerMessage::Ack { req_id }).await,
+                Err(e) => self.error(Some(req_id), e.code, e.message).await,
+            },
             Op::Compact { session, focus } => match self.daemon.compact(session, focus).await {
                 Ok(()) => self.send(ServerMessage::Ack { req_id }).await,
                 Err(e) => self.error(Some(req_id), e.code, e.message).await,

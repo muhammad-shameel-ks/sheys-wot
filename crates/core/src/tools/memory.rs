@@ -71,7 +71,7 @@ fn describe(m: &Memory) -> String {
 }
 
 impl Tool for MemoryTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "memory"
     }
 
@@ -343,6 +343,7 @@ mod tests {
     fn ctx(d: &TempDir) -> ToolCtx {
         ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: None,
             jobs: None,
             delegator: None,
@@ -510,6 +511,7 @@ mod tests {
         }
         let no_mem = ToolCtx {
             workspace: d.path().to_path_buf(),
+            global_access: false,
             vault: None,
             jobs: None,
             delegator: None,
