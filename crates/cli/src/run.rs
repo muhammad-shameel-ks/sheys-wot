@@ -362,6 +362,35 @@ pub async fn run(args: RunArgs) -> Result<ExitCode> {
                         })
                         .await?;
                 }
+                if let SessionEvent::SecretRequested { request } = &event {
+                    // Typed hidden, sent to the daemon, never printed or logged.
+                    let value = if interactive {
+                        let (name, why) = (request.name.clone(), request.description.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let _ = cliclack::log::info(format!("The wot needs {name}: {why}"));
+                            cliclack::password(format!("Value for {name} (empty to decline)"))
+                                .mask('▪')
+                                .allow_empty()
+                                .interact()
+                                .ok()
+                                .filter(|v| !v.trim().is_empty())
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    client
+                        .send(Op::SubmitSecret {
+                            session: session.clone(),
+                            request: request.id.clone(),
+                            value: value.map(wot_protocol::SecretValue),
+                            autonomous: false,
+                            hosts: None,
+                        })
+                        .await?;
+                }
                 if let Some(code) = printer.handle(event) {
                     break code;
                 }

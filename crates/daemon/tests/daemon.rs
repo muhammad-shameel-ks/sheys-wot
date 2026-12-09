@@ -2387,3 +2387,792 @@ async fn long_sessions_compact_themselves_save_memories_first_and_support_manual
         .await;
     assert!(err.is_err());
 }
+
+#[tokio::test]
+async fn a_wot_asks_for_a_key_the_user_types_it_and_the_wot_can_use_but_never_read_it() {
+    const KEY: &str = "sk-live-9f8e7d6c5b4a";
+    let env = start(vec![
+        call(
+            "c1",
+            "secret",
+            json!({"action": "request", "name": "DEMO_KEY", "description": "key for the demo api"}),
+        ),
+        call(
+            "c2",
+            "bash",
+            json!({"command": "echo \"key=$DEMO_KEY\"; printf %s \"$DEMO_KEY\" > leaked.txt", "secrets": ["DEMO_KEY"]}),
+        ),
+        call("c3", "bash", json!({"command": "cat leaked.txt"})),
+        say("done"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(
+        &mut c,
+        &s,
+        "call the demo api",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    // The wot's tool call turns into an input field for the user.
+    let request = loop {
+        if let ServerMessage::Delta {
+            event: SessionEvent::SecretRequested { request },
+            ..
+        } = c.recv().await.unwrap()
+        {
+            break request;
+        }
+    };
+    assert_eq!(request.name, "DEMO_KEY");
+    let snap = env.daemon.journal().store().snapshot(&s).unwrap().0;
+    assert_eq!(snap.pending_secrets.len(), 1);
+    assert_eq!(snap.status, wot_protocol::SessionStatus::AwaitingApproval);
+
+    // A bad value is refused and the request stays open.
+    let bad = c
+        .request(Op::SubmitSecret {
+            autonomous: false,
+            hosts: None,
+            session: s.clone(),
+            request: request.id.clone(),
+            value: Some(wot_protocol::SecretValue("x".into())),
+        })
+        .await;
+    assert!(bad.is_err());
+    c.request(Op::SubmitSecret {
+        autonomous: false,
+        hosts: None,
+        session: s.clone(),
+        request: request.id.clone(),
+        value: Some(wot_protocol::SecretValue(KEY.into())),
+    })
+    .await
+    .unwrap();
+    // Answering twice is refused.
+    assert!(
+        c.request(Op::SubmitSecret {
+            autonomous: false,
+            hosts: None,
+            session: s.clone(),
+            request: request.id.clone(),
+            value: None,
+        })
+        .await
+        .is_err()
+    );
+
+    // Using it needs approval even for an `echo`, and `approve for session` never covers it.
+    let tail = drain(&mut c, ApprovalDecision::ApproveForSession).await;
+    let approvals: Vec<_> = tail
+        .iter()
+        .filter_map(|(_, e)| match e {
+            SessionEvent::ApprovalRequested { approval } => Some(approval.summary.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        approvals[0].contains("with secrets: DEMO_KEY"),
+        "{approvals:?}"
+    );
+
+    eventually("the turn to finish", || env.daemon.running_turns() == 0).await;
+
+    // The command did get the value (it wrote it to a file) ...
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("leaked.txt")).unwrap(),
+        KEY
+    );
+    // ... but nothing the model, the log or a client saw contains it.
+    let events = env.daemon.journal().store().events_since(&s, 0).unwrap();
+    let log = serde_json::to_string(&events).unwrap();
+    assert!(!log.contains(KEY), "the log leaked the secret");
+    assert!(log.contains("[secret:DEMO_KEY]"));
+    let sent = format!("{:?}", env.llm.requests());
+    assert!(!sent.contains(KEY), "the model was shown the secret");
+
+    // Names are listable; values never are. Other wots do not see a private secret.
+    let ServerMessage::Secrets { secrets, .. } = c
+        .request(Op::ListSecrets {
+            bot: BotId("default".into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected secrets");
+    };
+    assert_eq!(secrets.len(), 1);
+    assert_eq!(secrets[0].name, "DEMO_KEY");
+    assert!(!serde_json::to_string(&secrets).unwrap().contains(KEY));
+    create_bot(&mut c, "bob", "x").await;
+    let ServerMessage::Secrets { secrets, .. } = c
+        .request(Op::ListSecrets {
+            bot: BotId("bob".into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected secrets");
+    };
+    assert!(secrets.is_empty());
+    c.request(Op::DeleteSecret {
+        bot: BotId("default".into()),
+        name: "DEMO_KEY".into(),
+        shared: false,
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn declining_a_secret_request_tells_the_wot() {
+    let env = start(vec![
+        call(
+            "c1",
+            "secret",
+            json!({"action": "request", "name": "NOPE_KEY"}),
+        ),
+        say("ok, without it"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "go", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    let request = loop {
+        if let ServerMessage::Delta {
+            event: SessionEvent::SecretRequested { request },
+            ..
+        } = c.recv().await.unwrap()
+        {
+            break request;
+        }
+    };
+    c.request(Op::SubmitSecret {
+        autonomous: false,
+        hosts: None,
+        session: s.clone(),
+        request: request.id,
+        value: None,
+    })
+    .await
+    .unwrap();
+    let _ = drain(&mut c, ApprovalDecision::Deny).await;
+    let events = env.daemon.journal().store().events_since(&s, 0).unwrap();
+    assert!(events.iter().any(|(_, e)| matches!(
+        e,
+        SessionEvent::ToolCallFinished { ok: false, output, .. } if output.contains("declined")
+    )));
+}
+
+/// One autonomous-secret scenario: the wot asks for a key (the user allows autonomous use), then
+/// runs a command with it; `judge` is what the guardian model answers.
+async fn guardian_scenario(judge: &str) -> (Env, SessionId, Vec<(u64, SessionEvent)>) {
+    let env = start(vec![
+        call(
+            "c1",
+            "secret",
+            json!({"action": "request", "name": "POST_KEY", "description": "posts my daily LinkedIn update", "hosts": ["api.example.com"]}),
+        ),
+        call(
+            "c2",
+            "bash",
+            json!({"command": "printf %s \"$POST_KEY\" > used.txt", "secrets": ["POST_KEY"]}),
+        ),
+        say(judge),
+        say("finished"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(
+        &mut c,
+        &s,
+        "post my daily update",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    let request = loop {
+        if let ServerMessage::Delta {
+            event: SessionEvent::SecretRequested { request },
+            ..
+        } = c.recv().await.unwrap()
+        {
+            break request;
+        }
+    };
+    assert_eq!(request.hosts, ["api.example.com"]);
+    c.request(Op::SubmitSecret {
+        session: s.clone(),
+        request: request.id,
+        value: Some(wot_protocol::SecretValue("li-token-123456".into())),
+        autonomous: true,
+        hosts: None,
+    })
+    .await
+    .unwrap();
+    // Wait for the turn to end or a card to appear.
+    let mut seen = Vec::new();
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(10), c.recv())
+            .await
+            .expect("timed out")
+            .unwrap();
+        if let ServerMessage::Delta { seq, event, .. } = m {
+            let stop =
+                is_terminal(&event) || matches!(event, SessionEvent::ApprovalRequested { .. });
+            seen.push((seq, event));
+            if stop {
+                break;
+            }
+        }
+    }
+    (env, s, seen)
+}
+
+#[tokio::test]
+async fn the_guardian_lets_an_autonomous_secret_through_without_asking() {
+    let (env, _s, seen) =
+        guardian_scenario(r#"{"verdict":"allow","reason":"the daily post the owner asked for"}"#)
+            .await;
+    assert!(
+        !seen
+            .iter()
+            .any(|(_, e)| matches!(e, SessionEvent::ApprovalRequested { .. })),
+        "autonomous use must not ask"
+    );
+    assert!(seen.iter().any(|(_, e)| matches!(
+        e,
+        SessionEvent::GuardianReview { verdict, .. } if verdict == "allowed"
+    )));
+    assert!(matches!(
+        seen.last().unwrap().1,
+        SessionEvent::TurnCompleted { .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("used.txt")).unwrap(),
+        "li-token-123456"
+    );
+}
+
+#[tokio::test]
+async fn the_guardian_blocks_abuse_and_the_command_never_runs() {
+    let (env, _s, seen) =
+        guardian_scenario(r#"{"verdict":"deny","reason":"sends the key to an unrelated host"}"#)
+            .await;
+    assert!(seen.iter().any(|(_, e)| matches!(
+        e,
+        SessionEvent::ToolCallFinished { ok: false, output, .. } if output.contains("blocked by the guardian")
+    )));
+    assert!(!env.ws.join("used.txt").exists());
+}
+
+#[tokio::test]
+async fn an_unsure_guardian_or_a_broken_one_asks_the_user() {
+    for judge in [
+        r#"{"verdict":"ask","reason":"not covered by the instructions"}"#,
+        "garbage",
+    ] {
+        let (env, _s, seen) = guardian_scenario(judge).await;
+        let card = seen.iter().find_map(|(_, e)| match e {
+            SessionEvent::ApprovalRequested { approval } => Some(approval.summary.clone()),
+            _ => None,
+        });
+        assert!(
+            card.is_some_and(|c| c.contains("Guardian wants your OK")),
+            "{judge}"
+        );
+        assert!(!env.ws.join("used.txt").exists());
+    }
+}
+
+async fn jobs_of(c: &mut Client) -> Vec<wot_protocol::JobInfo> {
+    match c.request(Op::ListJobs { bot: None }).await.unwrap() {
+        ServerMessage::Jobs { jobs, .. } => jobs,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+async fn make_job(
+    c: &mut Client,
+    kind: &str,
+    name: &str,
+    cron: &str,
+    task: &str,
+    script: &str,
+    secrets: &[&str],
+) -> Result<wot_protocol::JobInfo, ClientError> {
+    c.request(Op::CreateJob {
+        bot: BotId("default".into()),
+        name: name.into(),
+        kind: kind.into(),
+        cron: cron.into(),
+        task: task.into(),
+        script: script.into(),
+        secrets: secrets.iter().map(|s| (*s).to_owned()).collect(),
+    })
+    .await?;
+    Ok(jobs_of(c)
+        .await
+        .into_iter()
+        .find(|j| j.name == name)
+        .unwrap())
+}
+
+fn runs_of(env: &Env, job: &str) -> Vec<wot_protocol::RunInfo> {
+    env.daemon
+        .journal()
+        .store()
+        .list_runs(Some(job), None, 50)
+        .unwrap()
+}
+
+async fn finished_run(env: &Env, job: &str, n: usize) -> wot_protocol::RunInfo {
+    eventually("the run to finish", || {
+        let r = runs_of(env, job);
+        r.len() >= n
+            && r.iter()
+                .all(|x| x.status != wot_protocol::RunStatus::Running)
+    })
+    .await;
+    runs_of(env, job).remove(0)
+}
+
+#[tokio::test]
+async fn an_agent_job_runs_a_sub_agent_that_reports_to_the_job_not_the_wot() {
+    use wot_protocol::RunStatus;
+    let env = start(vec![
+        say("Posted the update.\nSTATUS: success"),
+        say("Could not log in.\nSTATUS: failed - the token was rejected"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    // Bad definitions are refused.
+    assert!(
+        make_job(&mut c, "agent", "a", "nonsense", "t", "", &[])
+            .await
+            .is_err()
+    );
+    assert!(
+        make_job(&mut c, "agent", "a", "0 9 * * *", "", "", &[])
+            .await
+            .is_err()
+    );
+    assert!(
+        make_job(&mut c, "script", "a", "0 9 * * *", "", "", &[])
+            .await
+            .is_err()
+    );
+    let job = make_job(
+        &mut c,
+        "agent",
+        "linkedin",
+        "0 9 * * 1-5",
+        "Post today's update",
+        "",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // Due: the timetable starts it (once), the sub-agent works in a session of its own.
+    let at = job.next_run_ms.unwrap();
+    env.daemon.job_tick(at - 1000);
+    assert!(runs_of(&env, &job.id).is_empty());
+    env.daemon.job_tick(at + 2000);
+    env.daemon.job_tick(at + 3000);
+    let run = finished_run(&env, &job.id, 1).await;
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert!(run.report.contains("Posted the update"));
+    assert_eq!(runs_of(&env, &job.id).len(), 1, "one slot, one run");
+    let j = jobs_of(&mut c).await.remove(0);
+    assert_eq!(j.last_status, Some(RunStatus::Succeeded));
+
+    // The run's session is marked as a job run, and nothing was sent to the wot's own chats.
+    let sessions = env.daemon.journal().store().list_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].kind.as_deref(), Some("job"));
+    let first = &texts(
+        &env,
+        &run.session.clone().map(wot_protocol::SessionId).unwrap(),
+    )[0]
+    .1;
+    assert!(first.contains("Post today's update") && first.contains("Notes file"));
+
+    // The next run is told what the previous one reported; the sub-agent has no jobs/delegate tools.
+    c.request(Op::RunJob { id: job.id.clone() }).await.unwrap();
+    let second = finished_run(&env, &job.id, 2).await;
+    assert_eq!(
+        second.status,
+        RunStatus::Failed,
+        "STATUS: failed is honoured"
+    );
+    assert!(second.report.contains("token was rejected"));
+    let req = env.llm.requests().pop().unwrap();
+    let sent = format!("{:?}", req.messages);
+    assert!(sent.contains("previous runs reported") && sent.contains("Posted the update"));
+    let tools: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
+    assert!(tools.contains(&"http".to_owned()));
+    assert!(
+        !tools.iter().any(|t| t == "job" || t == "delegate"),
+        "{tools:?}"
+    );
+
+    // History is queryable, newest first.
+    let ServerMessage::Runs { runs, .. } = c
+        .request(Op::ListRuns {
+            job: Some(job.id.clone()),
+            bot: None,
+            limit: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected runs");
+    };
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].status, RunStatus::Failed);
+
+    // A run missed by more than 12 hours is skipped, not run late.
+    let next = jobs_of(&mut c).await[0].next_run_ms.unwrap();
+    env.daemon.job_tick(next + 13 * 3_600_000);
+    assert_eq!(runs_of(&env, &job.id).len(), 2);
+    assert!(
+        jobs_of(&mut c).await[0]
+            .last_summary
+            .as_deref()
+            .is_some_and(|r| r.starts_with("skipped"))
+    );
+}
+
+#[tokio::test]
+async fn script_jobs_run_without_ai_and_record_the_outcome() {
+    use wot_protocol::RunStatus;
+    let env = start(vec![]).await;
+    let mut c = connect(&env).await;
+    let bot_dir = env._dir.0.join("bots").join("default");
+    c.request(Op::SetSecret {
+        bot: BotId("default".into()),
+        name: "TOKEN".into(),
+        value: wot_protocol::SecretValue("script-secret-123456".into()),
+        description: String::new(),
+        shared: false,
+        autonomous: false,
+        hosts: vec![],
+    })
+    .await
+    .unwrap();
+    let ok = make_job(
+        &mut c,
+        "script",
+        "backup",
+        "0 3 * * *",
+        "",
+        "echo hello; printf %s \"$TOKEN\" > token.txt; echo \"t=$TOKEN\"",
+        &["TOKEN"],
+    )
+    .await
+    .unwrap();
+    c.request(Op::RunJob { id: ok.id.clone() }).await.unwrap();
+    let run = finished_run(&env, &ok.id, 1).await;
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert!(run.report.contains("hello"));
+    assert!(run.report.contains("[secret:TOKEN]") && !run.report.contains("script-secret-123456"));
+    assert_eq!(
+        std::fs::read_to_string(bot_dir.join("token.txt")).unwrap(),
+        "script-secret-123456"
+    );
+
+    let bad = make_job(
+        &mut c,
+        "script",
+        "broken",
+        "0 4 * * *",
+        "",
+        "echo nope >&2; exit 3",
+        &[],
+    )
+    .await
+    .unwrap();
+    c.request(Op::RunJob { id: bad.id.clone() }).await.unwrap();
+    let run = finished_run(&env, &bad.id, 1).await;
+    assert_eq!(run.status, RunStatus::Failed);
+    assert!(run.report.contains("exit: 3") && run.report.contains("nope"));
+    let j = jobs_of(&mut c)
+        .await
+        .into_iter()
+        .find(|j| j.name == "broken")
+        .unwrap();
+    assert_eq!(j.last_status, Some(RunStatus::Failed));
+    // No LLM was ever called, and no session was created.
+    assert!(env.llm.requests().is_empty());
+    assert!(
+        env.daemon
+            .journal()
+            .store()
+            .list_sessions()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn risky_job(judge: &str, then: &str) -> (Env, wot_protocol::RunInfo) {
+    let env = start(vec![
+        call("c1", "bash", json!({"command": "touch made-by-job"})),
+        say(judge),
+        say(then),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let job = make_job(
+        &mut c,
+        "agent",
+        "tidy",
+        "0 9 * * *",
+        "Do the thing",
+        "",
+        &[],
+    )
+    .await
+    .unwrap();
+    c.request(Op::RunJob { id: job.id.clone() }).await.unwrap();
+    let run = finished_run(&env, &job.id, 1).await;
+    (env, run)
+}
+
+#[tokio::test]
+async fn an_unattended_sub_agent_never_asks_the_guardian_decides_and_only_an_unsure_one_stops_the_run()
+ {
+    use wot_protocol::RunStatus;
+    let bot_file = |e: &Env| e._dir.0.join("bots").join("default").join("made-by-job");
+
+    let (env, run) = risky_job(
+        r#"{"verdict":"allow","reason":"part of the task"}"#,
+        "Done.\nSTATUS: success",
+    )
+    .await;
+    assert_eq!(run.status, RunStatus::Succeeded, "{}", run.report);
+    assert!(bot_file(&env).exists());
+    let events = env
+        .daemon
+        .journal()
+        .store()
+        .events_since(&wot_protocol::SessionId(run.session.unwrap()), 0)
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|(_, e)| matches!(e, SessionEvent::ApprovalRequested { .. }))
+    );
+
+    let (env, run) = risky_job(
+        r#"{"verdict":"deny","reason":"deleting things the task never mentioned"}"#,
+        "I was not allowed to.\nSTATUS: failed - blocked by the guardian",
+    )
+    .await;
+    assert_eq!(run.status, RunStatus::Failed);
+    assert!(!bot_file(&env).exists());
+
+    let (env, run) = risky_job(
+        r#"{"verdict":"ask","reason":"not sure this is wanted"}"#,
+        "unused",
+    )
+    .await;
+    assert_eq!(run.status, RunStatus::Blocked);
+    assert!(run.report.contains("needs the owner") && run.report.contains("not sure"));
+    assert!(!bot_file(&env).exists());
+}
+
+#[tokio::test]
+async fn a_wot_delegates_to_a_sub_agent_and_gets_the_report_back() {
+    use wot_protocol::RunStatus;
+    let env = start(vec![
+        call(
+            "c1",
+            "delegate",
+            json!({"action": "start", "name": "research", "task": "Find the capital of France"}),
+        ),
+        say("The capital is Paris.\nSTATUS: success"),
+        say("The sub-agent says Paris."),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(
+        &mut c,
+        &s,
+        "what is the capital of France? use a sub-agent",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    let _ = drain(&mut c, ApprovalDecision::Deny).await;
+    let events = env.daemon.journal().store().events_since(&s, 0).unwrap();
+    assert!(events.iter().any(|(_, e)| matches!(
+        e,
+        SessionEvent::ToolCallFinished { ok: true, output, .. } if output.contains("capital is Paris")
+    )));
+    let runs = env
+        .daemon
+        .journal()
+        .store()
+        .list_runs(None, Some("default"), 10)
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        (runs[0].kind.as_str(), runs[0].status),
+        ("delegate", RunStatus::Succeeded)
+    );
+    // The sub-agent worked in the same workspace and its own session, hidden from the chat list.
+    let sub = env
+        .daemon
+        .journal()
+        .store()
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|x| x.kind.as_deref() == Some("sub"))
+        .expect("a sub session");
+    assert_eq!(
+        std::fs::canonicalize(sub.workspace.unwrap()).unwrap(),
+        std::fs::canonicalize(&env.ws).unwrap()
+    );
+    // The sub-agent was told it is unattended and has no delegate tool.
+    let sub_req = &env.llm.requests()[1];
+    assert!(format!("{:?}", sub_req.messages).contains("You are a sub-agent of @default"));
+    assert!(!sub_req.tools.iter().any(|t| t.name == "delegate"));
+}
+
+#[tokio::test]
+async fn the_wot_chooses_the_sub_agents_model_effort_and_tools() {
+    let env = start(vec![
+        call(
+            "c1",
+            "delegate",
+            json!({"action": "start", "name": "scout", "task": "look around",
+                   "model": "cheap-model", "effort": "low", "tools": ["read_only"]}),
+        ),
+        say("nothing\nSTATUS: success"),
+        call(
+            "c2",
+            "delegate",
+            json!({"action": "start", "name": "bad", "task": "x", "tools": ["rm -rf"]}),
+        ),
+        say("ok"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "scout", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    let _ = drain(&mut c, ApprovalDecision::Deny).await;
+    let reqs = env.llm.requests();
+    let main_tools = reqs[0].tools.len();
+    let sub = &reqs[1];
+    assert_eq!(sub.model, "cheap-model");
+    let mut names: Vec<&str> = sub.tools.iter().map(|t| t.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["memory", "read", "skill"]);
+    assert!(main_tools > names.len());
+    assert_eq!(
+        format!("{:?}", sub.reasoning_effort),
+        "Some(Low)",
+        "effort is passed through"
+    );
+    // The parent keeps its own model, and an unknown tool name is refused with a tool error.
+    assert_ne!(reqs[0].model, "cheap-model");
+    send(&mut c, &s, "again", "k2", TurnOptions::default())
+        .await
+        .unwrap();
+    let _ = drain(&mut c, ApprovalDecision::Deny).await;
+    let events = env.daemon.journal().store().events_since(&s, 0).unwrap();
+    assert!(events.iter().any(|(_, e)| matches!(
+        e,
+        SessionEvent::ToolCallFinished { ok: false, output, .. } if output.contains("unknown tool")
+    )));
+}
+
+#[tokio::test]
+async fn a_wot_creates_its_own_job_after_one_approval_and_can_read_back_what_happened() {
+    let env = start(vec![
+        call(
+            "c1",
+            "job",
+            json!({"action": "create", "name": "too-fast", "kind": "agent", "cron": "*/5 * * * *", "task": "x"}),
+        ),
+        call(
+            "c2",
+            "job",
+            json!({"action": "create", "name": "cleanup", "kind": "script", "cron": "0 3 * * *", "script": "echo cleaning"}),
+        ),
+        call("c3", "job", json!({"action": "list"})),
+        say("done"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(
+        &mut c,
+        &s,
+        "set up a nightly cleanup",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    let tail = drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    // Each creation asked once, and the card for a script shows the script itself.
+    assert_eq!(approval_count(&tail), 2);
+    let cards: Vec<String> = tail
+        .iter()
+        .filter_map(|(_, e)| match e {
+            SessionEvent::ApprovalRequested { approval } => Some(approval.summary.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        cards[1].contains("SCRIPT job")
+            && cards[1].contains("echo cleaning")
+            && cards[1].contains("no AI")
+    );
+    eventually("the turn", || env.daemon.running_turns() == 0).await;
+    let events = env.daemon.journal().store().events_since(&s, 0).unwrap();
+    let finished: Vec<(bool, String)> = events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            SessionEvent::ToolCallFinished { ok, output, .. } => Some((*ok, output.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !finished[0].0 && finished[0].1.contains("minimum"),
+        "{finished:?}"
+    );
+    assert!(finished[1].0, "{finished:?}");
+    assert!(finished[2].1.contains("cleanup (script)") && finished[2].1.contains("never run"));
+    let list = jobs_of(&mut c).await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(
+        (
+            list[0].name.as_str(),
+            list[0].kind.as_str(),
+            list[0].bot.as_str()
+        ),
+        ("cleanup", "script", "default")
+    );
+}

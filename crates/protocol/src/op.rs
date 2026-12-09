@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{ApprovalId, BotId, ReqId, SessionId};
+use crate::{ApprovalId, BotId, ReqId, SecretValue, SessionId};
 
 /// Everything a client sends to the daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -138,6 +138,87 @@ pub enum Op {
     /// Drop a queued message.
     RemoveQueued {
         session: SessionId,
+        id: String,
+    },
+    /// Answer a wot's request for a secret: the value, or `None` to decline. Not logged.
+    SubmitSecret {
+        session: SessionId,
+        request: String,
+        #[serde(default)]
+        value: Option<SecretValue>,
+        /// Let the wot use it without asking every time (a guardian reviews each use).
+        #[serde(default)]
+        autonomous: bool,
+        /// Where it may be sent; `None` keeps what the wot suggested.
+        #[serde(default)]
+        hosts: Option<Vec<String>>,
+    },
+    /// Stored secrets visible to `bot` (its own and the shared ones). Names only.
+    ListSecrets {
+        bot: BotId,
+    },
+    /// Store a secret ahead of time. `shared` makes it visible to every wot.
+    SetSecret {
+        bot: BotId,
+        name: String,
+        value: SecretValue,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        shared: bool,
+        #[serde(default)]
+        autonomous: bool,
+        #[serde(default)]
+        hosts: Vec<String>,
+    },
+    DeleteSecret {
+        bot: BotId,
+        name: String,
+        #[serde(default)]
+        shared: bool,
+    },
+    /// Jobs (all, or one wot's).
+    ListJobs {
+        #[serde(default)]
+        bot: Option<BotId>,
+    },
+    /// Create a job for `bot`, run whenever the 5-field `cron` (daemon local time) matches.
+    /// `kind` `agent`: a sub-agent does `task`. `kind` `script`: `script` runs with no AI.
+    CreateJob {
+        bot: BotId,
+        name: String,
+        kind: String,
+        cron: String,
+        #[serde(default)]
+        task: String,
+        #[serde(default)]
+        script: String,
+        #[serde(default)]
+        secrets: Vec<String>,
+    },
+    /// Pause or resume a job (by id).
+    SetJob {
+        id: String,
+        enabled: bool,
+    },
+    DeleteJob {
+        id: String,
+    },
+    /// Run a job now, without changing its timetable.
+    RunJob {
+        id: String,
+    },
+    /// Recent runs, newest first: of one job, of one wot, or all.
+    ListRuns {
+        #[serde(default)]
+        job: Option<String>,
+        #[serde(default)]
+        bot: Option<BotId>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Stop a running sub-agent.
+    CancelRun {
         id: String,
     },
     /// Answer a pending approval card.

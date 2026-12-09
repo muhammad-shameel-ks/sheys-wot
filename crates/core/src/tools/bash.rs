@@ -22,6 +22,9 @@ pub struct BashTool;
 struct BashArgs {
     command: String,
     timeout_secs: Option<u64>,
+    /// Names of vault secrets to expose as environment variables for this command.
+    #[serde(default)]
+    secrets: Vec<String>,
 }
 
 /// Head + tail of a stream, so memory stays bounded however much a command prints.
@@ -81,6 +84,13 @@ impl Captured {
     }
 }
 
+/// Does this call ask for any secret?
+pub fn uses_secrets(args: &Value) -> bool {
+    args.get("secrets")
+        .and_then(Value::as_array)
+        .is_some_and(|s| !s.is_empty())
+}
+
 impl Tool for BashTool {
     fn name(&self) -> &'static str {
         "bash"
@@ -98,7 +108,8 @@ impl Tool for BashTool {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout_secs": {"type": "integer", "description": "Default 120, max 900"}
+                    "timeout_secs": {"type": "integer", "description": "Default 120, max 900"},
+                    "secrets": {"type": "array", "items": {"type": "string"}, "description": "Names of stored secrets to expose to this command as environment variables (see the secret tool). Values are hidden from the output."}
                 },
                 "required": ["command"]
             }),
@@ -106,6 +117,9 @@ impl Tool for BashTool {
     }
 
     fn risk(&self, args: &Value, workspace: &Path) -> Risk {
+        if uses_secrets(args) {
+            return Risk::Other; // a command holding credentials is never "read-only"
+        }
         match args.get("command").and_then(Value::as_str) {
             Some(cmd) if super::safe_bash::is_read_only(cmd, workspace) => Risk::ReadOnly,
             _ => Risk::Other,
@@ -114,7 +128,17 @@ impl Tool for BashTool {
 
     fn approval_summary(&self, args: &Value) -> Option<String> {
         let cmd = args.get("command").and_then(Value::as_str).unwrap_or("?");
-        Some(bound(&format!("$ {cmd}"), 500))
+        let with = match args.get("secrets").and_then(Value::as_array) {
+            Some(s) if !s.is_empty() => format!(
+                "  [with secrets: {}]",
+                s.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            _ => String::new(),
+        };
+        Some(bound(&format!("$ {cmd}{with}"), 500))
     }
 
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult> {
@@ -142,6 +166,23 @@ impl Tool for BashTool {
             for key in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"] {
                 if let Ok(v) = std::env::var(key) {
                     cmd.env(key, v);
+                }
+            }
+            if !a.secrets.is_empty() {
+                let Some(v) = &ctx.vault else {
+                    return ToolResult::err("the secret vault is not available");
+                };
+                match v.vault.resolve(&v.bot, &a.secrets, crate::memory::now_ms()) {
+                    Ok(pairs) => {
+                        for (name, value) in pairs {
+                            cmd.env(name, value);
+                        }
+                    }
+                    Err(e) => {
+                        return ToolResult::err(format!(
+                            "{e}. Ask the user with the secret tool (action `request`)."
+                        ));
+                    }
                 }
             }
             #[cfg(unix)]
@@ -217,6 +258,9 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            vault: None,
+            jobs: None,
+            delegator: None,
             memory: None,
         };
         let r = BashTool
@@ -238,6 +282,9 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            vault: None,
+            jobs: None,
+            delegator: None,
             memory: None,
         };
         let r = BashTool.call(&c, json!({"command": "env"})).await;
@@ -260,6 +307,9 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            vault: None,
+            jobs: None,
+            delegator: None,
             memory: None,
         };
         let r = BashTool
@@ -279,6 +329,9 @@ mod tests {
         let d = TempDir::new();
         let c = ToolCtx {
             workspace: d.path().to_path_buf(),
+            vault: None,
+            jobs: None,
+            delegator: None,
             memory: None,
         };
         let started = std::time::Instant::now();

@@ -3,8 +3,10 @@ mod ui;
 mod auth;
 mod compact;
 mod daemon_ctl;
+mod job;
 mod memory;
 mod run;
+mod secret;
 mod sessions;
 mod skills;
 mod web;
@@ -40,6 +42,10 @@ enum Cmd {
     Mode(auth::ModeCmdArgs),
     /// Turn background learning (skill review, idle dreaming, skill upkeep) on or off
     Passive(auth::PassiveArgs),
+    /// Recurring jobs a wot owns: a sub-agent does a task, or a script runs (add, list, runs, ...)
+    Job(job::JobArgs),
+    /// API keys wots can use but never read (list, set, delete)
+    Secret(secret::SecretArgs),
     /// Runaway protection: stuck detector and per-run token cap
     Guard(auth::GuardArgs),
     /// Configure context compaction (method, window, the cheap summary model)
@@ -71,6 +77,8 @@ async fn main() -> ExitCode {
         Cmd::Effort(a) => auth::effort(a).map(|_| ExitCode::SUCCESS),
         Cmd::Mode(a) => auth::mode(a).map(|_| ExitCode::SUCCESS),
         Cmd::Passive(a) => auth::passive(a).map(|_| ExitCode::SUCCESS),
+        Cmd::Job(a) => job::job(a).await.map(|_| ExitCode::SUCCESS),
+        Cmd::Secret(a) => secret::secret(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Guard(a) => auth::guard(a).map(|_| ExitCode::SUCCESS),
         Cmd::Compaction(a) => compact::compaction(a).map(|_| ExitCode::SUCCESS),
         Cmd::Compact(a) => compact::compact(a).await.map(|_| ExitCode::SUCCESS),

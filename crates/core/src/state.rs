@@ -10,8 +10,11 @@ use wot_protocol::{
 pub fn next_status(current: SessionStatus, event: &SessionEvent) -> SessionStatus {
     use SessionEvent as E;
     match event {
-        E::UserMessage { .. } | E::Resumed | E::ApprovalResolved { .. } => SessionStatus::Running,
-        E::ApprovalRequested { .. } => SessionStatus::AwaitingApproval,
+        E::UserMessage { .. }
+        | E::Resumed
+        | E::ApprovalResolved { .. }
+        | E::SecretResolved { .. } => SessionStatus::Running,
+        E::ApprovalRequested { .. } | E::SecretRequested { .. } => SessionStatus::AwaitingApproval,
         E::Paused { .. } => SessionStatus::Paused,
         E::TurnCompleted { .. } | E::TurnFailed { .. } => SessionStatus::Idle,
         _ => current,
@@ -33,6 +36,7 @@ pub fn fold<'a>(
         spend: Spend::default(),
         notices: Vec::new(),
         queue: Vec::new(),
+        pending_secrets: Vec::new(),
     };
 
     for ev in events {
@@ -57,6 +61,8 @@ pub fn fold<'a>(
                     }),
                 }
             }
+            SessionEvent::SecretRequested { request } => snap.pending_secrets.push(request.clone()),
+            SessionEvent::SecretResolved { id, .. } => snap.pending_secrets.retain(|r| &r.id != id),
             SessionEvent::MessageQueued { id, text } => snap.queue.push(QueuedMessage {
                 id: id.clone(),
                 text: text.clone(),

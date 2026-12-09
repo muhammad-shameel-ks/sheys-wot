@@ -4,6 +4,7 @@ import type { Message } from "./Message";
 import type { Notice } from "./Notice";
 import type { PendingApproval } from "./PendingApproval";
 import type { QueuedMessage } from "./QueuedMessage";
+import type { SecretRequest } from "./SecretRequest";
 import type { SessionId } from "./SessionId";
 import type { SessionStatus } from "./SessionStatus";
 import type { Spend } from "./Spend";
@@ -14,6 +15,10 @@ export type SessionSnapshot = { id: SessionId, bot: BotId, status: SessionStatus
  * client that connects later can show them where they happened.
  */
 notices: Array<Notice>, 
+/**
+ * Secrets the wot is waiting for the user to enter.
+ */
+pending_secrets: Array<SecretRequest>, 
 /**
  * Messages waiting for the running turn to end, oldest first.
  */

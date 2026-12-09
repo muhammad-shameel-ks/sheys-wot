@@ -11,4 +11,9 @@ workspace: string | null,
 /**
  * Set when another wot opened this session by @-mentioning this one: that wot.
  */
-peer: BotId | null, updated_at_ms: number, };
+peer: BotId | null, updated_at_ms: number, 
+/**
+ * `sub` (delegated sub-agent) or `job` (a job run); absent for ordinary chats. UIs show
+ * these under their job or run rather than in the chat list.
+ */
+kind: string | null, };

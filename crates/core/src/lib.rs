@@ -5,7 +5,9 @@
 pub mod agent;
 pub mod compact;
 pub mod credentials;
+pub mod guardian;
 pub mod history;
+pub mod jobs;
 pub mod journal;
 pub mod llm;
 pub mod memory;
@@ -17,6 +19,7 @@ pub mod state;
 pub mod store;
 pub mod stuck;
 pub mod tools;
+pub mod vault;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

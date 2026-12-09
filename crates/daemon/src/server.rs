@@ -225,6 +225,11 @@ impl Conn {
                     self.send(ServerMessage::SessionCreated { req_id, session })
                         .await
                 }
+                Ok(Reply::Jobs(jobs)) => self.send(ServerMessage::Jobs { req_id, jobs }).await,
+                Ok(Reply::Runs(runs)) => self.send(ServerMessage::Runs { req_id, runs }).await,
+                Ok(Reply::Secrets(secrets)) => {
+                    self.send(ServerMessage::Secrets { req_id, secrets }).await
+                }
                 Ok(Reply::Bots(bots)) => self.send(ServerMessage::Bots { req_id, bots }).await,
                 Ok(Reply::Tidied {
                     stale,
