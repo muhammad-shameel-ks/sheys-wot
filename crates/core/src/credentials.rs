@@ -14,31 +14,7 @@ pub const OPENCODE_GO: &str = "opencode-go";
 /// Environment variable that overrides any stored OpenCode Go key.
 pub const OPENCODE_KEY_ENV: &str = "OPENCODE_API_KEY";
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn dir_from(override_var: &str, xdg_var: &str, home_rel: &str) -> PathBuf {
-    if let Some(p) = std::env::var_os(override_var).filter(|v| !v.is_empty()) {
-        return PathBuf::from(p);
-    }
-    if let Some(p) = std::env::var_os(xdg_var).filter(|v| !v.is_empty()) {
-        return PathBuf::from(p).join("sheys-wot");
-    }
-    home().join(home_rel).join("sheys-wot")
-}
-
-/// `$WOT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/sheys-wot`, else `~/.config/sheys-wot`.
-pub fn config_dir() -> PathBuf {
-    dir_from("WOT_CONFIG_DIR", "XDG_CONFIG_HOME", ".config")
-}
-
-/// `$WOT_DATA_DIR`, else `$XDG_DATA_HOME/sheys-wot`, else `~/.local/share/sheys-wot`.
-pub fn data_dir() -> PathBuf {
-    dir_from("WOT_DATA_DIR", "XDG_DATA_HOME", ".local/share")
-}
+pub use crate::paths::{config_dir, data_dir};
 
 #[derive(Serialize, Deserialize, Default)]
 struct File {

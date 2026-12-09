@@ -144,11 +144,17 @@ pub fn resolve_path(workspace: &Path, p: &str) -> Result<PathBuf, String> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod testutil {
+#[cfg(any(test, feature = "testing"))]
+pub mod testutil {
     use std::path::{Path, PathBuf};
 
     pub struct TempDir(pub PathBuf);
+
+    impl Default for TempDir {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
 
     impl TempDir {
         pub fn new() -> Self {

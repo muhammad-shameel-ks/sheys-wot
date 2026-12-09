@@ -7,6 +7,19 @@ use serde_json::Value;
 use super::LlmError;
 
 pub const GO_ROOT: &str = "https://opencode.ai/inference/go";
+
+/// API root; `WOT_GO_ROOT` overrides it (tests, proxies, offline demos).
+pub fn go_root() -> String {
+    std::env::var("WOT_GO_ROOT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| GO_ROOT.to_owned())
+}
+
+/// Chat-completions endpoint under [`go_root`].
+pub fn chat_url() -> String {
+    format!("{}/openai/v1/chat/completions", go_root())
+}
 const UA: &str = concat!("sheys-wot/", env!("CARGO_PKG_VERSION"));
 
 /// One rate-limit window as reported by `GET /v1/usage`.

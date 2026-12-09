@@ -3,4 +3,8 @@ import type { BotId } from "./BotId";
 import type { SessionId } from "./SessionId";
 import type { SessionStatus } from "./SessionStatus";
 
-export type SessionSummary = { id: SessionId, bot: BotId, status: SessionStatus, updated_at_ms: number, };
+export type SessionSummary = { id: SessionId, bot: BotId, status: SessionStatus, 
+/**
+ * Directory the agent works in (absent for sessions created before workspaces existed).
+ */
+workspace: string | null, updated_at_ms: number, };

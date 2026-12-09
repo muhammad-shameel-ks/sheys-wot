@@ -7,7 +7,11 @@ pub mod credentials;
 pub mod history;
 pub mod journal;
 pub mod llm;
+pub mod paths;
 pub mod settings;
 pub mod state;
 pub mod store;
 pub mod tools;
+
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;

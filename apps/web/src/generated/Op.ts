@@ -3,6 +3,7 @@ import type { ApprovalDecision } from "./ApprovalDecision";
 import type { ApprovalId } from "./ApprovalId";
 import type { BotId } from "./BotId";
 import type { SessionId } from "./SessionId";
+import type { TurnOptions } from "./TurnOptions";
 
 /**
  * Commands a client can submit. The core is UI-agnostic: it only ever sees `Op`s.
@@ -11,4 +12,4 @@ export type Op = { "type": "hello", client: string, protocol_version: number,
 /**
  * Per-device token (revocable). `None` on trusted local sockets.
  */
-token: string | null, } | { "type": "list_bots" } | { "type": "list_sessions" } | { "type": "create_session", bot: BotId, } | { "type": "subscribe", session: SessionId, since_seq: bigint | null, } | { "type": "unsubscribe", session: SessionId, } | { "type": "send_message", session: SessionId, text: string, idempotency_key: string, } | { "type": "approve", approval: ApprovalId, decision: ApprovalDecision, } | { "type": "cancel", session: SessionId, } | { "type": "resume", session: SessionId, };
+token: string | null, } | { "type": "list_bots" } | { "type": "list_sessions" } | { "type": "create_session", bot: BotId, workspace: string | null, } | { "type": "subscribe", session: SessionId, since_seq: bigint | null, } | { "type": "unsubscribe", session: SessionId, } | { "type": "send_message", session: SessionId, text: string, idempotency_key: string, options: TurnOptions, } | { "type": "approve", approval: ApprovalId, decision: ApprovalDecision, } | { "type": "cancel", session: SessionId, } | { "type": "resume", session: SessionId, };

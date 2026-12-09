@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Test support (ScriptedLlm, TempDir) for downstream crates' tests.
+testing = []
+
 [dependencies]
 futures-util = "0.3.34"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }

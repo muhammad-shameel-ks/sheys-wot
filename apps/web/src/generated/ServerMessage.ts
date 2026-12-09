@@ -12,4 +12,4 @@ import type { SessionSummary } from "./SessionSummary";
  *
  * Handshake: `Hello` -> (client sends `Op::Hello`) -> `Snapshot` -> `Delta`...
  */
-export type ServerMessage = { "type": "hello", protocol_version: number, server_version: string, } | { "type": "snapshot", session: SessionSnapshot, seq: bigint, } | { "type": "delta", seq: bigint, session: SessionId, event: SessionEvent, } | { "type": "bots", bots: Array<BotInfo>, } | { "type": "sessions", sessions: Array<SessionSummary>, } | { "type": "ack", req_id: ReqId, } | { "type": "error", req_id: ReqId | null, code: ErrorCode, message: string, };
+export type ServerMessage = { "type": "hello", protocol_version: number, server_version: string, } | { "type": "snapshot", session: SessionSnapshot, seq: bigint, } | { "type": "delta", seq: bigint, session: SessionId, event: SessionEvent, } | { "type": "bots", req_id: ReqId, bots: Array<BotInfo>, } | { "type": "sessions", req_id: ReqId, sessions: Array<SessionSummary>, } | { "type": "ack", req_id: ReqId, } | { "type": "session_created", req_id: ReqId, session: SessionId, } | { "type": "error", req_id: ReqId | null, code: ErrorCode, message: string, };

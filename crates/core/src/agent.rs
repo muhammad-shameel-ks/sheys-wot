@@ -122,13 +122,16 @@ enum CallFlow {
     Cancelled,
 }
 
+/// Tools a user approved "for this session", keyed by session.
+pub type AllowList = Arc<Mutex<HashMap<SessionId, HashSet<String>>>>;
+
 pub struct Agent {
     journal: Arc<Journal>,
     llm: Arc<dyn LlmBackend>,
     tools: ToolRegistry,
     approver: Arc<dyn Approver>,
     cfg: AgentConfig,
-    session_allow: Mutex<HashMap<SessionId, HashSet<String>>>,
+    session_allow: AllowList,
 }
 
 impl Agent {
@@ -144,8 +147,15 @@ impl Agent {
             tools: ToolRegistry::standard(),
             approver,
             cfg,
-            session_allow: Mutex::new(HashMap::new()),
+            session_allow: AllowList::default(),
         }
+    }
+
+    /// Share the "approve for session" memory with other `Agent` instances (the daemon
+    /// builds a fresh agent per turn but the memory must outlive it).
+    pub fn with_allow_list(mut self, allow: AllowList) -> Self {
+        self.session_allow = allow;
+        self
     }
 
     fn append(&self, session: &SessionId, ev: SessionEvent) -> Result<(), AgentError> {
@@ -518,78 +528,14 @@ impl Agent {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::llm::{LlmEvent, TokenUsage};
+    use crate::llm::LlmEvent;
     use crate::store::Store;
+    use crate::testing::{ScriptedLlm, call, say};
     use crate::tools::testutil::TempDir;
     use wot_protocol::{BotId, SessionStatus};
-
-    struct ScriptedLlm {
-        scripts: Mutex<VecDeque<Result<Vec<LlmEvent>, LlmError>>>,
-        requests: Mutex<Vec<ChatRequest>>,
-    }
-
-    impl ScriptedLlm {
-        fn new(scripts: Vec<Result<Vec<LlmEvent>, LlmError>>) -> Arc<Self> {
-            Arc::new(Self {
-                scripts: Mutex::new(scripts.into()),
-                requests: Mutex::new(Vec::new()),
-            })
-        }
-        fn requests(&self) -> Vec<ChatRequest> {
-            self.requests.lock().unwrap().clone()
-        }
-    }
-
-    impl LlmBackend for ScriptedLlm {
-        fn stream<'a>(
-            &'a self,
-            req: &'a ChatRequest,
-            _: Option<&'a str>,
-        ) -> BoxFuture<'a, Result<LlmStream, LlmError>> {
-            Box::pin(async move {
-                self.requests.lock().unwrap().push(req.clone());
-                let next = self
-                    .scripts
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .unwrap_or_else(|| Err(LlmError::Api("script exhausted".into())))?;
-                let (tx, rx) = tokio::sync::mpsc::channel(next.len() + 1);
-                for ev in next {
-                    tx.try_send(Ok(ev)).unwrap();
-                }
-                Ok(rx)
-            })
-        }
-    }
-
-    fn say(s: &str) -> Result<Vec<LlmEvent>, LlmError> {
-        Ok(vec![
-            LlmEvent::TextDelta(s.into()),
-            LlmEvent::Usage(TokenUsage {
-                input_tokens: 10,
-                output_tokens: 2,
-                cached_tokens: 0,
-            }),
-            LlmEvent::Finish("stop".into()),
-        ])
-    }
-
-    fn call(id: &str, name: &str, args: Value) -> Result<Vec<LlmEvent>, LlmError> {
-        Ok(vec![
-            LlmEvent::ToolCallDelta {
-                index: 0,
-                id: Some(id.into()),
-                name: Some(name.into()),
-                arguments: Some(args.to_string()),
-            },
-            LlmEvent::Finish("tool_calls".into()),
-        ])
-    }
 
     struct Harness {
         agent: Agent,
@@ -606,7 +552,10 @@ mod tests {
     ) -> Harness {
         let dir = TempDir::new();
         let journal = Arc::new(Journal::new(Store::open_in_memory().unwrap()));
-        let session = journal.store().create_session(&BotId("t".into())).unwrap();
+        let session = journal
+            .store()
+            .create_session(&BotId("t".into()), None)
+            .unwrap();
         let llm = ScriptedLlm::new(scripts);
         let mut cfg = AgentConfig::new(vec!["m1".into()], dir.path());
         tweak(&mut cfg);
