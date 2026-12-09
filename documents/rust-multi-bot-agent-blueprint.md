@@ -1,0 +1,147 @@
+# Project Blueprint: Custom Rust Multi-Bot Agent (Grok Bot Alternative)
+
+A complete reference covering the 2026 Grok Bot alternative landscape, our interim daily-driver choice, the open-source architectural patterns to steal, the unbiased tech stack, critical blind spots, and the phased build roadmap.
+
+---
+
+## 1. Market Landscape & Interim Daily Driver
+
+While building the custom daemon, **Rakazo (`elie222/rakazo`)** is the interim daily driver.
+
+### Why Rakazo Wins Over the Other Contenders
+
+* **Rakazo (`elie222/rakazo` — Apache-2.0):** 100% free for personal and commercial self-hosting with zero vendor cloud lock-in (local Postgres auth). Gives every bot its own isolated Docker/VM sandbox, routes per bot across BYOK APIs, Ollama, and consumer plans, bridges to 6 chat apps (WhatsApp, Telegram, Slack, Teams, SMS, iMessage), and ships a 4.6★ Android app + GitHub APK with remote desktop control.
+* *Setup Gotchas:* Pair it with self-hosted **Hindsight** or **Honcho** in `Settings - Memory` to match Hermes-level recall (built-in `MEMORY.md` is capped at 4 KB). Use **direct API keys** instead of unpinned OpenRouter routing to avoid a known bug that can trigger 10× pricier provider routing. Use the built-in `~/.hermes/` importer to migrate existing bots.
+
+
+* **OpenBot (`openbot.run` / Synthetify — PolyForm Noncommercial):** Best consumer Android/Wear OS app (4.9★) and slickest local CLI wrapper, but **not open source** ($12+/mo for commercial/work use), forces an `openbot.run` email OTP login even when self-hosted, and defaults to unsafe `danger-full-access` on the host machine.
+* **OpenMausBot (`milind-soni/OpenMausBot` — Apache-2.0 core):** Strong local wrapper for 16 desktop CLIs with a 4.4★ voice-calling Android app, but lacks free WhatsApp/Telegram bridges, requires the host laptop to stay awake, and has weaker host isolation.
+* **Hermes Agent (`NousResearch/hermes-agent` — MIT):** Industry-leading autonomous `SKILL.md` self-improvement loop, built-in cross-session memory, and 20+ messaging channels, but suffers from a cluttered UI and a waitlisted official mobile app (mitigated only by Telegram/WhatsApp gateways or the MIT community app **Ares**).
+* **Others Noted:** **OpenDots** is deprecated and merged into CopilotKit OpenBot (enterprise K8s, paid Intelligence backend, early-access mobile). **Orca** (5.0★) and **Codync** (4.8★) are strictly coding-focused. **nanoMuse** and **Miffan** are Android-native specialists.
+
+---
+
+## 2. Core Architectural Decisions & Tech Stack
+
+**Design Philosophy:** One ultra-low-RAM daemon owns 100% of state, memory, sandboxing, and scheduling. Every UI (CLI, Web, TUI, Mobile, Desktop) is a thin, stateless renderer consuming a typed `snapshot + delta` event stream.
+
+### Monorepo Structure
+
+A single **Cargo workspace** at the root with non-Rust clients under `apps/` prevents protocol drift and lets AI coding agents trace bugs end-to-end in one context window.
+
+```text
+my-agent/
+├── Cargo.toml                # Workspace root (Rust crates only)
+├── justfile                  # One-command dev/build/test orchestration
+├── crates/
+│   ├── protocol/             # Shared Op/Event enums + ts-rs TypeScript export
+│   ├── core/                 # Agent loop, SQLite WAL, memory, skills, hashline tools
+│   ├── daemon/               # Unix socket + WS/HTTP server, Landlock, cron, Telegram
+│   ├── client-sdk/           # Reusable Rust WS/state client (also feeds UniFFI later)
+│   └── tui/                  # OpenTUI (Rust) client
+└── apps/
+    ├── web/                  # Minimal SPA/PWA embedded into daemon via rust-embed
+    ├── desktop/              # GPUI (gpui-kit) or Anomaly Rune (Phase 5)
+    └── mobile/               # Flutter / KMP / UniFFI + Native (Phase 4)
+
+```
+
+### Layer-by-Layer Stack Choices
+
+| Layer | Chosen Stack | Rationale |
+| --- | --- | --- |
+| **Daemon** | **Custom Pure Rust** (`tokio` + SQLite WAL + Landlock/Bubblewrap) | Targets under 15 MB idle RAM and ~0% idle CPU (proven by ZeroClaw's under 5 MB footprint). Shares exact Rust protocol types with TUI/GUI. Heavy integrations run as ephemeral subprocesses/MCP servers that auto-kill when idle. |
+| **LLM Layer** | **`rig-core`** (or custom ~300-line `reqwest` + SSE client) | `rig-core` gives 20+ providers and `models.dev` pricing fast; a raw `reqwest` client gives total control over prompt caching and reasoning blocks. |
+| **TUI** | **OpenTUI (official Rust crate `opentui`, pinned)** | Uses OpenCode's native Zig core (incremental streaming Markdown, tree-sitter diffs, Yoga Flexbox, mouse selection, split-footer scrollback, `opentui-ssh`) with zero JS/Bun RAM tax. Build the Zig archive without FFmpeg to keep binaries lean. *(Do not confuse with the unrelated `opentui_rust` crate.)* |
+| **Desktop** | **Embedded Web UI first → GPUI (`gpui-kit`) later** | Skips Tauri's Linux Wayland/WebKitGTK bugs and Anomaly Rune's early-stage framework churn. `rust-embed` serves a clean control plane immediately; graduate to **GPUI + `gpui-kit`** (or revisit Rune) once the daemon stabilizes. |
+| **Mobile** | **PWA + Telegram/`ntfy` first → Flutter/KMP or `UniFFI` + Native** | Avoids solo-dev burnout from maintaining parallel SwiftUI + Jetpack Compose apps early. If going native later, put all sync/state logic in `crates/client-sdk` via Mozilla **`UniFFI`**. |
+
+---
+
+## 3. The "Heist List": Patterns to Steal (and Leave Behind)
+
+### A. Core Loop, Editing & Prompt Efficiency
+
+* **Pi:** Keep the base system prompt around **~1,350 tokens** with just **4 core primitives** (`read`, `write`, `edit`, `bash`) plus on-demand `load_skill` and `recall_memory`.
+* **Oh My Pi (`omp`) — Hashline Edits (Steal on Day 1):**
+* *Flavor A (v0.1):* Prefix every line returned by `read` and `grep` with `LINE:HASH` (2-char `xxHash32` of the whitespace-stripped line). Edits target anchors (`replace 2:f1`, `replace 1:a3..3:0e`, `insert_after 3:0e`), validate against a pre-edit snapshot, apply bottom-up, and return fresh anchors in the tool response. Cuts output tokens by 50–61% and drastically boosts edit accuracy on smaller models.
+* *Flavor B (Later):* Full-file snapshot tags (`[file.ts#TAG]`), `tree-sitter` syntactic block targeting, and 3-way merge recovery.
+
+
+* **Oh My Pi — Time-Traveling Stream Rules (TTSR):** Keep project/behavior rules *out* of the system prompt (zero upfront token cost). Watch the live token stream with regexes; if the model drifts, abort mid-stream, inject the rule as a persistent reminder, and retry from that checkpoint.
+* **Oh My Pi — Model Roles, Fallbacks & Spend Caps:** Map intents (`default`, `plan`, `smol`, `vision`, `advisor`) to different models/thinking levels, auto-failover on 429/quota errors, and enforce `--warn-cost` / `--max-cost` caps across subagents.
+* **Oh My Pi — In-Process Native Search:** Link `grep-searcher`, `ignore`, `globset`, and `tree-sitter` directly into the Rust daemon for zero-fork file/AST search.
+* **Aider & SWE-agent:** Build a token-budgeted **Tree-sitter + PageRank repo map** and enforce **bounded ACI tool outputs** (never dump raw 8,000-line stdout into context).
+* **OpenHuman (`TokenJuice`):** Strip bloated HTML, email headers, and boilerplate from tool/connector payloads *before* they reach the LLM.
+
+### B. Daemon State, Multi-Client Sync & Protocols
+
+* **Codex CLI (`codex-rs/core`):** Use an **Op-Event queue-pair**—clients submit `Op` enums and subscribe to an `Event` stream, keeping the core 100% UI-agnostic. Support cascading `AGENTS.md` / `AGENTS.override.md` (capped at 32 KiB).
+* **Goose:** Structure the agent loop as a **re-entrant, turn-by-turn state machine** (model call, approval, compaction, subagent) for clean pause/resume and trace replay.
+* **`pi-durable` & OpenCode 2.0:** Persist every turn, fork, and tool call in an **append-only SQLite (WAL) event log** with idempotency keys. Stream `hello -> snapshot -> deltas` over Unix socket / WebSocket. Expose the daemon's own control API (spawn subagent, create git worktree, fork/cancel session) *as a tool* for the agent.
+* **Zed & JetBrains (ACP):** Add a thin **`agent-client-protocol`** Rust adapter so the daemon plugs directly into Zed and JetBrains editors.
+
+### C. Memory & Self-Improving Skills (Beating Hermes)
+
+* **Tier 1 — Typed Memory Blocks in Git (`Letta MemFS`):** Split hot working memory into size-capped, Git-tracked Markdown blocks (`SOUL.md`, `USER.md`, `MEMORY.md`, `Tasks`) with auto-expiring dated notes.
+* **Tier 2 — Hybrid SQLite Recall + Fact Superseding:** Index messages, summaries, and extracted facts in one SQLite DB using **FTS5 (BM25)** + **`sqlite-vec` (embeddings)** merged via Reciprocal Rank Fusion. Add **temporal decay** and **fact superseding** (`superseded_by = new_id`) so updated facts replace stale ones instead of contradicting them. Always tag recalled rows as *untrusted derived data*, never system instructions.
+* **Sleep-Time "Dreaming" (`Letta`) + Self-Improving Skills (`Hermes`):** Run a cheap background pass while idle to consolidate transcripts into archival memory and propose diffs to `skills/<name>/SKILL.md` (with optional executable scripts = 0 MB idle RAM) queued for 1-click user approval.
+
+### D. Safety, Unattended Reliability & Multi-Bot Coordination
+
+* **Native OS Sandboxing (`Codex CLI` / `ZeroClaw`):** Enforce workspace isolation via **Linux Landlock + seccomp** or **Bubblewrap** directly in Rust (Docker optional).
+* **Semantic Stuck Detector (`OpenHands`):** Watch the event log for 4 identical action-observation loops, repeating errors, 3+ no-progress monologues, or 6+ alternating ping-pong cycles; auto-pause before burning API credits.
+* **Shadow Git Checkpoints (`Cline`):** Silently snapshot the working directory into an isolated shadow git repo before every turn for 1-click rollback without polluting real git history.
+* **Guardian AI Judge (`Codex CLI`) & Outbound PII Redaction (`Octop`):** Route risky tool calls through a fast judge model before waking your phone, and scrub sensitive local strings before outbound cloud API calls.
+* **Multi-Bot Coordination (`Oh My Pi` + `GNAP` / `baton`):** Run subagents in isolated git worktrees that return **schema-validated JSON** (or compact proof bundles) instead of bloated prose, tracked via a minimal 4-entity model (`agents`, `tasks`, `runs`, `messages`).
+
+### What to Deliberately Leave Behind
+
+* Do **not** dump 30+ tools into turn one (loads lazily via skills/MCP).
+* Do **not** run persistent IPython or Bun kernels in the background (kills the low-RAM goal).
+* Do **not** default to `yolo` approvals or auto-load untrusted repo hooks.
+
+---
+
+## 4. The 6 Unsexy Blind Spots (Solve Early)
+
+1. **Background Push Notifications:** Mobile OSes kill background WebSockets. Integrate **UnifiedPush / self-hosted `ntfy`** (and Telegram) early so approval cards actually wake your phone; remember iOS requires APNs or a Telegram/`ntfy` wake-up channel.
+2. **Remote Access & Device Pairing:** Default to **Tailscale** or **Cloudflare Tunnel** for transport, but build **revocable per-device tokens + QR pairing** (and optionally `omp`-style E2EE relay) into the daemon instead of a single static password.
+3. **Secrets & OAuth Vaulting:** Store API keys and OAuth tokens in an encrypted local vault, inject them inside the daemon's HTTP/tool layer, and scrub secret values from `stdout`/responses before they ever enter LLM context.
+4. **Ephemeral Browser / Computer Use:** Spawn headless Playwright/CDP **strictly on demand**, auto-kill after 2 minutes idle, and expose a quick live takeover view for logins/CAPTCHAs.
+5. **Prompt-Cache & Eval Discipline:** Keep the system prompt prefix **byte-identical** across turns (append dynamic memory/skills at the bottom or via tool results), enforce hard daily dollar caps per bot, and build a **trace replay CLI** to test memory/compaction tweaks against saved SQLite runs.
+6. **Multi-Bot Blast Radius:** Give every bot its own workspace directory, separate SQLite memory namespace, explicit tool/secret allowlist, and dedicated Landlock/Bubblewrap policy so an inbox bot can never touch coding or finance credentials.
+
+---
+
+## 5. Phased Implementation Roadmap
+
+### Stage 1: The Daemon + Dumb CLI (Weeks 1–2)
+
+* **Goal:** Prove the brain, persistence, and safety rails without fighting UI bugs.
+* **Build:** `crates/protocol` (Op/Event enums + `ts-rs`), `crates/core`, `crates/daemon`, and a 50-line CLI (`my-agent send "..."` with streaming stdout and `[y/n]` approvals).
+* **Features:** SQLite WAL event log, Unix socket + WebSocket `snapshot/delta` server, streaming LLM client with model roles/fallbacks, Pi's 4 core tools + **Hashline edits**, Linux Landlock/Bubblewrap sandbox, OpenHands **Stuck Detector**, and zero-token pre-routine check scripts.
+
+### Stage 2: Embedded Web App / PWA (Weeks 3–4)
+
+* **Goal:** Visual testbed, instant desktop control plane, and temporary mobile app (PWA over Tailscale).
+* **Build:** `apps/web` (boringly clean Tailwind SPA) compiled and embedded into the daemon binary via `rust-embed`, consuming auto-generated TypeScript types from `crates/protocol`.
+* **Features:** Multi-bot roster, live event/approval cards, spend/token dashboard, routine editor, and **Tier-1 `MemFS` Markdown block editor**.
+
+### Stage 3: OpenTUI Client + Memory/Skills Brain + Phone Alerts (Month 2)
+
+* **Goal:** Daily-driver terminal workflow, Hermes-beating memory, and reliable phone wake-ups.
+* **Build:** `crates/tui` using **OpenTUI (Rust crate)** with streaming Markdown, diffs, split-footer scrollback, and `opentui-ssh`. Add a ~200-line **Telegram + `ntfy`** daemon adapter for lock-screen approvals and voice memos.
+* **Features:** Tier-2 SQLite FTS5 + `sqlite-vec` hybrid recall with fact superseding, post-task `SKILL.md` diff loop, sleep-time dreaming pass, Shadow Git checkpoints, and encrypted Secret Vault.
+
+### Stage 4: Dedicated Mobile Client (Month 3+)
+
+* **Goal:** Native-feeling mobile app informed by real usage of the PWA + Telegram.
+* **Build:** `apps/mobile` in **Flutter** or **KMP/CMP** (or `crates/client-sdk` via **`UniFFI`** + SwiftUI/Jetpack Compose if going pure native).
+* **Features:** UnifiedPush/APNs native alerts, offline-resilient `snapshot/delta` sync, voice input, approval cards, and share-sheet intake.
+
+### Stage 5: Native Desktop GPU Client & Power Features (Optional / Later)
+
+* **Goal:** Ultra-fast native desktop experience and ecosystem interop.
+* **Build:** `apps/desktop` (or `crates/gui`) in **Zed GPUI (`gpui-kit`)** or **Anomaly Rune** attached to the exact same daemon socket.
+* **Features:** `agent-client-protocol` (ACP) adapter for Zed/JetBrains, TTSR stream rules, Tree-sitter + PageRank repo map, GNAP-style multi-bot task board, and ephemeral Playwright takeover.
