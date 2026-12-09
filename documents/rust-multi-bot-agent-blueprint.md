@@ -170,6 +170,10 @@ _Last updated 2026-12-09. Name: **sheys-wot**; a bot is a **wot**; binaries `wot
 - [ ] Anthropic provider (OpenAI-compatible only so far)
 - [ ] Deny rules that even `yolo` cannot override, and pattern-based "always allow" approvals (OpenCode-style `git status *`) — refine later
 
+### Stage 5 spike: Anomaly Rune desktop app (built 2026-12-09)
+
+`apps/desktop/` is a native desktop client in **Anomaly Rune** (`anomalyco/rune`, pinned by git rev in its own workspace so the daemon gates stay fast), implementing the web UI contract over the wotd Unix socket: quick-chat draft with default-wot preselection, `hello → snapshot → deltas` folding (approvals, secrets, queue, guardian reviews, compacted/shaken/skill-learned notices, tool rows), and `matched`-geometry + spring animation for every event (thinking orbit, streaming caret, editing morph, approval card springs — see `apps/desktop/README.md`). It runs against the real daemon today and ships a seeded demo conversation when `wotd` is unreachable. Rune is pre-release (no crates.io semver; nine `[patch.crates-io]` git pins must move together), so this is a spike beside the embedded web UI, not a replacement: if Rune churns badly, the web UI remains the fallback and the protocol fold ports over unchanged. Full-parity pages landed the same day via parallel per-module builders (Settings editing the shared `settings.json`, Memory/Skills, MCP, Jobs & Runs, Secrets vault, wot-admin modal, Markdown renderer; 33 tests, live-verified against `wotd`).
+
 ### Decisions since the original blueprint
 
 - **Auto mode:** OpenCode's `--auto` simply answers every prompt, honouring explicit `deny` rules; ours is a safe-command classifier plus workspace-scoped edits (closer to Claude Code's `acceptEdits`). The classifier is a convenience filter, not a security boundary: the sandbox is.
