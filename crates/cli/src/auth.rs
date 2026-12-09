@@ -586,3 +586,43 @@ pub fn passive(args: PassiveArgs) -> Result<()> {
     outln!("Background learning is {}.", if on { "on" } else { "off" });
     Ok(())
 }
+
+#[derive(Args)]
+pub struct GuardArgs {
+    /// `stuck on|off` or `run-tokens <N|off>`; omit to show the settings
+    #[arg(num_args = 0..=2)]
+    setting: Vec<String>,
+}
+
+/// `wot guard`: runaway protection. A paused session continues with `wot run -c` / Resume.
+pub fn guard(args: GuardArgs) -> Result<()> {
+    let store = SettingsStore::default_location();
+    match args.setting.as_slice() {
+        [] => {}
+        [k, v] if k == "stuck" && (v == "on" || v == "off") => {
+            store.update_guard(|g| g.stuck = Some(v == "on"))?;
+        }
+        [k, v] if k == "run-tokens" => {
+            let cap = if v == "off" {
+                None
+            } else {
+                Some(
+                    v.parse::<u64>()
+                        .map_err(|_| anyhow::anyhow!("run-tokens takes a number or `off`"))?,
+                )
+            };
+            store.update_guard(|g| g.max_run_tokens = cap)?;
+        }
+        _ => anyhow::bail!("usage: wot guard [stuck on|off] [run-tokens <N|off>]"),
+    }
+    let g = store.load()?.guard.unwrap_or_default();
+    outln!(
+        "Stuck detector: {}",
+        if g.stuck.unwrap_or(true) { "on" } else { "off" }
+    );
+    match g.max_run_tokens {
+        Some(n) => outln!("Run token cap: {n}"),
+        None => outln!("Run token cap: none"),
+    }
+    Ok(())
+}

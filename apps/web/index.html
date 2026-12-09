@@ -71,6 +71,10 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 /* status + composer */
 #bar { display: flex; align-items: center; gap: 10px; padding: 4px 16px; font-size: 12px; color: var(--dim); min-height: 30px; }
 #bar .grow { flex: 1; }
+#queue { display: flex; flex-direction: column; gap: 4px; padding: 0 16px 6px; }
+#queue .q { display: flex; align-items: center; gap: 8px; font-size: 13px; border: 1px dashed var(--line); border-radius: 8px; padding: 4px 8px; background: var(--panel); }
+#queue .q .t { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); }
+#queue .q .btn { padding: 2px 8px; font-size: 12px; }
 #comp { position: relative; padding: 0 16px 14px; background: var(--bg); }
 #comp textarea { width: 100%; resize: none; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 10px; padding: 10px 12px; font: inherit; min-height: 44px; max-height: 160px; }
 #help { font-size: 12px; color: var(--dim); margin-top: 4px; }
@@ -158,6 +162,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
   <div id="tabs" role="tablist"></div>
   <div id="log" aria-live="polite"></div>
   <div id="bar"><span id="spend"></span><span class="grow"></span><button class="btn" id="stop" hidden>Stop</button><button class="btn primary" id="resume" hidden>Resume</button></div>
+  <div id="queue" hidden></div>
   <div id="comp">
     <div id="pop" hidden role="listbox"></div>
     <textarea id="input" rows="1" aria-label="Message" placeholder="Message this wot…" disabled></textarea>
@@ -312,6 +317,7 @@ function onSnapshot(m) {
   sessions.set(sn.id, ses);
   ses.bot = sn.bot; ses.status = sn.status; ses.seq = m.seq; ses.spend = sn.spend;
   ses.approvals = sn.pending_approvals.slice();
+  ses.queue = (sn.queue || []).slice();
   // Snapshots carry messages only; tool lines reappear for live activity.
   ses.items = [];
   const notices = (sn.notices || []).slice();
@@ -365,6 +371,8 @@ function onDelta(m) {
     }
     case "shaken": items.push({ kind: "note", text: "Freed context: " + ev.calls.length + " old tool output" + (ev.calls.length === 1 ? "" : "s") + " stubbed (" + ev.tokens_before + " → " + ev.tokens_after + " tokens)" }); break;
     case "skill_learned": items.push({ kind: "mark", mark: "learned", title: (ev.kind === "create" ? "Learned" : "Improved") + " skill " + ev.name + " (" + ev.scope + ")", text: ev.reason + "\n\nOpen Skills → Recent changes to see the diff or revert." }); break;
+    case "message_queued": ses.queue = (ses.queue || []).concat([{ id: ev.id, text: ev.text }]); break;
+    case "message_dequeued": ses.queue = (ses.queue || []).filter((q) => q.id !== ev.id); break;
     case "resumed": ses.status = "running"; break;
     case "turn_completed": ses.status = "idle"; break;
     case "turn_failed": ses.status = "idle"; items.push({ kind: "note", text: ev.message }); break;
@@ -399,7 +407,7 @@ function botStatus(bot) {
 
 // ---------------------------------------------------------------- rendering
 function render() {
-  renderBots(); renderHead(); renderLog(); renderBar();
+  renderBots(); renderHead(); renderLog(); renderBar(); renderQueue();
   if (selBot) unread.delete(selBot);
 }
 
@@ -509,6 +517,21 @@ function approvalCard(ses, a) {
     row.append(b);
   }
   c.append(h, pre, row); return c;
+}
+
+// Messages sent while the wot is busy wait here. "Send now" stops the current turn and runs
+// that message first; the rest follow.
+function renderQueue() {
+  const ses = currentSession(), box = $("queue"), q = (ses && ses.queue) || [];
+  box.hidden = !q.length; box.textContent = "";
+  for (const m of q) {
+    const row = el("div", "q"), t = el("span", "t", m.text); t.title = m.text;
+    const now = el("button", "btn", "Send now"), rm = el("button", "btn", "✕");
+    rm.title = "Remove from the queue";
+    now.onclick = () => request({ type: "send_queued_now", session: ses.id, id: m.id }).catch((e) => showErr(e.message));
+    rm.onclick = () => request({ type: "remove_queued", session: ses.id, id: m.id }).catch((e) => showErr(e.message));
+    row.append(el("span", "", "Queued"), t, now, rm); box.append(row);
+  }
 }
 
 function renderBar() {

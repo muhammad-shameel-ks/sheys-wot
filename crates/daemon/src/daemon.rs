@@ -177,6 +177,10 @@ pub struct Daemon {
     /// Background-compaction summaries waiting to be committed, per session.
     precompact: wot_core::compact::PreCache,
     running: Mutex<HashMap<SessionId, CancellationToken>>,
+    /// Per-turn options of queued messages (in memory; a restart falls back to the defaults).
+    queue_options: Mutex<HashMap<(SessionId, String), TurnOptions>>,
+    /// Queued message that must run next, set by "send immediately" while the turn is stopping.
+    urgent: Mutex<HashMap<SessionId, String>>,
     shutdown: CancellationToken,
 }
 
@@ -217,6 +221,8 @@ impl Daemon {
             allow: AllowList::default(),
             precompact: wot_core::compact::PreCache::default(),
             running: Mutex::new(HashMap::new()),
+            queue_options: Mutex::new(HashMap::new()),
+            urgent: Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
         })
     }
@@ -372,6 +378,23 @@ impl Daemon {
                 idempotency_key,
                 options,
             } => self.send_message(session, text, idempotency_key, options),
+            Op::SendQueuedNow { session, id } => self.send_queued_now(&session, &id),
+            Op::RemoveQueued { session, id } => {
+                self.queue_options
+                    .lock()
+                    .expect("queue options poisoned")
+                    .remove(&(session.clone(), id.clone()));
+                if self.queued(&session)?.iter().any(|q| q.id == id) {
+                    self.journal
+                        .append(
+                            &session,
+                            &SessionEvent::MessageDequeued { id, sent: false },
+                            None,
+                        )
+                        .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
+                }
+                Ok(Reply::Ack)
+            }
             Op::Approve { approval, decision } => {
                 self.approvals.resolve(&approval, decision);
                 Ok(Reply::Ack)
@@ -905,6 +928,9 @@ impl Daemon {
         if let Some(first) = cfg.models.first() {
             cfg.compaction = Some(settings.compaction_for(first));
         }
+        let guard = settings.guard.clone().unwrap_or_default();
+        cfg.stuck_detection = guard.stuck.unwrap_or(true);
+        cfg.max_run_tokens = guard.max_run_tokens;
         cfg.effort = match options.effort {
             Some(EffortChoice::Auto) => None,
             Some(EffortChoice::Low) => Some(Effort::Low),
@@ -950,9 +976,130 @@ impl Daemon {
             .backend()
             .map_err(|m| OpError::new(ErrorCode::Unauthorized, m))?;
         let cfg = self.turn_config(&session, &options)?;
+        // A turn is running (or messages are still waiting): queue it behind them.
+        let busy = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .contains_key(&session);
+        if busy || !self.queued(&session)?.is_empty() {
+            if !self.queued(&session)?.iter().any(|q| q.id == key) {
+                self.queue_options
+                    .lock()
+                    .expect("queue options poisoned")
+                    .insert((session.clone(), key.clone()), options);
+                self.journal
+                    .append(
+                        &session,
+                        &SessionEvent::MessageQueued { id: key, text },
+                        None,
+                    )
+                    .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
+            }
+            // The turn may have ended while we were queueing; then nothing else would start it.
+            self.drain_queue(&session, false);
+            return Ok(Reply::Ack);
+        }
         self.hops.lock().expect("hops poisoned").remove(&session);
         self.spawn_turn(session, Work::Send { text, key }, backend, cfg)?;
         Ok(Reply::Ack)
+    }
+
+    fn queued(&self, session: &SessionId) -> Result<Vec<wot_protocol::QueuedMessage>, OpError> {
+        Ok(self.journal.store().snapshot(session)?.0.queue)
+    }
+
+    /// "Send immediately": run this queued message next, stopping the running turn.
+    fn send_queued_now(self: &Arc<Self>, session: &SessionId, id: &str) -> Result<Reply, OpError> {
+        if !self.queued(session)?.iter().any(|q| q.id == id) {
+            return Err(OpError::new(ErrorCode::NotFound, "no such queued message"));
+        }
+        self.urgent
+            .lock()
+            .expect("urgent poisoned")
+            .insert(session.clone(), id.to_owned());
+        let token = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .get(session)
+            .cloned();
+        match token {
+            // The cancelled turn's end starts it.
+            Some(t) => t.cancel(),
+            None => self.drain_queue(session, true),
+        }
+        Ok(Reply::Ack)
+    }
+
+    /// Start the next queued message. `only_urgent`: the turn was cancelled, so only a message
+    /// the user asked to send immediately may start; the rest wait for the user.
+    fn drain_queue(self: &Arc<Self>, session: &SessionId, only_urgent: bool) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let Ok(queue) = self.queued(session) else {
+            return;
+        };
+        let urgent = self
+            .urgent
+            .lock()
+            .expect("urgent poisoned")
+            .remove(session)
+            .filter(|id| queue.iter().any(|q| &q.id == id));
+        let next = match urgent {
+            Some(id) => queue.into_iter().find(|q| q.id == id),
+            None if only_urgent => None,
+            None => queue.into_iter().next(),
+        };
+        let Some(next) = next else {
+            return;
+        };
+        let options = self
+            .queue_options
+            .lock()
+            .expect("queue options poisoned")
+            .remove(&(session.clone(), next.id.clone()))
+            .unwrap_or_default();
+        let prepared = self
+            .llm
+            .backend()
+            .map_err(|m| OpError::new(ErrorCode::Unauthorized, m))
+            .and_then(|b| Ok((b, self.turn_config(session, &options)?)));
+        let (backend, cfg) = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(%session, error = %e.message, "queued message stays queued");
+                return;
+            }
+        };
+        let _ = self.journal.append(
+            session,
+            &SessionEvent::MessageDequeued {
+                id: next.id.clone(),
+                sent: true,
+            },
+            None,
+        );
+        self.hops.lock().expect("hops poisoned").remove(session);
+        let work = Work::Send {
+            text: next.text.clone(),
+            key: next.id.clone(),
+        };
+        if self
+            .spawn_turn(session.clone(), work, backend, cfg)
+            .is_err()
+        {
+            // Another turn took the slot first: put the message back.
+            let _ = self.journal.append(
+                session,
+                &SessionEvent::MessageQueued {
+                    id: next.id,
+                    text: next.text,
+                },
+                None,
+            );
+        }
     }
 
     /// System prompt = the base prompt + this wot's `AGENTS.md` + how to reach the other wots.
@@ -1187,7 +1334,8 @@ impl Daemon {
                 Work::Send { text, key } => agent.run_turn(&session, text, key, &token).await,
                 Work::Resume => agent.resume(&session, &token).await,
             };
-            let completed = matches!(result, Ok(TurnOutcome::Completed));
+            let outcome = result.as_ref().ok().copied();
+            let completed = outcome == Some(TurnOutcome::Completed);
             me.index_session(&session);
             match result {
                 Ok(outcome) => tracing::debug!(%session, ?outcome, "turn finished"),
@@ -1210,6 +1358,14 @@ impl Daemon {
             if completed {
                 me.maybe_review(&session, start_seq, review_backend);
                 me.route_reply(&session);
+            }
+            // Queued messages follow. After a stop only the one sent "immediately" runs; after a
+            // pause nothing does until the user resumes or sends again.
+            match outcome {
+                Some(TurnOutcome::Completed | TurnOutcome::Failed | TurnOutcome::Duplicate)
+                | None => me.drain_queue(&session, false),
+                Some(TurnOutcome::Cancelled) => me.drain_queue(&session, true),
+                Some(TurnOutcome::Paused) => {}
             }
         });
         Ok(())

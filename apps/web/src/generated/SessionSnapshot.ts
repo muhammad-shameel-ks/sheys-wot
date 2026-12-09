@@ -3,6 +3,7 @@ import type { BotId } from "./BotId";
 import type { Message } from "./Message";
 import type { Notice } from "./Notice";
 import type { PendingApproval } from "./PendingApproval";
+import type { QueuedMessage } from "./QueuedMessage";
 import type { SessionId } from "./SessionId";
 import type { SessionStatus } from "./SessionStatus";
 import type { Spend } from "./Spend";
@@ -12,4 +13,8 @@ export type SessionSnapshot = { id: SessionId, bot: BotId, status: SessionStatus
  * Durable moments in the chat that are not messages (compactions, skills learned), so a
  * client that connects later can show them where they happened.
  */
-notices: Array<Notice>, };
+notices: Array<Notice>, 
+/**
+ * Messages waiting for the running turn to end, oldest first.
+ */
+queue: Array<QueuedMessage>, };

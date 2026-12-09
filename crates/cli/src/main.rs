@@ -40,6 +40,8 @@ enum Cmd {
     Mode(auth::ModeCmdArgs),
     /// Turn background learning (skill review, idle dreaming, skill upkeep) on or off
     Passive(auth::PassiveArgs),
+    /// Runaway protection: stuck detector and per-run token cap
+    Guard(auth::GuardArgs),
     /// Configure context compaction (method, window, the cheap summary model)
     Compaction(compact::CompactionArgs),
     /// Compact one session's history now
@@ -69,6 +71,7 @@ async fn main() -> ExitCode {
         Cmd::Effort(a) => auth::effort(a).map(|_| ExitCode::SUCCESS),
         Cmd::Mode(a) => auth::mode(a).map(|_| ExitCode::SUCCESS),
         Cmd::Passive(a) => auth::passive(a).map(|_| ExitCode::SUCCESS),
+        Cmd::Guard(a) => auth::guard(a).map(|_| ExitCode::SUCCESS),
         Cmd::Compaction(a) => compact::compaction(a).map(|_| ExitCode::SUCCESS),
         Cmd::Compact(a) => compact::compact(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Memory(a) => memory::memory(a).await.map(|_| ExitCode::SUCCESS),

@@ -1,8 +1,8 @@
 //! Pure folding of the event log into view state.
 
 use wot_protocol::{
-    BotId, CompactMethod, Message, Notice, PendingApproval, Role, SessionEvent, SessionId,
-    SessionSnapshot, SessionStatus, Spend,
+    BotId, CompactMethod, Message, Notice, PendingApproval, QueuedMessage, Role, SessionEvent,
+    SessionId, SessionSnapshot, SessionStatus, Spend,
 };
 
 /// Status after applying one event. Also used by the store to keep the
@@ -32,6 +32,7 @@ pub fn fold<'a>(
         pending_approvals: Vec::new(),
         spend: Spend::default(),
         notices: Vec::new(),
+        queue: Vec::new(),
     };
 
     for ev in events {
@@ -56,6 +57,11 @@ pub fn fold<'a>(
                     }),
                 }
             }
+            SessionEvent::MessageQueued { id, text } => snap.queue.push(QueuedMessage {
+                id: id.clone(),
+                text: text.clone(),
+            }),
+            SessionEvent::MessageDequeued { id, .. } => snap.queue.retain(|q| &q.id != id),
             SessionEvent::ApprovalRequested { approval } => {
                 snap.pending_approvals
                     .push(PendingApproval { ..approval.clone() });

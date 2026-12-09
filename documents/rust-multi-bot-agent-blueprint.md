@@ -164,7 +164,7 @@ _Last updated 2026-12-09. Name: **sheys-wot**; a bot is a **wot**; binaries `wot
 - [x] CLI: `login`, `models` (type-to-search picker), `effort`, `mode`, `run` (`-c` to continue), `sessions`, `daemon`
 - [x] **Wots + web UI first cut**: per-wot `AGENTS.md`, `@`-messaging between wots, embedded web UI
 - [x] **Memory (Tiers 1-2 + dreaming, see below)**
-- [ ] **Stuck detector + spend caps** (next, small)
+- [x] **Stuck detector + run token cap** (built 2026-12-09): between steps the agent checks the current run (events since the last user message or resume) for 4 identical call+result repeats, 5 identical errors, or a 6-step A/B ping-pong, and for a token cap; either pauses the session (`Paused{Stuck|SpendCap}`), and Resume starts a fresh run. Subscription providers report no price, so the cap is in tokens, not dollars (per-run only; daily per-wot caps are still open). `wot guard [stuck on|off] [run-tokens N|off]`.
 - [ ] **Sandbox** (Landlock + seccomp on Linux, Seatbelt on macOS, behind a trait) — prerequisite for unattended bots and safe `yolo`
 - [ ] Zero-token pre-routine check scripts
 - [ ] Anthropic provider (OpenAI-compatible only so far)
@@ -198,6 +198,10 @@ What is implemented, per wot (namespaced, `memory.db` separate from the event lo
 ### Compaction (built 2026-12-09)
 
 Researched oh-my-pi (method chain `remote → snapcompact → handoff → shake → soft`, async pre-summary, six triggers), pi (cut points, split turns, structured summary with file tracking), Claude Code/Codex/OpenCode/Gemini CLI (prune before summarizing; Gemini verifies). What we took: a **tiered chain, cheapest first** (shake → remote → snap → summary); pi's cut-point rule and summary template (Goal / Constraints / Progress / Key Decisions / Next Steps / Critical Context + cumulative read/modified files, updated incrementally); trigger from the real reported prompt size with a 15% reserve; overflow-error recovery (compact + retry once); a **background pre-summary** at ~85% of the threshold that is committed instantly when the threshold is hit; manual `/compact [focus]`. Ours alone: **memory is saved before history is discarded** (one cheap-model `curate` call), and the compaction is an event (`Compacted` / `Shaken`) that `history::build_messages` applies identically on every rebuild, so the cached prompt prefix never changes. Provider-native compaction is a trait seam (`LlmBackend::compact_remote`) for the future Claude/Codex subscription providers. **Snapcompact** renders discarded history to bitmap pages for vision models (no model call; re-rendered from archive text so quality does not decay). Measured on OpenCode Go with a probe transcript: page cost is fixed (≈1.1k tokens on DeepSeek V4.1 Flash, 2.5k MiMo, 3.3k Kimi); at 1x glyph size DeepSeek misread two numbers, at 2x (default) all three models read every value correctly; snap is only used when pages cost under ~60% of the same text. Left out on purpose: branch summaries, idle compaction. Settings: `wot compaction [on|off|method|window|summary-model|snap-scale|vision]`; the summary model is the configured cheap model or the default.
+
+### Message queue (built 2026-12-09)
+
+Sending while a turn runs queues the message (`MessageQueued` / `MessageDequeued` events, so every client and late joiner sees the same queue). The queue drains in order when a turn completes or fails; after a stop or pause it waits. "Send immediately" (`Op::SendQueuedNow`) cancels the running turn and runs that message first (interrupt, not mid-turn steering). Open: queueing wot-to-wot deliveries, editing a queued message.
 
 ### UI note
 

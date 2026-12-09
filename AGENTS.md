@@ -58,6 +58,17 @@ It runs primarily on Linux, is developed on macOS, and talks to an OpenCode Go s
   everything correctly. Snap is skipped when pages would cost more than ~60% of the text.
   Not built on purpose: branch summaries, idle compaction.
 
+- **Guard** (`core/src/stuck.rs`): between steps the agent pauses a looping run (4 identical
+  call+result, 5 identical errors, 6-step ping-pong) with `Paused{stuck}`, or a run over
+  `max_run_tokens` with `Paused{spend_cap}`; Resume starts a fresh run. `wot guard ...`.
+
+- **Message queue**: a message sent while a turn runs is not refused; it becomes a
+  `message_queued` event (the id is the idempotency key) and runs when the turn completes or fails.
+  After a stop or a pause the queue waits. `Op::SendQueuedNow{session,id}` ("send immediately")
+  stops the running turn and runs that message first, the rest follow; `Op::RemoveQueued` drops one.
+  `SessionSnapshot.queue` carries the pending messages. Per-message `TurnOptions` live in memory
+  only. Wot-to-wot deliveries to a busy wot are still refused, not queued.
+
 ## UI contract (for whoever builds the real UI)
 
 The current web UI is throwaway. The real one must handle these durable events (all arrive as
@@ -69,6 +80,8 @@ The current web UI is throwaway. The real one must handle these durable events (
   message. `shaken`: a quiet "freed context" note.
 - `skill_learned` (background review created/improved a skill, `change_id` is revertible): show it
   in the chat, ideally with a small animation, and link to the skill diff / revert.
+- `message_queued` / `message_dequeued` (`sent`: it started running, else removed): show waiting
+  messages with "send now" and remove actions; `queue` in the snapshot for late joiners.
 - `memory_recalled`, `skills_changed`: collapsed context notes attached to the user message.
 - Frames in `compacted` are large base64 PNGs; do not render them as chat content.
 
@@ -101,7 +114,7 @@ Before finishing a change: `cargo fmt --all`, `cargo clippy --workspace --all-ta
 
 ## Not built yet
 
-Stuck detector and spend caps, sandbox (Seatbelt/Landlock), Anthropic/OpenAI subscription
+Daily per-wot spend caps, sandbox (Seatbelt/Landlock), Anthropic/OpenAI subscription
 providers (which should implement `compact_remote` and report image support), auth tokens /
 pairing / push notifications, a real embedding provider, Git-tracked core notes and skills.
 Background dreaming and housekeeping changes are not yet announced in chats (only the post-task

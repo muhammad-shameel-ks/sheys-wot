@@ -120,13 +120,25 @@ pub enum Op {
     Unsubscribe {
         session: SessionId,
     },
-    /// Submit a user message. Idempotent on `idempotency_key`.
+    /// Submit a user message. Idempotent on `idempotency_key`. While a turn is running the message
+    /// is queued (see `MessageQueued`) and runs when the turn ends.
     SendMessage {
         session: SessionId,
         text: String,
         idempotency_key: String,
         #[serde(default)]
         options: TurnOptions,
+    },
+    /// "Send immediately": take a queued message out of the queue and run it now, stopping the
+    /// running turn first. The rest of the queue follows after it.
+    SendQueuedNow {
+        session: SessionId,
+        id: String,
+    },
+    /// Drop a queued message.
+    RemoveQueued {
+        session: SessionId,
+        id: String,
     },
     /// Answer a pending approval card.
     Approve {
