@@ -522,7 +522,11 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(session.clone()))?;
         let events = self.events_since(session, 0)?;
         let seq = events.last().map(|(s, _)| *s).unwrap_or(0);
-        let snap = state::fold(session.clone(), BotId(bot), events.iter().map(|(_, e)| e));
+        let snap = state::fold_numbered(
+            session.clone(),
+            BotId(bot),
+            events.iter().map(|(s, e)| (*s, e)),
+        );
         Ok((snap, seq))
     }
 

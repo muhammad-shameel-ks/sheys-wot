@@ -7,6 +7,7 @@ pub mod compact;
 pub mod credentials;
 pub mod guardian;
 pub mod history;
+pub mod instructions;
 pub mod jobs;
 pub mod journal;
 pub mod llm;

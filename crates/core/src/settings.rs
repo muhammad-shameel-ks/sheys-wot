@@ -54,6 +54,22 @@ pub struct Settings {
     pub compaction: Option<CompactionSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<GuardSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<EmbeddingSettings>,
+}
+
+/// Optional OpenAI-compatible embeddings endpoint for Tier 2 hybrid memory search.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingSettings {
+    /// Full URL (e.g. `https://api.openai.com/v1/embeddings` or `http://127.0.0.1:11434/v1/embeddings`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Embedding model name (e.g. `text-embedding-3-small` or `nomic-embed-text`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Environment variable holding the bearer token, if the endpoint requires auth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
 }
 
 /// Runaway protection for a single run of a turn.

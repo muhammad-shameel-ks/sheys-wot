@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use serde::Deserialize;
 
-use super::{Kind, MemoryError, MemoryStore, NewMemory};
+use super::{Embedder, Kind, MemoryError, MemoryStore, NewMemory};
 use crate::llm::{ChatMessage, ChatRequest, LlmBackend, LlmError, LlmEvent};
 use crate::skills::{self, NewSkill, Skills};
 
@@ -140,6 +140,24 @@ pub(crate) async fn curate(
     excerpts: &[(String, String)],
     source: &str,
 ) -> Result<Option<DreamReport>, DreamError> {
+    curate_with_embedder(
+        store, skills_dir, backend, model, bot, now, excerpts, source, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn curate_with_embedder(
+    store: &MemoryStore,
+    skills_dir: &Skills,
+    backend: &dyn LlmBackend,
+    model: &str,
+    bot: &str,
+    now: i64,
+    excerpts: &[(String, String)],
+    source: &str,
+    embedder: Option<&dyn Embedder>,
+) -> Result<Option<DreamReport>, DreamError> {
     let known = store.list(bot, false, MAX_KNOWN)?;
     let known_ids: HashSet<i64> = known.iter().map(|m| m.id).collect();
     let mut prompt = String::from("## Current memories\n");
@@ -222,6 +240,10 @@ pub(crate) async fn curate(
             .into_iter()
             .filter(|id| known_ids.contains(id))
             .collect();
+        let embedding = match embedder {
+            Some(e) => e.embed(&add.text).await,
+            None => None,
+        };
         let new = NewMemory {
             global: add.shared,
             kind: add.kind.as_deref().and_then(Kind::parse),
@@ -230,7 +252,7 @@ pub(crate) async fn curate(
             importance: add.importance,
             source_session: Some(source.into()),
             supersedes,
-            embedding: None,
+            embedding,
         };
         match store.add(bot, new, now) {
             Ok(added) if !added.duplicate => {
@@ -292,6 +314,18 @@ pub async fn dream(
     bot: &str,
     now: i64,
 ) -> Result<DreamReport, DreamError> {
+    dream_with_embedder(store, skills_dir, backend, model, bot, now, None).await
+}
+
+pub async fn dream_with_embedder(
+    store: &MemoryStore,
+    skills_dir: &Skills,
+    backend: &dyn LlmBackend,
+    model: &str,
+    bot: &str,
+    now: i64,
+    embedder: Option<&dyn Embedder>,
+) -> Result<DreamReport, DreamError> {
     let mut batch = Vec::new();
     let mut chars = 0usize;
     for m in store.undigested(bot, MAX_MESSAGES)? {
@@ -309,8 +343,8 @@ pub async fn dream(
         .iter()
         .map(|m| (m.role.clone(), m.text.clone()))
         .collect();
-    let Some(mut report) = curate(
-        store, skills_dir, backend, model, bot, now, &excerpts, "dream",
+    let Some(mut report) = curate_with_embedder(
+        store, skills_dir, backend, model, bot, now, &excerpts, "dream", embedder,
     )
     .await?
     else {

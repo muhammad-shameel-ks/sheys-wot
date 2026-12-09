@@ -15,6 +15,7 @@
 
 pub mod blocks;
 pub mod dream;
+pub mod git;
 pub mod recall;
 pub mod skill_log;
 

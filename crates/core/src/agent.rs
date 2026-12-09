@@ -419,11 +419,13 @@ impl Agent {
         let Some(cfg) = self.cfg.compaction.as_ref() else {
             return Ok(false);
         };
-        let events = self
-            .journal
-            .store()
-            .events_since(session, 0)
-            .map_err(|e| compact::CompactError::Render(e.to_string()))?;
+        let events = crate::state::active_events(
+            &self
+                .journal
+                .store()
+                .events_since(session, 0)
+                .map_err(|e| compact::CompactError::Render(e.to_string()))?,
+        );
         let pre = match self.pre.lock().expect("pre-compact cache").get(session) {
             Some(compact::PreSlot::Ready(p)) => Some(p.clone()),
             _ => None,
@@ -464,9 +466,10 @@ impl Agent {
         if !cfg.precompact || !summary_first {
             return;
         }
-        let Ok(events) = self.journal.store().events_since(session, 0) else {
+        let Ok(raw_events) = self.journal.store().events_since(session, 0) else {
             return;
         };
+        let events = crate::state::active_events(&raw_events);
         let tokens = compact::context_tokens(&self.cfg.system_prompt, &events);
         if tokens < cfg.precompact_from() || tokens >= cfg.threshold() {
             return;
@@ -1256,7 +1259,7 @@ impl Agent {
             .map(|v| v.bot.clone())
             .or_else(|| self.cfg.memory.as_ref().map(|m| m.bot.clone()))
             .unwrap_or_default();
-        let events = self.journal.store().events_since(session, 0)?;
+        let events = crate::state::active_events(&self.journal.store().events_since(session, 0)?);
         let instructions = crate::guardian::recent_instructions(&events);
         let mcp = self.mcp_tool(tool);
         let summary = match (&mcp, self.tools.get(tool)) {
