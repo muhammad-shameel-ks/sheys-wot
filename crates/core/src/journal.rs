@@ -60,7 +60,7 @@ mod tests {
     #[tokio::test]
     async fn broadcasts_after_commit_but_not_duplicates() {
         let j = Journal::new(Store::open_in_memory().unwrap());
-        let id = j.store().create_session(&BotId("b".into())).unwrap();
+        let id = j.store().create_session(&BotId("b".into()), None).unwrap();
         let mut rx = j.subscribe();
         j.append(&id, &SessionEvent::Resumed, Some("k")).unwrap();
         j.append(&id, &SessionEvent::Resumed, Some("k")).unwrap();

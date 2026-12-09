@@ -39,6 +39,7 @@ mod tests {
                 session: SessionId::new(),
                 text: "hello".into(),
                 idempotency_key: "k1".into(),
+                options: TurnOptions::default(),
             },
         });
     }
@@ -57,6 +58,24 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             server_version: "0.1.0".into(),
         });
+    }
+
+    #[test]
+    fn older_clients_can_omit_optional_fields() {
+        // `options` and `workspace` have serde defaults so minimal messages still parse.
+        let op: Op = serde_json::from_str(
+            r#"{"type":"send_message","session":"s","text":"hi","idempotency_key":"k"}"#,
+        )
+        .unwrap();
+        assert!(matches!(op, Op::SendMessage { options, .. } if options == TurnOptions::default()));
+        let op: Op = serde_json::from_str(r#"{"type":"create_session","bot":"default"}"#).unwrap();
+        assert!(matches!(
+            op,
+            Op::CreateSession {
+                workspace: None,
+                ..
+            }
+        ));
     }
 
     #[test]

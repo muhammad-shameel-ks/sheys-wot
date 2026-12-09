@@ -25,11 +25,16 @@ pub enum Op {
     },
     ListBots,
     ListSessions,
+    /// Create a session. `workspace` is the directory the agent works in;
+    /// when omitted the bot's own workspace is used.
     CreateSession {
         bot: BotId,
+        #[serde(default)]
+        workspace: Option<String>,
     },
-    /// Subscribe to a session. The daemon replies with a `Snapshot`, then
-    /// streams `Delta`s with `seq > since_seq`.
+    /// Subscribe to a session. Without `since_seq` the daemon sends an `Ack`, a
+    /// `Snapshot`, then live `Delta`s. With `since_seq` it skips the snapshot and
+    /// replays every `Delta` with `seq > since_seq` before going live (fast resume).
     Subscribe {
         session: SessionId,
         since_seq: Option<u64>,
@@ -42,6 +47,8 @@ pub enum Op {
         session: SessionId,
         text: String,
         idempotency_key: String,
+        #[serde(default)]
+        options: TurnOptions,
     },
     /// Answer a pending approval card.
     Approve {
@@ -65,4 +72,28 @@ pub enum ApprovalDecision {
     ApproveOnce,
     ApproveForSession,
     Deny,
+}
+
+/// Thinking effort for one turn. `Auto` means "don't send the parameter".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub enum EffortChoice {
+    Auto,
+    Low,
+    Medium,
+    High,
+}
+
+/// Per-turn overrides. Anything left unset falls back to the user's saved settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct TurnOptions {
+    /// Model fallback chain; empty means the saved default model.
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub effort: Option<EffortChoice>,
+    #[serde(default)]
+    pub max_steps: Option<u32>,
 }

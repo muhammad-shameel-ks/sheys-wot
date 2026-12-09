@@ -27,13 +27,20 @@ pub enum ServerMessage {
         event: SessionEvent,
     },
     Bots {
+        req_id: ReqId,
         bots: Vec<BotInfo>,
     },
     Sessions {
+        req_id: ReqId,
         sessions: Vec<SessionSummary>,
     },
     Ack {
         req_id: ReqId,
+    },
+    /// Reply to `Op::CreateSession`.
+    SessionCreated {
+        req_id: ReqId,
+        session: SessionId,
     },
     Error {
         req_id: Option<ReqId>,
@@ -67,6 +74,8 @@ pub struct SessionSummary {
     pub id: SessionId,
     pub bot: BotId,
     pub status: SessionStatus,
+    /// Directory the agent works in (absent for sessions created before workspaces existed).
+    pub workspace: Option<String>,
     #[ts(type = "number")]
     pub updated_at_ms: i64,
 }

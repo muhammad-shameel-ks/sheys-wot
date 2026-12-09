@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     bot        TEXT NOT NULL,
     status     TEXT NOT NULL,
     created_ms INTEGER NOT NULL,
-    updated_ms INTEGER NOT NULL
+    updated_ms INTEGER NOT NULL,
+    workspace  TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
     session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -57,6 +58,20 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE UNIQUE INDEX IF NOT EXISTS events_idem
     ON events(session_id, idem) WHERE idem IS NOT NULL;
 ";
+
+/// Bring databases created by older versions up to date.
+fn migrate(conn: &Connection) -> Result<()> {
+    let has_workspace = conn
+        .prepare("PRAGMA table_info(sessions)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .iter()
+        .any(|c| c == "workspace");
+    if !has_workspace {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN workspace TEXT;")?;
+    }
+    Ok(())
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -93,6 +108,7 @@ impl Store {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -102,14 +118,26 @@ impl Store {
         self.conn.lock().expect("store mutex poisoned")
     }
 
-    pub fn create_session(&self, bot: &BotId) -> Result<SessionId> {
+    pub fn create_session(&self, bot: &BotId, workspace: Option<&str>) -> Result<SessionId> {
         let id = SessionId::new();
         let now = now_ms();
         self.conn().execute(
-            "INSERT INTO sessions (id, bot, status, created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?4)",
-            params![id.0, bot.0, status_to_str(SessionStatus::Idle), now],
+            "INSERT INTO sessions (id, bot, status, created_ms, updated_ms, workspace) VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+            params![id.0, bot.0, status_to_str(SessionStatus::Idle), now, workspace],
         )?;
         Ok(id)
+    }
+
+    /// The bot and workspace a session was created with.
+    pub fn session_info(&self, session: &SessionId) -> Result<(BotId, Option<String>)> {
+        self.conn()
+            .query_row(
+                "SELECT bot, workspace FROM sessions WHERE id = ?1",
+                params![session.0],
+                |r| Ok((BotId(r.get(0)?), r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(session.clone()))
     }
 
     /// Append one event. Returns the assigned `seq` (or the original one for a duplicate key).
@@ -198,6 +226,16 @@ impl Store {
         Ok(out)
     }
 
+    /// Highest `seq` in the session's log (0 when empty).
+    pub fn last_seq(&self, session: &SessionId) -> Result<u64> {
+        let seq: i64 = self.conn().query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?1",
+            params![session.0],
+            |r| r.get(0),
+        )?;
+        Ok(seq as u64)
+    }
+
     /// Current snapshot plus the `seq` it is valid at.
     pub fn snapshot(&self, session: &SessionId) -> Result<(SessionSnapshot, u64)> {
         let bot: String = self
@@ -217,14 +255,16 @@ impl Store {
 
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         let conn = self.conn();
-        let mut stmt = conn
-            .prepare("SELECT id, bot, status, updated_ms FROM sessions ORDER BY updated_ms DESC")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, bot, status, workspace, updated_ms FROM sessions ORDER BY updated_ms DESC, id DESC",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok(SessionSummary {
                 id: SessionId(r.get(0)?),
                 bot: BotId(r.get(1)?),
                 status: status_from_str(&r.get::<_, String>(2)?),
-                updated_at_ms: r.get(3)?,
+                workspace: r.get(3)?,
+                updated_at_ms: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -243,7 +283,7 @@ mod tests {
     #[test]
     fn seq_is_gap_free_and_idempotent() {
         let s = Store::open_in_memory().unwrap();
-        let id = s.create_session(&bot()).unwrap();
+        let id = s.create_session(&bot(), None).unwrap();
         let t = TurnId::new();
         let a = s
             .append(
@@ -285,7 +325,7 @@ mod tests {
     #[test]
     fn snapshot_and_status_track_the_log() {
         let s = Store::open_in_memory().unwrap();
-        let id = s.create_session(&bot()).unwrap();
+        let id = s.create_session(&bot(), None).unwrap();
         let t = TurnId::new();
         s.append(
             &id,
@@ -330,12 +370,52 @@ mod tests {
         let path = std::env::temp_dir().join(format!("wot-store-{}.db", SessionId::new()));
         let id = {
             let s = Store::open(&path).unwrap();
-            let id = s.create_session(&bot()).unwrap();
+            let id = s.create_session(&bot(), None).unwrap();
             s.append(&id, &SessionEvent::Resumed, None).unwrap();
             id
         };
         let s = Store::open(&path).unwrap();
         assert_eq!(s.events_since(&id, 0).unwrap().len(), 1);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+        }
+    }
+
+    #[test]
+    fn workspace_roundtrips_and_old_databases_are_migrated() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_session(&bot(), Some("/work/a")).unwrap();
+        assert_eq!(
+            s.session_info(&id).unwrap(),
+            (bot(), Some("/work/a".into()))
+        );
+        assert_eq!(
+            s.list_sessions().unwrap()[0].workspace.as_deref(),
+            Some("/work/a")
+        );
+        assert!(matches!(
+            s.session_info(&SessionId::new()),
+            Err(StoreError::NotFound(_))
+        ));
+
+        // A database written before the workspace column existed.
+        let path = std::env::temp_dir().join(format!("wot-mig-{}.db", SessionId::new()));
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, bot TEXT NOT NULL, status TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL);
+                 INSERT INTO sessions VALUES ('old', 'default', 'idle', 1, 1);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let list = s.list_sessions().unwrap();
+        assert_eq!(
+            (list[0].id.0.as_str(), list[0].workspace.clone()),
+            ("old", None)
+        );
+        s.create_session(&bot(), Some("/x")).unwrap();
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
         }
