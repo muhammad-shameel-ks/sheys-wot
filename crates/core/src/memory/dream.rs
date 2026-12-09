@@ -126,27 +126,20 @@ pub(crate) fn extract_json(reply: &str) -> Option<&str> {
     (end > start).then(|| &reply[start..=end])
 }
 
-pub async fn dream(
+/// One model call that turns conversation excerpts into memory and skill changes, validated and
+/// applied like a live `remember`. `None` = the model's output was unusable. `source` labels the
+/// rows it writes (`dream`, `compact`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn curate(
     store: &MemoryStore,
     skills_dir: &Skills,
     backend: &dyn LlmBackend,
     model: &str,
     bot: &str,
     now: i64,
-) -> Result<DreamReport, DreamError> {
-    let mut batch = Vec::new();
-    let mut chars = 0usize;
-    for m in store.undigested(bot, MAX_MESSAGES)? {
-        chars += m.text.chars().count().min(MAX_MESSAGE_CHARS);
-        if !batch.is_empty() && chars > MAX_TRANSCRIPT_CHARS {
-            break;
-        }
-        batch.push(m);
-    }
-    if batch.is_empty() {
-        return Ok(DreamReport::default());
-    }
-
+    excerpts: &[(String, String)],
+    source: &str,
+) -> Result<Option<DreamReport>, DreamError> {
     let known = store.list(bot, false, MAX_KNOWN)?;
     let known_ids: HashSet<i64> = known.iter().map(|m| m.id).collect();
     let mut prompt = String::from("## Current memories\n");
@@ -195,12 +188,8 @@ pub async fn dream(
         ));
     }
     prompt.push_str("\n## Unprocessed conversation excerpts\n");
-    for m in &batch {
-        prompt.push_str(&format!(
-            "[{}] {}\n",
-            m.role,
-            truncate(&m.text, MAX_MESSAGE_CHARS)
-        ));
+    for (role, text) in excerpts {
+        prompt.push_str(&format!("[{role}] {}\n", truncate(text, MAX_MESSAGE_CHARS)));
     }
 
     let mut req = ChatRequest::new(
@@ -208,7 +197,7 @@ pub async fn dream(
         vec![ChatMessage::system(SYSTEM), ChatMessage::user(prompt)],
     );
     req.temperature = Some(0.0);
-    let mut stream = backend.stream(&req, Some("dream")).await?;
+    let mut stream = backend.stream(&req, Some(source)).await?;
     let mut reply = String::new();
     while let Some(ev) = stream.recv().await {
         if let LlmEvent::TextDelta(t) = ev? {
@@ -222,10 +211,7 @@ pub async fn dream(
         None => {
             // Unusable output: leave the transcript undigested so the next pass retries it.
             tracing::warn!(bot, "dream: the model did not return valid JSON");
-            return Ok(DreamReport {
-                rejected: 1,
-                ..DreamReport::default()
-            });
+            return Ok(None);
         }
     };
 
@@ -242,7 +228,7 @@ pub async fn dream(
             text: add.text,
             tags: add.tags,
             importance: add.importance,
-            source_session: Some("dream".into()),
+            source_session: Some(source.into()),
             supersedes,
             embedding: None,
         };
@@ -277,12 +263,12 @@ pub async fn dream(
                 description: s.description,
                 body: s.body,
                 reason: if s.reason.trim().is_empty() {
-                    "dream review".into()
+                    format!("{source} review")
                 } else {
                     s.reason
                 },
                 shared: s.shared,
-                source: Some("dream".into()),
+                source: Some(source.into()),
             },
             now,
         );
@@ -295,6 +281,45 @@ pub async fn dream(
         }
     }
 
+    Ok(Some(report))
+}
+
+pub async fn dream(
+    store: &MemoryStore,
+    skills_dir: &Skills,
+    backend: &dyn LlmBackend,
+    model: &str,
+    bot: &str,
+    now: i64,
+) -> Result<DreamReport, DreamError> {
+    let mut batch = Vec::new();
+    let mut chars = 0usize;
+    for m in store.undigested(bot, MAX_MESSAGES)? {
+        chars += m.text.chars().count().min(MAX_MESSAGE_CHARS);
+        if !batch.is_empty() && chars > MAX_TRANSCRIPT_CHARS {
+            break;
+        }
+        batch.push(m);
+    }
+    if batch.is_empty() {
+        return Ok(DreamReport::default());
+    }
+
+    let excerpts: Vec<(String, String)> = batch
+        .iter()
+        .map(|m| (m.role.clone(), m.text.clone()))
+        .collect();
+    let Some(mut report) = curate(
+        store, skills_dir, backend, model, bot, now, &excerpts, "dream",
+    )
+    .await?
+    else {
+        // Unusable output: leave the transcript undigested so the next pass retries it.
+        return Ok(DreamReport {
+            rejected: 1,
+            ..DreamReport::default()
+        });
+    };
     let ids: Vec<i64> = batch.iter().map(|m| m.id).collect();
     store.mark_digested(&ids)?;
     report.digested = u32::try_from(ids.len()).unwrap_or(u32::MAX);

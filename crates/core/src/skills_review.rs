@@ -165,6 +165,20 @@ pub async fn review(
     d: &TurnDigest,
     now: i64,
 ) -> Result<u32, DreamError> {
+    let changes = review_changes(store, skills_dir, backend, model, bot, d, now).await?;
+    Ok(u32::try_from(changes.len()).unwrap_or(u32::MAX))
+}
+
+/// Like [`review`], but returns the changes so the caller can tell the user what was learned.
+pub async fn review_changes(
+    store: &MemoryStore,
+    skills_dir: &Skills,
+    backend: &dyn LlmBackend,
+    model: &str,
+    bot: &str,
+    d: &TurnDigest,
+    now: i64,
+) -> Result<Vec<skills::Change>, DreamError> {
     let mut prompt = String::from("## Existing skills\n");
     let existing = skills_dir.list();
     if existing.is_empty() {
@@ -210,10 +224,10 @@ pub async fn review(
     let Some(parsed) = extract_json(&reply).and_then(|j| serde_json::from_str::<Reply>(j).ok())
     else {
         tracing::warn!(bot, "skill review: the model did not return valid JSON");
-        return Ok(0);
+        return Ok(Vec::new());
     };
 
-    let mut changed = 0;
+    let mut changed = Vec::new();
     for p in parsed.skills.into_iter().take(MAX_CHANGES) {
         let reason = if p.reason.trim().is_empty() {
             "background review".to_owned()
@@ -250,7 +264,7 @@ pub async fn review(
             _ => continue,
         };
         match result {
-            Ok(_) => changed += 1,
+            Ok(c) => changed.push(c),
             Err(e) => tracing::debug!(bot, error = %e, "skill review change rejected"),
         }
     }

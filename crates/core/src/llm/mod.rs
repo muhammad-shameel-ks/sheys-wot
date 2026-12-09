@@ -47,15 +47,44 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ChatMessage {
     pub role: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallMsg>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Base64 PNGs sent after the text as `image_url` parts (user messages only).
+    pub images: Vec<String>,
+}
+
+impl Serialize for ChatMessage {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = ser.serialize_map(None)?;
+        m.serialize_entry("role", self.role)?;
+        if self.images.is_empty() {
+            if let Some(c) = &self.content {
+                m.serialize_entry("content", c)?;
+            }
+        } else {
+            let mut parts =
+                vec![json!({"type": "text", "text": self.content.as_deref().unwrap_or("")})];
+            for img in &self.images {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:image/png;base64,{img}")}
+                }));
+            }
+            m.serialize_entry("content", &parts)?;
+        }
+        if let Some(t) = &self.tool_calls {
+            m.serialize_entry("tool_calls", t)?;
+        }
+        if let Some(t) = &self.tool_call_id {
+            m.serialize_entry("tool_call_id", t)?;
+        }
+        m.end()
+    }
 }
 
 impl ChatMessage {
@@ -65,6 +94,13 @@ impl ChatMessage {
             content,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
+        }
+    }
+    pub fn user_with_images(text: impl Into<String>, images: Vec<String>) -> Self {
+        Self {
+            images,
+            ..Self::new("user", Some(text.into()))
         }
     }
     pub fn system(text: impl Into<String>) -> Self {
@@ -267,6 +303,23 @@ pub trait LlmBackend: Send + Sync {
         req: &'a ChatRequest,
         session_id: Option<&'a str>,
     ) -> futures_util::future::BoxFuture<'a, Result<LlmStream, LlmError>>;
+
+    /// Provider-native compaction (e.g. a subscription provider that compacts server-side).
+    /// `Ok(None)` = this backend has none, so the local tiers run. The OpenCode Go backend has
+    /// none today; this is the seam for Claude/Codex subscriptions.
+    fn compact_remote<'a>(
+        &'a self,
+        _model: &'a str,
+        _messages: &'a [ChatMessage],
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<RemoteCompaction>, LlmError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// The result of a provider-native compaction: text that replaces the compacted history.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteCompaction {
+    pub summary: String,
 }
 
 #[cfg(test)]

@@ -26,11 +26,60 @@ pub struct Settings {
     /// `None` = on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passive_learning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionSettings>,
+}
+
+/// Context-compaction preferences. Every field is optional: unset = the built-in default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionSettings {
+    /// `None` = on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// `auto` | `summary` | `snap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Context window in tokens, for models whose size we do not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
+    /// Cheapest model: writes summaries and the pre-compaction memory save. `None` = the default model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_model: Option<String>,
+    /// Summarize in the background shortly before the threshold. `None` = on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precompact: Option<bool>,
+    /// Snap glyph scale, 1 or 2 (`None` = 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap_scale: Option<u8>,
+    /// Force "this model accepts images" on or off (snap needs it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
 }
 
 impl Settings {
     pub fn passive_enabled(&self) -> bool {
         self.passive_learning.unwrap_or(true)
+    }
+
+    /// The compaction setup for `model` (the wot's main model).
+    pub fn compaction_for(&self, model: &str) -> crate::compact::CompactionConfig {
+        let c = self.compaction.clone().unwrap_or_default();
+        let window = c
+            .window
+            .unwrap_or_else(|| crate::compact::context_window(model));
+        let vision = c
+            .vision
+            .unwrap_or_else(|| crate::compact::supports_images(model));
+        let summary_model = c.summary_model.unwrap_or_else(|| self.model_or_fallback());
+        let mut cfg = crate::compact::CompactionConfig::for_window(window, summary_model, vision);
+        cfg.enabled = c.enabled.unwrap_or(true);
+        cfg.precompact = c.precompact.unwrap_or(true);
+        cfg.snap_scale = usize::from(c.snap_scale.unwrap_or(2).clamp(1, 2));
+        cfg.frame_tokens = crate::compact::frame_tokens(model);
+        if let Some(m) = c.method.as_deref().and_then(crate::compact::Method::parse) {
+            cfg.method = m;
+        }
+        cfg
     }
 
     /// The model to use when the user did not pass one.
@@ -101,6 +150,14 @@ impl SettingsStore {
     pub fn set_passive_learning(&self, on: bool) -> io::Result<()> {
         let mut s = self.load()?;
         s.passive_learning = Some(on);
+        self.save(&s)
+    }
+
+    pub fn update_compaction(&self, f: impl FnOnce(&mut CompactionSettings)) -> io::Result<()> {
+        let mut s = self.load()?;
+        let mut c = s.compaction.take().unwrap_or_default();
+        f(&mut c);
+        s.compaction = Some(c);
         self.save(&s)
     }
 

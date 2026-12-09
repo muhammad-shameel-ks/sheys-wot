@@ -1,8 +1,8 @@
 //! Pure folding of the event log into view state.
 
 use wot_protocol::{
-    BotId, Message, PendingApproval, Role, SessionEvent, SessionId, SessionSnapshot, SessionStatus,
-    Spend,
+    BotId, CompactMethod, Message, Notice, PendingApproval, Role, SessionEvent, SessionId,
+    SessionSnapshot, SessionStatus, Spend,
 };
 
 /// Status after applying one event. Also used by the store to keep the
@@ -31,6 +31,7 @@ pub fn fold<'a>(
         messages: Vec::new(),
         pending_approvals: Vec::new(),
         spend: Spend::default(),
+        notices: Vec::new(),
     };
 
     for ev in events {
@@ -74,6 +75,54 @@ pub fn fold<'a>(
                     .cost_micro_usd
                     .saturating_add(spend.cost_micro_usd);
             }
+            SessionEvent::Compacted {
+                method,
+                summary,
+                tokens_before,
+                tokens_after,
+                manual,
+                saved_memories,
+                ..
+            } => snap.notices.push(Notice {
+                at_message: snap.messages.len() as u32,
+                kind: "compacted".into(),
+                title: format!(
+                    "Compacted ({}{}): {} → {} tokens{}",
+                    match method {
+                        CompactMethod::Remote => "provider",
+                        CompactMethod::Snap => "snap",
+                        CompactMethod::Summary => "summary",
+                    },
+                    if *manual { ", manual" } else { "" },
+                    tokens_before,
+                    tokens_after,
+                    if *saved_memories > 0 {
+                        format!(" · saved {saved_memories} to memory")
+                    } else {
+                        String::new()
+                    }
+                ),
+                detail: summary.clone(),
+            }),
+            SessionEvent::SkillLearned {
+                name,
+                kind,
+                scope,
+                reason,
+                ..
+            } => snap.notices.push(Notice {
+                at_message: snap.messages.len() as u32,
+                kind: "skill_learned".into(),
+                title: format!(
+                    "{} skill {name} ({scope})",
+                    if kind == "create" {
+                        "Learned"
+                    } else {
+                        "Improved"
+                    }
+                ),
+                detail: reason.clone(),
+            }),
             _ => {}
         }
     }

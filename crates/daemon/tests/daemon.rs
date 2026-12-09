@@ -1950,6 +1950,26 @@ async fn a_failing_skill_is_patched_by_the_background_review_and_pins_are_respec
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert!(patched, "the background review patched the skill");
+    // The user sees it in the chat: a SkillLearned event, and a notice for late joiners.
+    eventually("skill_learned in the log", || {
+        env.daemon
+            .journal()
+            .store()
+            .events_since(&s, 0)
+            .unwrap()
+            .iter()
+            .any(|(_, e)| {
+                matches!(e, SessionEvent::SkillLearned { name, kind, source, .. }
+                if name == "deploy" && kind == "update" && source == "review")
+            })
+    })
+    .await;
+    let (snap, _) = env.daemon.journal().store().snapshot(&s).unwrap();
+    assert!(
+        snap.notices
+            .iter()
+            .any(|n| n.kind == "skill_learned" && n.title.contains("deploy"))
+    );
 }
 
 #[tokio::test]
@@ -2072,4 +2092,144 @@ async fn passive_learning_can_be_switched_off_and_pinned_skills_are_untouchable(
         panic!()
     };
     assert!(skills[0].pinned && skills[0].body == "v1");
+}
+
+#[tokio::test]
+async fn long_sessions_compact_themselves_save_memories_first_and_support_manual_compact() {
+    let big = |i: usize| format!("note {i}: {}", "lorem ipsum ".repeat(233)); // ~700 tokens
+    let mut scripts = Vec::new();
+    for _ in 0..4 {
+        scripts.push(say("noted"));
+    }
+    // Turn 5 is over the threshold: the memory save runs first, then the summary, then the answer.
+    scripts.push(say(
+        r#"{"add":[{"text":"The user is writing notes for project Orion","kind":"fact","importance":4,"shared":false}],"forget":[],"skills":[]}"#,
+    ));
+    scripts.push(say(
+        "## Goal\nnotes for Orion\n## Progress\n### Done\nfive notes taken",
+    ));
+    scripts.push(say("all caught up"));
+    // `/compact focus`: memory save (nothing new), then the summary.
+    scripts.push(say(r#"{"add":[],"forget":[],"skills":[]}"#));
+    scripts.push(say(
+        "## Goal\nOrion notes, focus on the deadline\n## Progress\n### Done\nsix notes",
+    ));
+    let settings = Settings {
+        compaction: Some(wot_core::settings::CompactionSettings {
+            window: Some(6_000),
+            method: Some("summary".into()),
+            summary_model: Some("cheap".into()),
+            precompact: Some(false), // keep the script order deterministic
+            ..Default::default()
+        }),
+        ..Settings::default()
+    };
+    let env = start_with(scripts, settings, None).await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    let s = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    for i in 0..5 {
+        send(
+            &mut c,
+            &s,
+            &big(i),
+            &format!("k{i}"),
+            TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+        drain(&mut c, ApprovalDecision::Deny).await;
+    }
+
+    let events = env.daemon.journal().store().events_since(&s, 0).unwrap();
+    let compacted: Vec<_> = events
+        .iter()
+        .filter_map(|(seq, e)| match e {
+            SessionEvent::Compacted {
+                method,
+                saved_memories,
+                manual,
+                tokens_before,
+                tokens_after,
+                first_kept_seq,
+                ..
+            } => Some((
+                *seq,
+                *method,
+                *saved_memories,
+                *manual,
+                *tokens_before,
+                *tokens_after,
+                *first_kept_seq,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compacted.len(), 1, "{:?}", kinds(&events));
+    let (_, method, saved, manual, before, after, kept) = compacted[0];
+    assert_eq!(method, CompactMethod::Summary);
+    assert_eq!(
+        saved, 1,
+        "durable facts are saved before history is discarded"
+    );
+    assert!(!manual && after < before && kept > 1);
+    // The summarizer ran on the cheap model; the turn's answer on the default one.
+    let reqs = env.llm.requests();
+    assert_eq!(reqs[4].model, "cheap"); // memory save
+    assert_eq!(reqs[5].model, "cheap"); // summary
+    let answer = &reqs[6];
+    assert!(
+        answer.messages[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("notes for Orion")
+    );
+    assert!(
+        !answer
+            .messages
+            .iter()
+            .any(|m| m.content.as_deref().is_some_and(|t| t.contains("note 0:")))
+    );
+    // The saved fact is searchable memory now.
+    let (_, facts, _, _) = memory_of(&mut c, "ada", None).await;
+    assert!(facts.iter().any(|f| f.text.contains("project Orion")));
+
+    // Manual /compact with a focus.
+    c.request(Op::Compact {
+        session: s.clone(),
+        focus: Some("the deadline".into()),
+    })
+    .await
+    .unwrap();
+    let events = env.daemon.journal().store().events_since(&s, 0).unwrap();
+    let last = events.iter().rev().find_map(|(_, e)| match e {
+        SessionEvent::Compacted {
+            manual,
+            focus,
+            summary,
+            ..
+        } => Some((*manual, focus.clone(), summary.clone())),
+        _ => None,
+    });
+    let (manual, focus, summary) = last.unwrap();
+    assert!(manual && focus.as_deref() == Some("the deadline") && summary.contains("deadline"));
+    // Late joiners see both compactions as notices.
+    let (snap, _) = env.daemon.journal().store().snapshot(&s).unwrap();
+    assert_eq!(
+        snap.notices
+            .iter()
+            .filter(|n| n.kind == "compacted")
+            .count(),
+        2
+    );
+    // And a compaction is refused while a turn runs / for unknown sessions.
+    let err = c
+        .request(Op::Compact {
+            session: SessionId("nope".into()),
+            focus: None,
+        })
+        .await;
+    assert!(err.is_err());
 }

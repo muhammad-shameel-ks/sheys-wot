@@ -209,6 +209,10 @@ impl Conn {
                 Ok(report) => self.send(ServerMessage::Dreamed { req_id, report }).await,
                 Err(e) => self.error(Some(req_id), e.code, e.message).await,
             },
+            Op::Compact { session, focus } => match self.daemon.compact(session, focus).await {
+                Ok(()) => self.send(ServerMessage::Ack { req_id }).await,
+                Err(e) => self.error(Some(req_id), e.code, e.message).await,
+            },
             Op::Unsubscribe { session } => {
                 if let Some(handle) = self.subs.remove(&session) {
                     handle.abort();

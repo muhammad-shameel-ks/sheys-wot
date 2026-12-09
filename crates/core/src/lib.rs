@@ -3,6 +3,7 @@
 //! The core is UI-agnostic. It speaks only `wot-protocol` types.
 
 pub mod agent;
+pub mod compact;
 pub mod credentials;
 pub mod history;
 pub mod journal;

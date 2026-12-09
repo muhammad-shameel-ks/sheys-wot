@@ -1,6 +1,7 @@
 #[macro_use]
 mod ui;
 mod auth;
+mod compact;
 mod daemon_ctl;
 mod memory;
 mod run;
@@ -39,6 +40,10 @@ enum Cmd {
     Mode(auth::ModeCmdArgs),
     /// Turn background learning (skill review, idle dreaming, skill upkeep) on or off
     Passive(auth::PassiveArgs),
+    /// Configure context compaction (method, window, the cheap summary model)
+    Compaction(compact::CompactionArgs),
+    /// Compact one session's history now
+    Compact(compact::CompactArgs),
     /// Inspect a wot's long-term memory, or run a dream pass
     Memory(memory::MemoryArgs),
     /// Review a wot's skills and the proposals waiting for approval
@@ -64,6 +69,8 @@ async fn main() -> ExitCode {
         Cmd::Effort(a) => auth::effort(a).map(|_| ExitCode::SUCCESS),
         Cmd::Mode(a) => auth::mode(a).map(|_| ExitCode::SUCCESS),
         Cmd::Passive(a) => auth::passive(a).map(|_| ExitCode::SUCCESS),
+        Cmd::Compaction(a) => compact::compaction(a).map(|_| ExitCode::SUCCESS),
+        Cmd::Compact(a) => compact::compact(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Memory(a) => memory::memory(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Skills(a) => skills::skills(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Web(a) => web::web(a).await.map(|_| ExitCode::SUCCESS),
