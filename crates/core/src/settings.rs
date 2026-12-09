@@ -28,6 +28,20 @@ pub struct Settings {
     pub passive_learning: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<GuardSettings>,
+}
+
+/// Runaway protection for a single run of a turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardSettings {
+    /// Pause on loops (identical calls, repeating errors, ping-pong). `None` = on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck: Option<bool>,
+    /// Pause once one run (a message, or a resume) has used this many input+output tokens.
+    /// Providers on a subscription report no price, so the cap is in tokens. `None` = no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_run_tokens: Option<u64>,
 }
 
 /// Context-compaction preferences. Every field is optional: unset = the built-in default.
@@ -150,6 +164,14 @@ impl SettingsStore {
     pub fn set_passive_learning(&self, on: bool) -> io::Result<()> {
         let mut s = self.load()?;
         s.passive_learning = Some(on);
+        self.save(&s)
+    }
+
+    pub fn update_guard(&self, f: impl FnOnce(&mut GuardSettings)) -> io::Result<()> {
+        let mut s = self.load()?;
+        let mut g = s.guard.take().unwrap_or_default();
+        f(&mut g);
+        s.guard = Some(g);
         self.save(&s)
     }
 

@@ -348,24 +348,48 @@ async fn busy_while_a_turn_waits_and_cancel_ends_it() {
             break;
         }
     }
-    let err = send(&mut c, &s, "second", "k2", TurnOptions::default())
+    // A message sent now waits in the queue instead of failing.
+    send(&mut c, &s, "second", "k2", TurnOptions::default())
         .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ClientError::Server {
-                code: ErrorCode::Busy,
-                ..
-            }
-        ),
-        "{err:?}"
-    );
+        .unwrap();
+    let queue = env.daemon.journal().store().snapshot(&s).unwrap().0.queue;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].text, "second");
 
     c.request(Op::Cancel { session: s.clone() }).await.unwrap();
     let tail = drain(&mut c, ApprovalDecision::Deny).await;
     assert!(
         matches!(tail.last().unwrap().1, SessionEvent::TurnFailed { ref message, .. } if message == "cancelled")
+    );
+
+    // Stopping the turn does not send the queue: it waits for the user.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        env.daemon
+            .journal()
+            .store()
+            .snapshot(&s)
+            .unwrap()
+            .0
+            .queue
+            .len(),
+        1
+    );
+    c.request(Op::RemoveQueued {
+        session: s.clone(),
+        id: "k2".into(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        env.daemon
+            .journal()
+            .store()
+            .snapshot(&s)
+            .unwrap()
+            .0
+            .queue
+            .is_empty()
     );
 
     // The slot is free again, and cancelling nothing is an error.
@@ -387,6 +411,136 @@ async fn busy_while_a_turn_waits_and_cancel_ends_it() {
             ..
         }
     ));
+}
+
+async fn wait_for_approval(c: &mut Client) -> wot_protocol::ApprovalId {
+    loop {
+        if let ServerMessage::Delta {
+            event: SessionEvent::ApprovalRequested { approval },
+            ..
+        } = c.recv().await.unwrap()
+        {
+            return approval.id;
+        }
+    }
+}
+
+#[tokio::test]
+async fn queued_messages_run_in_order_after_the_turn() {
+    let env = start(vec![
+        call("c1", "bash", json!({"command": "touch hi"})),
+        say("first done"),
+        say("second done"),
+        say("third done"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "one", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    let approval = wait_for_approval(&mut c).await;
+    send(&mut c, &s, "two", "k2", TurnOptions::default())
+        .await
+        .unwrap();
+    send(&mut c, &s, "three", "k3", TurnOptions::default())
+        .await
+        .unwrap();
+    // Re-sending the same key does not queue it twice.
+    send(&mut c, &s, "three", "k3", TurnOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        env.daemon
+            .journal()
+            .store()
+            .snapshot(&s)
+            .unwrap()
+            .0
+            .queue
+            .len(),
+        2
+    );
+    c.request(Op::Approve {
+        approval,
+        decision: ApprovalDecision::ApproveOnce,
+    })
+    .await
+    .unwrap();
+    eventually("the queue to run", || {
+        texts(&env, &s).iter().any(|(_, t)| t == "third done")
+    })
+    .await;
+    let said: Vec<String> = texts(&env, &s).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(
+        said,
+        [
+            "one",
+            "first done",
+            "two",
+            "second done",
+            "three",
+            "third done"
+        ]
+    );
+    assert!(
+        env.daemon
+            .journal()
+            .store()
+            .snapshot(&s)
+            .unwrap()
+            .0
+            .queue
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn send_immediately_stops_the_turn_and_runs_that_message_first() {
+    let env = start(vec![
+        call("c1", "bash", json!({"command": "touch hi"})),
+        say("answer to three"),
+        say("answer to two"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "one", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    wait_for_approval(&mut c).await;
+    send(&mut c, &s, "two", "k2", TurnOptions::default())
+        .await
+        .unwrap();
+    send(&mut c, &s, "three", "k3", TurnOptions::default())
+        .await
+        .unwrap();
+    // Unknown ids are refused.
+    assert!(
+        c.request(Op::SendQueuedNow {
+            session: s.clone(),
+            id: "nope".into()
+        })
+        .await
+        .is_err()
+    );
+    c.request(Op::SendQueuedNow {
+        session: s.clone(),
+        id: "k3".into(),
+    })
+    .await
+    .unwrap();
+    eventually("both queued messages to run", || {
+        texts(&env, &s).iter().any(|(_, t)| t == "answer to two")
+    })
+    .await;
+    let said: Vec<String> = texts(&env, &s).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(
+        said,
+        ["one", "three", "answer to three", "two", "answer to two"]
+    );
 }
 
 #[tokio::test]

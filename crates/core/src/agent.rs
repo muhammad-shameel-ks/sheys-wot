@@ -93,6 +93,10 @@ pub struct AgentConfig {
     pub effort: Option<Effort>,
     /// Automatic context compaction; `None` = never compact (tests, tiny scripts).
     pub compaction: Option<crate::compact::CompactionConfig>,
+    /// Pause when the run loops (see `stuck`).
+    pub stuck_detection: bool,
+    /// Pause when one run has used this many input+output tokens; `None` = no cap.
+    pub max_run_tokens: Option<u64>,
 }
 
 impl AgentConfig {
@@ -107,6 +111,8 @@ impl AgentConfig {
             memory: None,
             effort: None,
             compaction: None,
+            stuck_detection: true,
+            max_run_tokens: None,
         }
     }
 }
@@ -408,6 +414,10 @@ impl Agent {
                 StepResult::Done(outcome) => return Ok(outcome),
                 StepResult::Continue => {}
             }
+            if let Some(reason) = self.guard(session)? {
+                self.append(session, SessionEvent::Paused { reason })?;
+                return Ok(TurnOutcome::Paused);
+            }
         }
         self.append(
             session,
@@ -421,6 +431,32 @@ impl Agent {
             },
         )?;
         Ok(TurnOutcome::Paused)
+    }
+
+    /// Stuck detector and token cap, checked between steps. `resume` starts a fresh run.
+    fn guard(&self, session: &SessionId) -> Result<Option<PauseReason>, AgentError> {
+        if !self.cfg.stuck_detection && self.cfg.max_run_tokens.is_none() {
+            return Ok(None);
+        }
+        let events = self.journal.store().events_since(session, 0)?;
+        if self.cfg.stuck_detection
+            && let Some(detail) = crate::stuck::detect(&events)
+        {
+            return Ok(Some(PauseReason::Stuck {
+                detail: format!("{detail}; paused before spending more. Resume to continue."),
+            }));
+        }
+        if let Some(cap) = self.cfg.max_run_tokens {
+            let used = crate::stuck::run_tokens(&events);
+            if used >= cap {
+                return Ok(Some(PauseReason::SpendCap {
+                    detail: format!(
+                        "this run used {used} tokens (cap {cap}); paused. Resume to continue."
+                    ),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     async fn open_stream(
@@ -987,6 +1023,66 @@ mod tests {
             .unwrap();
         assert_eq!(out, TurnOutcome::Completed);
         assert_eq!(h.status(), SessionStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn a_looping_run_is_paused_by_the_stuck_detector_and_resume_gets_a_fresh_run() {
+        let looping: Vec<_> = (0..4)
+            .map(|i| call(&format!("c{i}"), "read", json!({"path": "x"})))
+            .collect();
+        let mut script = looping;
+        script.push(say("done"));
+        let h = harness(
+            script,
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |_| {},
+        );
+        assert_eq!(h.run("loop", "k").await, TurnOutcome::Paused);
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        assert!(events.iter().any(|(_, e)| matches!(
+            e,
+            SessionEvent::Paused { reason: PauseReason::Stuck { detail } } if detail.contains("4 times")
+        )));
+        assert_eq!(h.llm.requests().len(), 4);
+        let out = h
+            .agent
+            .resume(&h.session, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out, TurnOutcome::Completed);
+    }
+
+    #[tokio::test]
+    async fn the_run_token_cap_pauses_with_spend_cap() {
+        let h = harness(
+            vec![
+                Ok(vec![
+                    LlmEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("c1".into()),
+                        name: Some("read".into()),
+                        arguments: Some(json!({"path": "a"}).to_string()),
+                    },
+                    LlmEvent::Usage(crate::llm::TokenUsage {
+                        input_tokens: 500,
+                        output_tokens: 10,
+                        cached_tokens: 0,
+                    }),
+                    LlmEvent::Finish("tool_calls".into()),
+                ]),
+                say("never reached"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |c| c.max_run_tokens = Some(400),
+        );
+        assert_eq!(h.run("go", "k").await, TurnOutcome::Paused);
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        assert!(events.iter().any(|(_, e)| matches!(
+            e,
+            SessionEvent::Paused {
+                reason: PauseReason::SpendCap { .. }
+            }
+        )));
     }
 
     #[tokio::test]

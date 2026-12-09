@@ -249,6 +249,16 @@ pub struct SessionSnapshot {
     /// client that connects later can show them where they happened.
     #[serde(default)]
     pub notices: Vec<Notice>,
+    /// Messages waiting for the running turn to end, oldest first.
+    #[serde(default)]
+    pub queue: Vec<QueuedMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct QueuedMessage {
+    pub id: String,
+    pub text: String,
 }
 
 /// A non-message moment in the conversation, positioned after `at_message` messages.
@@ -381,6 +391,17 @@ pub enum SessionEvent {
         source: String,
         #[ts(type = "number")]
         change_id: i64,
+    },
+    /// A message sent while a turn was running was put in the queue; it runs when the turn ends.
+    /// `id` is the idempotency key the client sent, so it also names the message later.
+    MessageQueued {
+        id: String,
+        text: String,
+    },
+    /// A queued message left the queue: it started running (`sent`) or the user removed it.
+    MessageDequeued {
+        id: String,
+        sent: bool,
     },
     /// Old tool outputs were replaced by short stubs to free context (no model call). Prompt
     /// rebuilds apply the same stubs, so the history stays byte-identical afterwards.

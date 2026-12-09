@@ -15,6 +15,7 @@ pub mod skills;
 pub mod skills_review;
 pub mod state;
 pub mod store;
+pub mod stuck;
 pub mod tools;
 
 #[cfg(any(test, feature = "testing"))]

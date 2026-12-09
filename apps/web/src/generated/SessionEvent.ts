@@ -23,7 +23,7 @@ scope: string, reason: string,
 /**
  * `review` today; the id is the revertible change in the skill log.
  */
-source: string, change_id: number, } | { "type": "shaken", calls: Array<ToolCallId>, tokens_before: number, tokens_after: number, } | { "type": "compacted", method: CompactMethod, 
+source: string, change_id: number, } | { "type": "message_queued", id: string, text: string, } | { "type": "message_dequeued", id: string, sent: boolean, } | { "type": "shaken", calls: Array<ToolCallId>, tokens_before: number, tokens_after: number, } | { "type": "compacted", method: CompactMethod, 
 /**
  * Summary text, or for `snap` the reading guide + the plain-text edges of the archive.
  */
