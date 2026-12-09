@@ -31,5 +31,6 @@ workspace = true
 
 [dev-dependencies]
 tokio-tungstenite = "0.30.0"
+url = "2"
 wot-client = { path = "../client" }
 wot-core = { path = "../core", features = ["testing"] }

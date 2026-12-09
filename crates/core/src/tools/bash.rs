@@ -92,7 +92,7 @@ pub fn uses_secrets(args: &Value) -> bool {
 }
 
 impl Tool for BashTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "bash"
     }
 

@@ -3176,3 +3176,240 @@ async fn a_wot_creates_its_own_job_after_one_approval_and_can_read_back_what_hap
         ("cleanup", "script", "default")
     );
 }
+
+// ---- MCP ----
+
+fn fake_mcp_spec() -> McpServerSpec {
+    McpServerSpec {
+        command: Some("python3".into()),
+        args: vec![format!(
+            "{}/../core/tests/fake_mcp.py",
+            env!("CARGO_MANIFEST_DIR")
+        )],
+        ..McpServerSpec::default()
+    }
+}
+
+fn have_python() -> bool {
+    std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok()
+}
+
+async fn mcp(c: &mut Client, op: Op) -> Result<Vec<McpServerInfo>, ClientError> {
+    match c.request(op).await? {
+        ServerMessage::Mcp { servers, .. } => Ok(servers),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mcp_ops_apply_at_once_globally_and_per_wot() {
+    if !have_python() {
+        return;
+    }
+    let env = start(vec![]).await;
+    let mut c = connect(&env).await;
+    let default = BotId("default".into());
+    create_bot(&mut c, "bob", "x").await;
+    let bob = BotId("bob".into());
+
+    let s = mcp(
+        &mut c,
+        Op::SetMcp {
+            bot: default.clone(),
+            scope: McpScope::Global,
+            name: "fake".into(),
+            spec: fake_mcp_spec(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.len(), 1);
+    assert_eq!((s[0].status.as_str(), s[0].tools.len()), ("connected", 4));
+    assert_eq!(s[0].scope, McpScope::Global);
+
+    // another wot has it too, without any setup of its own
+    let s = mcp(&mut c, Op::ListMcp { bot: bob.clone() }).await.unwrap();
+    assert_eq!((s[0].status.as_str(), s[0].tools.len()), ("connected", 4));
+
+    // bob opts out; default keeps it
+    let s = mcp(
+        &mut c,
+        Op::SetMcpEnabled {
+            bot: bob.clone(),
+            scope: McpScope::Wot,
+            name: "fake".into(),
+            enabled: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        s.iter()
+            .all(|x| x.status == "off" || x.scope == McpScope::Wot)
+    );
+    assert_eq!(
+        s.iter()
+            .find(|x| x.scope == McpScope::Global)
+            .unwrap()
+            .status,
+        "off"
+    );
+    let s = mcp(
+        &mut c,
+        Op::ListMcp {
+            bot: default.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(s[0].status, "connected");
+
+    // a pasted credential is refused, and nothing is written
+    let mut leaky = fake_mcp_spec();
+    leaky.env.insert(
+        "T".into(),
+        "ghp_abcdefghijklmnopqrstuvwxyz0123456789".into(),
+    );
+    let err = c
+        .request(Op::SetMcp {
+            bot: default.clone(),
+            scope: McpScope::Wot,
+            name: "leaky".into(),
+            spec: leaky,
+        })
+        .await
+        .expect_err("must be refused");
+    assert!(err.to_string().contains("credential"), "{err}");
+    assert_eq!(
+        mcp(
+            &mut c,
+            Op::ListMcp {
+                bot: default.clone()
+            }
+        )
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
+
+    let s = mcp(
+        &mut c,
+        Op::RemoveMcp {
+            bot: default.clone(),
+            scope: McpScope::Global,
+            name: "fake".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(s.is_empty());
+}
+
+#[tokio::test]
+async fn a_wot_adds_an_mcp_server_from_chat_and_uses_it_without_a_restart() {
+    if !have_python() {
+        return;
+    }
+    let spec = fake_mcp_spec();
+    let env = start(vec![
+        call(
+            "a",
+            "mcp",
+            json!({"action": "add", "name": "fake", "scope": "global",
+                   "command": spec.command, "args": spec.args}),
+        ),
+        call(
+            "b",
+            "mcp__fake__echo",
+            json!({"text": "from the new server"}),
+        ),
+        say("all set"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(
+        &mut c,
+        &s,
+        "please add this mcp server",
+        "k",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    // The add shows one card that says exactly what will run and that it is global.
+    let mut cards = Vec::new();
+    let mut events = Vec::new();
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(20), c.recv())
+            .await
+            .expect("timed out")
+            .unwrap();
+        if let ServerMessage::Delta { event, .. } = msg {
+            if let SessionEvent::ApprovalRequested { approval } = &event {
+                cards.push(approval.summary.clone());
+                c.send(Op::Approve {
+                    approval: approval.id.clone(),
+                    decision: ApprovalDecision::ApproveOnce,
+                })
+                .await
+                .unwrap();
+            }
+            let done = is_terminal(&event);
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+    }
+    assert!(
+        cards[0].contains("GLOBAL") && cards[0].contains("python3"),
+        "{}",
+        cards[0]
+    );
+    assert!(
+        cards[1].contains("fake") && cards[1].contains("echo"),
+        "{}",
+        cards[1]
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SessionEvent::McpToolsChanged { added, .. } if added.len() == 4))
+    );
+    let results: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::ToolCallFinished {
+                ok: true, output, ..
+            } => Some(output.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(results[0].contains("Added MCP server fake"), "{results:?}");
+    assert!(results[1].contains("from the new server"), "{results:?}");
+    // the model got the new tools on the very next request, in the same turn
+    let reqs = env.llm.requests();
+    assert!(!reqs[0].tools.iter().any(|t| t.name == "mcp__fake__echo"));
+    assert!(reqs[1].tools.iter().any(|t| t.name == "mcp__fake__echo"));
+    // and the CLI/UI sees it as a global server
+    let mut c2 = connect(&env).await;
+    let list = mcp(
+        &mut c2,
+        Op::ListMcp {
+            bot: BotId("default".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (list[0].scope, list[0].status.as_str()),
+        (McpScope::Global, "connected")
+    );
+}

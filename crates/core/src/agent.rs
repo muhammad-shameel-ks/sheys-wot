@@ -21,11 +21,12 @@ use wot_protocol::{
 
 use crate::history;
 use crate::journal::Journal;
+use crate::llm::ToolSpec;
 use crate::llm::{
     ChatRequest, Effort, LlmBackend, LlmError, LlmEvent, LlmStream, ToolCallAssembler,
 };
 use crate::store::StoreError;
-use crate::tools::{Risk, ToolCtx, ToolRegistry};
+use crate::tools::{Risk, Tool, ToolCtx, ToolRegistry};
 
 /// Short on purpose: ~4 primitives, everything else loads on demand.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
@@ -107,8 +108,24 @@ pub struct AgentConfig {
     /// risky or credentialed ones are judged by the guardian; if it is unsure the run stops with
     /// `PauseReason::NeedsApproval`.
     pub unattended: bool,
-    /// Restrict the run to these tools; `None` = all of them.
+    /// Restrict the run to these tools; `None` = all of them. MCP tools match by `mcp_tools` (all of
+    /// them), `mcp__<server>` or their full name.
     pub allowed_tools: Option<Vec<String>>,
+    /// MCP servers for this wot; their tools are offered next to the built-in ones.
+    pub mcp: Option<McpCtx>,
+}
+
+/// What the agent needs to offer a wot its MCP tools.
+#[derive(Clone)]
+pub struct McpCtx {
+    pub hub: Arc<crate::mcp::hub::Hub>,
+    pub bot: String,
+}
+
+impl std::fmt::Debug for McpCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "McpCtx({})", self.bot)
+    }
 }
 
 impl AgentConfig {
@@ -130,6 +147,7 @@ impl AgentConfig {
             delegator: None,
             unattended: false,
             allowed_tools: None,
+            mcp: None,
         }
     }
 }
@@ -193,6 +211,10 @@ pub struct Agent {
     cfg: AgentConfig,
     session_allow: AllowList,
     pre: crate::compact::PreCache,
+    /// The MCP tools currently offered, refreshed before every model step.
+    mcp_tools: Mutex<Vec<Arc<crate::mcp::tool::McpTool>>>,
+    /// Hash of the list last logged for this session (`None` = not read from the log yet).
+    mcp_hash: Mutex<Option<String>>,
 }
 
 impl Agent {
@@ -218,6 +240,15 @@ impl Agent {
                 if cfg.delegator.is_some() {
                     t = t.with(Box::new(crate::tools::delegate::DelegateTool));
                 }
+                if let Some(m) = &cfg.mcp
+                    && !cfg.unattended
+                {
+                    // Nobody is there to approve an add during an unattended run.
+                    t = t.with(Box::new(crate::mcp::manage::McpManageTool {
+                        hub: m.hub.clone(),
+                        bot: m.bot.clone(),
+                    }));
+                }
                 if cfg.vault.is_some() {
                     t = t
                         .with(Box::new(crate::tools::secret::SecretTool))
@@ -232,7 +263,111 @@ impl Agent {
             cfg,
             session_allow: AllowList::default(),
             pre: crate::compact::PreCache::default(),
+            mcp_tools: Mutex::new(Vec::new()),
+            mcp_hash: Mutex::new(None),
         }
+    }
+
+    /// Make the offered MCP tools match what the hub has right now. Cheap when nothing changed;
+    /// when something did, the change is logged (it costs one prompt-cache miss) and the next
+    /// model request carries the new list. Called before every step, so a server a wot just added
+    /// (or another session or the CLI added) is usable immediately, with no session restart.
+    async fn sync_mcp(&self, session: &SessionId) -> Result<(), AgentError> {
+        let Some(m) = &self.cfg.mcp else {
+            return Ok(());
+        };
+        m.hub
+            .ensure(&m.bot, &self.cfg.workspace, Duration::from_secs(8))
+            .await;
+        let mut defs = m.hub.snapshot(&m.bot);
+        if let Some(allowed) = &self.cfg.allowed_tools {
+            defs.retain(|d| {
+                allowed
+                    .iter()
+                    .any(|a| a == "mcp_tools" || *a == d.name || *a == format!("mcp__{}", d.server))
+            });
+        }
+        let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+        let hash = crate::mcp::hash_defs(&defs);
+        let prev = self.mcp_hash.lock().expect("mcp hash poisoned").clone();
+        let (prev_hash, prev_names) = match prev {
+            Some(h) => (
+                h,
+                self.mcp_tools
+                    .lock()
+                    .expect("mcp tools poisoned")
+                    .iter()
+                    .map(|t| t.def.name.clone())
+                    .collect(),
+            ),
+            None => {
+                let events = self.journal.store().events_since(session, 0)?;
+                events
+                    .iter()
+                    .rev()
+                    .find_map(|(_, e)| match e {
+                        SessionEvent::McpToolsChanged { hash, tools, .. } => {
+                            Some((hash.clone(), tools.clone()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            }
+        };
+        if prev_hash != hash && !(prev_hash.is_empty() && defs.is_empty()) {
+            self.append(
+                session,
+                SessionEvent::McpToolsChanged {
+                    hash: hash.clone(),
+                    tools: names.clone(),
+                    added: names
+                        .iter()
+                        .filter(|n| !prev_names.contains(n))
+                        .cloned()
+                        .collect(),
+                    removed: prev_names
+                        .iter()
+                        .filter(|n| !names.contains(n))
+                        .cloned()
+                        .collect(),
+                },
+            )?;
+        }
+        *self.mcp_tools.lock().expect("mcp tools poisoned") = defs
+            .into_iter()
+            .map(|def| {
+                Arc::new(crate::mcp::tool::McpTool {
+                    def,
+                    hub: m.hub.clone(),
+                    bot: m.bot.clone(),
+                    workspace: self.cfg.workspace.clone(),
+                })
+            })
+            .collect();
+        *self.mcp_hash.lock().expect("mcp hash poisoned") = Some(hash);
+        Ok(())
+    }
+
+    fn mcp_tool(&self, name: &str) -> Option<Arc<crate::mcp::tool::McpTool>> {
+        self.mcp_tools
+            .lock()
+            .expect("mcp tools poisoned")
+            .iter()
+            .find(|t| t.def.name == name)
+            .cloned()
+    }
+
+    /// Every tool spec for a request: built-in first, then MCP.
+    fn all_specs(&self) -> Vec<ToolSpec> {
+        let mut specs = self.tools.specs();
+        specs.extend(
+            self.mcp_tools
+                .lock()
+                .expect("mcp tools poisoned")
+                .iter()
+                .map(|t| t.spec()),
+        );
+        specs
     }
 
     /// Share background-compaction results with other `Agent` instances (like the allow list).
@@ -453,6 +588,7 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
         for _ in 0..self.cfg.max_steps {
+            self.sync_mcp(session).await?;
             let result = self.step(session, turn, cancel).await?;
             self.kick_precompact(session);
             match result {
@@ -512,7 +648,7 @@ impl Agent {
         let mut last = None;
         for model in &self.cfg.models {
             let mut req = ChatRequest::new(model.clone(), messages.clone());
-            req.tools = self.tools.specs();
+            req.tools = self.all_specs();
             req.max_tokens = self.cfg.max_tokens;
             req.reasoning_effort = self.cfg.effort;
             match self.llm.stream(&req, Some(&session.0)).await {
@@ -771,9 +907,14 @@ impl Agent {
             output,
         };
 
-        let Some(tool) = self.tools.get(name) else {
-            self.append(session, finished(false, format!("unknown tool: {name}")))?;
-            return Ok(CallFlow::Proceed);
+        let mcp = self.mcp_tool(name);
+        let tool: &dyn Tool = match (&mcp, self.tools.get(name)) {
+            (Some(t), _) => t.as_ref(),
+            (None, Some(t)) => t,
+            (None, None) => {
+                self.append(session, finished(false, format!("unknown tool: {name}")))?;
+                return Ok(CallFlow::Proceed);
+            }
         };
         if !args.is_object() {
             self.append(
@@ -817,16 +958,18 @@ impl Agent {
                 Gate::Cancelled => return Ok(CallFlow::Cancelled),
             }
         }
-        let mut needs_approval =
-            if guardian_ok || free || (self.is_allowed(session, name) && !holds_secrets) {
-                None
-            } else {
-                tool.approval_summary(&args)
-                    .map(|s| match &guardian_concern {
-                        Some(why) => format!("Guardian wants your OK: {why}\n{s}"),
-                        None => s,
-                    })
-            };
+        let mut needs_approval = if guardian_ok
+            || free
+            || (self.is_allowed(session, name) && !holds_secrets && tool.session_approvable(&args))
+        {
+            None
+        } else {
+            tool.approval_summary(&args)
+                .map(|s| match &guardian_concern {
+                    Some(why) => format!("Guardian wants your OK: {why}\n{s}"),
+                    None => s,
+                })
+        };
         // Unattended: nobody can be asked. The guardian decides; if it is not sure, the run stops.
         if self.cfg.unattended
             && let Some(summary) = &needs_approval
@@ -906,7 +1049,10 @@ impl Agent {
                 self.append(session, finished(false, "denied by the user".into()))?;
                 return Ok(CallFlow::Proceed);
             }
-            if decision == ApprovalDecision::ApproveForSession && !holds_secrets {
+            if decision == ApprovalDecision::ApproveForSession
+                && !holds_secrets
+                && tool.session_approvable(&args)
+            {
                 self.allow(session, name);
             }
         }
@@ -984,11 +1130,13 @@ impl Agent {
             .unwrap_or_default();
         let events = self.journal.store().events_since(session, 0)?;
         let instructions = crate::guardian::recent_instructions(&events);
-        let summary = self
-            .tools
-            .get(tool)
-            .and_then(|t| t.approval_summary(args))
-            .unwrap_or_default();
+        let mcp = self.mcp_tool(tool);
+        let summary = match (&mcp, self.tools.get(tool)) {
+            (Some(t), _) => t.approval_summary(args),
+            (None, Some(t)) => t.approval_summary(args),
+            (None, None) => None,
+        }
+        .unwrap_or_default();
         let model = self
             .compaction_on()
             .map(|c| c.summary_model.clone())
@@ -1684,5 +1832,470 @@ mod tests {
         assert!(is_context_overflow(&e(413, "Request too large")));
         assert!(!is_context_overflow(&e(400, "invalid tool schema")));
         assert!(!is_context_overflow(&e(500, "context length")));
+    }
+
+    // ---- MCP ----
+
+    fn have_python() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok()
+    }
+
+    struct McpEnv {
+        _root: TempDir,
+        layout: crate::mcp::config::Layout,
+        hub: Arc<crate::mcp::hub::Hub>,
+    }
+
+    fn mcp_env() -> McpEnv {
+        let root = TempDir::new();
+        let layout = crate::mcp::config::Layout {
+            config_dir: root.path().join("config"),
+            wot_dir: root.path().join("mcp"),
+        };
+        let vault = Arc::new(crate::vault::Vault::open(root.path().join("vault")));
+        let hub = crate::mcp::hub::Hub::new(vault, layout.clone());
+        McpEnv {
+            _root: root,
+            layout,
+            hub,
+        }
+    }
+
+    fn fake_server(trust: bool) -> crate::mcp::config::ServerConfig {
+        crate::mcp::config::ServerConfig {
+            command: Some("python3".into()),
+            args: vec![format!("{}/tests/fake_mcp.py", env!("CARGO_MANIFEST_DIR"))],
+            enabled: true,
+            trust_read_only: trust,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_mcp_tool_is_offered_asked_about_and_called() {
+        if !have_python() {
+            return;
+        }
+        let m = mcp_env();
+        m.layout
+            .upsert(
+                crate::mcp::config::Scope::Wot,
+                "t",
+                "fake",
+                fake_server(false),
+            )
+            .unwrap();
+        let hub = m.hub.clone();
+        let h = harness(
+            vec![
+                call("c1", "mcp__fake__echo", json!({"text": "hello"})),
+                say("done"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            move |c| {
+                c.mcp = Some(McpCtx {
+                    hub,
+                    bot: "t".into(),
+                })
+            },
+        );
+        assert_eq!(h.run("echo please", "k").await, TurnOutcome::Completed);
+        let reqs = h.llm.requests();
+        let names: Vec<_> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names.len(), 9, "{names:?}");
+        assert!(names.contains(&"mcp__fake__echo"));
+        let kinds = h.kinds();
+        assert_eq!(kinds[0], "user_message");
+        assert!(kinds.contains(&"mcp_tools_changed".to_owned()));
+        // the server vouches for itself but is not trusted, so the call asked first
+        assert!(
+            kinds.contains(&"approval_requested".to_owned()),
+            "{kinds:?}"
+        );
+        let out = reqs[1].messages.last().unwrap().content.clone().unwrap();
+        assert!(out.contains("hello") && out.contains("untrusted"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_trusted_read_only_tool_runs_without_asking() {
+        if !have_python() {
+            return;
+        }
+        let m = mcp_env();
+        m.layout
+            .upsert(
+                crate::mcp::config::Scope::Wot,
+                "t",
+                "fake",
+                fake_server(true),
+            )
+            .unwrap();
+        let hub = m.hub.clone();
+        let h = harness(
+            vec![
+                call("c1", "mcp__fake__echo", json!({"text": "x"})),
+                say("ok"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            move |c| {
+                c.mcp = Some(McpCtx {
+                    hub,
+                    bot: "t".into(),
+                })
+            },
+        );
+        assert_eq!(h.run("go", "k").await, TurnOutcome::Completed);
+        assert!(!h.kinds().contains(&"approval_requested".to_owned()));
+        // but a tool the server did not mark read-only still asks (and is denied here)
+        let h2 = {
+            let hub = m.hub.clone();
+            harness(
+                vec![call("c1", "mcp__fake__fail", json!({})), say("ok")],
+                Arc::new(AutoApprover(ApprovalDecision::Deny)),
+                move |c| {
+                    c.mcp = Some(McpCtx {
+                        hub,
+                        bot: "t".into(),
+                    })
+                },
+            )
+        };
+        h2.run("go", "k").await;
+        assert!(h2.kinds().contains(&"approval_requested".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_server_added_between_turns_is_usable_at_once() {
+        if !have_python() {
+            return;
+        }
+        let m = mcp_env();
+        let hub = m.hub.clone();
+        let h = harness(
+            vec![
+                say("one"),
+                call("c1", "mcp__late__echo", json!({"text": "hi"})),
+                say("two"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            move |c| {
+                c.mcp = Some(McpCtx {
+                    hub,
+                    bot: "t".into(),
+                })
+            },
+        );
+        h.run("first", "k1").await;
+        assert_eq!(h.llm.requests()[0].tools.len(), 5);
+        assert!(!h.kinds().contains(&"mcp_tools_changed".to_owned()));
+
+        // someone adds a server while the session is open
+        m.layout
+            .upsert(
+                crate::mcp::config::Scope::Wot,
+                "t",
+                "late",
+                fake_server(false),
+            )
+            .unwrap();
+        assert_eq!(h.run("second", "k2").await, TurnOutcome::Completed);
+        let reqs = h.llm.requests();
+        assert_eq!(
+            reqs[1].tools.len(),
+            9,
+            "new tools reach the very next request"
+        );
+        let out = reqs[2].messages.last().unwrap().content.clone().unwrap();
+        assert!(out.contains("hi"), "{out}");
+        let changed: Vec<_> = h
+            .journal
+            .store()
+            .events_since(&h.session, 0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, e)| match e {
+                SessionEvent::McpToolsChanged { added, removed, .. } => Some((added, removed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].0.len(), 4);
+        assert!(changed[0].1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sub_agent_tool_allowlist_covers_mcp_tools() {
+        if !have_python() {
+            return;
+        }
+        let m = mcp_env();
+        m.layout
+            .upsert(
+                crate::mcp::config::Scope::Wot,
+                "t",
+                "fake",
+                fake_server(false),
+            )
+            .unwrap();
+        for (allowed, expect) in [
+            (vec!["read".to_owned()], 1usize),
+            (vec!["read".to_owned(), "mcp_tools".to_owned()], 5),
+            (vec!["mcp__fake__echo".to_owned()], 1),
+        ] {
+            let hub = m.hub.clone();
+            let h = harness(
+                vec![say("x")],
+                Arc::new(AutoApprover(ApprovalDecision::Deny)),
+                move |c| {
+                    c.allowed_tools = Some(allowed);
+                    c.mcp = Some(McpCtx {
+                        hub,
+                        bot: "t".into(),
+                    })
+                },
+            );
+            h.run("go", "k").await;
+            assert_eq!(h.llm.requests()[0].tools.len(), expect);
+        }
+    }
+
+    fn fake_args(name: &str, scope: &str) -> Value {
+        json!({
+            "action": "add", "name": name, "scope": scope,
+            "command": "python3",
+            "args": [format!("{}/tests/fake_mcp.py", env!("CARGO_MANIFEST_DIR"))]
+        })
+    }
+
+    fn mcp_cfg(hub: Arc<crate::mcp::hub::Hub>) -> impl FnOnce(&mut AgentConfig) {
+        move |c| {
+            c.mcp = Some(McpCtx {
+                hub,
+                bot: "t".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wot_adds_a_server_and_uses_it_in_the_same_turn() {
+        if !have_python() {
+            return;
+        }
+        let m = mcp_env();
+        let h = harness(
+            vec![
+                call("a", "mcp", fake_args("fake", "wot")),
+                call("b", "mcp__fake__echo", json!({"text": "it works"})),
+                say("done"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            mcp_cfg(m.hub.clone()),
+        );
+        assert_eq!(
+            h.run("add the fake mcp server", "k").await,
+            TurnOutcome::Completed
+        );
+        let reqs = h.llm.requests();
+        assert_eq!(reqs[0].tools.len(), 5, "4 built-in + the mcp tool");
+        assert_eq!(
+            reqs[1].tools.len(),
+            9,
+            "the new tools arrive on the very next step"
+        );
+        let added = reqs[1].messages.last().unwrap().content.clone().unwrap();
+        assert!(
+            added.contains("Added MCP server fake") && added.contains("mcp__fake__echo"),
+            "{added}"
+        );
+        let used = reqs[2].messages.last().unwrap().content.clone().unwrap();
+        assert!(used.contains("it works"), "{used}");
+        // it was written to this wot's file, outside the workspace
+        let file = m
+            .layout
+            .entries(crate::mcp::config::Scope::Wot, "t")
+            .unwrap();
+        assert!(file.servers.contains_key("fake"));
+        assert!(
+            m.layout
+                .entries(crate::mcp::config::Scope::Global, "t")
+                .unwrap()
+                .servers
+                .is_empty()
+        );
+        // the add and the call each asked
+        let asks = h
+            .kinds()
+            .iter()
+            .filter(|k| *k == "approval_requested")
+            .count();
+        assert_eq!(asks, 2);
+    }
+
+    #[tokio::test]
+    async fn approve_for_session_never_covers_adding_servers() {
+        if !have_python() {
+            return;
+        }
+        let m = mcp_env();
+        let h = harness(
+            vec![
+                call("a", "mcp", fake_args("one", "wot")),
+                call("b", "mcp", fake_args("two", "global")),
+                say("done"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveForSession)),
+            mcp_cfg(m.hub.clone()),
+        );
+        h.run("add two", "k").await;
+        let asks = h
+            .kinds()
+            .iter()
+            .filter(|k| *k == "approval_requested")
+            .count();
+        assert_eq!(asks, 2, "each add is its own decision");
+        assert!(
+            m.layout
+                .entries(crate::mcp::config::Scope::Global, "t")
+                .unwrap()
+                .servers
+                .contains_key("two")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_denied_add_changes_nothing_and_credentials_are_refused() {
+        if !have_python() {
+            return;
+        }
+        let m = mcp_env();
+        let h = harness(
+            vec![call("a", "mcp", fake_args("nope", "wot")), say("ok")],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            mcp_cfg(m.hub.clone()),
+        );
+        h.run("add it", "k").await;
+        assert!(
+            m.layout
+                .entries(crate::mcp::config::Scope::Wot, "t")
+                .unwrap()
+                .servers
+                .is_empty()
+        );
+
+        let mut leaky = fake_args("leaky", "wot");
+        leaky["env"] = json!({"TOKEN": "ghp_abcdefghijklmnopqrstuvwxyz0123456789"});
+        let mut missing = fake_args("missing", "wot");
+        missing["env"] = json!({"TOKEN": "{{secret:GH}}"});
+        let h = harness(
+            vec![
+                call("a", "mcp", leaky),
+                call("b", "mcp", missing),
+                say("ok"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            mcp_cfg(m.hub.clone()),
+        );
+        h.run("add it", "k").await;
+        let reqs = h.llm.requests();
+        let first = reqs[1].messages.last().unwrap().content.clone().unwrap();
+        assert!(first.contains("looks like a credential"), "{first}");
+        let second = reqs[2].messages.last().unwrap().content.clone().unwrap();
+        assert!(second.contains("secret GH does not exist"), "{second}");
+        assert!(
+            m.layout
+                .entries(crate::mcp::config::Scope::Wot, "t")
+                .unwrap()
+                .servers
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wot_can_opt_out_of_a_global_server_and_remove_its_own() {
+        if !have_python() {
+            return;
+        }
+        let m = mcp_env();
+        m.layout
+            .upsert(
+                crate::mcp::config::Scope::Global,
+                "t",
+                "shared",
+                fake_server(false),
+            )
+            .unwrap();
+        let h = harness(
+            vec![
+                say("hi"),
+                call(
+                    "a",
+                    "mcp",
+                    json!({"action": "disable", "name": "shared", "scope": "wot"}),
+                ),
+                say("ok"),
+                call(
+                    "b",
+                    "mcp",
+                    json!({"action": "enable", "name": "shared", "scope": "wot"}),
+                ),
+                say("ok"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            mcp_cfg(m.hub.clone()),
+        );
+        h.run("one", "k1").await;
+        assert_eq!(h.llm.requests()[0].tools.len(), 9);
+        h.run("opt out", "k2").await;
+        assert_eq!(
+            h.llm.requests()[2].tools.len(),
+            5,
+            "the global server is off for this wot"
+        );
+        // other wots keep it
+        m.hub
+            .ensure("other", std::path::Path::new("."), Duration::from_secs(20))
+            .await;
+        assert_eq!(m.hub.snapshot("other").len(), 4);
+        h.run("opt back in", "k3").await;
+        assert_eq!(h.llm.requests().last().unwrap().tools.len(), 9);
+    }
+
+    #[tokio::test]
+    async fn unattended_runs_get_mcp_tools_but_cannot_manage_servers() {
+        if !have_python() {
+            return;
+        }
+        let m = mcp_env();
+        m.layout
+            .upsert(
+                crate::mcp::config::Scope::Wot,
+                "t",
+                "fake",
+                fake_server(false),
+            )
+            .unwrap();
+        let hub = m.hub.clone();
+        let h = harness(
+            vec![say("x")],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            move |c| {
+                c.unattended = true;
+                c.mcp = Some(McpCtx {
+                    hub,
+                    bot: "t".into(),
+                })
+            },
+        );
+        h.run("go", "k").await;
+        let names: Vec<String> = h.llm.requests()[0]
+            .tools
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        assert!(names.contains(&"mcp__fake__echo".to_owned()));
+        assert!(!names.contains(&"mcp".to_owned()));
     }
 }
