@@ -1,7 +1,9 @@
 #[macro_use]
 mod ui;
 mod auth;
+mod daemon_ctl;
 mod run;
+mod sessions;
 
 use std::process::ExitCode;
 
@@ -32,6 +34,10 @@ enum Cmd {
     Effort(auth::EffortCmdArgs),
     /// Run one prompt through the agent in this directory
     Run(run::RunArgs),
+    /// List sessions
+    Sessions,
+    /// Manage the background daemon (status, start, stop, restart)
+    Daemon(daemon_ctl::DaemonArgs),
 }
 
 #[tokio::main]
@@ -44,6 +50,8 @@ async fn main() -> ExitCode {
         Cmd::Models(a) => auth::models(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Effort(a) => auth::effort(a).map(|_| ExitCode::SUCCESS),
         Cmd::Run(a) => run::run(a).await,
+        Cmd::Sessions => sessions::sessions().await.map(|_| ExitCode::SUCCESS),
+        Cmd::Daemon(a) => daemon_ctl::daemon(a).await.map(|_| ExitCode::SUCCESS),
     };
     match result {
         Ok(code) => code,

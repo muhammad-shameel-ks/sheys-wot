@@ -8,7 +8,7 @@ use wot_core::credentials::{
     self as creds, CredentialStore, KeySource, OPENCODE_GO, OPENCODE_KEY_ENV,
 };
 use wot_core::llm::Effort;
-use wot_core::llm::opencode::{self, GO_ROOT, KeyCheckError, UsageReport};
+use wot_core::llm::opencode::{self, KeyCheckError, UsageReport};
 use wot_core::settings::SettingsStore;
 
 use crate::ui;
@@ -17,10 +17,7 @@ const CONSOLE_URL: &str = "https://opencode.ai/console/go";
 
 /// API root; `WOT_GO_ROOT` overrides it (tests, proxies).
 pub fn go_root() -> String {
-    std::env::var("WOT_GO_ROOT")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| GO_ROOT.to_owned())
+    opencode::go_root()
 }
 
 /// The key to use for requests, or a pointer to `wot login`.
@@ -317,6 +314,16 @@ pub enum EffortArg {
 }
 
 impl EffortArg {
+    pub fn into_choice(self) -> wot_protocol::EffortChoice {
+        use wot_protocol::EffortChoice as C;
+        match self {
+            EffortArg::Auto => C::Auto,
+            EffortArg::Low => C::Low,
+            EffortArg::Medium => C::Medium,
+            EffortArg::High => C::High,
+        }
+    }
+
     pub fn into_effort(self) -> Option<Effort> {
         match self {
             EffortArg::Auto => None,
