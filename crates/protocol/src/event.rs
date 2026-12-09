@@ -127,6 +127,9 @@ pub struct BotInfo {
     /// Skills this wot can use (its own plus the shared ones).
     #[serde(default)]
     pub skill_count: u32,
+    /// The wot quick chats open with (see `Op::SetDefaultBot`).
+    #[serde(default)]
+    pub is_default: bool,
 }
 
 /// An active skill.
@@ -262,10 +265,14 @@ pub struct SessionSummary {
     pub peer: Option<BotId>,
     #[ts(type = "number")]
     pub updated_at_ms: i64,
-    /// `sub` (delegated sub-agent) or `job` (a job run); absent for ordinary chats. UIs show
-    /// these under their job or run rather than in the chat list.
+    /// `sub` (delegated sub-agent) or `job` (a job run): shown under their job or run, never in
+    /// a chat list. `chat`: a quick chat (own scratch directory, listed under "Chats"). Absent:
+    /// an ordinary wot session.
     #[serde(default)]
     pub kind: Option<String>,
+    /// Quick chats (`kind = chat`): the opening message, shortened. Absent for other sessions.
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

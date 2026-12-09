@@ -209,7 +209,7 @@ impl Tool for DelegateTool {
                     };
                     if !wait {
                         return ToolResult::ok(format!(
-                            "started sub-agent run {}. Carry on; its report will arrive as a message.",
+                            "started sub-agent run {} in the background. Tell the user it is running and that you will report when it is done, then carry on; its report arrives as a message.",
                             run.id
                         ));
                     }
