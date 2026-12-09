@@ -22,3 +22,8 @@ daemon:
 
 cli *ARGS:
     cargo run -p wot-cli -- {{ARGS}}
+
+# Install both binaries (wot + wotd) to ~/.cargo/bin
+install:
+    cargo install --path crates/cli --locked
+    cargo install --path crates/daemon --locked

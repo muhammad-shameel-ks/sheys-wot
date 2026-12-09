@@ -1,29 +1,22 @@
-//! `wot run "<prompt>"`: run the agent in-process against the current directory.
+//! `wot run "<prompt>"`: send one message to the daemon and render the live event stream.
 //!
-//! Interim until the daemon exists: this embeds the core directly. Once `wot-daemon`
-//! lands, this command becomes a thin client over its socket.
+//! The CLI holds no state of its own. It creates (or continues) a session, subscribes,
+//! sends the message, prints deltas as they arrive, and answers approval cards.
 
 use std::collections::HashMap;
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use futures_util::future::BoxFuture;
 use serde_json::Value;
-use tokio::sync::broadcast::{self, error::RecvError};
-use tokio_util::sync::CancellationToken;
-use wot_core::agent::{Agent, AgentConfig, Approver, AutoApprover, TurnOutcome};
-use wot_core::credentials;
-use wot_core::journal::{Committed, Journal};
-use wot_core::llm::openai::OpenAiCompat;
+use wot_client::{Client, ClientError};
 use wot_core::settings::SettingsStore;
-use wot_core::store::Store;
-use wot_protocol::{ApprovalDecision, BotId, PendingApproval, SessionEvent, SessionId};
+use wot_protocol::{
+    ApprovalDecision, BotId, Op, ServerMessage, SessionEvent, SessionId, TurnOptions,
+};
 
-use crate::{auth, ui};
+use crate::{auth, daemon_ctl, ui};
 
 #[derive(Args)]
 pub struct RunArgs {
@@ -40,34 +33,28 @@ pub struct RunArgs {
     #[arg(short, long)]
     yes: bool,
     /// Max model steps before the session pauses
-    #[arg(long, default_value_t = 40)]
-    max_steps: u32,
+    #[arg(long)]
+    max_steps: Option<u32>,
+    /// Continue the most recent session for this directory instead of starting a new one
+    #[arg(short = 'c', long = "continue")]
+    continue_last: bool,
+    /// Continue a specific session (see `wot sessions`)
+    #[arg(long, conflicts_with = "continue_last")]
+    session: Option<String>,
 }
 
-struct TtyApprover;
-
-impl Approver for TtyApprover {
-    fn decide<'a>(&'a self, approval: &'a PendingApproval) -> BoxFuture<'a, ApprovalDecision> {
-        let tool = approval.tool.clone();
-        let summary = approval.summary.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let _ = cliclack::log::warning(format!("{tool} wants to:\n{summary}"));
-                cliclack::select("Allow?")
-                    .item(ApprovalDecision::ApproveOnce, "Yes", "just this once")
-                    .item(
-                        ApprovalDecision::ApproveForSession,
-                        "Yes, and don't ask again",
-                        format!("for {tool} in this session"),
-                    )
-                    .item(ApprovalDecision::Deny, "No", "tell the model it was denied")
-                    .interact()
-                    .unwrap_or(ApprovalDecision::Deny)
-            })
-            .await
-            .unwrap_or(ApprovalDecision::Deny)
-        })
-    }
+fn prompt_approval(tool: &str, summary: &str) -> ApprovalDecision {
+    let _ = cliclack::log::warning(format!("{tool} wants to:\n{summary}"));
+    cliclack::select("Allow?")
+        .item(ApprovalDecision::ApproveOnce, "Yes", "just this once")
+        .item(
+            ApprovalDecision::ApproveForSession,
+            "Yes, and don't ask again",
+            format!("for {tool} in this session"),
+        )
+        .item(ApprovalDecision::Deny, "No", "tell the model it was denied")
+        .interact()
+        .unwrap_or(ApprovalDecision::Deny)
 }
 
 fn one_line(tool: &str, args: &Value) -> String {
@@ -106,38 +93,44 @@ struct Totals {
     cached: u64,
 }
 
-/// Streams committed events to the terminal until the turn ends.
-async fn print_events(mut rx: broadcast::Receiver<Committed>, session: SessionId) -> Totals {
-    let mut calls: HashMap<String, (String, Value)> = HashMap::new();
-    let mut totals = Totals::default();
-    let mut at_line_start = true;
-    loop {
-        let c = match rx.recv().await {
-            Ok(c) if c.session == session => c,
-            Ok(_) | Err(RecvError::Lagged(_)) => continue,
-            Err(RecvError::Closed) => break,
-        };
-        match c.event {
+/// Renders session events; returns an exit code when the turn is over.
+#[derive(Default)]
+struct Printer {
+    calls: HashMap<String, (String, Value)>,
+    totals: Totals,
+    at_line_start: bool,
+}
+
+impl Printer {
+    fn new() -> Self {
+        Self {
+            at_line_start: true,
+            ..Self::default()
+        }
+    }
+
+    fn handle(&mut self, event: SessionEvent) -> Option<ExitCode> {
+        match event {
             SessionEvent::AssistantTextDelta { text, .. } => {
                 out!("{text}");
                 let _ = std::io::stdout().flush();
-                at_line_start = text.ends_with('\n');
+                self.at_line_start = text.ends_with('\n');
             }
             SessionEvent::AssistantMessageDone { .. } => {
-                if !at_line_start {
+                if !self.at_line_start {
                     outln!();
-                    at_line_start = true;
+                    self.at_line_start = true;
                 }
             }
             SessionEvent::ToolCallStarted {
                 call, tool, args, ..
             } => {
-                calls.insert(call.0, (tool, args));
+                self.calls.insert(call.0, (tool, args));
             }
             SessionEvent::ToolCallFinished {
                 call, ok, output, ..
             } => {
-                let (tool, args) = calls.remove(&call.0).unwrap_or_default();
+                let (tool, args) = self.calls.remove(&call.0).unwrap_or_default();
                 let mark = if ok { ui::green("⏺") } else { ui::red("✗") };
                 outln!(
                     "{mark} {} {}",
@@ -147,28 +140,86 @@ async fn print_events(mut rx: broadcast::Receiver<Committed>, session: SessionId
                 print_output(&output, ok);
             }
             SessionEvent::Usage { spend, .. } => {
-                totals.input += spend.input_tokens;
-                totals.output += spend.output_tokens;
-                totals.cached += spend.cached_tokens;
+                self.totals.input += spend.input_tokens;
+                self.totals.output += spend.output_tokens;
+                self.totals.cached += spend.cached_tokens;
             }
+            SessionEvent::TurnCompleted { .. } => return Some(ExitCode::SUCCESS),
             SessionEvent::TurnFailed { message, .. } => {
+                if message == "cancelled" {
+                    eprintln!("{}", ui::yellow("cancelled"));
+                    return Some(ExitCode::from(130));
+                }
                 eprintln!("{} {message}", ui::red("turn failed:"));
-                break;
+                return Some(ExitCode::FAILURE);
             }
             SessionEvent::Paused { reason } => {
-                eprintln!("{} {reason:?}", ui::yellow("paused:"));
-                break;
+                eprintln!(
+                    "{} {reason:?}  (continue with `wot run -c \"…\"`)",
+                    ui::yellow("paused:")
+                );
+                return Some(ExitCode::FAILURE);
             }
-            SessionEvent::TurnCompleted { .. } => break,
             _ => {}
         }
+        None
     }
-    totals
+
+    fn footer(&self, session: &SessionId) {
+        let t = &self.totals;
+        let cached = if t.cached > 0 {
+            format!(" ({} cached)", t.cached)
+        } else {
+            String::new()
+        };
+        outln!(
+            "{}",
+            ui::dim(&format!(
+                "tokens in {} · out {}{cached} · session {session}",
+                t.input, t.output
+            ))
+        );
+    }
+}
+
+async fn pick_session(
+    client: &mut Client,
+    args: &RunArgs,
+    workspace: &str,
+) -> Result<(SessionId, bool)> {
+    if let Some(id) = &args.session {
+        return Ok((SessionId(id.clone()), true));
+    }
+    if args.continue_last {
+        let ServerMessage::Sessions { sessions, .. } = client.request(Op::ListSessions).await?
+        else {
+            bail!("unexpected reply from the daemon");
+        };
+        // Newest first; match on the canonical directory the daemon recorded.
+        if let Some(s) = sessions
+            .into_iter()
+            .find(|s| s.workspace.as_deref() == Some(workspace))
+        {
+            return Ok((s.id, true));
+        }
+        eprintln!(
+            "{}",
+            ui::dim("no earlier session for this directory; starting a new one")
+        );
+    }
+    match client
+        .request(Op::CreateSession {
+            bot: BotId("default".into()),
+            workspace: Some(workspace.to_owned()),
+        })
+        .await?
+    {
+        ServerMessage::SessionCreated { session, .. } => Ok((session, false)),
+        other => bail!("unexpected reply from the daemon: {other:?}"),
+    }
 }
 
 pub async fn run(args: RunArgs) -> Result<ExitCode> {
-    let key = auth::require_key()?;
-
     let prompt = if args.prompt.is_empty() {
         if std::io::stdin().is_terminal() {
             bail!("no prompt given; try: wot run \"explain this repo\"");
@@ -186,48 +237,36 @@ pub async fn run(args: RunArgs) -> Result<ExitCode> {
         bail!("the prompt is empty");
     }
 
-    let data_dir = credentials::data_dir();
-    std::fs::create_dir_all(&data_dir)
-        .with_context(|| format!("creating {}", data_dir.display()))?;
-    let db = data_dir.join("wot.db");
-    let journal = Arc::new(Journal::new(
-        Store::open(&db).with_context(|| format!("opening {}", db.display()))?,
-    ));
-    let session = journal.store().create_session(&BotId("default".into()))?;
+    let workspace = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .context("reading the current directory")?;
+    let workspace_str = workspace.to_string_lossy().into_owned();
 
-    let workspace = std::env::current_dir().context("reading the current directory")?;
+    let mut client = daemon_ctl::connect_or_start().await?;
+    let (session, continuing) = pick_session(&mut client, &args, &workspace_str).await?;
+
+    client
+        .request(Op::Subscribe {
+            session: session.clone(),
+            since_seq: None,
+        })
+        .await?;
+    let history = match client.recv().await? {
+        ServerMessage::Snapshot { session: snap, .. } => snap.messages.len(),
+        other => bail!("expected a snapshot, got {other:?}"),
+    };
+
+    // What the daemon will use, for display only (it resolves the same settings itself).
     let settings = SettingsStore::default_location().load()?;
     let models = if args.model.is_empty() {
         vec![settings.model_or_fallback()]
     } else {
         args.model.clone()
     };
-    let mut cfg = AgentConfig::new(models.clone(), &workspace);
-    cfg.max_steps = args.max_steps;
     let effort = match args.effort {
         Some(e) => e.into_effort(),
         None => settings.default_effort,
     };
-    cfg.effort = effort;
-
-    let approver: Arc<dyn Approver> = if args.yes {
-        Arc::new(AutoApprover(ApprovalDecision::ApproveOnce))
-    } else if std::io::stdin().is_terminal() {
-        Arc::new(TtyApprover)
-    } else {
-        eprintln!(
-            "{}",
-            ui::yellow(
-                "stdin is not a terminal and --yes was not given: tool calls will be denied."
-            )
-        );
-        Arc::new(AutoApprover(ApprovalDecision::Deny))
-    };
-
-    let chat_url = format!("{}/openai/v1/chat/completions", auth::go_root());
-    let llm = Arc::new(OpenAiCompat::new(chat_url, key.key));
-    let agent = Agent::new(journal.clone(), llm, approver, cfg);
-
     outln!(
         "{} {} {}",
         ui::dim("model"),
@@ -238,44 +277,92 @@ pub async fn run(args: RunArgs) -> Result<ExitCode> {
             workspace.display()
         ))
     );
-
-    let printer = tokio::spawn(print_events(journal.subscribe(), session.clone()));
-
-    let cancel = CancellationToken::new();
-    let on_ctrl_c = cancel.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            on_ctrl_c.cancel();
-        }
-    });
-
-    let outcome = agent
-        .run_turn(&session, &prompt, &SessionId::new().0, &cancel)
-        .await?;
-    let totals = tokio::time::timeout(Duration::from_secs(3), printer)
-        .await
-        .ok()
-        .and_then(Result::ok);
-
-    if let Some(t) = totals {
-        let cached = if t.cached > 0 {
-            format!(" ({} cached)", t.cached)
-        } else {
-            String::new()
-        };
+    if continuing {
         outln!(
             "{}",
             ui::dim(&format!(
-                "tokens in {} · out {}{cached} · session {session}",
-                t.input, t.output
+                "continuing session {session} ({history} messages so far)"
             ))
         );
     }
-    Ok(match outcome {
-        TurnOutcome::Completed => ExitCode::SUCCESS,
-        TurnOutcome::Cancelled => ExitCode::from(130),
-        _ => ExitCode::FAILURE,
-    })
+
+    let options = TurnOptions {
+        models: args.model.clone(),
+        effort: args.effort.map(auth::EffortArg::into_choice),
+        max_steps: args.max_steps,
+    };
+    let key = SessionId::new().0; // idempotency key: one per invocation
+    match client
+        .request(Op::SendMessage {
+            session: session.clone(),
+            text: prompt,
+            idempotency_key: key,
+            options,
+        })
+        .await
+    {
+        Ok(_) => {}
+        Err(ClientError::Server { message, .. }) => bail!("{message}"),
+        Err(e) => return Err(e.into()),
+    }
+
+    let interactive = std::io::stdin().is_terminal();
+    if !args.yes && !interactive {
+        eprintln!(
+            "{}",
+            ui::yellow(
+                "stdin is not a terminal and --yes was not given: tool calls will be denied."
+            )
+        );
+    }
+
+    let mut printer = Printer::new();
+    let mut interrupts = 0;
+    let code = loop {
+        let msg = tokio::select! {
+            m = client.recv() => m,
+            _ = tokio::signal::ctrl_c() => {
+                interrupts += 1;
+                if interrupts > 1 {
+                    return Ok(ExitCode::from(130));
+                }
+                eprintln!("{}", ui::dim("cancelling… (press Ctrl-C again to quit now)"));
+                client.send(Op::Cancel { session: session.clone() }).await?;
+                continue;
+            }
+        };
+        match msg {
+            Ok(ServerMessage::Delta { event, .. }) => {
+                if let SessionEvent::ApprovalRequested { approval } = &event {
+                    let decision = if args.yes {
+                        ApprovalDecision::ApproveOnce
+                    } else if interactive {
+                        let (tool, summary) = (approval.tool.clone(), approval.summary.clone());
+                        tokio::task::spawn_blocking(move || prompt_approval(&tool, &summary))
+                            .await
+                            .unwrap_or(ApprovalDecision::Deny)
+                    } else {
+                        ApprovalDecision::Deny
+                    };
+                    client
+                        .send(Op::Approve {
+                            approval: approval.id.clone(),
+                            decision,
+                        })
+                        .await?;
+                }
+                if let Some(code) = printer.handle(event) {
+                    break code;
+                }
+            }
+            Ok(ServerMessage::Error { message, .. }) => bail!("{message}"),
+            Ok(_) => {}
+            Err(ClientError::Closed) => bail!("the daemon closed the connection"),
+            Err(e) => return Err(e.into()),
+        }
+    };
+    printer.footer(&session);
+    Ok(code)
 }
 
 #[cfg(test)]
@@ -294,5 +381,33 @@ mod tests {
         let long = "x".repeat(300);
         let s = one_line("bash", &json!({ "command": long }));
         assert!(s.chars().count() == 101 && s.ends_with('…'));
+    }
+
+    #[test]
+    fn printer_reports_the_turn_outcome() {
+        use wot_protocol::{PauseReason, TurnId};
+        let t = TurnId::new();
+        let mut p = Printer::new();
+        assert!(
+            p.handle(SessionEvent::TurnCompleted { turn: t.clone() })
+                .is_some()
+        );
+        assert!(
+            p.handle(SessionEvent::TurnFailed {
+                turn: t.clone(),
+                message: "boom".into()
+            })
+            .is_some()
+        );
+        assert!(
+            p.handle(SessionEvent::Paused {
+                reason: PauseReason::User
+            })
+            .is_some()
+        );
+        assert!(
+            p.handle(SessionEvent::AssistantMessageDone { turn: t })
+                .is_none()
+        );
     }
 }
