@@ -209,6 +209,27 @@ impl Conn {
                 Ok(report) => self.send(ServerMessage::Dreamed { req_id, report }).await,
                 Err(e) => self.error(Some(req_id), e.code, e.message).await,
             },
+            Op::ListMemory { bot, query } => {
+                match self.daemon.list_memory(&bot, query.as_deref()).await {
+                    Ok(Reply::Memory {
+                        blocks,
+                        facts,
+                        history,
+                        stats,
+                    }) => {
+                        self.send(ServerMessage::Memory {
+                            req_id,
+                            blocks,
+                            facts,
+                            history,
+                            stats,
+                        })
+                        .await
+                    }
+                    Ok(_) => true,
+                    Err(e) => self.error(Some(req_id), e.code, e.message).await,
+                }
+            }
             op @ (Op::ListMcp { .. }
             | Op::SetMcp { .. }
             | Op::RemoveMcp { .. }

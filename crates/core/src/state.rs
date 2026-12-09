@@ -16,16 +16,38 @@ pub fn next_status(current: SessionStatus, event: &SessionEvent) -> SessionStatu
         | E::SecretResolved { .. } => SessionStatus::Running,
         E::ApprovalRequested { .. } | E::SecretRequested { .. } => SessionStatus::AwaitingApproval,
         E::Paused { .. } => SessionStatus::Paused,
-        E::TurnCompleted { .. } | E::TurnFailed { .. } => SessionStatus::Idle,
+        E::TurnCompleted { .. } | E::TurnFailed { .. } | E::Rewound { .. } => SessionStatus::Idle,
         _ => current,
     }
 }
 
-/// Fold events (oldest first) into a snapshot.
+/// Filter out events superseded by `SessionEvent::Rewound` entries, keeping chronological order.
+pub fn active_events(events: &[(u64, SessionEvent)]) -> Vec<(u64, SessionEvent)> {
+    let mut active: Vec<(u64, SessionEvent)> = Vec::with_capacity(events.len());
+    for (seq, ev) in events {
+        if let SessionEvent::Rewound { to_seq } = ev {
+            active.retain(|(s, _)| *s <= *to_seq);
+        } else {
+            active.push((*seq, ev.clone()));
+        }
+    }
+    active
+}
+
+/// Fold events (oldest first, sequential 1..) into a snapshot.
 pub fn fold<'a>(
     id: SessionId,
     bot: BotId,
     events: impl IntoIterator<Item = &'a SessionEvent>,
+) -> SessionSnapshot {
+    fold_numbered(id, bot, (1u64..).zip(events))
+}
+
+/// Fold numbered `(seq, event)` pairs (oldest first) into a snapshot, honoring `Rewound`.
+pub fn fold_numbered<'a>(
+    id: SessionId,
+    bot: BotId,
+    events: impl IntoIterator<Item = (u64, &'a SessionEvent)>,
 ) -> SessionSnapshot {
     let mut snap = SessionSnapshot {
         id,
@@ -39,8 +61,35 @@ pub fn fold<'a>(
         pending_secrets: Vec::new(),
     };
 
-    for ev in events {
+    let mut active: Vec<(u64, &'a SessionEvent)> = Vec::new();
+    for (seq, ev) in events {
         snap.status = next_status(snap.status, ev);
+        match ev {
+            SessionEvent::Usage { spend, .. } => {
+                snap.spend.input_tokens =
+                    snap.spend.input_tokens.saturating_add(spend.input_tokens);
+                snap.spend.output_tokens =
+                    snap.spend.output_tokens.saturating_add(spend.output_tokens);
+                snap.spend.cached_tokens =
+                    snap.spend.cached_tokens.saturating_add(spend.cached_tokens);
+                snap.spend.cost_micro_usd = snap
+                    .spend
+                    .cost_micro_usd
+                    .saturating_add(spend.cost_micro_usd);
+            }
+            SessionEvent::MessageQueued { id, text } => snap.queue.push(QueuedMessage {
+                id: id.clone(),
+                text: text.clone(),
+            }),
+            SessionEvent::MessageDequeued { id, .. } => snap.queue.retain(|q| &q.id != id),
+            SessionEvent::Rewound { to_seq } => {
+                active.retain(|(s, _)| *s <= *to_seq);
+            }
+            _ => active.push((seq, ev)),
+        }
+    }
+
+    for (_, ev) in active {
         match ev {
             SessionEvent::UserMessage { turn, text } => snap.messages.push(Message {
                 turn: turn.clone(),
@@ -63,29 +112,12 @@ pub fn fold<'a>(
             }
             SessionEvent::SecretRequested { request } => snap.pending_secrets.push(request.clone()),
             SessionEvent::SecretResolved { id, .. } => snap.pending_secrets.retain(|r| &r.id != id),
-            SessionEvent::MessageQueued { id, text } => snap.queue.push(QueuedMessage {
-                id: id.clone(),
-                text: text.clone(),
-            }),
-            SessionEvent::MessageDequeued { id, .. } => snap.queue.retain(|q| &q.id != id),
             SessionEvent::ApprovalRequested { approval } => {
                 snap.pending_approvals
                     .push(PendingApproval { ..approval.clone() });
             }
             SessionEvent::ApprovalResolved { approval, .. } => {
                 snap.pending_approvals.retain(|p| &p.id != approval);
-            }
-            SessionEvent::Usage { spend, .. } => {
-                snap.spend.input_tokens =
-                    snap.spend.input_tokens.saturating_add(spend.input_tokens);
-                snap.spend.output_tokens =
-                    snap.spend.output_tokens.saturating_add(spend.output_tokens);
-                snap.spend.cached_tokens =
-                    snap.spend.cached_tokens.saturating_add(spend.cached_tokens);
-                snap.spend.cost_micro_usd = snap
-                    .spend
-                    .cost_micro_usd
-                    .saturating_add(spend.cost_micro_usd);
             }
             SessionEvent::Compacted {
                 method,
@@ -198,5 +230,79 @@ mod tests {
         assert!(snap.pending_approvals.is_empty());
         assert_eq!(snap.status, SessionStatus::Idle);
         assert_eq!(snap.spend.input_tokens, 10);
+    }
+
+    #[test]
+    fn rewound_hides_undone_messages_but_preserves_spend() {
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        let t3 = TurnId::new();
+        let events = vec![
+            (
+                1,
+                SessionEvent::UserMessage {
+                    turn: t1.clone(),
+                    text: "first".into(),
+                },
+            ),
+            (
+                2,
+                SessionEvent::AssistantTextDelta {
+                    turn: t1.clone(),
+                    text: "one".into(),
+                },
+            ),
+            (3, SessionEvent::TurnCompleted { turn: t1 }),
+            (
+                4,
+                SessionEvent::UserMessage {
+                    turn: t2.clone(),
+                    text: "wrong".into(),
+                },
+            ),
+            (
+                5,
+                SessionEvent::Usage {
+                    turn: t2.clone(),
+                    spend: Spend {
+                        input_tokens: 42,
+                        output_tokens: 7,
+                        cached_tokens: 0,
+                        cost_micro_usd: 1,
+                    },
+                },
+            ),
+            (
+                6,
+                SessionEvent::AssistantTextDelta {
+                    turn: t2.clone(),
+                    text: "bad".into(),
+                },
+            ),
+            (7, SessionEvent::TurnCompleted { turn: t2 }),
+            (8, SessionEvent::Rewound { to_seq: 3 }),
+            (
+                9,
+                SessionEvent::UserMessage {
+                    turn: t3.clone(),
+                    text: "right".into(),
+                },
+            ),
+            (
+                10,
+                SessionEvent::AssistantTextDelta {
+                    turn: t3,
+                    text: "good".into(),
+                },
+            ),
+        ];
+        let snap = fold_numbered(
+            SessionId::new(),
+            BotId("b".into()),
+            events.iter().map(|(s, e)| (*s, e)),
+        );
+        let texts: Vec<_> = snap.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["first", "one", "right", "good"]);
+        assert_eq!(snap.spend.input_tokens, 42);
     }
 }

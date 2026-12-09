@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::{Risk, Tool, ToolCtx, ToolResult};
 use crate::llm::ToolSpec;
-use crate::memory::blocks::Block;
+use crate::memory::blocks::{Block, DAILY_CAP};
 use crate::memory::{Kind, Memory, MemoryCtx, NewMemory, SearchOpts, fmt_date, now_ms};
 
 pub struct MemoryTool;
@@ -41,6 +41,8 @@ struct Args {
     id: Option<i64>,
     #[serde(default)]
     block: Option<String>,
+    #[serde(default)]
+    date: Option<String>,
     #[serde(default)]
     mode: Option<String>,
     #[serde(default)]
@@ -85,8 +87,8 @@ impl Tool for MemoryTool {
                 visible to ALL wots: use it for facts about the user such as their name, location or \
                 preferences; leave it false for things only your own work needs). action=share: move a \
                 memory (id) to shared true/false. action=forget: \
-                drop a wrong memory (id). action=block: edit the always-loaded notes (block user|memory, \
-                mode append|replace|rewrite, text, find for replace)."
+                drop a wrong memory (id). action=block: edit the always-loaded notes (block user|memory|soul|tasks|daily, \
+                mode append|replace|rewrite|read, text, find for replace, optional date YYYY-MM-DD for daily)."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -101,8 +103,9 @@ impl Tool for MemoryTool {
                     "importance": {"type": "integer"},
                     "supersedes": {"type": "array", "items": {"type": "integer"}},
                     "id": {"type": "integer"},
-                    "block": {"type": "string", "enum": ["user", "memory"]},
-                    "mode": {"type": "string", "enum": ["append", "replace", "rewrite"]},
+                    "block": {"type": "string", "enum": ["user", "memory", "soul", "tasks", "daily"]},
+                    "date": {"type": "string", "description": "YYYY-MM-DD (daily block only, defaults to today UTC)"},
+                    "mode": {"type": "string", "enum": ["append", "replace", "rewrite", "read"]},
                     "find": {"type": "string"},
                     "shared": {"type": "boolean"}
                 },
@@ -309,11 +312,51 @@ fn share(mem: &MemoryCtx, a: &Args) -> ToolResult {
 }
 
 fn block(mem: &MemoryCtx, a: Args) -> ToolResult {
-    let Some(block) = a.block.as_deref().and_then(Block::parse) else {
-        return ToolResult::err("block is user or memory");
+    let raw_block = a.block.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    if raw_block == "daily" {
+        let date = a.date.unwrap_or_else(|| fmt_date(now_ms()));
+        let text = a.text.unwrap_or_default();
+        return match a.mode.as_deref().unwrap_or("append") {
+            "read" => {
+                let content = mem.blocks.read_daily(&date);
+                if content.trim().is_empty() {
+                    ToolResult::ok(format!("daily/{date}.md is empty."))
+                } else {
+                    ToolResult::ok(content)
+                }
+            }
+            "append" => match mem.blocks.append_daily(&date, &text) {
+                Ok(()) => ToolResult::ok(format!(
+                    "Updated daily/{date}.md ({}/{} bytes).",
+                    mem.blocks.read_daily(&date).trim().len(),
+                    DAILY_CAP
+                )),
+                Err(e) => ToolResult::err(e.to_string()),
+            },
+            "rewrite" => match mem.blocks.write_daily(&date, &text) {
+                Ok(()) => ToolResult::ok(format!(
+                    "Updated daily/{date}.md ({}/{} bytes).",
+                    mem.blocks.read_daily(&date).trim().len(),
+                    DAILY_CAP
+                )),
+                Err(e) => ToolResult::err(e.to_string()),
+            },
+            _ => ToolResult::err("for daily notes, mode is read, append or rewrite"),
+        };
+    }
+    let Some(block) = Block::parse(&raw_block) else {
+        return ToolResult::err("block is user, memory, soul, tasks or daily");
     };
     let text = a.text.unwrap_or_default();
     let result = match a.mode.as_deref() {
+        Some("read") => {
+            let content = mem.blocks.read(block);
+            return ToolResult::ok(if content.trim().is_empty() {
+                format!("{} is empty.", block.file())
+            } else {
+                content
+            });
+        }
         Some("append") => mem.blocks.append(block, &text),
         Some("rewrite") => mem.blocks.write(block, &text),
         Some("replace") => match a.find.as_deref() {
@@ -322,7 +365,7 @@ fn block(mem: &MemoryCtx, a: Args) -> ToolResult {
                 return ToolResult::err("mode=replace needs `find` (the exact text to replace)");
             }
         },
-        _ => return ToolResult::err("mode is append, replace or rewrite"),
+        _ => return ToolResult::err("mode is read, append, replace or rewrite"),
     };
     match result {
         Ok(()) => ToolResult::ok(format!(
@@ -505,8 +548,12 @@ mod tests {
             ),
             (json!({"action":"forget"}), "id"),
             (
-                json!({"action":"block","block":"soul","mode":"append"}),
+                json!({"action":"block","block":"unknown","mode":"append"}),
                 "block is",
+            ),
+            (
+                json!({"action":"block","block":"daily","date":"not-a-date","mode":"append","text":"x"}),
+                "YYYY-MM-DD",
             ),
             (json!({"nope":1}), "invalid arguments"),
         ] {

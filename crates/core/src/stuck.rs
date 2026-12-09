@@ -11,6 +11,8 @@ const REPEAT: usize = 4;
 const ERROR_REPEAT: usize = 5;
 /// Two different actions alternating A,B,A,B,A,B.
 const PING_PONG: usize = 6;
+/// Consecutive assistant monologues with no tool calls (or identical repeated replies).
+const MONOLOGUE_REPEAT: usize = 3;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Action {
@@ -54,8 +56,86 @@ fn head(s: &str) -> String {
     s.chars().take(160).collect()
 }
 
+fn normalize_text(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn monologues(events: &[(u64, SessionEvent)]) -> (usize, Vec<String>) {
+    let start = events
+        .iter()
+        .rposition(|(_, e)| matches!(e, SessionEvent::UserMessage { .. } | SessionEvent::Resumed))
+        .map_or(0, |i| i + 1);
+
+    // 1. Consecutive tool-less assistant messages within the current run.
+    let mut in_run = 0usize;
+    let mut saw_tool = false;
+    let mut buf = String::new();
+    for (_, e) in &events[start..] {
+        match e {
+            SessionEvent::ToolCallStarted { .. } => {
+                saw_tool = true;
+                in_run = 0;
+                buf.clear();
+            }
+            SessionEvent::AssistantTextDelta { text, .. } => buf.push_str(text),
+            SessionEvent::AssistantMessageDone { .. } => {
+                if !saw_tool && !buf.trim().is_empty() {
+                    in_run += 1;
+                } else {
+                    in_run = 0;
+                }
+                saw_tool = false;
+                buf.clear();
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Trailing tool-less assistant replies across recent turns (since the last Resume).
+    let resume_at = events
+        .iter()
+        .rposition(|(_, e)| matches!(e, SessionEvent::Resumed))
+        .map_or(0, |i| i + 1);
+    let mut recent_replies = Vec::new();
+    let mut turn_has_tool = false;
+    let mut turn_buf = String::new();
+    for (_, e) in &events[resume_at..] {
+        match e {
+            SessionEvent::UserMessage { .. } => {
+                turn_has_tool = false;
+                turn_buf.clear();
+            }
+            SessionEvent::ToolCallStarted { .. } => {
+                turn_has_tool = true;
+                recent_replies.clear();
+                turn_buf.clear();
+            }
+            SessionEvent::AssistantTextDelta { text, .. } => turn_buf.push_str(text),
+            SessionEvent::AssistantMessageDone { .. } => {
+                if turn_has_tool {
+                    recent_replies.clear();
+                } else {
+                    let norm = normalize_text(&turn_buf);
+                    if norm.is_empty() {
+                        recent_replies.clear();
+                    } else {
+                        recent_replies.push(norm);
+                    }
+                }
+                turn_has_tool = false;
+                turn_buf.clear();
+            }
+            _ => {}
+        }
+    }
+
+    (in_run, recent_replies)
+}
+
 /// Why the run looks stuck, if it does.
 pub fn detect(events: &[(u64, SessionEvent)]) -> Option<String> {
+    let active = crate::state::active_events(events);
+    let events = &active;
     let a = actions(events);
     let n = a.len();
     if n >= REPEAT && a[n - REPEAT..].iter().all(|x| x.key == a[n - 1].key) {
@@ -80,11 +160,27 @@ pub fn detect(events: &[(u64, SessionEvent)]) -> Option<String> {
             ));
         }
     }
+    let (in_run, recent) = monologues(events);
+    if in_run >= MONOLOGUE_REPEAT {
+        return Some(format!(
+            "{MONOLOGUE_REPEAT} assistant monologues in a row with no tool progress"
+        ));
+    }
+    if recent.len() >= MONOLOGUE_REPEAT {
+        let tail = &recent[recent.len() - MONOLOGUE_REPEAT..];
+        if tail.iter().all(|t| t == &tail[0]) {
+            return Some(format!(
+                "the same no-progress assistant reply repeated {MONOLOGUE_REPEAT} times in a row"
+            ));
+        }
+    }
     None
 }
 
 /// Tokens (input + output) reported since the current run started.
 pub fn run_tokens(events: &[(u64, SessionEvent)]) -> u64 {
+    let active = crate::state::active_events(events);
+    let events = &active;
     let start = events
         .iter()
         .rposition(|(_, e)| matches!(e, SessionEvent::UserMessage { .. } | SessionEvent::Resumed))
@@ -188,5 +284,79 @@ mod tests {
         let n = l.len() as u64;
         l.push((n + 1, SessionEvent::Resumed));
         assert!(detect(&l).is_none());
+    }
+
+    #[test]
+    fn three_no_progress_monologues_in_run_are_detected() {
+        let turn = TurnId::new();
+        let evs = vec![
+            (
+                1,
+                SessionEvent::UserMessage {
+                    turn: turn.clone(),
+                    text: "fix it".into(),
+                },
+            ),
+            (
+                2,
+                SessionEvent::AssistantTextDelta {
+                    turn: turn.clone(),
+                    text: "Thinking step 1".into(),
+                },
+            ),
+            (3, SessionEvent::AssistantMessageDone { turn: turn.clone() }),
+            (
+                4,
+                SessionEvent::AssistantTextDelta {
+                    turn: turn.clone(),
+                    text: "Thinking step 2".into(),
+                },
+            ),
+            (5, SessionEvent::AssistantMessageDone { turn: turn.clone() }),
+            (
+                6,
+                SessionEvent::AssistantTextDelta {
+                    turn: turn.clone(),
+                    text: "Thinking step 3".into(),
+                },
+            ),
+            (7, SessionEvent::AssistantMessageDone { turn }),
+        ];
+        assert!(detect(&evs).unwrap().contains("monologues"));
+    }
+
+    #[test]
+    fn identical_repeated_replies_across_turns_are_detected_but_varied_chat_is_fine() {
+        let mut evs = Vec::new();
+        let mut seq = 1u64;
+        for i in 0..3 {
+            let turn = TurnId::new();
+            evs.push((
+                seq,
+                SessionEvent::UserMessage {
+                    turn: turn.clone(),
+                    text: format!("q{i}"),
+                },
+            ));
+            seq += 1;
+            evs.push((
+                seq,
+                SessionEvent::AssistantTextDelta {
+                    turn: turn.clone(),
+                    text: "I cannot do that yet.".into(),
+                },
+            ));
+            seq += 1;
+            evs.push((seq, SessionEvent::AssistantMessageDone { turn }));
+            seq += 1;
+        }
+        assert!(detect(&evs).unwrap().contains("repeated 3 times"));
+
+        // Different conversational replies do not trip the detector.
+        evs[4].1 = SessionEvent::AssistantTextDelta {
+            turn: TurnId::new(),
+            text: "Different answer".into(),
+        };
+        assert!(detect(&evs).is_none());
     }
 }

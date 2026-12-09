@@ -566,4 +566,10 @@ pub enum SessionEvent {
         turn: TurnId,
         message: String,
     },
+    /// Conversation state rewound to `to_seq` (events with `seq > to_seq` before this event are
+    /// hidden from the active chat and LLM context while remaining in the append-only log).
+    Rewound {
+        #[ts(type = "number")]
+        to_seq: u64,
+    },
 }

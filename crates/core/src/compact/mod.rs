@@ -254,6 +254,8 @@ fn shaken_set(events: &Events) -> HashSet<String> {
 /// Best estimate of the prompt size for the next request: the last reported usage plus an
 /// estimate of what was appended since, or a pure estimate right after a compaction/shake.
 pub fn context_tokens(system: &str, events: &Events) -> u64 {
+    let active = crate::state::active_events(events);
+    let events = &active;
     let estimate = messages_tokens(&history::build_messages(system, events));
     // The most recent Usage after the last compaction/shake describes a prompt that no longer exists
     // if anything was removed since; only trust it when nothing was.

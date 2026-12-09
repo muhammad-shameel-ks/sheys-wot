@@ -1,5 +1,6 @@
 //! Streaming LLM clients. Provider-neutral request/event types live here.
 
+pub mod embeddings;
 pub mod openai;
 pub mod opencode;
 pub mod sse;

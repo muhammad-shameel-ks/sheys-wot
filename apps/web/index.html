@@ -240,6 +240,10 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
     <div class="line"><span class="count" id="memUserCount"></span><button class="btn" id="memUserSave">Save</button></div>
     <label>MEMORY.md — the wot's own notes <textarea id="memNotes" spellcheck="false"></textarea></label>
     <div class="line"><span class="count" id="memNotesCount"></span><button class="btn" id="memNotesSave">Save</button></div>
+    <label>SOUL.md — identity, values, and principles <textarea id="memSoul" spellcheck="false"></textarea></label>
+    <div class="line"><span class="count" id="memSoulCount"></span><button class="btn" id="memSoulSave">Save</button></div>
+    <label>TASKS.md — active tasks and follow-ups <textarea id="memTasks" spellcheck="false"></textarea></label>
+    <div class="line"><span class="count" id="memTasksCount"></span><button class="btn" id="memTasksSave">Save</button></div>
     <h4>Memories</h4>
     <input type="search" id="memQ" placeholder="Search memories and past conversations…" aria-label="Search memories" autocomplete="off">
     <label class="line hint"><input type="checkbox" id="memHist"> show history (superseded memories)</label>
@@ -459,6 +463,7 @@ function onDelta(m) {
     case "resumed": ses.status = "running"; break;
     case "turn_completed": ses.status = "idle"; break;
     case "turn_failed": ses.status = "idle"; items.push({ kind: "note", text: ev.message }); break;
+    case "rewound": ses.seq = 0; subscribe(ses); return;
   }
   touch(ses);
 }
@@ -671,7 +676,28 @@ function renderLog() {
       let body = it.text;
       if (from) { const who = document.createElement("span"); who.className = "who"; who.textContent = "from @" + from[1]; div.append(who); body = it.text.slice(from[0].length); }
       else if (it.role === "assistant") { const who = document.createElement("span"); who.className = "who"; who.textContent = "@" + ses.bot; div.append(who); }
-      renderText(div, body); log.append(div);
+      renderText(div, body);
+      if (it.role === "user" && !from && it.turn && (ses.status === "idle" || ses.status === "paused")) {
+        const actions = el("div", "row");
+        actions.style.cssText = "margin-top:6px;gap:6px;opacity:.75";
+        const ed = el("button", "btn", "Edit");
+        ed.style.cssText = "padding:2px 8px;font-size:11px";
+        ed.onclick = async () => {
+          const next = prompt("Edit message (rewinds replies after it):", it.text);
+          if (next == null || !next.trim()) return;
+          try { await request({ type: "edit_message", session: ses.id, turn: it.turn, text: next.trim(), idempotency_key: uid(), options: {} }); }
+          catch (e) { showErr(e.message); }
+        };
+        const un = el("button", "btn", "Undo");
+        un.style.cssText = "padding:2px 8px;font-size:11px";
+        un.onclick = async () => {
+          try { await request({ type: "undo", session: ses.id, turn: it.turn }); }
+          catch (e) { showErr(e.message); }
+        };
+        actions.append(ed, un);
+        div.append(actions);
+      }
+      log.append(div);
     } else if (it.kind === "tool") {
       const group = [it];
       while (idx + 1 < ses.items.length && ses.items[idx + 1].kind === "tool") group.push(ses.items[++idx]);
@@ -1002,7 +1028,12 @@ $("mform").onsubmit = async (e) => {
 
 // ---------------------------------------------------------------- memory panel
 const mem = { bot: null, blocks: {}, timer: 0, seq: 0, armed: null };   // armed: fact id awaiting "sure?"
-const BLOCKS = { user: ["memUser", "memUserCount"], memory: ["memNotes", "memNotesCount"] };
+const BLOCKS = {
+  user: ["memUser", "memUserCount", "memUserSave", "USER.md"],
+  memory: ["memNotes", "memNotesCount", "memNotesSave", "MEMORY.md"],
+  soul: ["memSoul", "memSoulCount", "memSoulSave", "SOUL.md"],
+  tasks: ["memTasks", "memTasksCount", "memTasksSave", "TASKS.md"],
+};
 const bytes = (s) => new TextEncoder().encode(s).length;
 const dateOf = (ms) => new Date(ms).toISOString().slice(0, 10);
 function memMsg(text, bad) { const e = $("memMsg"); e.textContent = text || ""; e.className = "msgline" + (bad ? " bad" : ""); }
@@ -1075,9 +1106,11 @@ async function loadMemory(keepNotes) {
     $("memStats").textContent = s.active + " memories · " + s.superseded + " superseded · " + s.messages + " messages indexed · " + s.undigested + " not yet digested";
     for (const b of r.blocks) {
       mem.blocks[b.name] = b;
-      const ta = $(BLOCKS[b.name][0]);
+    const ta = BLOCKS[b.name] ? $(BLOCKS[b.name][0]) : null;
+    if (ta) {
       if (!keepNotes || ta.dataset.dirty !== "1") { ta.value = b.text; ta.dataset.dirty = ""; }
       updateCount(b.name);
+    }
     }
     renderFacts(r.facts); renderPast(r.history);
   } catch (e) { if (my === mem.seq) memMsg(e.message, true); }
@@ -1102,17 +1135,20 @@ for (const name of Object.keys(BLOCKS)) {
 }
 function saveBlock(name) {
   return async () => {
-    const btn = $(name === "user" ? "memUserSave" : "memNotesSave");
+    const [, , btnId, fileName] = BLOCKS[name];
+    const btn = $(btnId);
     btn.disabled = true;
     try {
       await request({ type: "set_memory_block", bot: mem.bot, block: name, text: $(BLOCKS[name][0]).value });
-      $(BLOCKS[name][0]).dataset.dirty = ""; memMsg((name === "user" ? "USER.md" : "MEMORY.md") + " saved. New sessions will use it.");
+      $(BLOCKS[name][0]).dataset.dirty = ""; memMsg(fileName + " saved. New sessions will use it.");
     } catch (e) { memMsg(e.message, true); }
     btn.disabled = false; loadMemory(true);
   };
 }
 $("memUserSave").onclick = saveBlock("user");
 $("memNotesSave").onclick = saveBlock("memory");
+$("memSoulSave").onclick = saveBlock("soul");
+$("memTasksSave").onclick = saveBlock("tasks");
 $("memDream").onclick = async () => {
   const btn = $("memDream"); btn.disabled = true; btn.textContent = "Dreaming…"; memMsg("Reading recent conversations…");
   try {

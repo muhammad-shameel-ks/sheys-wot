@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{ApprovalId, BotId, McpScope, McpServerSpec, ReqId, SecretValue, SessionId};
+use crate::{ApprovalId, BotId, McpScope, McpServerSpec, ReqId, SecretValue, SessionId, TurnId};
 
 /// Everything a client sends to the daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -305,6 +305,22 @@ pub enum Op {
     /// Resume a session paused by the stuck detector or a spend cap.
     Resume {
         session: SessionId,
+    },
+    /// Rewind conversation history before `turn` (or the last user turn when omitted).
+    /// Append-only: logs `SessionEvent::Rewound` without deleting history.
+    Undo {
+        session: SessionId,
+        #[serde(default)]
+        turn: Option<TurnId>,
+    },
+    /// Rewind before `turn` and re-submit `text` as a new turn.
+    EditMessage {
+        session: SessionId,
+        turn: TurnId,
+        text: String,
+        idempotency_key: String,
+        #[serde(default)]
+        options: TurnOptions,
     },
 }
 

@@ -410,7 +410,7 @@ impl Daemon {
                     ))
                 }
             }
-            Op::ListMemory { bot, query } => self.list_memory(&bot, query.as_deref()),
+            Op::ListMemory { .. } => Err(OpError::new(ErrorCode::Internal, "list_memory is async")),
             Op::ForgetMemory { bot, id } => {
                 self.require_bot(&bot)?;
                 if self.memory.forget(&bot.0, id, memory::now_ms())? {
@@ -425,7 +425,10 @@ impl Daemon {
             Op::SetMemoryBlock { bot, block, text } => {
                 self.require_bot(&bot)?;
                 let block = Block::parse(&block).ok_or_else(|| {
-                    OpError::new(ErrorCode::BadRequest, "block is `user` or `memory`")
+                    OpError::new(
+                        ErrorCode::BadRequest,
+                        "block is `user`, `memory`, `soul`, or `tasks`",
+                    )
                 })?;
                 self.blocks(&bot).write(block, &text)?;
                 Ok(Reply::Ack)
@@ -623,6 +626,14 @@ impl Daemon {
                 }
             }
             Op::Resume { session } => self.resume(session),
+            Op::Undo { session, turn } => self.undo(session, turn),
+            Op::EditMessage {
+                session,
+                turn,
+                text,
+                idempotency_key,
+                options,
+            } => self.edit_message(session, turn, text, idempotency_key, options),
             Op::Hello { .. }
             | Op::Subscribe { .. }
             | Op::Unsubscribe { .. }
@@ -653,10 +664,36 @@ impl Daemon {
     fn skills(&self, bot: &BotId) -> Skills {
         Skills::new(self.bots.dir(&bot.0).join("skills"))
             .with_shared(self.shared_dir.join("skills"))
+            .with_git_tracking(true)
     }
 
     fn blocks(&self, bot: &BotId) -> Blocks {
-        Blocks::new(self.bots.dir(&bot.0).join("memory")).with_shared_user(&self.shared_dir)
+        Blocks::new(self.bots.dir(&bot.0).join("memory"))
+            .with_shared_user(&self.shared_dir)
+            .with_git_tracking(true)
+    }
+
+    fn embedder(&self) -> Option<Arc<dyn memory::Embedder>> {
+        let cfg = (self.settings)().embeddings?;
+        let url = cfg
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let model = cfg
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let api_key = cfg
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|var| std::env::var(var).ok());
+        Some(Arc::new(wot_core::llm::embeddings::OpenAiEmbedder::new(
+            url, model, api_key,
+        )))
     }
 
     fn list_skills(&self, bot: &BotId) -> Result<Reply, OpError> {
@@ -717,7 +754,11 @@ impl Daemon {
         })
     }
 
-    fn list_memory(&self, bot: &BotId, query: Option<&str>) -> Result<Reply, OpError> {
+    pub(crate) async fn list_memory(
+        &self,
+        bot: &BotId,
+        query: Option<&str>,
+    ) -> Result<Reply, OpError> {
         self.require_bot(bot)?;
         let to_fact = |m: memory::Memory, score: Option<f64>| MemoryFact {
             shared: m.is_global(),
@@ -745,6 +786,7 @@ impl Daemon {
             })
             .collect();
         let now = memory::now_ms();
+        let embedder = self.embedder();
         let (facts, history) = match query.map(str::trim).filter(|q| !q.is_empty()) {
             None => (
                 self.memory
@@ -754,32 +796,38 @@ impl Daemon {
                     .collect(),
                 Vec::new(),
             ),
-            Some(q) => (
-                self.memory
-                    .search(
-                        &bot.0,
-                        q,
-                        &SearchOpts {
-                            limit: 25,
-                            include_history: true,
-                            embedding: None,
-                        },
-                        now,
-                    )?
-                    .into_iter()
-                    .map(|h| to_fact(h.memory, Some(h.score)))
-                    .collect(),
-                self.memory
-                    .search_messages(&bot.0, q, 10)?
-                    .into_iter()
-                    .map(|h| MemoryMessage {
-                        session: h.session,
-                        role: h.role,
-                        text: h.text,
-                        ts_ms: h.ts_ms,
-                    })
-                    .collect(),
-            ),
+            Some(q) => {
+                let embedding = match &embedder {
+                    Some(e) => e.embed(q).await,
+                    None => None,
+                };
+                (
+                    self.memory
+                        .search(
+                            &bot.0,
+                            q,
+                            &SearchOpts {
+                                limit: 25,
+                                include_history: true,
+                                embedding: embedding.as_deref(),
+                            },
+                            now,
+                        )?
+                        .into_iter()
+                        .map(|h| to_fact(h.memory, Some(h.score)))
+                        .collect(),
+                    self.memory
+                        .search_messages(&bot.0, q, 10)?
+                        .into_iter()
+                        .map(|h| MemoryMessage {
+                            session: h.session,
+                            role: h.role,
+                            text: h.text,
+                            ts_ms: h.ts_ms,
+                        })
+                        .collect(),
+                )
+            }
         };
         let s = self.memory.stats(&bot.0)?;
         Ok(Reply::Memory {
@@ -814,13 +862,15 @@ impl Daemon {
             ));
         }
         let model = (self.settings)().model_or_fallback();
-        let result = memory::dream::dream(
+        let embedder = self.embedder();
+        let result = memory::dream::dream_with_embedder(
             &self.memory,
             &self.skills(bot),
             backend.as_ref(),
             &model,
             &bot.0,
             memory::now_ms(),
+            embedder.as_deref(),
         )
         .await;
         self.dreaming
@@ -857,11 +907,25 @@ impl Daemon {
         }
         let skills = self.skills(bot);
         let hidden = skills::stale_names(&self.memory, &bot.0, &skills, memory::now_ms());
-        let text = format!(
-            "{}\n\n{}",
-            skills.prompt_section_hiding(&hidden),
-            self.blocks(bot).prompt_section()
-        );
+        let cascade = self
+            .journal
+            .store()
+            .session_info(session)
+            .ok()
+            .and_then(|(_, w)| w)
+            .and_then(|w| {
+                let bot_agents = self.bots.dir(&bot.0).join("AGENTS.md");
+                wot_core::instructions::load_cascade(std::path::Path::new(&w), Some(&bot_agents))
+            });
+        let mut text = String::new();
+        if let Some(c) = cascade {
+            text.push_str("# Workspace instructions\n\n");
+            text.push_str(&c);
+            text.push_str("\n\n");
+        }
+        text.push_str(&skills.prompt_section_hiding(&hidden));
+        text.push_str("\n\n");
+        text.push_str(&self.blocks(bot).prompt_section());
         frozen.insert(
             session.clone(),
             Frozen {
@@ -982,6 +1046,12 @@ impl Daemon {
                     }
                     Ok(_) => {}
                     Err(e) => tracing::warn!(bot = %bot, error = %e, "skill housekeeping failed"),
+                }
+                if let Err(e) = self
+                    .blocks(&bot)
+                    .expire_daily(now, memory::blocks::DAILY_RETENTION_DAYS)
+                {
+                    tracing::warn!(bot = %bot, error = %e, "daily note expiry failed");
                 }
             }
             // Dream when there is enough unread conversation and the wot has gone quiet.
@@ -1272,7 +1342,7 @@ impl Daemon {
                 .map(|f| f.known_skills.clone()),
             bot: bot.0.clone(),
             session: session.0.clone(),
-            embedder: None,
+            embedder: self.embedder(),
             read_only: false,
         });
         if let Some(first) = cfg.models.first() {
@@ -1787,6 +1857,97 @@ impl Daemon {
             .expect("running map poisoned")
             .remove(&session);
         result.map_err(|e| OpError::new(ErrorCode::BadRequest, e.to_string()))
+    }
+
+    fn rewind_before(
+        &self,
+        session: &SessionId,
+        turn: Option<&wot_protocol::TurnId>,
+        idempotency_key: Option<&str>,
+    ) -> Result<bool, OpError> {
+        let (snapshot, _) = self.journal.store().snapshot(session)?;
+        let busy = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .contains_key(session);
+        if busy || snapshot.status == SessionStatus::AwaitingApproval {
+            return Err(OpError::new(
+                ErrorCode::Busy,
+                "wait for the running turn to finish or stop it before undoing",
+            ));
+        }
+        let events = self.journal.store().events_since(session, 0)?;
+        let active = wot_core::state::active_events(&events);
+        let target_seq = match turn {
+            Some(t) => active
+                .iter()
+                .find_map(|(seq, ev)| match ev {
+                    SessionEvent::UserMessage { turn: ut, .. } if ut == t => Some(*seq),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    OpError::new(ErrorCode::NotFound, "that turn is not in this session")
+                })?,
+            None => active
+                .iter()
+                .rev()
+                .find_map(|(seq, ev)| match ev {
+                    SessionEvent::UserMessage { .. } => Some(*seq),
+                    _ => None,
+                })
+                .ok_or_else(|| OpError::new(ErrorCode::BadRequest, "nothing to undo"))?,
+        };
+        let to_seq = target_seq.saturating_sub(1);
+        let appended = self
+            .journal
+            .append(session, &SessionEvent::Rewound { to_seq }, idempotency_key)
+            .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
+        self.precompact
+            .lock()
+            .expect("pre-compact cache")
+            .remove(session);
+        Ok(appended.duplicate)
+    }
+
+    fn undo(
+        &self,
+        session: SessionId,
+        turn: Option<wot_protocol::TurnId>,
+    ) -> Result<Reply, OpError> {
+        self.rewind_before(&session, turn.as_ref(), None)?;
+        Ok(Reply::Ack)
+    }
+
+    fn edit_message(
+        self: &Arc<Self>,
+        session: SessionId,
+        turn: wot_protocol::TurnId,
+        text: String,
+        key: String,
+        options: TurnOptions,
+    ) -> Result<Reply, OpError> {
+        if text.trim().is_empty() {
+            return Err(OpError::new(ErrorCode::BadRequest, "the message is empty"));
+        }
+        if text.len() > MAX_MESSAGE_BYTES {
+            return Err(OpError::new(
+                ErrorCode::BadRequest,
+                "the message is too large",
+            ));
+        }
+        if key.is_empty() {
+            return Err(OpError::new(
+                ErrorCode::BadRequest,
+                "idempotency_key is required",
+            ));
+        }
+        let rewind_key = format!("rewind:{key}");
+        let duplicate = self.rewind_before(&session, Some(&turn), Some(&rewind_key))?;
+        if duplicate {
+            return Ok(Reply::Ack);
+        }
+        self.send_message(session, text, key, options)
     }
 
     fn resume(self: &Arc<Self>, session: SessionId) -> Result<Reply, OpError> {

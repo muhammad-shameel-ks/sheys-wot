@@ -251,6 +251,7 @@ pub fn diff(old: &str, new: &str) -> String {
 pub struct Skills {
     own: PathBuf,
     shared: Option<PathBuf>,
+    git_track: bool,
 }
 
 impl Skills {
@@ -259,6 +260,7 @@ impl Skills {
         Self {
             own: own.into(),
             shared: None,
+            git_track: false,
         }
     }
 
@@ -266,6 +268,20 @@ impl Skills {
     pub fn with_shared(mut self, shared: impl Into<PathBuf>) -> Self {
         self.shared = Some(shared.into());
         self
+    }
+
+    #[must_use]
+    pub fn with_git_tracking(mut self, enabled: bool) -> Self {
+        self.git_track = enabled;
+        self
+    }
+
+    fn maybe_commit(&self, scope: Scope, message: &str) {
+        if self.git_track
+            && let Some(d) = self.dir_of(scope)
+        {
+            crate::memory::git::commit_dir(d, message);
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -377,7 +393,9 @@ impl Skills {
         }
         let tmp = dir.join("SKILL.md.tmp");
         std::fs::write(&tmp, content).map_err(io)?;
-        std::fs::rename(&tmp, &file).map_err(io)
+        std::fs::rename(&tmp, &file).map_err(io)?;
+        self.maybe_commit(scope, &format!("skill: update {name}"));
+        Ok(())
     }
 
     pub fn is_pinned(&self, name: &str) -> bool {
@@ -417,6 +435,7 @@ impl Skills {
         std::fs::create_dir_all(&removed)
             .and_then(|()| std::fs::rename(base.join(name), removed.join(format!("{name}-{now}"))))
             .map_err(|e| MemoryError::Invalid(format!("skills: {e}")))?;
+        self.maybe_commit(scope, &format!("skill: remove {name}"));
         Ok(Some(scope))
     }
 
@@ -450,6 +469,8 @@ impl Skills {
             .and_then(|()| std::fs::rename(&src, &dst))
             .map_err(|e| MemoryError::Invalid(format!("skills: {e}")))?;
         let _ = now;
+        self.maybe_commit(from, &format!("skill: move out {name}"));
+        self.maybe_commit(to, &format!("skill: move in {name}"));
         Ok(())
     }
 

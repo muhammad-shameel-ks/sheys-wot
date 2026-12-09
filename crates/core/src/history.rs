@@ -68,6 +68,8 @@ fn compacted_message(ev: &SessionEvent) -> Option<ChatMessage> {
 /// `events` carry their log sequence numbers: history before the last `Compacted` event's
 /// `first_kept_seq` is replaced by its summary/frames, and `Shaken` outputs become stubs.
 pub fn build_messages(system: &str, events: &[(u64, SessionEvent)]) -> Vec<ChatMessage> {
+    let active = crate::state::active_events(events);
+    let events = &active;
     let mut out = vec![ChatMessage::system(system)];
     let last_compaction = events
         .iter()
@@ -293,5 +295,38 @@ mod tests {
         let roles: Vec<_> = m.iter().map(|m| m.role).collect();
         assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant"]);
         assert_eq!(m[4].content.as_deref(), Some("final"));
+    }
+
+    #[test]
+    fn build_messages_respects_rewound_events() {
+        let (t1, t2, t3) = (TurnId::new(), TurnId::new(), TurnId::new());
+        let events = numbered(vec![
+            SessionEvent::UserMessage {
+                turn: t1.clone(),
+                text: "keep".into(),
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t1.clone(),
+                text: "kept".into(),
+            },
+            SessionEvent::TurnCompleted { turn: t1 },
+            SessionEvent::UserMessage {
+                turn: t2.clone(),
+                text: "drop".into(),
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t2.clone(),
+                text: "dropped".into(),
+            },
+            SessionEvent::TurnCompleted { turn: t2 },
+            SessionEvent::Rewound { to_seq: 3 },
+            SessionEvent::UserMessage {
+                turn: t3,
+                text: "edited".into(),
+            },
+        ]);
+        let m = build_messages("sys", &events);
+        let contents: Vec<_> = m.iter().filter_map(|x| x.content.as_deref()).collect();
+        assert_eq!(contents, ["sys", "keep", "kept", "edited"]);
     }
 }

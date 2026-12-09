@@ -1480,7 +1480,7 @@ async fn core_notes_are_in_the_prompt_and_frozen_for_the_life_of_a_session() {
     let (blocks, _, _, _) = memory_of(&mut c, "ada", None).await;
     assert_eq!(
         blocks.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
-        ["user", "memory"]
+        ["user", "memory", "soul", "tasks"]
     );
     assert!(blocks[0].text.contains("likes coffee"));
 }
@@ -1510,7 +1510,7 @@ async fn memory_ops_validate_and_forget_works() {
         (
             Op::SetMemoryBlock {
                 bot: BotId("default".into()),
-                block: "soul".into(),
+                block: "unknown".into(),
                 text: "x".into(),
             },
             ErrorCode::BadRequest,
@@ -3910,4 +3910,86 @@ async fn a_wot_adds_an_mcp_server_from_chat_and_uses_it_without_a_restart() {
         (list[0].scope, list[0].status.as_str()),
         (McpScope::Global, "connected")
     );
+}
+
+#[tokio::test]
+async fn workspace_cascade_and_undo_edit_messages_work() {
+    let env = start(vec![say("a1"), say("a2"), say("a3")]).await;
+    std::fs::create_dir_all(env.ws.join(".git")).unwrap();
+    let sub = env.ws.join("packages/app");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(env.ws.join("AGENTS.md"), "root rule: keep it brief").unwrap();
+    std::fs::write(
+        env.ws.join("packages/AGENTS.override.md"),
+        "override rule: use Rust",
+    )
+    .unwrap();
+
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &sub).await;
+    subscribe(&mut c, &s, None).await;
+
+    send(&mut c, &s, "first prompt", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    send(&mut c, &s, "mistake prompt", "k2", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    // Check cascaded AGENTS.md / AGENTS.override.md reached the system prompt.
+    let reqs = env.llm.requests();
+    let sys = reqs[0].messages[0].content.as_deref().unwrap();
+    assert!(sys.contains("root rule: keep it brief"), "{sys}");
+    assert!(sys.contains("override rule: use Rust"), "{sys}");
+
+    // Undo the last turn (`turn: None`).
+    c.request(Op::Undo {
+        session: s.clone(),
+        turn: None,
+    })
+    .await
+    .unwrap();
+    let (snap, _) = env.daemon.journal().store().snapshot(&s).unwrap();
+    assert_eq!(
+        snap.messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        ["first prompt", "a1"]
+    );
+
+    // Edit the first user message (rewinds all the way back and runs the edited prompt).
+    let first_turn = snap.messages[0].turn.clone();
+    c.request(Op::EditMessage {
+        session: s.clone(),
+        turn: first_turn,
+        text: "edited first prompt".into(),
+        idempotency_key: "k3".into(),
+        options: TurnOptions::default(),
+    })
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    let (snap2, _) = env.daemon.journal().store().snapshot(&s).unwrap();
+    assert_eq!(
+        snap2
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        ["edited first prompt", "a3"]
+    );
+    // The 3rd LLM request must only contain the system prompt + edited message.
+    let reqs = env.llm.requests();
+    let req3_msgs: Vec<_> = reqs[2]
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    assert_eq!(req3_msgs.len(), 2);
+    assert_eq!(req3_msgs[1], "edited first prompt");
 }
