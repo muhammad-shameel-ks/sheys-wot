@@ -5,6 +5,7 @@ pub mod approvals;
 pub mod bots;
 pub mod daemon;
 pub mod jobs;
+pub mod mcp;
 pub mod recover;
 pub mod server;
 pub mod socket;

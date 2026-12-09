@@ -9,11 +9,13 @@
 
 mod event;
 mod ids;
+mod mcp;
 mod op;
 mod secret;
 
 pub use event::*;
 pub use ids::*;
+pub use mcp::*;
 pub use op::*;
 pub use secret::*;
 

@@ -51,7 +51,7 @@ struct ReadArgs {
 }
 
 impl Tool for ReadTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "read"
     }
 
@@ -129,7 +129,7 @@ struct WriteArgs {
 }
 
 impl Tool for WriteTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "write"
     }
 
@@ -202,7 +202,7 @@ struct EditArgs {
 }
 
 impl Tool for EditTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "edit"
     }
 

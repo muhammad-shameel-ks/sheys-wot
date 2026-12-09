@@ -182,6 +182,8 @@ pub struct Daemon {
     me: std::sync::Weak<Daemon>,
     /// API keys entrusted to wots (`<data>/vault`); values never leave the daemon.
     pub(crate) vault: Arc<wot_core::vault::Vault>,
+    /// MCP servers per wot (global `mcp.json` plus each wot's own); shared by every session.
+    pub(crate) mcp: Arc<wot_core::mcp::hub::Hub>,
     allow: AllowList,
     /// Background-compaction summaries waiting to be committed, per session.
     precompact: wot_core::compact::PreCache,
@@ -205,6 +207,22 @@ impl Daemon {
             .parent()
             .map_or_else(|| bots_root.join(".shared"), |p| p.join("shared"));
         let shared_dir_for_vault = shared_dir.with_file_name("vault");
+        // The real layout keeps the global MCP file in the config dir. A daemon built on some
+        // other root (tests, demos) keeps it beside that root, so it never reads the user's own.
+        let mcp_layout = wot_core::mcp::config::Layout {
+            config_dir: if bots_root == wot_core::paths::bots_dir() {
+                wot_core::paths::config_dir()
+            } else {
+                bots_root.with_file_name("config")
+            },
+            wot_dir: if bots_root == wot_core::paths::bots_dir() {
+                wot_core::paths::data_dir().join("mcp")
+            } else {
+                bots_root.with_file_name("mcp")
+            },
+        };
+        let vault = Arc::new(wot_core::vault::Vault::open(shared_dir_for_vault.clone()));
+        let mcp = wot_core::mcp::hub::Hub::new(vault.clone(), mcp_layout);
         let bots = Bots::new(bots_root);
         bots.ensure_default();
         // `USER.md` used to be per wot; it is shared now.
@@ -232,7 +250,8 @@ impl Daemon {
                 shared_dir_for_vault.with_file_name("jobs.json"),
             )),
             me: me.clone(),
-            vault: Arc::new(wot_core::vault::Vault::open(shared_dir_for_vault)),
+            vault,
+            mcp,
             allow: AllowList::default(),
             precompact: wot_core::compact::PreCache::default(),
             running: Mutex::new(HashMap::new()),
@@ -264,6 +283,7 @@ impl Daemon {
     /// Stop accepting work and cancel every running turn.
     pub fn shutdown(&self) {
         self.shutdown.cancel();
+        self.mcp.shutdown();
     }
 
     pub fn running_turns(&self) -> usize {
@@ -559,6 +579,14 @@ impl Daemon {
             | Op::Subscribe { .. }
             | Op::Unsubscribe { .. }
             | Op::Compact { .. }
+            | Op::ListMcp { .. }
+            | Op::SetMcp { .. }
+            | Op::RemoveMcp { .. }
+            | Op::SetMcpEnabled { .. }
+            | Op::RefreshMcp { .. }
+            | Op::McpAuth { .. }
+            | Op::McpAuthCallback { .. }
+            | Op::McpSignOut { .. }
             | Op::Dream { .. } => Err(OpError::new(ErrorCode::BadRequest, "not valid here")),
         }
     }
@@ -1102,6 +1130,10 @@ impl Daemon {
                 session: session.0.clone(),
             });
         }
+        cfg.mcp = Some(wot_core::agent::McpCtx {
+            hub: self.mcp.clone(),
+            bot: bot.0.clone(),
+        });
         cfg.vault = Some(wot_core::vault::VaultCtx {
             vault: self.vault.clone(),
             bot: bot.0.clone(),

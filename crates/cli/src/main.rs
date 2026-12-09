@@ -4,6 +4,7 @@ mod auth;
 mod compact;
 mod daemon_ctl;
 mod job;
+mod mcp;
 mod memory;
 mod run;
 mod secret;
@@ -46,6 +47,8 @@ enum Cmd {
     Job(job::JobArgs),
     /// API keys wots can use but never read (list, set, delete)
     Secret(secret::SecretArgs),
+    /// MCP servers for wots, global or per wot (list, add, rm, enable, disable, refresh)
+    Mcp(mcp::McpArgs),
     /// Runaway protection: stuck detector and per-run token cap
     Guard(auth::GuardArgs),
     /// Configure context compaction (method, window, the cheap summary model)
@@ -79,6 +82,7 @@ async fn main() -> ExitCode {
         Cmd::Passive(a) => auth::passive(a).map(|_| ExitCode::SUCCESS),
         Cmd::Job(a) => job::job(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Secret(a) => secret::secret(a).await.map(|_| ExitCode::SUCCESS),
+        Cmd::Mcp(a) => mcp::mcp(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Guard(a) => auth::guard(a).map(|_| ExitCode::SUCCESS),
         Cmd::Compaction(a) => compact::compaction(a).map(|_| ExitCode::SUCCESS),
         Cmd::Compact(a) => compact::compact(a).await.map(|_| ExitCode::SUCCESS),

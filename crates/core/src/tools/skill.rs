@@ -40,7 +40,7 @@ struct Args {
 }
 
 impl Tool for SkillTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "skill"
     }
 
