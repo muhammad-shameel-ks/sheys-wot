@@ -1,0 +1,63 @@
+#[macro_use]
+mod ui;
+mod auth;
+mod run;
+
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(
+    name = "wot",
+    version,
+    about = "sheys-wot: a low-footprint multi-bot agent"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Sign in: store and verify your OpenCode Go API key
+    Login(auth::LoginArgs),
+    /// Remove the stored API key
+    Logout,
+    /// Show which key is in use and your remaining allowance
+    Status,
+    /// Pick your default model (type to search), or list the models your key can use
+    Models(auth::ModelsArgs),
+    /// Choose how hard the model thinks (low / medium / high / auto)
+    Effort(auth::EffortCmdArgs),
+    /// Run one prompt through the agent in this directory
+    Run(run::RunArgs),
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.cmd {
+        Cmd::Login(a) => auth::login(a).await.map(|_| ExitCode::SUCCESS),
+        Cmd::Logout => auth::logout().map(|_| ExitCode::SUCCESS),
+        Cmd::Status => auth::status().await.map(|_| ExitCode::SUCCESS),
+        Cmd::Models(a) => auth::models(a).await.map(|_| ExitCode::SUCCESS),
+        Cmd::Effort(a) => auth::effort(a).map(|_| ExitCode::SUCCESS),
+        Cmd::Run(a) => run::run(a).await,
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            // Ctrl-C inside a prompt: the prompt already drew its own cancel message.
+            let interrupted = e
+                .chain()
+                .filter_map(|c| c.downcast_ref::<std::io::Error>())
+                .any(|io| io.kind() == std::io::ErrorKind::Interrupted);
+            if interrupted {
+                return ExitCode::from(130);
+            }
+            eprintln!("{} {e:#}", ui::red("error:"));
+            ExitCode::FAILURE
+        }
+    }
+}

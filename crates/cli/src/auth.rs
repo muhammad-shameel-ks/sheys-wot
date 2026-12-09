@@ -1,0 +1,483 @@
+//! `wot login | logout | status | models`
+
+use std::io::{IsTerminal, Read};
+
+use anyhow::{Context, Result, bail};
+use clap::Args;
+use wot_core::credentials::{
+    self as creds, CredentialStore, KeySource, OPENCODE_GO, OPENCODE_KEY_ENV,
+};
+use wot_core::llm::Effort;
+use wot_core::llm::opencode::{self, GO_ROOT, KeyCheckError, UsageReport};
+use wot_core::settings::SettingsStore;
+
+use crate::ui;
+
+const CONSOLE_URL: &str = "https://opencode.ai/console/go";
+
+/// API root; `WOT_GO_ROOT` overrides it (tests, proxies).
+pub fn go_root() -> String {
+    std::env::var("WOT_GO_ROOT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| GO_ROOT.to_owned())
+}
+
+/// The key to use for requests, or a pointer to `wot login`.
+pub fn require_key() -> Result<creds::ResolvedKey> {
+    let store = CredentialStore::default_location();
+    creds::resolve(&store, OPENCODE_GO, OPENCODE_KEY_ENV)
+        .context("reading credentials")?
+        .context("not signed in; run `wot login` first")
+}
+
+#[derive(Args)]
+pub struct LoginArgs {
+    /// Read the key from stdin instead of prompting (for scripts)
+    #[arg(long)]
+    key_stdin: bool,
+    /// Store the key without checking it against OpenCode
+    #[arg(long)]
+    no_verify: bool,
+}
+
+fn key_shape_error(key: &str) -> Option<&'static str> {
+    let key = key.trim();
+    if key.is_empty() {
+        Some("The key can't be empty")
+    } else if key.chars().any(char::is_whitespace) {
+        Some("Keys contain no spaces; did you paste extra text?")
+    } else if key.chars().count() < 8 {
+        Some("That looks too short to be an API key")
+    } else {
+        None
+    }
+}
+
+fn usage_lines(u: &UsageReport) -> Vec<String> {
+    [
+        ("5-hour", &u.rolling),
+        ("weekly", &u.weekly),
+        ("monthly", &u.monthly),
+    ]
+    .into_iter()
+    .filter_map(|(label, w)| {
+        let w = w.as_ref()?;
+        let state = if w.status == "ok" || w.status.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", w.status)
+        };
+        let reset = w
+            .resets_at
+            .as_deref()
+            .map(|r| format!(" · resets {r}"))
+            .unwrap_or_default();
+        Some(format!(
+            "{label:<8}{} {:>3.0}% used{state}{reset}",
+            ui::bar(w.percent),
+            w.percent
+        ))
+    })
+    .collect()
+}
+
+fn save(store: &CredentialStore, key: &str) -> Result<()> {
+    store.set(OPENCODE_GO, key).context("saving the key")
+}
+
+pub async fn login(args: LoginArgs) -> Result<()> {
+    if args.key_stdin {
+        return login_stdin(args.no_verify).await;
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("stdin is not a terminal; pass --key-stdin to read the key from stdin");
+    }
+
+    let store = CredentialStore::default_location();
+    cliclack::intro(ui::bold(" sheys-wot · login "))?;
+
+    if let Some(existing) = creds::resolve(&store, OPENCODE_GO, OPENCODE_KEY_ENV)? {
+        match existing.source {
+            KeySource::Env(var) => {
+                cliclack::log::warning(format!(
+                    "{var} is set in your environment and takes priority over any stored key."
+                ))?;
+            }
+            KeySource::Stored => {
+                cliclack::log::info(format!(
+                    "A key ending {} is already stored.",
+                    creds::mask(&existing.key)
+                ))?;
+                if !cliclack::confirm("Replace it?")
+                    .initial_value(false)
+                    .interact()?
+                {
+                    cliclack::outro("Kept the existing key")?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    cliclack::log::remark(format!("Get a key at {CONSOLE_URL}  (API tab → API keys)"))?;
+
+    loop {
+        let key = cliclack::password("Paste your OpenCode Go API key")
+            .mask('▪')
+            .validate(|s: &String| key_shape_error(s).map_or(Ok(()), Err))
+            .interact()?;
+        let key = key.trim().to_owned();
+
+        if args.no_verify {
+            save(&store, &key)?;
+            cliclack::outro(format!("Saved (unverified) to {}", store.path().display()))?;
+            return Ok(());
+        }
+
+        let spinner = cliclack::spinner();
+        spinner.start("Checking the key with OpenCode…");
+        match opencode::check_key(&go_root(), &key).await {
+            Ok(usage) => {
+                spinner.stop("Key verified");
+                let lines = usage_lines(&usage);
+                if !lines.is_empty() {
+                    cliclack::note("Your OpenCode Go allowance", lines.join("\n"))?;
+                }
+                save(&store, &key)?;
+                cliclack::log::success(format!(
+                    "Saved key {} to {}",
+                    creds::mask(&key),
+                    store.path().display()
+                ))?;
+                cliclack::outro("You're set. Try: wot run \"say hello\"")?;
+                return Ok(());
+            }
+            Err(KeyCheckError::Invalid) => {
+                spinner.error("OpenCode rejected this key (401)");
+                if !cliclack::confirm("Try again?")
+                    .initial_value(true)
+                    .interact()?
+                {
+                    cliclack::outro_cancel("Nothing was saved")?;
+                    return Ok(());
+                }
+            }
+            Err(KeyCheckError::NoSubscription(msg)) => {
+                spinner.error(msg);
+                cliclack::log::remark(format!("Check your plan at {CONSOLE_URL}"))?;
+                cliclack::outro_cancel("Nothing was saved")?;
+                bail!("the key has no active OpenCode Go subscription");
+            }
+            Err(e @ (KeyCheckError::Network(_) | KeyCheckError::Unexpected { .. })) => {
+                spinner.error(format!("Couldn't verify the key: {e}"));
+                if cliclack::confirm("Save it anyway (unverified)?")
+                    .initial_value(false)
+                    .interact()?
+                {
+                    save(&store, &key)?;
+                    cliclack::outro(format!("Saved (unverified) to {}", store.path().display()))?;
+                } else {
+                    cliclack::outro_cancel("Nothing was saved")?;
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn login_stdin(no_verify: bool) -> Result<()> {
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .context("reading the key from stdin")?;
+    let key = input.trim().to_owned();
+    if let Some(problem) = key_shape_error(&key) {
+        bail!("{problem}");
+    }
+    if !no_verify {
+        match opencode::check_key(&go_root(), &key).await {
+            Ok(_) => {}
+            Err(KeyCheckError::Invalid) => {
+                bail!("OpenCode rejected this key (401); nothing was saved")
+            }
+            Err(KeyCheckError::NoSubscription(msg)) => bail!("{msg} Nothing was saved."),
+            Err(e) => bail!("could not verify the key: {e}; use --no-verify to store it anyway"),
+        }
+    }
+    let store = CredentialStore::default_location();
+    save(&store, &key)?;
+    outln!(
+        "Saved key {} to {}",
+        creds::mask(&key),
+        store.path().display()
+    );
+    Ok(())
+}
+
+pub fn logout() -> Result<()> {
+    let store = CredentialStore::default_location();
+    if store.remove(OPENCODE_GO).context("updating credentials")? {
+        outln!("Removed the stored key.");
+    } else {
+        outln!("No stored key to remove.");
+    }
+    if std::env::var(OPENCODE_KEY_ENV).is_ok_and(|v| !v.trim().is_empty()) {
+        outln!(
+            "{}",
+            ui::yellow(&format!(
+                "Note: {OPENCODE_KEY_ENV} is still set in your environment."
+            ))
+        );
+    }
+    Ok(())
+}
+
+pub async fn status() -> Result<()> {
+    let store = CredentialStore::default_location();
+    let Some(key) = creds::resolve(&store, OPENCODE_GO, OPENCODE_KEY_ENV)? else {
+        bail!("not signed in; run `wot login`");
+    };
+    let source = match key.source {
+        KeySource::Env(var) => format!("environment variable {var}"),
+        KeySource::Stored => format!("{}", store.path().display()),
+    };
+    outln!("{}  {}", ui::bold("OpenCode Go"), creds::mask(&key.key));
+    outln!("{}  {source}", ui::dim("source"));
+
+    match opencode::check_key(&go_root(), &key.key).await {
+        Ok(usage) => {
+            outln!("{}  {}", ui::dim("status"), ui::green("key accepted"));
+            for line in usage_lines(&usage) {
+                outln!("  {line}");
+            }
+            Ok(())
+        }
+        Err(KeyCheckError::Invalid) => {
+            bail!("OpenCode rejected this key (401); run `wot login` to replace it")
+        }
+        Err(e) => bail!("could not check the key: {e}"),
+    }
+}
+
+#[derive(Args)]
+pub struct ModelsArgs {
+    /// Print the model ids instead of opening the picker (also the default when piped)
+    #[arg(long)]
+    list: bool,
+}
+
+pub async fn models(args: ModelsArgs) -> Result<()> {
+    let key = require_key()?;
+    let interactive =
+        !args.list && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+
+    let ids = if interactive {
+        let spinner = cliclack::spinner();
+        spinner.start("Loading models…");
+        match opencode::list_models(&go_root(), &key.key).await {
+            Ok(ids) => {
+                spinner.clear();
+                ids
+            }
+            Err(e) => {
+                spinner.error("Couldn't load the model list");
+                return Err(e).context("fetching the model list");
+            }
+        }
+    } else {
+        opencode::list_models(&go_root(), &key.key)
+            .await
+            .context("fetching the model list")?
+    };
+    if ids.is_empty() {
+        bail!("OpenCode returned no models");
+    }
+
+    if !interactive {
+        for id in ids {
+            outln!("{id}");
+        }
+        return Ok(());
+    }
+
+    let settings = SettingsStore::default_location();
+    let current = settings.load()?.default_model;
+    pick_model(&settings, &ids, current.as_deref())
+}
+
+/// Reasoning-effort levels accepted on the command line.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum EffortArg {
+    /// Don't send the parameter; the model uses its own default
+    Auto,
+    Low,
+    Medium,
+    High,
+}
+
+impl EffortArg {
+    pub fn into_effort(self) -> Option<Effort> {
+        match self {
+            EffortArg::Auto => None,
+            EffortArg::Low => Some(Effort::Low),
+            EffortArg::Medium => Some(Effort::Medium),
+            EffortArg::High => Some(Effort::High),
+        }
+    }
+}
+
+fn effort_label(e: Option<Effort>) -> &'static str {
+    match e {
+        None => "auto",
+        Some(e) => e.as_str(),
+    }
+}
+
+/// Arrow-key chooser for the thinking effort. The current value is preselected.
+fn pick_effort(current: Option<Effort>) -> Result<Option<Effort>> {
+    let hint = |e: Option<Effort>, text: &'static str| {
+        if e == current {
+            format!("{text} · current")
+        } else {
+            text.to_owned()
+        }
+    };
+    let chosen = cliclack::select("Thinking effort")
+        .item(None, "Auto", hint(None, "the model's own default"))
+        .item(
+            Some(Effort::Low),
+            "Low",
+            hint(Some(Effort::Low), "fastest, least thinking"),
+        )
+        .item(
+            Some(Effort::Medium),
+            "Medium",
+            hint(Some(Effort::Medium), "balanced"),
+        )
+        .item(
+            Some(Effort::High),
+            "High",
+            hint(Some(Effort::High), "most thorough, slower and costlier"),
+        )
+        .initial_value(current)
+        .interact()?;
+    Ok(chosen)
+}
+
+/// Type-to-search model picker, then the effort chooser. Both choices become the
+/// saved defaults used by `wot run`.
+fn pick_model(settings: &SettingsStore, ids: &[String], current: Option<&str>) -> Result<()> {
+    cliclack::intro(ui::bold(" sheys-wot · models "))?;
+
+    let items: Vec<(String, String, &str)> = ids
+        .iter()
+        .map(|id| {
+            let hint = if Some(id.as_str()) == current {
+                "current default"
+            } else {
+                ""
+            };
+            (id.clone(), id.clone(), hint)
+        })
+        .collect();
+    let mut prompt = cliclack::select(format!(
+        "Pick a model  {}",
+        ui::dim("(just start typing to search)")
+    ))
+    .items(&items)
+    .filter_mode()
+    .max_rows(12);
+    if let Some(cur) = current.filter(|c| ids.iter().any(|id| id == c)) {
+        prompt = prompt.initial_value(cur.to_owned());
+    }
+    let model = prompt.interact()?;
+    settings
+        .set_default_model(&model)
+        .context("saving the default model")?;
+
+    let effort = pick_effort(settings.load()?.default_effort)?;
+    settings
+        .set_default_effort(effort)
+        .context("saving the default effort")?;
+
+    cliclack::outro(format!(
+        "Default: {}  {}  {}",
+        ui::bold(&model),
+        ui::dim(&format!("· effort {}", effort_label(effort))),
+        ui::dim("· used by `wot run`")
+    ))?;
+    Ok(())
+}
+
+#[derive(Args)]
+pub struct EffortCmdArgs {
+    /// Set directly (auto, low, medium, high); omit to choose interactively
+    #[arg(value_enum)]
+    level: Option<EffortArg>,
+}
+
+/// `wot effort [level]`: change just the thinking effort.
+pub fn effort(args: EffortCmdArgs) -> Result<()> {
+    let settings = SettingsStore::default_location();
+    let current = settings.load()?.default_effort;
+    let chosen = match args.level {
+        Some(level) => level.into_effort(),
+        None => {
+            if !std::io::stdin().is_terminal() {
+                bail!("stdin is not a terminal; pass a level: wot effort low|medium|high|auto");
+            }
+            cliclack::intro(ui::bold(" sheys-wot · effort "))?;
+            let chosen = pick_effort(current)?;
+            settings
+                .set_default_effort(chosen)
+                .context("saving the default effort")?;
+            cliclack::outro(format!(
+                "Thinking effort: {}",
+                ui::bold(effort_label(chosen))
+            ))?;
+            return Ok(());
+        }
+    };
+    settings
+        .set_default_effort(chosen)
+        .context("saving the default effort")?;
+    outln!("Thinking effort: {}", effort_label(chosen));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_shape_checks() {
+        assert!(key_shape_error("").is_some());
+        assert!(key_shape_error("   ").is_some());
+        assert!(key_shape_error("abc").is_some());
+        assert!(key_shape_error("has space inside").is_some());
+        assert!(key_shape_error("  sk-abcdefghijkl  ").is_none());
+    }
+
+    #[test]
+    fn usage_lines_skip_missing_windows() {
+        use wot_core::llm::opencode::Window;
+        let u = UsageReport {
+            rolling: Some(Window {
+                status: "ok".into(),
+                percent: 20.0,
+                resets_at: None,
+            }),
+            weekly: None,
+            monthly: Some(Window {
+                status: "rate-limited".into(),
+                percent: 100.0,
+                resets_at: Some("soon".into()),
+            }),
+        };
+        let lines = usage_lines(&u);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("5-hour") && lines[0].contains("20% used"));
+        assert!(lines[1].contains("rate-limited") && lines[1].contains("resets soon"));
+    }
+}
