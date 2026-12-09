@@ -122,6 +122,7 @@ impl Client {
                 ServerMessage::Ack { req_id: r }
                 | ServerMessage::SessionCreated { req_id: r, .. }
                 | ServerMessage::Bots { req_id: r, .. }
+                | ServerMessage::GlobalPrompt { req_id: r, .. }
                 | ServerMessage::Sessions { req_id: r, .. }
                 | ServerMessage::Memory { req_id: r, .. }
                 | ServerMessage::Dreamed { req_id: r, .. }

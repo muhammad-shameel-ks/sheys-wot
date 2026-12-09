@@ -127,6 +127,7 @@ pub enum Reply {
     Jobs(Vec<wot_protocol::JobInfo>),
     Runs(Vec<wot_protocol::RunInfo>),
     Bots(Vec<BotInfo>),
+    GlobalPrompt(String),
     Sessions(Vec<SessionSummary>),
     Memory {
         blocks: Vec<MemoryBlockInfo>,
@@ -165,12 +166,14 @@ pub struct Daemon {
     pub(crate) journal: Arc<Journal>,
     pub(crate) llm: Arc<dyn LlmProvider>,
     settings: SettingsFn,
+    /// Used when `settings_store` is unset (in-memory tests).
+    global_prompt_override: Mutex<Option<Option<String>>>,
     pub(crate) bots: Bots,
     /// Notes and skills every wot shares (`<data>/shared`).
     shared_dir: PathBuf,
     /// Scratch directories of quick chats (`<data>/chats`).
     chats_dir: PathBuf,
-    /// Where `Op::SetDefaultBot` saves the choice; unset in tests that only read settings.
+    /// Where `Op::SetDefaultBot` and `Op::SetGlobalPrompt` save choices; unset in tests that only read settings.
     settings_store: std::sync::OnceLock<SettingsStore>,
     memory: Arc<MemoryStore>,
     /// Core-note text frozen per session, so edits never change a running session's prompt prefix.
@@ -251,6 +254,7 @@ impl Daemon {
             journal,
             llm,
             settings: Arc::new(settings),
+            global_prompt_override: Mutex::new(None),
             bots,
             shared_dir,
             chats_dir,
@@ -282,7 +286,7 @@ impl Daemon {
         daemon
     }
 
-    /// Let `Op::SetDefaultBot` persist the choice (the settings closure must read the same file).
+    /// Let `Op::SetDefaultBot` and `Op::SetGlobalPrompt` persist choices (the settings closure must read the same file).
     pub fn set_settings_store(&self, store: SettingsStore) {
         let _ = self.settings_store.set(store);
     }
@@ -299,7 +303,6 @@ impl Daemon {
         daemon.set_settings_store(SettingsStore::default_location());
         daemon
     }
-
     pub fn journal(&self) -> &Arc<Journal> {
         &self.journal
     }
@@ -433,6 +436,13 @@ impl Daemon {
             }
             Op::UpdateBot { bot, agents_md } => {
                 self.bots.update(&bot.0, &agents_md)?;
+                Ok(Reply::Ack)
+            }
+            Op::GetGlobalPrompt => Ok(Reply::GlobalPrompt(
+                self.effective_global_prompt().unwrap_or_default(),
+            )),
+            Op::SetGlobalPrompt { prompt } => {
+                self.set_global_prompt(&prompt)?;
                 Ok(Reply::Ack)
             }
             Op::ListSessions => Ok(Reply::Sessions(self.journal.store().list_sessions()?)),
@@ -1525,18 +1535,79 @@ impl Daemon {
         }
     }
 
-    /// System prompt = the base prompt + this wot's `AGENTS.md` + how to reach the other wots.
+    pub(crate) fn effective_global_prompt(&self) -> Option<String> {
+        if let Some(overridden) = self
+            .global_prompt_override
+            .lock()
+            .expect("global prompt override poisoned")
+            .clone()
+        {
+            return overridden;
+        }
+        (self.settings)().global_prompt.as_deref().and_then(|s| {
+            wot_core::settings::normalize_global_prompt(s)
+                .ok()
+                .flatten()
+        })
+    }
+
+    fn set_global_prompt(&self, raw: &str) -> Result<(), OpError> {
+        if let Some(store) = self.settings_store.get() {
+            store.set_global_prompt(Some(raw)).map_err(|e| {
+                let code = if e.kind() == std::io::ErrorKind::InvalidInput {
+                    ErrorCode::BadRequest
+                } else {
+                    ErrorCode::Internal
+                };
+                OpError::new(code, e.to_string())
+            })?;
+            return Ok(());
+        }
+        let normalized = wot_core::settings::normalize_global_prompt(raw)
+            .map_err(|msg| OpError::new(ErrorCode::BadRequest, msg))?;
+        *self
+            .global_prompt_override
+            .lock()
+            .expect("global prompt override poisoned") = Some(normalized);
+        Ok(())
+    }
+
+    /// Assemble the 3-layer system prompt: built-in global + user global + bot persona +
+    /// mode-specific sections + frozen core notes.
+    pub(crate) fn compose_prompt(
+        &self,
+        bot: &BotId,
+        session: &SessionId,
+        role_heading: &str,
+        body_sections: &str,
+    ) -> String {
+        let mut prompt = String::from(DEFAULT_SYSTEM_PROMPT);
+        if let Some(global) = self.effective_global_prompt() {
+            prompt.push_str("\n\n# Shared instructions\n\n");
+            prompt.push_str(&global);
+        }
+        prompt.push_str(&format!("\n\n{role_heading}\n\n"));
+        let persona = self.bots.agents_md(&bot.0);
+        let persona = persona.trim();
+        if !persona.is_empty() {
+            prompt.push_str(persona);
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str(body_sections);
+        prompt.push_str("\n\n");
+        prompt.push_str(&self.core_notes(session, bot));
+        prompt
+    }
+
+    /// System prompt = built-in global + user global + bot persona + memory/teammates + core notes.
     /// Kept byte-stable between turns so provider prompt caching keeps working.
     pub(crate) fn system_prompt(&self, bot: &BotId, session: &SessionId) -> String {
         let kind = self.journal.store().session_kind(session).ok().flatten();
         if is_run_kind(kind.as_deref()) {
             return self.sub_agent_prompt(bot, session);
         }
-        let mut prompt = String::from(DEFAULT_SYSTEM_PROMPT);
-        prompt.push_str(&format!("\n\n# You are @{bot}\n\n"));
-        prompt.push_str(self.bots.agents_md(&bot.0).trim());
-        prompt.push_str(
-            "\n\n# Memory\n\nYou have persistent memory through the `memory` tool.\n\
+        let mut body = String::from(
+            "# Memory\n\nYou have persistent memory through the `memory` tool.\n\
              - Your core notes (at the end of this prompt) are always loaded. Keep them short and current; \
              rewrite them to consolidate instead of letting them fill up.\n\
              - `remember` durable facts, preferences, procedures and key outcomes, not chit-chat. When \
@@ -1559,7 +1630,7 @@ impl Daemon {
             .map(|n| format!("@{n}"))
             .collect();
         if !others.is_empty() {
-            prompt.push_str(&format!(
+            body.push_str(&format!(
                 "\n\n# Other wots\n\nYou work alongside other wots, like teammates: {}.\n\
                  - To message a teammate, start your reply with its @name, e.g. `@name Can you check X?`. \
                  Only a reply that *starts* with a mention is delivered, and the whole reply goes to that wot. \
@@ -1574,7 +1645,7 @@ impl Daemon {
             ));
         }
         if kind.as_deref() == Some("chat") {
-            prompt.push_str(
+            body.push_str(
                 "\n\n# Quick chat\n\nThis is a quick chat, not one of your long-running projects. \
                  Your working directory is a scratch directory made for this chat: put files you create \
                  there unless the user says otherwise. Your file tools can also reach other places on \
@@ -1582,9 +1653,7 @@ impl Daemon {
                  what you learn here is available there and the other way round.",
             );
         }
-        prompt.push_str("\n\n");
-        prompt.push_str(&self.core_notes(session, bot));
-        prompt
+        self.compose_prompt(bot, session, &format!("# You are @{bot}"), &body)
     }
 
     /// Hand `body` from session `from` to wot `to`, starting a turn there.

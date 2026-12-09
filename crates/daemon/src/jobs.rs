@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use serde_json::json;
-use wot_core::agent::{Agent, AutoApprover, DEFAULT_SYSTEM_PROMPT, TurnOutcome};
+use wot_core::agent::{Agent, AutoApprover, TurnOutcome};
 use wot_core::jobs::{AGENT, Job, KEEP_RUNS, MAX_LATE_MS, SCRIPT};
 use wot_core::memory;
 use wot_core::tools::delegate::Delegator;
@@ -121,28 +121,28 @@ impl Daemon {
         }
     }
 
-    /// The sub-agent's system prompt: the wot's identity, plus the rules of unattended work.
+    /// The sub-agent's system prompt: global prompts + bot persona + rules of unattended work.
     pub(crate) fn sub_agent_prompt(&self, bot: &BotId, session: &SessionId) -> String {
-        let mut p = String::from(DEFAULT_SYSTEM_PROMPT);
-        p.push_str(&format!("\n\n# You are a sub-agent of @{bot}\n\n"));
-        p.push_str(self.bots.agents_md(&bot.0).trim());
-        p.push_str(
-            "\n\n# Working as a sub-agent\n\n\
+        let body = format!(
+            "# Working as a sub-agent\n\n\
              - You run unattended: nobody can answer questions or approve anything. Do the task \
              completely on your own. Make reasonable choices and say what you assumed.\n\
-             - You work in @'s workspace. You can recall memory and load skills, not change them.\n\
+             - You work in @{bot}'s workspace. You can recall memory and load skills, not change them.\n\
              - Reading and editing inside the workspace is free. Anything riskier (commands that \
              change things, network calls, credentials) is reviewed by a guardian. If it refuses, do \
              not look for another way around it: say so in your report.\n\
              - You cannot message other wots, schedule jobs or start sub-agents.\n\
              - Never print or store credentials. For secrets the owner allowed, use \
-             `{{secret:NAME}}` with `http`, or `secrets` with `bash` (see `secret` list).\n\
+             `{{{{secret:NAME}}}}` with `http`, or `secrets` with `bash` (see `secret` list).\n\
              - Finish with a short report: what you did, what you found, anything the owner should \
-             know. The last line must be `STATUS: success` or `STATUS: failed - <reason>`.",
+             know. The last line must be `STATUS: success` or `STATUS: failed - <reason>`."
         );
-        p.push_str("\n\n");
-        p.push_str(&self.core_notes(session, bot));
-        p.replace("@'s workspace", &format!("@{bot}'s workspace"))
+        self.compose_prompt(
+            bot,
+            session,
+            &format!("# You are a sub-agent of @{bot}"),
+            &body,
+        )
     }
 
     /// Run a sub-agent in a new session. Returns at once with the (running) record.

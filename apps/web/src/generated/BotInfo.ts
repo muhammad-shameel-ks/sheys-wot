@@ -3,7 +3,7 @@ import type { BotId } from "./BotId";
 
 export type BotInfo = { id: BotId, model_role_default: string, 
 /**
- * The wot's `AGENTS.md` (its identity and standing instructions).
+ * The wot's persona (stored in `AGENTS.md`).
  */
 agents_md: string, 
 /**

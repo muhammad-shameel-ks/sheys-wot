@@ -1,15 +1,15 @@
-//! Wots: each bot is a directory `<bots root>/<name>/` holding its own `AGENTS.md`
-//! (identity and standing instructions) and serving as its default workspace.
+//! Wots: each bot is a directory `<bots root>/<name>/` holding its persona
+//! (`AGENTS.md` on disk) and serving as its default workspace.
 
 use std::path::{Path, PathBuf};
 
-/// Upper bound for one `AGENTS.md`; it is part of every request's system prompt.
+/// Upper bound for one bot's persona; it is part of every request's system prompt.
 pub const MAX_AGENTS_MD_BYTES: usize = 64 * 1024;
 const AGENTS_FILE: &str = "AGENTS.md";
 
 /// The bot that exists out of the box (the CLI uses it).
 pub const DEFAULT_BOT: &str = "default";
-const DEFAULT_AGENTS_MD: &str = "# default\n\nYou are a general-purpose coding and research assistant. Be concise and verify your work.\n";
+const DEFAULT_AGENTS_MD: &str = "# default\n\nA dependable all-around teammate for everyday tasks, writing, research, and code. Keep replies clear, direct, and easy to follow, and check your work before sharing it.\n";
 
 #[derive(Debug, thiserror::Error)]
 pub enum BotError {
@@ -19,7 +19,7 @@ pub enum BotError {
     Exists(String),
     #[error("no such wot: @{0}")]
     Missing(String),
-    #[error("AGENTS.md is too large (max {} KiB)", MAX_AGENTS_MD_BYTES / 1024)]
+    #[error("Persona is too large (max {} KiB)", MAX_AGENTS_MD_BYTES / 1024)]
     TooLarge,
     #[error("{0}")]
     Io(#[from] std::io::Error),
