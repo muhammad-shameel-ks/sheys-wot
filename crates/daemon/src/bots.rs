@@ -1,0 +1,198 @@
+//! Wots: each bot is a directory `<bots root>/<name>/` holding its own `AGENTS.md`
+//! (identity and standing instructions) and serving as its default workspace.
+
+use std::path::{Path, PathBuf};
+
+/// Upper bound for one `AGENTS.md`; it is part of every request's system prompt.
+pub const MAX_AGENTS_MD_BYTES: usize = 64 * 1024;
+const AGENTS_FILE: &str = "AGENTS.md";
+
+/// The bot that exists out of the box (the CLI uses it).
+pub const DEFAULT_BOT: &str = "default";
+const DEFAULT_AGENTS_MD: &str = "# default\n\nYou are a general-purpose coding and research assistant. Be concise and verify your work.\n";
+
+#[derive(Debug, thiserror::Error)]
+pub enum BotError {
+    #[error("a wot name is 1-32 characters: a-z, 0-9, '-' or '_', starting with a letter or digit")]
+    InvalidName,
+    #[error("a wot named @{0} already exists")]
+    Exists(String),
+    #[error("no such wot: @{0}")]
+    Missing(String),
+    #[error("AGENTS.md is too large (max {} KiB)", MAX_AGENTS_MD_BYTES / 1024)]
+    TooLarge,
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub fn valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let ok_first = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    ok_first
+        && name.len() <= 32
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+pub struct Bots {
+    root: PathBuf,
+}
+
+impl Bots {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn dir(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    pub fn exists(&self, name: &str) -> bool {
+        valid_name(name) && self.dir(name).join(AGENTS_FILE).is_file()
+    }
+
+    /// Every wot, sorted by name, with its `AGENTS.md`.
+    pub fn list(&self) -> Vec<(String, String)> {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, String)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !valid_name(&name) {
+                    return None;
+                }
+                let md = std::fs::read_to_string(e.path().join(AGENTS_FILE)).ok()?;
+                Some((name, md))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    pub fn agents_md(&self, name: &str) -> String {
+        std::fs::read_to_string(self.dir(name).join(AGENTS_FILE)).unwrap_or_default()
+    }
+
+    pub fn create(&self, name: &str, agents_md: &str) -> Result<(), BotError> {
+        if !valid_name(name) {
+            return Err(BotError::InvalidName);
+        }
+        if agents_md.len() > MAX_AGENTS_MD_BYTES {
+            return Err(BotError::TooLarge);
+        }
+        if self.exists(name) {
+            return Err(BotError::Exists(name.to_owned()));
+        }
+        let dir = self.dir(name);
+        std::fs::create_dir_all(&dir)?;
+        write_atomic(&dir.join(AGENTS_FILE), agents_md)?;
+        Ok(())
+    }
+
+    pub fn update(&self, name: &str, agents_md: &str) -> Result<(), BotError> {
+        if !self.exists(name) {
+            return Err(BotError::Missing(name.to_owned()));
+        }
+        if agents_md.len() > MAX_AGENTS_MD_BYTES {
+            return Err(BotError::TooLarge);
+        }
+        write_atomic(&self.dir(name).join(AGENTS_FILE), agents_md)?;
+        Ok(())
+    }
+
+    /// Make sure the built-in `default` wot exists. Best effort.
+    pub fn ensure_default(&self) {
+        if !self.exists(DEFAULT_BOT)
+            && let Err(e) = self.create(DEFAULT_BOT, DEFAULT_AGENTS_MD)
+        {
+            tracing::warn!(error = %e, "could not create the default wot");
+        }
+    }
+}
+
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("md.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// A message that *starts with* `@name` (a wot that `known` accepts) is addressed to that wot.
+/// Returns the lowercase name and the message body with the mention (and a following `:` or `,`)
+/// removed. `None` if there is no leading mention, the wot is unknown, or the body is empty.
+pub fn parse_mention(text: &str, known: impl Fn(&str) -> bool) -> Option<(String, String)> {
+    let rest = text.trim_start().strip_prefix('@')?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or(rest.len());
+    let name = rest[..end].to_ascii_lowercase();
+    if !known(&name) {
+        return None;
+    }
+    let body = rest[end..].trim_start_matches([':', ',']).trim().to_owned();
+    (!body.is_empty()).then_some((name, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_validated() {
+        for ok in ["a", "inbox", "a-b_c", "0day", &"x".repeat(32)] {
+            assert!(valid_name(ok), "{ok}");
+        }
+        for bad in ["", "-a", "_a", "A", "a b", "a/b", "..", &"x".repeat(33)] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mentions_only_count_at_the_start() {
+        let known = |n: &str| n == "ada" || n == "bob";
+        assert_eq!(
+            parse_mention("@ada hello there", known),
+            Some(("ada".into(), "hello there".into()))
+        );
+        assert_eq!(
+            parse_mention("  @Bob: do it", known),
+            Some(("bob".into(), "do it".into()))
+        );
+        assert_eq!(
+            parse_mention("@ada,\nmulti\nline", known),
+            Some(("ada".into(), "multi\nline".into()))
+        );
+        assert_eq!(parse_mention("hi @ada", known), None, "not at the start");
+        assert_eq!(parse_mention("@zed hi", known), None, "unknown wot");
+        assert_eq!(parse_mention("@ada", known), None, "empty body");
+        assert_eq!(
+            parse_mention("@adam hi", known),
+            None,
+            "prefix is not a match"
+        );
+    }
+
+    #[test]
+    fn create_update_list_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wot-bots-{}", wot_protocol::TurnId::new()));
+        let bots = Bots::new(&dir);
+        assert!(bots.list().is_empty());
+        bots.create("ada", "# ada").unwrap();
+        assert!(matches!(bots.create("ada", "x"), Err(BotError::Exists(_))));
+        assert!(matches!(
+            bots.create("A b", "x"),
+            Err(BotError::InvalidName)
+        ));
+        bots.update("ada", "# ada v2").unwrap();
+        assert!(matches!(bots.update("bob", "x"), Err(BotError::Missing(_))));
+        bots.ensure_default();
+        let names: Vec<_> = bots.list().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["ada", "default"]);
+        assert_eq!(bots.agents_md("ada"), "# ada v2");
+        let big = "x".repeat(MAX_AGENTS_MD_BYTES + 1);
+        assert!(matches!(bots.update("ada", &big), Err(BotError::TooLarge)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

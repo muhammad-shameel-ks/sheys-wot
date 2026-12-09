@@ -52,6 +52,14 @@ pub fn build_messages(system: &str, events: &[SessionEvent]) -> Vec<ChatMessage>
                 close_unresolved(&mut unresolved, &mut out);
                 out.push(ChatMessage::user(text.clone()));
             }
+            SessionEvent::MemoryRecalled { text, .. } => {
+                if let Some(last) = out.last_mut()
+                    && last.role == "user"
+                {
+                    let current = last.content.take().unwrap_or_default();
+                    last.content = Some(format!("{current}\n\n{text}"));
+                }
+            }
             SessionEvent::Resumed => {
                 flush(&mut pending, &mut out);
                 close_unresolved(&mut unresolved, &mut out);
@@ -98,6 +106,37 @@ mod tests {
     use super::*;
     use serde_json::json;
     use wot_protocol::{ToolCallId, TurnId};
+
+    #[test]
+    fn recalled_memories_ride_along_with_their_user_message() {
+        let t = TurnId::new();
+        let events = vec![
+            SessionEvent::UserMessage {
+                turn: t.clone(),
+                text: "where do I live?".into(),
+            },
+            SessionEvent::MemoryRecalled {
+                turn: t.clone(),
+                text: "[Memory: …]\n#1 fact: lives in Lisbon".into(),
+                count: 1,
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t,
+                text: "Lisbon".into(),
+            },
+        ];
+        let msgs = build_messages("sys", &events);
+        assert_eq!(msgs.len(), 3, "no extra message is created");
+        assert_eq!(
+            msgs[1].content.as_deref(),
+            Some("where do I live?\n\n[Memory: …]\n#1 fact: lives in Lisbon")
+        );
+        // Deterministic: rebuilding gives byte-identical messages (prompt-cache friendly).
+        assert_eq!(
+            serde_json::to_string(&msgs).unwrap(),
+            serde_json::to_string(&build_messages("sys", &events)).unwrap()
+        );
+    }
 
     #[test]
     fn rebuilds_tool_round_trip_and_closes_interrupted_calls() {

@@ -24,7 +24,68 @@ pub enum Op {
         token: Option<String>,
     },
     ListBots,
+    /// Create a wot: a directory with its own `AGENTS.md`. `name` is `[a-z0-9][a-z0-9_-]{0,31}`.
+    CreateBot {
+        name: String,
+        agents_md: String,
+    },
+    /// Replace a wot's `AGENTS.md`. Takes effect from the next turn.
+    UpdateBot {
+        bot: BotId,
+        agents_md: String,
+    },
     ListSessions,
+    /// A wot's memory: core notes, archival memories (newest/most important first, or the best
+    /// matches for `query`) and, with a query, matching past conversations.
+    ListMemory {
+        bot: BotId,
+        #[serde(default)]
+        query: Option<String>,
+    },
+    /// Mark an archival memory as wrong/unwanted. It stops being recalled but is kept on record.
+    ForgetMemory {
+        bot: BotId,
+        #[ts(type = "number")]
+        id: i64,
+    },
+    /// Replace a core note (`user` or `memory`). Takes effect for new sessions.
+    SetMemoryBlock {
+        bot: BotId,
+        block: String,
+        text: String,
+    },
+    /// List a wot's skills and skill proposals.
+    ListSkills {
+        bot: BotId,
+    },
+    /// Undo one skill change (restores what it replaced, or removes a skill it created).
+    RevertSkillChange {
+        bot: BotId,
+        #[ts(type = "number")]
+        id: i64,
+    },
+    /// Share a skill with every wot (`shared`) or make it private to `bot` again.
+    MoveSkill {
+        bot: BotId,
+        name: String,
+        shared: bool,
+    },
+    /// Share a memory with every wot (`shared`) or make it private to `bot` again.
+    MoveMemory {
+        bot: BotId,
+        #[ts(type = "number")]
+        id: i64,
+        shared: bool,
+    },
+    /// Remove a skill from use (kept on disk under `skills/.removed/`).
+    DeleteSkill {
+        bot: BotId,
+        name: String,
+    },
+    /// Run a consolidation ("dream") pass over the transcript the wot has not digested yet.
+    Dream {
+        bot: BotId,
+    },
     /// Create a session. `workspace` is the directory the agent works in;
     /// when omitted the bot's own workspace is used.
     CreateSession {

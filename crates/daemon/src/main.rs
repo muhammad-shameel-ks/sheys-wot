@@ -6,9 +6,10 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use wot_core::journal::Journal;
+use wot_core::memory::MemoryStore;
 use wot_core::paths;
 use wot_core::store::Store;
-use wot_daemon::{Daemon, recover, server, socket};
+use wot_daemon::{Daemon, recover, server, socket, web};
 
 #[derive(Parser)]
 #[command(name = "wotd", version, about = "sheys-wot daemon")]
@@ -16,6 +17,9 @@ struct Args {
     /// Socket to listen on (default: see `WOT_SOCKET`, else the data directory)
     #[arg(long)]
     socket: Option<PathBuf>,
+    /// Address for the web UI; loopback only (default 127.0.0.1:7777, `WOT_WEB`; `off` disables it)
+    #[arg(long)]
+    web: Option<String>,
     /// Event-log database (default: <data dir>/wot.db)
     #[arg(long)]
     db: Option<PathBuf>,
@@ -64,7 +68,12 @@ async fn main() -> Result<()> {
         );
     }
 
-    let daemon = Daemon::with_defaults(journal);
+    let memory_path = paths::memory_db_path();
+    let memory = Arc::new(
+        MemoryStore::open(&memory_path)
+            .with_context(|| format!("opening {}", memory_path.display()))?,
+    );
+    let daemon = Daemon::with_defaults(journal, memory);
     let listener = socket::bind(&socket_path)
         .await
         .with_context(|| format!("binding {}", socket_path.display()))?;
@@ -74,10 +83,35 @@ async fn main() -> Result<()> {
     tracing::info!(socket = %socket_path.display(), db = %db_path.display(), version = env!("CARGO_PKG_VERSION"), "wotd ready");
 
     let serving = tokio::spawn(server::serve(listener, daemon.clone()));
+    let web_setting = args
+        .web
+        .or_else(|| std::env::var("WOT_WEB").ok())
+        .unwrap_or_else(|| "127.0.0.1:7777".to_owned());
+    let web_serving = if web_setting == "off" {
+        None
+    } else {
+        let addr: std::net::SocketAddr = web_setting.parse().with_context(|| {
+            format!("--web {web_setting:?} is not an address like 127.0.0.1:7777")
+        })?;
+        match web::bind(addr).await {
+            Ok(listener) => {
+                tracing::info!(url = %format!("http://{addr}"), "web UI ready");
+                Some(tokio::spawn(web::serve(listener, daemon.clone())))
+            }
+            // A busy port must not take the daemon (and every CLI session) down with it.
+            Err(e) => {
+                tracing::warn!(%addr, error = %e, "web UI disabled");
+                None
+            }
+        }
+    };
     wait_for_signal().await;
     tracing::info!("shutting down");
     daemon.shutdown();
     let _ = serving.await;
+    if let Some(w) = web_serving {
+        let _ = w.await;
+    }
 
     // Give cancelled turns a moment to record that they were cancelled.
     for _ in 0..40 {

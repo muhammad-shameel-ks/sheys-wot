@@ -51,14 +51,19 @@ pub fn log_path() -> PathBuf {
     data_dir().join("wotd.log")
 }
 
+/// Long-term memory database (per-wot namespaces live inside it).
+pub fn memory_db_path() -> PathBuf {
+    data_dir().join("memory.db")
+}
+
 /// The default event-log database.
 pub fn db_path() -> PathBuf {
     data_dir().join("wot.db")
 }
 
-/// Default workspace for a bot that has no explicit directory.
-pub fn bot_workspace(bot: &str) -> PathBuf {
-    data_dir().join("workspaces").join(bot)
+/// Where every wot lives: `<bots dir>/<name>/AGENTS.md` (also its default workspace).
+pub fn bots_dir() -> PathBuf {
+    data_dir().join("bots")
 }
 
 #[cfg(test)]
@@ -70,6 +75,8 @@ mod tests {
         assert_eq!(pid_path().extension().and_then(|e| e.to_str()), Some("pid"));
         assert!(log_path().ends_with("wotd.log"));
         assert!(db_path().ends_with("wot.db"));
-        assert!(bot_workspace("inbox").ends_with("workspaces/inbox"));
+        assert!(
+            bots_dir().ends_with("sheys-wot/bots") || std::env::var_os("WOT_DATA_DIR").is_some()
+        );
     }
 }

@@ -1,0 +1,803 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wots</title>
+<style>
+:root {
+  --bg: #f6f6f4; --panel: #ffffff; --ink: #1c1c1a; --dim: #6b6b66; --line: #e2e2dd;
+  --accent: #3b5bdb; --accent-ink: #ffffff; --user: #e8ecfb; --bot: #ffffff; --peer: #fdf3dc;
+  --ok: #2f9e44; --warn: #e8a317; --err: #d6336c; --idle: #adb5bd; --code: #efefea;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #151517; --panel: #1e1e21; --ink: #e8e8e4; --dim: #9a9a93; --line: #2f2f33;
+    --accent: #748ffc; --accent-ink: #11121a; --user: #263056; --bot: #222226; --peer: #3a3220;
+    --ok: #51cf66; --warn: #fcc419; --err: #f783ac; --idle: #5c5c63; --code: #2a2a2f;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 15px/1.45 system-ui, sans-serif; display: flex; overflow: hidden; }
+button { font: inherit; color: inherit; cursor: pointer; }
+button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.btn { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; }
+.btn:hover { border-color: var(--accent); }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.btn.danger { color: var(--err); }
+.btn:disabled { opacity: .5; cursor: default; }
+
+/* sidebar */
+#side { width: 240px; flex: none; background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; }
+#side h1 { font-size: 16px; margin: 0; padding: 14px 16px 8px; }
+#conn { font-size: 12px; color: var(--dim); padding: 0 16px 10px; }
+#conn.off { color: var(--err); }
+#bots { flex: 1; overflow: auto; padding: 0 8px; }
+.bot { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: none; border: 0; border-radius: 8px; padding: 8px; }
+.bot:hover { background: var(--bg); }
+.bot.sel { background: var(--user); }
+.bot .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--idle); flex: none; }
+.dot.running { background: var(--ok); } .dot.awaiting_approval { background: var(--warn); } .dot.paused { background: var(--err); }
+.unread { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+#side .foot { padding: 10px; border-top: 1px solid var(--line); }
+#side .foot .btn { width: 100%; }
+
+/* main */
+#main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#head { display: flex; align-items: center; gap: 10px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+#head h2 { margin: 0; font-size: 16px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#menu { display: none; }
+#tabs { display: flex; gap: 6px; padding: 8px 16px 0; overflow-x: auto; }
+.tab { border: 1px solid var(--line); border-bottom: 0; background: var(--bg); border-radius: 8px 8px 0 0; padding: 4px 12px; white-space: nowrap; }
+.tab.sel { background: var(--panel); font-weight: 600; }
+#log { flex: 1; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.empty { margin: auto; color: var(--dim); text-align: center; max-width: 360px; }
+.msg { max-width: min(720px, 92%); padding: 8px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--bot); white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.user { align-self: flex-end; background: var(--user); }
+.msg.peer { background: var(--peer); }
+.msg .who { display: block; font-size: 12px; color: var(--dim); margin-bottom: 2px; }
+.msg pre { background: var(--code); border-radius: 6px; padding: 8px; overflow: auto; margin: 6px 0; white-space: pre; font: 13px/1.4 ui-monospace, monospace; }
+.tool { align-self: flex-start; max-width: min(720px, 92%); font: 13px/1.4 ui-monospace, monospace; color: var(--dim); }
+.tool summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool.err summary { color: var(--err); } .tool.ok summary .mark { color: var(--ok); }
+.tool pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; max-height: 240px; overflow: auto; background: var(--code); padding: 6px; border-radius: 6px; }
+.card { align-self: flex-start; max-width: min(720px, 92%); border: 1px solid var(--warn); background: var(--panel); border-radius: 12px; padding: 10px 12px; }
+.card pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 8px; font: 13px ui-monospace, monospace; }
+.card .row { display: flex; gap: 8px; flex-wrap: wrap; }
+.note { align-self: center; font-size: 13px; color: var(--err); }
+
+/* status + composer */
+#bar { display: flex; align-items: center; gap: 10px; padding: 4px 16px; font-size: 12px; color: var(--dim); min-height: 30px; }
+#bar .grow { flex: 1; }
+#comp { position: relative; padding: 0 16px 14px; background: var(--bg); }
+#comp textarea { width: 100%; resize: none; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 10px; padding: 10px 12px; font: inherit; min-height: 44px; max-height: 160px; }
+#help { font-size: 12px; color: var(--dim); margin-top: 4px; }
+#err { font-size: 12px; color: var(--err); min-height: 0; }
+#pop { position: absolute; left: 16px; bottom: 64px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; min-width: 160px; box-shadow: 0 4px 16px #0003; overflow: hidden; }
+#pop[hidden] { display: none; }
+#pop button { display: block; width: 100%; text-align: left; background: none; border: 0; padding: 6px 12px; }
+#pop button.sel, #pop button:hover { background: var(--user); }
+
+/* modal */
+#modal { position: fixed; inset: 0; background: #0006; display: flex; align-items: center; justify-content: center; padding: 16px; }
+#modal[hidden] { display: none; }
+#modal form { background: var(--panel); border-radius: 12px; padding: 16px; width: min(560px, 100%); display: flex; flex-direction: column; gap: 8px; }
+#modal h3 { margin: 0; }
+#modal input, #modal textarea { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; padding: 8px; font: inherit; width: 100%; }
+#modal textarea { min-height: 220px; font: 13px/1.4 ui-monospace, monospace; }
+#modal .row { display: flex; gap: 8px; justify-content: flex-end; }
+#merr { color: var(--err); font-size: 13px; min-height: 18px; }
+
+/* memory panel */
+#mem, #sk { position: fixed; inset: 0; background: #0006; display: flex; justify-content: flex-end; z-index: 10; }
+#mem[hidden], #sk[hidden] { display: none; }
+#mem .panel, #sk .panel { background: var(--panel); width: min(640px, 100%); height: 100%; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+#mem h3, #mem h4, #sk h3, #sk h4 { margin: 0; }
+#mem h4, #sk h4 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim); }
+#mem .top, #sk .top { display: flex; align-items: center; gap: 8px; }
+#mem .top h3, #sk .top h3 { flex: 1; }
+#mem .stats, #sk .stats { font-size: 13px; color: var(--dim); flex: 1; }
+#mem .line, #sk .line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#mem .hint, #sk .hint { font-size: 12px; color: var(--dim); }
+#mem textarea, #mem input[type=search], #sk textarea, #sk input[type=search] { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; padding: 8px; font: inherit; width: 100%; }
+#mem textarea, #sk textarea { min-height: 110px; font: 13px/1.4 ui-monospace, monospace; }
+#mem .count, #sk .count { font-size: 12px; color: var(--dim); margin-left: auto; }
+#mem .count.over, #sk .count.over { color: var(--err); font-weight: 600; }
+#mem .msgline, #sk .msgline { font-size: 13px; min-height: 18px; color: var(--ok); }
+#mem .msgline.bad, #sk .msgline.bad { color: var(--err); }
+#mem .fact, #sk .fact { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+#mem .fact.old, #sk .fact.old { opacity: .55; }
+#mem .fact .meta, #sk .fact .meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--dim); }
+#mem .fact .txt, #sk .fact .txt { overflow-wrap: anywhere; white-space: pre-wrap; }
+#mem .chip, #sk .chip { background: var(--user); color: var(--ink); border-radius: 999px; padding: 0 8px; font-size: 11px; }
+#mem .dots, #sk .dots { letter-spacing: 1px; color: var(--accent); }
+#mem .dots .off, #sk .dots .off { color: var(--line); }
+#mem .snip, #sk .snip { font-size: 13px; border-left: 3px solid var(--line); padding: 2px 8px; overflow-wrap: anywhere; }
+#mem .snip .meta, #sk .snip .meta { font-size: 12px; color: var(--dim); }
+#mem .list, #sk .list { display: flex; flex-direction: column; gap: 8px; }
+
+
+#sk .diff { margin: 0; font: 12px/1.4 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; background: var(--bg); }
+#sk .diff .add { color: var(--ok); } #sk .diff .del { color: var(--err); } #sk .diff .ctx { color: var(--dim); }
+#sk .fact .btns { display: flex; gap: 8px; }
+#sk details > summary { cursor: pointer; font-size: 13px; color: var(--dim); }
+.badge { background: var(--accent); color: #fff; border-radius: 999px; padding: 0 6px; font-size: 11px; line-height: 16px; margin-left: 6px; }
+.recalled { font-size: 12px; color: var(--dim); margin: 2px 0; }
+.recalled summary { cursor: pointer; }
+.recalled pre { white-space: pre-wrap; margin: 4px 0; font-size: 12px; }
+@media (max-width: 720px) {
+  #side { position: fixed; z-index: 5; inset: 0 auto 0 0; transform: translateX(-100%); transition: transform .15s; }
+  body.menu #side { transform: none; box-shadow: 0 0 40px #0006; }
+  #menu { display: inline-block; }
+}
+</style>
+</head>
+<body>
+<aside id="side" aria-label="wots">
+  <h1>wots</h1>
+  <div id="conn" role="status">connecting…</div>
+  <nav id="bots"></nav>
+  <div class="foot"><button class="btn" id="newbot">+ New wot</button></div>
+</aside>
+<section id="main">
+  <header id="head">
+    <button class="btn" id="menu" aria-label="Show wots">☰</button>
+    <h2 id="title">wots</h2>
+    <button class="btn" id="memBtn" hidden>Memory</button>
+    <button class="btn" id="skBtn" hidden>Skills</button>
+    <button class="btn" id="edit" hidden>AGENTS.md</button>
+  </header>
+  <div id="tabs" role="tablist"></div>
+  <div id="log" aria-live="polite"></div>
+  <div id="bar"><span id="spend"></span><span class="grow"></span><button class="btn" id="stop" hidden>Stop</button><button class="btn primary" id="resume" hidden>Resume</button></div>
+  <div id="comp">
+    <div id="pop" hidden role="listbox"></div>
+    <textarea id="input" rows="1" aria-label="Message" placeholder="Message this wot…" disabled></textarea>
+    <div id="err" role="alert"></div>
+    <div id="help">Mention another wot (@name) to have this wot talk to them.</div>
+  </div>
+</section>
+<div id="modal" hidden>
+  <form id="mform">
+    <h3 id="mtitle"></h3>
+    <label>Name <input id="mname" autocomplete="off" spellcheck="false"></label>
+    <label>AGENTS.md <textarea id="mmd" spellcheck="false"></textarea></label>
+    <div id="merr" role="alert"></div>
+    <div class="row"><button type="button" class="btn" id="mcancel">Cancel</button><button class="btn primary" id="msave">Save</button></div>
+  </form>
+</div>
+
+<div id="mem" hidden role="dialog" aria-modal="true" aria-labelledby="memTitle">
+  <div class="panel">
+    <div class="top"><h3 id="memTitle">Memory</h3><button class="btn" id="memClose">Close</button></div>
+    <div class="line"><span class="stats" id="memStats"></span><button class="btn primary" id="memDream">Dream now</button></div>
+    <div class="msgline" id="memMsg" role="status"></div>
+    <h4>Core notes</h4>
+    <div class="hint">Always in the system prompt. Edits apply to new sessions only (running sessions keep theirs so prompt caching stays intact).</div>
+    <label>USER.md — about the user · shared with every wot <textarea id="memUser" spellcheck="false"></textarea></label>
+    <div class="line"><span class="count" id="memUserCount"></span><button class="btn" id="memUserSave">Save</button></div>
+    <label>MEMORY.md — the wot's own notes <textarea id="memNotes" spellcheck="false"></textarea></label>
+    <div class="line"><span class="count" id="memNotesCount"></span><button class="btn" id="memNotesSave">Save</button></div>
+    <h4>Memories</h4>
+    <input type="search" id="memQ" placeholder="Search memories and past conversations…" aria-label="Search memories" autocomplete="off">
+    <label class="line hint"><input type="checkbox" id="memHist"> show history (superseded memories)</label>
+    <div class="list" id="memFacts"></div>
+    <div id="memPastWrap" hidden><h4>Past conversations</h4><div class="list" id="memPast"></div></div>
+  </div>
+</div>
+
+<div id="sk" hidden role="dialog" aria-modal="true" aria-labelledby="skTitle">
+  <div class="panel">
+    <div class="top"><h3 id="skTitle">Skills</h3><button class="btn" id="skClose">Close</button></div>
+    <div class="msgline" id="skMsg" role="status"></div>
+    <div class="hint">Wots write and improve their own skills; changes are live immediately and can be reverted. Shared skills are used by every wot.</div>
+    <h4>Active skills</h4>
+    <div class="list" id="skActive"></div>
+    <h4>Recent changes</h4>
+    <div class="list" id="skChanges"></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------- state
+const PROTOCOL = 1;
+const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const $ = (id) => document.getElementById(id);
+let ws = null, ready = false, backoff = 500, reqSeq = 0;
+const pending = new Map();          // req_id -> {resolve, reject}
+let bots = [];                      // BotInfo[]
+const sessions = new Map();         // id -> {id, bot, status, peer, updated, items, approvals, spend, seq, subscribed}
+let selBot = load("bot"), selTab = load("tab");   // selTab: session id (or null = main chat)
+const unread = new Set();           // bot ids with unseen activity
+let modal = null;                   // {mode: "new"|"edit", bot}
+
+function load(k) { try { return localStorage.getItem("wot." + k) || null; } catch { return null; } }
+function save(k, v) { try { v == null ? localStorage.removeItem("wot." + k) : localStorage.setItem("wot." + k, v); } catch {} }
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now() + "-" + Math.random().toString(16).slice(2));
+
+// ---------------------------------------------------------------- connection
+function connect() {
+  setConn("connecting…", false);
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  ws.onmessage = (e) => { let m; try { m = JSON.parse(e.data); } catch { return; } onServer(m); };
+  ws.onclose = () => {
+    ready = false; ws = null;
+    for (const p of pending.values()) p.reject(new Error("connection lost"));
+    pending.clear();
+    for (const s of sessions.values()) s.subscribed = false;
+    setConn("offline — retrying…", true);
+    setTimeout(connect, backoff);
+    backoff = Math.min(backoff * 2, 8000);
+  };
+  ws.onerror = () => {};
+}
+
+function setConn(text, off) { const c = $("conn"); c.textContent = text; c.classList.toggle("off", off); }
+
+// Send an op; resolves with the matching reply message (rejects on `error`).
+function request(op) {
+  return new Promise((resolve, reject) => {
+    if (!ws || ws.readyState !== 1) return reject(new Error("not connected"));
+    const req_id = "r" + (++reqSeq) + "-" + uid();
+    pending.set(req_id, { resolve, reject });
+    ws.send(JSON.stringify({ req_id, op }));
+  });
+}
+
+function onServer(m) {
+  switch (m.type) {
+    case "hello":
+      // Handshake first; nothing else may be sent until it is acked.
+      ws.send(JSON.stringify({ req_id: "hello", op: { type: "hello", client: "web", protocol_version: PROTOCOL, token: null } }));
+      return;
+    case "ack": case "bots": case "sessions": case "session_created": case "memory": case "dreamed": case "skills": case "error": {
+      if (m.req_id === "hello") {
+        if (m.type === "error") { setConn("handshake failed: " + m.message, true); return; }
+        ready = true; backoff = 500; setConn("connected", false);
+        refresh();
+        return;
+      }
+      const p = m.req_id && pending.get(m.req_id);
+      if (p) { pending.delete(m.req_id); m.type === "error" ? p.reject(new Error(m.message)) : p.resolve(m); }
+      return;
+    }
+    case "snapshot": return onSnapshot(m);
+    case "delta": return onDelta(m);
+  }
+}
+
+// ---------------------------------------------------------------- data sync
+async function refresh() {
+  if (!ready) return;
+  try {
+    const [b, s] = await Promise.all([request({ type: "list_bots" }), request({ type: "list_sessions" })]);
+    bots = b.bots.sort((x, y) => x.id.localeCompare(y.id));
+    for (const sum of s.sessions) {
+      let ses = sessions.get(sum.id);
+      if (!ses) {
+        ses = { id: sum.id, items: [], approvals: [], spend: null, seq: 0, subscribed: false };
+        sessions.set(sum.id, ses);
+      }
+      ses.bot = sum.bot; ses.peer = sum.peer || null; ses.updated = sum.updated_at_ms;
+      if (ses.status === undefined) ses.status = sum.status;
+      if (!ses.subscribed) subscribe(ses);
+    }
+    if (!selBot || !bots.some((x) => x.id === selBot)) selBot = bots.length ? bots[0].id : null;
+    render();
+  } catch (e) { /* connection dropped; reconnect handles it */ }
+}
+
+// Subscribe with since_seq when we already hold state, else take a full snapshot.
+function subscribe(ses) {
+  ses.subscribed = true;
+  const since = ses.seq > 0 ? ses.seq : null;
+  request({ type: "subscribe", session: ses.id, since_seq: since }).catch(() => {
+    // since_seq ahead of the log (e.g. the daemon's database was reset): fall back to a snapshot.
+    ses.subscribed = false; ses.seq = 0;
+  });
+}
+
+function onSnapshot(m) {
+  const sn = m.session, ses = sessions.get(sn.id) || { id: sn.id, subscribed: true };
+  sessions.set(sn.id, ses);
+  ses.bot = sn.bot; ses.status = sn.status; ses.seq = m.seq; ses.spend = sn.spend;
+  ses.approvals = sn.pending_approvals.slice();
+  // Snapshots carry messages only; tool lines reappear for live activity.
+  ses.items = sn.messages.map((x) => ({ kind: "msg", turn: x.turn, role: x.role, text: x.text }));
+  render();   // initial snapshots are not "new activity", so no unread marker
+}
+
+function onDelta(m) {
+  const ses = sessions.get(m.session);
+  if (!ses || m.seq <= ses.seq) return;               // unknown session or duplicate
+  ses.seq = m.seq;
+  const ev = m.event, items = ses.items;
+  switch (ev.type) {
+    case "user_message": items.push({ kind: "msg", turn: ev.turn, role: "user", text: ev.text }); ses.status = "running"; break;
+    case "assistant_text_delta": {
+      const last = items[items.length - 1];
+      if (last && last.kind === "msg" && last.role === "assistant" && last.turn === ev.turn) last.text += ev.text;
+      else items.push({ kind: "msg", turn: ev.turn, role: "assistant", text: ev.text });
+      break;
+    }
+    case "tool_call_started": items.push({ kind: "tool", call: ev.call, tool: ev.tool, args: ev.args, done: false }); break;
+    case "tool_call_finished": {
+      const t = items.find((i) => i.kind === "tool" && i.call === ev.call);
+      if (t) { t.done = true; t.ok = ev.ok; t.output = ev.output; }
+      break;
+    }
+    case "approval_requested": ses.approvals.push(ev.approval); ses.status = "awaiting_approval"; break;
+    case "approval_resolved": ses.approvals = ses.approvals.filter((a) => a.id !== ev.approval); ses.status = "running"; break;
+    case "usage": {
+      const s = ses.spend || (ses.spend = { input_tokens: 0, output_tokens: 0, cached_tokens: 0, cost_micro_usd: 0 });
+      for (const k of Object.keys(s)) s[k] += ev.spend[k] || 0;
+      break;
+    }
+    case "paused": ses.status = "paused"; items.push({ kind: "note", text: "Paused: " + (ev.reason.detail || ev.reason.kind) }); break;
+    case "memory_recalled": items.push({ kind: "recalled", count: ev.count, text: ev.text }); break;
+    case "resumed": ses.status = "running"; break;
+    case "turn_completed": ses.status = "idle"; break;
+    case "turn_failed": ses.status = "idle"; items.push({ kind: "note", text: ev.message }); break;
+  }
+  touch(ses);
+}
+
+// Mark unread when the change is not in the visible thread, then redraw.
+function touch(ses) {
+  if (ses.bot !== selBot || ses.id !== currentSession()?.id) unread.add(ses.bot);
+  render();
+}
+
+// ---------------------------------------------------------------- selectors
+const botSessions = (bot) => [...sessions.values()].filter((s) => s.bot === bot);
+function mainSession(bot) {
+  return botSessions(bot).filter((s) => !s.peer).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0] || null;
+}
+function threads(bot) {
+  const peers = botSessions(bot).filter((s) => s.peer).sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  return peers;
+}
+function currentSession() {
+  if (!selBot) return null;
+  if (selTab && sessions.get(selTab)?.bot === selBot) return sessions.get(selTab);
+  return mainSession(selBot);
+}
+function botStatus(bot) {
+  const st = botSessions(bot).map((s) => s.status);
+  return ["awaiting_approval", "paused", "running"].find((x) => st.includes(x)) || "idle";
+}
+
+// ---------------------------------------------------------------- rendering
+function render() {
+  renderBots(); renderHead(); renderLog(); renderBar();
+  if (selBot) unread.delete(selBot);
+}
+
+function renderBots() {
+  const nav = $("bots"); nav.textContent = "";
+  for (const b of bots) {
+    const el = document.createElement("button");
+    el.className = "bot" + (b.id === selBot ? " sel" : "");
+    const dot = document.createElement("span"); dot.className = "dot " + botStatus(b.id); dot.title = botStatus(b.id);
+    const name = document.createElement("span"); name.className = "name"; name.textContent = "@" + b.id;
+    el.append(dot, name);
+    if (unread.has(b.id) && b.id !== selBot) { const u = document.createElement("span"); u.className = "unread"; u.title = "new activity"; el.append(u); }
+    el.onclick = () => { selBot = b.id; selTab = null; save("bot", selBot); save("tab", null); document.body.classList.remove("menu"); render(); };
+    nav.append(el);
+  }
+}
+
+function renderHead() {
+  $("title").textContent = selBot ? "@" + selBot : "wots";
+  $("edit").hidden = !selBot; $("memBtn").hidden = !selBot; $("skBtn").hidden = !selBot;
+  const nb = bots.find((x) => x.id === selBot), nsk = nb ? nb.skill_count || 0 : 0;
+  $("skBtn").textContent = nsk ? "Skills (" + nsk + ")" : "Skills";
+  const tabs = $("tabs"); tabs.textContent = "";
+  if (!selBot) return;
+  const cur = currentSession();
+  const mk = (label, id, sel) => {
+    const t = document.createElement("button"); t.className = "tab" + (sel ? " sel" : ""); t.setAttribute("role", "tab");
+    t.setAttribute("aria-selected", sel); t.textContent = label;
+    t.onclick = () => { selTab = id; save("tab", id); unread.delete(selBot); render(); };
+    tabs.append(t);
+  };
+  const main = mainSession(selBot);
+  mk("chat", main ? main.id : null, !cur || !cur.peer);
+  for (const s of threads(selBot)) mk("↔ @" + s.peer, s.id, cur && cur.id === s.id);
+}
+
+// Split text into plain runs and ``` fenced blocks, safely (textContent only).
+function renderText(el, text) {
+  const parts = text.split(/```[^\n]*\n?/);
+  parts.forEach((p, i) => {
+    if (i % 2 === 1) { const pre = document.createElement("pre"); pre.textContent = p.replace(/\n$/, ""); el.append(pre); }
+    else if (p) el.append(document.createTextNode(i > 0 ? p.replace(/^\n/, "") : p));
+  });
+}
+
+function renderLog() {
+  const log = $("log");
+  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  log.textContent = "";
+  const ses = currentSession();
+  const input = $("input");
+  input.disabled = !selBot || !ready;
+  input.placeholder = selBot ? "Message @" + selBot + "…" : "Create a wot to start";
+  if (!selBot) { log.append(emptyNote("No wots yet. Create one with “+ New wot”.")); return; }
+  if (!ses || (!ses.items.length && !ses.approvals.length)) {
+    log.append(emptyNote("Say something to @" + selBot + ". Mention @another-wot and " + selBot + " will message them.")); return;
+  }
+  for (const it of ses.items) {
+    if (it.kind === "msg") {
+      const div = document.createElement("div");
+      const from = it.role === "user" && it.text.match(/^From @([a-z0-9_-]+):\s*/);
+      div.className = "msg " + (it.role === "user" ? "user" : "") + (from ? " peer" : "");
+      let body = it.text;
+      if (from) { const who = document.createElement("span"); who.className = "who"; who.textContent = "from @" + from[1]; div.append(who); body = it.text.slice(from[0].length); }
+      else if (it.role === "assistant") { const who = document.createElement("span"); who.className = "who"; who.textContent = "@" + ses.bot; div.append(who); }
+      renderText(div, body); log.append(div);
+    } else if (it.kind === "tool") {
+      const d = document.createElement("details"); d.className = "tool " + (it.done ? (it.ok ? "ok" : "err") : "");
+      const s = document.createElement("summary");
+      const mark = document.createElement("span"); mark.className = "mark"; mark.textContent = it.done ? (it.ok ? "⏺ " : "✗ ") : "… ";
+      s.append(mark, document.createTextNode(it.tool + " " + toolBrief(it.args))); d.append(s);
+      const pre = document.createElement("pre");
+      pre.textContent = (it.done ? it.output : "running…").slice(0, 4000);
+      d.append(pre); log.append(d);
+    } else if (it.kind === "recalled") {
+      const d = document.createElement("details"); d.className = "recalled";
+      const s = document.createElement("summary"); s.textContent = "recalled " + it.count + " memor" + (it.count === 1 ? "y" : "ies");
+      const pre = document.createElement("pre"); pre.textContent = it.text;
+      d.append(s, pre); log.append(d);
+    } else {
+      const n = document.createElement("div"); n.className = "note"; n.textContent = it.text; log.append(n);
+    }
+  }
+  for (const a of ses.approvals) log.append(approvalCard(ses, a));
+  if (nearBottom) log.scrollTop = log.scrollHeight;
+}
+
+function emptyNote(t) { const d = document.createElement("div"); d.className = "empty"; d.textContent = t; return d; }
+function toolBrief(args) {
+  const a = args || {}; const v = a.command || a.path || JSON.stringify(a);
+  return String(v).replace(/\s+/g, " ").slice(0, 120);
+}
+
+function approvalCard(ses, a) {
+  const c = document.createElement("div"); c.className = "card";
+  const h = document.createElement("strong"); h.textContent = a.tool + " wants to run";
+  const pre = document.createElement("pre"); pre.textContent = a.summary;
+  const row = document.createElement("div"); row.className = "row";
+  for (const [label, decision, cls] of [["Approve once", "approve_once", "primary"], ["Approve for session", "approve_for_session", ""], ["Deny", "deny", "danger"]]) {
+    const b = document.createElement("button"); b.className = "btn " + cls; b.textContent = label;
+    b.onclick = () => { b.disabled = true; request({ type: "approve", approval: a.id, decision }).catch((e) => showErr(e.message)); };
+    row.append(b);
+  }
+  c.append(h, pre, row); return c;
+}
+
+function renderBar() {
+  const ses = currentSession();
+  const sp = ses && ses.spend;
+  $("spend").textContent = sp ? `tokens in ${sp.input_tokens} · out ${sp.output_tokens} · cached ${sp.cached_tokens}` : "";
+  $("stop").hidden = !(ses && (ses.status === "running" || ses.status === "awaiting_approval"));
+  $("resume").hidden = !(ses && ses.status === "paused");
+}
+
+// ---------------------------------------------------------------- composer
+function showErr(t) { $("err").textContent = t || ""; if (t) setTimeout(() => { if ($("err").textContent === t) $("err").textContent = ""; }, 6000); }
+
+async function send() {
+  const input = $("input"), text = input.value.trim();
+  if (!text || !selBot || !ready) return;
+  showErr("");
+  try {
+    let ses = currentSession();
+    // Replies in a peer thread go to that session; otherwise lazily create the main chat.
+    if (!ses) {
+      const r = await request({ type: "create_session", bot: selBot, workspace: null });
+      ses = { id: r.session, bot: selBot, peer: null, status: "idle", updated: Date.now(), items: [], approvals: [], spend: null, seq: 0, subscribed: false };
+      sessions.set(ses.id, ses);
+      await request({ type: "subscribe", session: ses.id, since_seq: null }); ses.subscribed = true;
+    }
+    input.value = ""; autosize();
+    await request({ type: "send_message", session: ses.id, text, idempotency_key: uid(), options: {} });
+    ses.updated = Date.now();
+  } catch (e) { showErr(e.message); }
+}
+
+function autosize() { const i = $("input"); i.style.height = "auto"; i.style.height = Math.min(i.scrollHeight, 160) + "px"; }
+
+// @-autocomplete: find the "@word" immediately before the caret.
+let popItems = [], popSel = 0;
+function mentionAt() {
+  const i = $("input"), before = i.value.slice(0, i.selectionStart);
+  const m = before.match(/(^|\s)@([a-z0-9_-]*)$/);
+  return m ? { start: before.length - m[2].length - 1, query: m[2] } : null;
+}
+function updatePop() {
+  const mt = mentionAt(), pop = $("pop");
+  popItems = mt ? bots.map((b) => b.id).filter((id) => id !== selBot && id.startsWith(mt.query)) : [];
+  pop.hidden = !popItems.length; pop.textContent = "";
+  if (popSel >= popItems.length) popSel = 0;
+  popItems.forEach((id, n) => {
+    const b = document.createElement("button"); b.type = "button"; b.textContent = "@" + id;
+    b.className = n === popSel ? "sel" : ""; b.setAttribute("role", "option");
+    b.onmousedown = (e) => { e.preventDefault(); pick(id); };
+    pop.append(b);
+  });
+}
+function pick(id) {
+  const i = $("input"), mt = mentionAt(); if (!mt) return;
+  const after = i.value.slice(i.selectionStart);
+  i.value = i.value.slice(0, mt.start) + "@" + id + " " + after.replace(/^\s?/, "");
+  const pos = mt.start + id.length + 2; i.setSelectionRange(pos, pos);
+  $("pop").hidden = true; i.focus(); autosize();
+}
+
+$("input").addEventListener("input", () => { autosize(); updatePop(); });
+$("input").addEventListener("keydown", (e) => {
+  if (!$("pop").hidden) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); popSel = (popSel + (e.key === "ArrowDown" ? 1 : popItems.length - 1)) % popItems.length; updatePop(); return; }
+    // Enter completes a half-typed @name; once it is fully typed, Enter sends like normal.
+    const typed = mentionAt(), complete = typed && popItems[popSel] === typed.query;
+    if (e.key === "Tab" || (e.key === "Enter" && !complete)) { e.preventDefault(); pick(popItems[popSel]); return; }
+    if (e.key === "Enter") $("pop").hidden = true;
+    if (e.key === "Escape") { $("pop").hidden = true; return; }
+  }
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+});
+$("input").addEventListener("blur", () => { $("pop").hidden = true; });
+
+$("stop").onclick = () => { const s = currentSession(); if (s) request({ type: "cancel", session: s.id }).catch((e) => showErr(e.message)); };
+$("resume").onclick = () => { const s = currentSession(); if (s) request({ type: "resume", session: s.id }).catch((e) => showErr(e.message)); };
+$("menu").onclick = () => document.body.classList.toggle("menu");
+$("main").addEventListener("click", () => document.body.classList.remove("menu"));
+
+// ---------------------------------------------------------------- modal (new / edit wot)
+function template(name) {
+  return `# ${name || "name"}\n\nYou are @${name || "name"}, a wot: a small, focused agent.\n\n## Role\nDescribe what you are responsible for.\n\n## Style\nBe concise and direct.\n\n## Rules\n- Say what you did and what you found.\n- To ask another wot for help, start a message with @their-name.\n`;
+}
+function openModal(mode) {
+  modal = { mode, bot: selBot };
+  const edit = mode === "edit", b = bots.find((x) => x.id === selBot);
+  $("mtitle").textContent = edit ? "@" + selBot + " · AGENTS.md" : "New wot";
+  $("mname").value = edit ? selBot : ""; $("mname").readOnly = edit;
+  $("mmd").value = edit ? (b ? b.agents_md : "") : template("");
+  $("merr").textContent = ""; $("modal").hidden = false;
+  (edit ? $("mmd") : $("mname")).focus();
+}
+function closeModal() { $("modal").hidden = true; modal = null; }
+// While creating, keep the starter template's name in sync until the user edits the text.
+$("mname").addEventListener("input", () => {
+  if (modal && modal.mode === "new" && $("mmd").value === (modal.last || template(""))) { modal.last = template($("mname").value); $("mmd").value = modal.last; }
+});
+$("newbot").onclick = () => { document.body.classList.remove("menu"); openModal("new"); };
+$("edit").onclick = () => openModal("edit");
+$("mcancel").onclick = closeModal;
+$("modal").addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+$("mform").onsubmit = async (e) => {
+  e.preventDefault();
+  const name = $("mname").value.trim(), md = $("mmd").value;
+  if (modal.mode === "new" && !NAME_RE.test(name)) { $("merr").textContent = "Name: lowercase letters, digits, - and _ (max 32), starting with a letter or digit."; return; }
+  try {
+    if (modal.mode === "new") { await request({ type: "create_bot", name, agents_md: md }); selBot = name; selTab = null; save("bot", name); save("tab", null); }
+    else await request({ type: "update_bot", bot: modal.bot, agents_md: md });
+    closeModal(); await refresh();
+  } catch (err) { $("merr").textContent = err.message; }
+};
+
+// ---------------------------------------------------------------- memory panel
+const mem = { bot: null, blocks: {}, timer: 0, seq: 0, armed: null };   // armed: fact id awaiting "sure?"
+const BLOCKS = { user: ["memUser", "memUserCount"], memory: ["memNotes", "memNotesCount"] };
+const bytes = (s) => new TextEncoder().encode(s).length;
+const dateOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+function memMsg(text, bad) { const e = $("memMsg"); e.textContent = text || ""; e.className = "msgline" + (bad ? " bad" : ""); }
+function updateCount(name) {
+  const [ta, ct] = BLOCKS[name], cap = (mem.blocks[name] || {}).cap_bytes || 0, n = bytes($(ta).value);
+  $(ct).textContent = n + " / " + cap + " bytes"; $(ct).classList.toggle("over", cap > 0 && n > cap);
+}
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+function renderFacts(facts) {
+  const box = $("memFacts"), showOld = $("memHist").checked, searching = $("memQ").value.trim() !== "";
+  box.textContent = "";
+  const shown = facts.filter((f) => showOld || f.superseded_by == null);
+  if (!shown.length) box.append(el("div", "hint", searching ? "No matching memories." : "No memories yet."));
+  for (const f of shown) {
+    const row = el("div", "fact" + (f.superseded_by != null ? " old" : ""));
+    const meta = el("div", "meta");
+    meta.append(el("strong", null, "#" + f.id), el("span", "chip", f.kind));
+    const dots = el("span", "dots"); dots.title = "importance " + f.importance;
+    for (let i = 1; i <= 5; i++) dots.append(el("span", i <= f.importance ? "" : "off", "●"));
+    meta.append(dots, el("span", null, dateOf(f.updated_at_ms)), el("span", null, "used " + f.use_count + "×"));
+    if (f.tags && f.tags.length) meta.append(el("span", null, f.tags.map((x) => "#" + x).join(" ")));
+    meta.append(el("span", null, f.source === "dream" ? "dreamed" : f.source ? "learned in a chat" : ""));
+    if (f.shared) meta.append(el("span", "chip", "shared"));
+    if (f.superseded_by != null) meta.append(el("span", null, "→ replaced by #" + f.superseded_by));
+    if (f.score != null) meta.append(el("span", null, "score " + f.score.toFixed(3)));
+    const forget = el("button", "btn danger", mem.armed === f.id ? "sure?" : "Forget");
+    forget.style.marginLeft = "auto";
+    forget.onclick = async () => {
+      if (mem.armed !== f.id) { mem.armed = f.id; forget.textContent = "sure?"; return; }
+      mem.armed = null;
+      try { await request({ type: "forget_memory", bot: mem.bot, id: f.id }); memMsg("Forgot #" + f.id + "."); }
+      catch (e) { memMsg(e.message, true); }
+      loadMemory(true);
+    };
+    if (f.superseded_by == null) {
+      const share = el("button", "btn", f.shared ? "Make private" : "Share");
+      share.style.marginLeft = "auto"; forget.style.marginLeft = "0";
+      share.title = f.shared ? "Only this wot will remember it" : "Every wot will remember it";
+      share.onclick = async () => {
+        share.disabled = true;
+        try { await request({ type: "move_memory", bot: mem.bot, id: f.id, shared: !f.shared }); memMsg("#" + f.id + (f.shared ? " is now private." : " is now shared with every wot.")); }
+        catch (e) { memMsg(e.message, true); }
+        loadMemory(true);
+      };
+      meta.append(share, forget);
+    }
+    row.append(meta, el("div", "txt", f.text));
+    box.append(row);
+  }
+}
+function renderPast(history) {
+  const wrap = $("memPastWrap"), box = $("memPast");
+  box.textContent = ""; wrap.hidden = $("memQ").value.trim() === "";
+  if (wrap.hidden) return;
+  if (!history.length) box.append(el("div", "hint", "No matching past conversations."));
+  for (const h of history) {
+    const s = el("div", "snip");
+    s.append(el("div", "meta", h.role + " · " + dateOf(h.ts_ms)), el("div", null, h.text));
+    box.append(s);
+  }
+}
+// keepNotes: leave unsaved textarea edits alone when only the lists are refreshing.
+async function loadMemory(keepNotes) {
+  const my = ++mem.seq, q = $("memQ").value.trim();
+  try {
+    const r = await request({ type: "list_memory", bot: mem.bot, query: q || null });
+    if (my !== mem.seq || $("mem").hidden) return;     // a newer request or a closed panel won
+    const s = r.stats;
+    $("memStats").textContent = s.active + " memories · " + s.superseded + " superseded · " + s.messages + " messages indexed · " + s.undigested + " not yet digested";
+    for (const b of r.blocks) {
+      mem.blocks[b.name] = b;
+      const ta = $(BLOCKS[b.name][0]);
+      if (!keepNotes || ta.dataset.dirty !== "1") { ta.value = b.text; ta.dataset.dirty = ""; }
+      updateCount(b.name);
+    }
+    renderFacts(r.facts); renderPast(r.history);
+  } catch (e) { if (my === mem.seq) memMsg(e.message, true); }
+}
+function openMemory() {
+  mem.bot = selBot; mem.blocks = {}; mem.armed = null;
+  $("memTitle").textContent = "@" + selBot + " · Memory";
+  $("memQ").value = ""; $("memHist").checked = false; memMsg("");
+  for (const k of Object.keys(BLOCKS)) $(BLOCKS[k][0]).dataset.dirty = "";
+  $("mem").hidden = false; $("memClose").focus(); loadMemory(false);
+}
+function closeMemory() { $("mem").hidden = true; mem.seq++; $("memBtn").focus(); }
+$("memBtn").onclick = openMemory;
+$("memClose").onclick = closeMemory;
+$("mem").addEventListener("keydown", (e) => { if (e.key === "Escape") closeMemory(); });
+$("mem").addEventListener("mousedown", (e) => { if (e.target === $("mem")) closeMemory(); });
+$("memQ").addEventListener("input", () => { clearTimeout(mem.timer); mem.timer = setTimeout(() => loadMemory(true), 250); });
+$("memHist").onchange = () => loadMemory(true);
+for (const name of Object.keys(BLOCKS)) {
+  const [ta] = BLOCKS[name];
+  $(ta).addEventListener("input", () => { $(ta).dataset.dirty = "1"; updateCount(name); });
+}
+function saveBlock(name) {
+  return async () => {
+    const btn = $(name === "user" ? "memUserSave" : "memNotesSave");
+    btn.disabled = true;
+    try {
+      await request({ type: "set_memory_block", bot: mem.bot, block: name, text: $(BLOCKS[name][0]).value });
+      $(BLOCKS[name][0]).dataset.dirty = ""; memMsg((name === "user" ? "USER.md" : "MEMORY.md") + " saved. New sessions will use it.");
+    } catch (e) { memMsg(e.message, true); }
+    btn.disabled = false; loadMemory(true);
+  };
+}
+$("memUserSave").onclick = saveBlock("user");
+$("memNotesSave").onclick = saveBlock("memory");
+$("memDream").onclick = async () => {
+  const btn = $("memDream"); btn.disabled = true; btn.textContent = "Dreaming…"; memMsg("Reading recent conversations…");
+  try {
+    const { report: r } = await request({ type: "dream", bot: mem.bot });
+    if (!r.digested) memMsg("Nothing new to learn.");
+    else {
+      const parts = ["+" + r.added + " memor" + (r.added === 1 ? "y" : "ies")];
+      if (r.superseded) parts.push(r.superseded + " superseded");
+      if (r.forgotten) parts.push(r.forgotten + " forgotten");
+      if (r.rejected) parts.push(r.rejected + " rejected");
+      memMsg(parts.join(", ") + ", read " + r.digested + " message" + (r.digested === 1 ? "" : "s"));
+    }
+  } catch (e) { memMsg(e.message, true); }
+  btn.disabled = false; btn.textContent = "Dream now"; loadMemory(true);
+};
+
+// ---------------------------------------------------------------- skills panel
+const sk = { bot: null, seq: 0 };
+function skMsg(text, bad) { const e = $("skMsg"); e.textContent = text || ""; e.className = "msgline" + (bad ? " bad" : ""); }
+function diffBlock(diff) {
+  const pre = el("pre", "diff");
+  for (const line of diff.split("\n")) {
+    if (!line) continue;
+    pre.append(el("div", line[0] === "+" ? "add" : line[0] === "-" ? "del" : "ctx", line));
+  }
+  return pre;
+}
+async function skAct(req, okMsg) {
+  try { await request(req); skMsg(okMsg); } catch (e) { skMsg(e.message, true); }
+  loadSkills(); refresh();
+}
+function usage(s) {
+  const rated = s.wins + s.fails;
+  return s.loads === 0 ? "unused" : rated === 0 ? "used " + s.loads + "×" : "used " + s.loads + "× · " + s.wins + "/" + rated + " good";
+}
+function skillCard(s) {
+  const row = el("div", "fact"), meta = el("div", "meta"), shared = s.scope === "shared";
+  meta.append(el("strong", null, s.name));
+  if (shared) meta.append(el("span", "chip", "shared"));
+  meta.append(el("span", null, usage(s)), el("span", null, dateOf(s.updated_at_ms)));
+  const move = el("button", "btn", shared ? "Make private" : "Share with all wots"); move.style.marginLeft = "auto";
+  move.onclick = () => skAct({ type: "move_skill", bot: sk.bot, name: s.name, shared: !shared }, shared ? s.name + " is now private to @" + sk.bot + "." : s.name + " is now shared with every wot.");
+  const del = el("button", "btn danger", "Delete");
+  del.onclick = () => {
+    const warn = shared ? "This skill is shared: deleting it removes it for every wot. " : "";
+    if (!confirm("Delete skill “" + s.name + "”? " + warn + "It is kept on disk under skills/.removed/.")) return;
+    skAct({ type: "delete_skill", bot: sk.bot, name: s.name }, "Deleted " + s.name + ".");
+  };
+  meta.append(move, del);
+  row.append(meta, el("div", "txt", s.description));
+  if (s.last_note) row.append(el("div", "hint", "last note: " + s.last_note));
+  const d = el("details"); d.append(el("summary", null, "instructions"), el("pre", "diff", s.body));
+  row.append(d);
+  return row;
+}
+function changeCard(c) {
+  const row = el("div", "fact" + (c.reverted ? " old" : "")), meta = el("div", "meta");
+  meta.append(el("strong", null, c.name), el("span", "chip", c.kind === "create" ? "new" : "update"));
+  if (c.scope === "shared") meta.append(el("span", "chip", "shared"));
+  meta.append(el("span", null, c.source === "dream" ? "dream" : "@" + c.bot), el("span", null, dateOf(c.created_at_ms)));
+  const rv = el("button", "btn", c.reverted ? "reverted" : "Revert"); rv.style.marginLeft = "auto"; rv.disabled = c.reverted;
+  rv.onclick = () => skAct({ type: "revert_skill_change", bot: sk.bot, id: c.id }, "Reverted #" + c.id + ".");
+  meta.append(rv);
+  row.append(meta);
+  if (c.reason) row.append(el("div", "hint", "why: " + c.reason));
+  const d = el("details");
+  if (c.diff) d.append(el("summary", null, "changes"), diffBlock(c.diff));
+  else d.append(el("summary", null, "instructions"), el("pre", "diff", c.body));
+  row.append(d);
+  return row;
+}
+async function loadSkills() {
+  const my = ++sk.seq;
+  try {
+    const r = await request({ type: "list_skills", bot: sk.bot });
+    if (my !== sk.seq || $("sk").hidden) return;
+    const A = $("skActive"), C = $("skChanges");
+    A.textContent = C.textContent = "";
+    if (!r.skills.length) A.append(el("div", "hint", "No skills yet. A wot writes one after working out a reusable procedure."));
+    for (const s of r.skills) A.append(skillCard(s));
+    if (!r.changes.length) C.append(el("div", "hint", "No changes yet."));
+    for (const c of r.changes) C.append(changeCard(c));
+  } catch (e) { if (my === sk.seq) skMsg(e.message, true); }
+}
+function openSkills() { sk.bot = selBot; $("skTitle").textContent = "@" + selBot + " · Skills"; skMsg(""); $("sk").hidden = false; $("skClose").focus(); loadSkills(); }
+function closeSkills() { $("sk").hidden = true; sk.seq++; $("skBtn").focus(); }
+$("skBtn").onclick = openSkills;
+$("skClose").onclick = closeSkills;
+$("sk").addEventListener("keydown", (e) => { if (e.key === "Escape") closeSkills(); });
+$("sk").addEventListener("mousedown", (e) => { if (e.target === $("sk")) closeSkills(); });
+
+// ---------------------------------------------------------------- boot
+setInterval(refresh, 3000);   // picks up bots/sessions created by @-routing or other clients
+connect();
+render();
+</script>
+</body>
+</html>

@@ -2,8 +2,11 @@
 mod ui;
 mod auth;
 mod daemon_ctl;
+mod memory;
 mod run;
 mod sessions;
+mod skills;
+mod web;
 
 use std::process::ExitCode;
 
@@ -34,6 +37,12 @@ enum Cmd {
     Effort(auth::EffortCmdArgs),
     /// Choose how much the agent may do without asking (ask / auto / yolo)
     Mode(auth::ModeCmdArgs),
+    /// Inspect a wot's long-term memory, or run a dream pass
+    Memory(memory::MemoryArgs),
+    /// Review a wot's skills and the proposals waiting for approval
+    Skills(skills::SkillsArgs),
+    /// Open the web UI (starts the daemon if needed)
+    Web(web::WebArgs),
     /// Run one prompt through the agent in this directory
     Run(run::RunArgs),
     /// List sessions
@@ -52,6 +61,9 @@ async fn main() -> ExitCode {
         Cmd::Models(a) => auth::models(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Effort(a) => auth::effort(a).map(|_| ExitCode::SUCCESS),
         Cmd::Mode(a) => auth::mode(a).map(|_| ExitCode::SUCCESS),
+        Cmd::Memory(a) => memory::memory(a).await.map(|_| ExitCode::SUCCESS),
+        Cmd::Skills(a) => skills::skills(a).await.map(|_| ExitCode::SUCCESS),
+        Cmd::Web(a) => web::web(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Run(a) => run::run(a).await,
         Cmd::Sessions => sessions::sessions().await.map(|_| ExitCode::SUCCESS),
         Cmd::Daemon(a) => daemon_ctl::daemon(a).await.map(|_| ExitCode::SUCCESS),

@@ -145,3 +145,52 @@ my-agent/
 * **Goal:** Ultra-fast native desktop experience and ecosystem interop.
 * **Build:** `apps/desktop` (or `crates/gui`) in **Zed GPUI (`gpui-kit`)** or **Anomaly Rune** attached to the exact same daemon socket.
 * **Features:** `agent-client-protocol` (ACP) adapter for Zed/JetBrains, TTSR stream rules, Tree-sitter + PageRank repo map, GNAP-style multi-bot task board, and ephemeral Playwright takeover.
+
+---
+
+## 6. Implementation Status & Decisions (living section)
+
+_Last updated 2026-12-09. Name: **sheys-wot**; a bot is a **wot**; binaries `wot` (CLI) and `wotd` (daemon)._
+
+### Stage 1 progress
+
+- [x] Cargo workspace: `protocol`, `core`, `daemon` (`wotd`), `client`, `cli` (`wot`); TS bindings via `ts-rs` into `apps/web/src/generated/`
+- [x] SQLite WAL event log; per-session gap-free `seq`; idempotency keys; startup recovery of interrupted turns
+- [x] Unix socket server (`hello → snapshot → deltas`, `since_seq` replay), daemon auto-start from the CLI
+- [x] Streaming LLM client (OpenAI-compatible, OpenCode Go first) with model fallback on 429/5xx and reasoning-effort control; prompt caching confirmed live
+- [x] Core tools `read` / `write` / `edit` (Hashline) / `bash`; workspace confinement; bounded output
+- [x] Approvals over the wire; "approve for session"
+- [x] **Approval modes** `ask` / `auto` / `yolo` (`wot mode`, `--mode`): read-only shell commands never prompt; `auto` also lets workspace edits through. Deliberately not the default: `yolo`.
+- [x] CLI: `login`, `models` (type-to-search picker), `effort`, `mode`, `run` (`-c` to continue), `sessions`, `daemon`
+- [x] **Wots + web UI first cut**: per-wot `AGENTS.md`, `@`-messaging between wots, embedded web UI
+- [x] **Memory (Tiers 1-2 + dreaming, see below)**
+- [ ] **Stuck detector + spend caps** (next, small)
+- [ ] **Sandbox** (Landlock + seccomp on Linux, Seatbelt on macOS, behind a trait) — prerequisite for unattended bots and safe `yolo`
+- [ ] Zero-token pre-routine check scripts
+- [ ] Anthropic provider (OpenAI-compatible only so far)
+- [ ] Deny rules that even `yolo` cannot override, and pattern-based "always allow" approvals (OpenCode-style `git status *`) — refine later
+
+### Decisions since the original blueprint
+
+- **Auto mode:** OpenCode's `--auto` simply answers every prompt, honouring explicit `deny` rules; ours is a safe-command classifier plus workspace-scoped edits (closer to Claude Code's `acceptEdits`). The classifier is a convenience filter, not a security boundary: the sandbox is.
+- **Wots:** a wot is a directory under the data dir containing its own `AGENTS.md` (its identity and standing instructions, folded into the system prompt) and its default workspace.
+- **Bot-to-bot messaging:** a message that *starts with* `@name` is routed to that wot, whether typed in a composer or produced by another wot. Replies use the same mechanism. A hop cap stops runaway ping-pong. This is the seed of the multi-bot coordination layer (§3.D).
+- **Web UI first cut:** a single embedded page served by `wotd` on `127.0.0.1`, speaking the same JSON protocol over a WebSocket (Origin/Host checked). Per-device tokens and QR pairing (§4.2) come before any non-loopback exposure.
+
+### Memory system (built 2026-12-09)
+
+Hermes' memory is two tiny capped files (MEMORY.md 2,200 chars, USER.md 1,375) frozen into the prompt, plus keyword-only FTS5 search over past sessions. Research on the stronger systems (Zep/Graphiti temporal invalidation, Mem0 consolidation, Letta sleep-time compute) points at the same gaps: facts go stale, retrieval is keyword-only, nothing consolidates while idle. Published benchmark numbers are not comparable across papers, so none are claimed here. Graph memory was rejected: reported token cost is high.
+
+What is implemented, per wot (namespaced, `memory.db` separate from the event log):
+
+- **Tier 1 core notes** `USER.md` (4 KiB) and `MEMORY.md` (8 KiB), edited via the `memory` tool or the UI; the prompt shows usage so the wot consolidates; text is frozen per session so prompt caching is not broken. Not Git-tracked yet.
+- **Tier 2 archival memories**: facts / preferences / procedures / episodes with importance 1-5, provenance, FTS5 (porter stemming, BM25), **fact superseding** (`superseded_by`, history kept), forget (soft), recency **decay** for episodes only, reinforcement by use, dedupe, secret screening, and "related memories" returned on every write so contradictions get reconciled. Optional **embeddings** are stored and fused with BM25 by reciprocal rank fusion; no embedding provider is wired up yet (OpenCode Go has none known), so recall is keyword-only until one is configured.
+- **Transcript index**: every message of every session is searchable ("did we discuss X?").
+- **Dreaming**: `wot memory dream` / UI button runs one model call over undigested transcript + current memories and applies validated adds/supersedes/forgets; with nothing new it makes no model call. The model can only touch memories it was shown.
+- Recalled text is always labelled untrusted data. Memory writes need no approval (own namespace, capped, reversible).
+
+- **Proactive recall** (built): before each turn a keyword search (no model call, relevance-gated) attaches up to 4 matching memories to the user's message, logged as `memory_recalled`; the attachment is rebuilt identically on later turns so the prompt prefix stays byte-stable for provider caching.
+- **Shared vs private memory** (built): memories are private to a wot or **shared** with all (`bot='*'` rows in `memory.db`); the `USER.md` core note is one shared file (`<data>/shared/USER.md`, old per-wot notes are merged once), `MEMORY.md` stays private. The wot decides at `remember` time (`shared=true` for facts about the user, e.g. their name); the dream pass decides the same way; the user (or the wot, on request) can move any memory with `memory share` / `wot memory share|unshare` / the UI.
+- **Skills** (built, autonomous): per-wot `skills/<name>/SKILL.md` plus a shared pool `<data>/shared/skills`. Only the one-line index is in the system prompt (frozen per session). The wot maintains them itself via the `skill` tool: `save` (creates; `shared=true` gives it to every wot), `patch` (fix one passage the moment it is found wrong), `load`, `feedback` (worked/failed + note), `share`. **No approval step**: every change is applied immediately and recorded with the version it replaced, so the user can **revert** any change (UI, `wot skills revert <id>`); also versioned on disk under `.history/`, secret-screened, 32 KiB cap, 30 changes/wot/day. Usage and outcome counts (loads, wins, fails, last failure note) are tracked and surfaced when a skill is loaded; the dream pass acts as a curator that rewrites skills with failures, merges overlaps and learns new ones from transcripts. Rejected design: an approval queue (built first, dropped: it defeats self-improvement).
+
+Not done yet: automatic dream scheduling when idle, Git-tracked blocks/skills, a real embedding provider, `sqlite-vec` (brute-force cosine is fine at this scale), skill usage statistics.

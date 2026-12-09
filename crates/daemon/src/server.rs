@@ -7,9 +7,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use std::future::Future;
+
+use futures_util::{Stream, StreamExt};
 use tokio::io::AsyncWriteExt;
-use tokio::net::unix::OwnedReadHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -40,11 +41,23 @@ pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) {
     }
 }
 
+/// Why a transport stopped delivering frames.
+#[derive(Debug)]
+pub enum FrameError {
+    TooLarge,
+    Closed,
+}
+
+/// A Unix-socket client: newline-delimited JSON.
 pub async fn handle_connection(daemon: Arc<Daemon>, stream: UnixStream) {
     let (rd, mut wr) = stream.into_split();
-    let (out, mut out_rx) = mpsc::channel::<ServerMessage>(OUTBOX);
-
-    let writer = tokio::spawn(async move {
+    let frames = FramedRead::new(rd, LinesCodec::new_with_max_length(MAX_FRAME_BYTES)).map(|r| {
+        r.map_err(|e| match e {
+            LinesCodecError::MaxLineLengthExceeded => FrameError::TooLarge,
+            LinesCodecError::Io(_) => FrameError::Closed,
+        })
+    });
+    run_connection(daemon, frames, move |mut out_rx| async move {
         while let Some(msg) = out_rx.recv().await {
             let Ok(mut line) = serde_json::to_string(&msg) else {
                 continue;
@@ -54,7 +67,20 @@ pub async fn handle_connection(daemon: Arc<Daemon>, stream: UnixStream) {
                 break;
             }
         }
-    });
+    })
+    .await;
+}
+
+/// Speak the protocol over any transport: `frames` yields one JSON message per item and
+/// `writer` drains the outgoing queue to the peer.
+pub async fn run_connection<S, W, F>(daemon: Arc<Daemon>, frames: S, writer: W)
+where
+    S: Stream<Item = Result<String, FrameError>> + Unpin,
+    W: FnOnce(mpsc::Receiver<ServerMessage>) -> F,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (out, out_rx) = mpsc::channel::<ServerMessage>(OUTBOX);
+    let writer = tokio::spawn(writer(out_rx));
 
     let mut conn = Conn {
         daemon,
@@ -62,7 +88,7 @@ pub async fn handle_connection(daemon: Arc<Daemon>, stream: UnixStream) {
         subs: HashMap::new(),
         greeted: false,
     };
-    conn.run(rd).await;
+    conn.run(frames).await;
 
     for (_, handle) in conn.subs.drain() {
         handle.abort();
@@ -99,8 +125,10 @@ impl Conn {
         .await
     }
 
-    async fn run(&mut self, rd: OwnedReadHalf) {
-        let mut frames = FramedRead::new(rd, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
+    async fn run<S>(&mut self, mut frames: S)
+    where
+        S: Stream<Item = Result<String, FrameError>> + Unpin,
+    {
         let hello = ServerMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -115,8 +143,8 @@ impl Conn {
                 f = frames.next() => f,
             };
             let line = match frame {
-                None | Some(Err(LinesCodecError::Io(_))) => return,
-                Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
+                None | Some(Err(FrameError::Closed)) => return,
+                Some(Err(FrameError::TooLarge)) => {
                     self.error(None, ErrorCode::BadRequest, "message too large")
                         .await;
                     return;
@@ -177,6 +205,10 @@ impl Conn {
             Op::Subscribe { session, since_seq } => {
                 self.subscribe(req_id, session, since_seq).await
             }
+            Op::Dream { bot } => match self.daemon.dream(&bot).await {
+                Ok(report) => self.send(ServerMessage::Dreamed { req_id, report }).await,
+                Err(e) => self.error(Some(req_id), e.code, e.message).await,
+            },
             Op::Unsubscribe { session } => {
                 if let Some(handle) = self.subs.remove(&session) {
                     handle.abort();
@@ -190,6 +222,29 @@ impl Conn {
                         .await
                 }
                 Ok(Reply::Bots(bots)) => self.send(ServerMessage::Bots { req_id, bots }).await,
+                Ok(Reply::Skills { skills, changes }) => {
+                    self.send(ServerMessage::Skills {
+                        req_id,
+                        skills,
+                        changes,
+                    })
+                    .await
+                }
+                Ok(Reply::Memory {
+                    blocks,
+                    facts,
+                    history,
+                    stats,
+                }) => {
+                    self.send(ServerMessage::Memory {
+                        req_id,
+                        blocks,
+                        facts,
+                        history,
+                        stats,
+                    })
+                    .await
+                }
                 Ok(Reply::Sessions(sessions)) => {
                     self.send(ServerMessage::Sessions { req_id, sessions })
                         .await

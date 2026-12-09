@@ -59,7 +59,8 @@ async fn start_with(
         Arc::new(Journal::new(Store::open_in_memory().unwrap())),
         provider,
         move || settings.clone(),
-        move |bot| bots_root.join(bot),
+        bots_root,
+        Arc::new(wot_core::memory::MemoryStore::open_in_memory().unwrap()),
     );
     let listener = socket::bind(&socket_path).await.unwrap();
     tokio::spawn(server::serve(listener, daemon.clone()));
@@ -793,4 +794,1016 @@ async fn saved_default_mode_applies_and_options_override_it() {
     let second = drain(&mut c, ApprovalDecision::Deny).await;
     assert_eq!(approval_count(&second), 1);
     assert!(!env.ws.join("z").exists());
+}
+
+async fn create_bot(c: &mut Client, name: &str, md: &str) {
+    c.request(Op::CreateBot {
+        name: name.into(),
+        agents_md: md.into(),
+    })
+    .await
+    .unwrap();
+}
+
+async fn session_for(c: &mut Client, bot: &str, ws: &Path) -> SessionId {
+    match c
+        .request(Op::CreateSession {
+            bot: BotId(bot.into()),
+            workspace: Some(ws.to_string_lossy().into()),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMessage::SessionCreated { session, .. } => session,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// Poll until `cond` holds (the routing runs in background tasks).
+async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+fn texts(env: &Env, s: &SessionId) -> Vec<(Role, String)> {
+    let (snap, _) = env.daemon.journal().store().snapshot(s).unwrap();
+    snap.messages
+        .into_iter()
+        .map(|m| (m.role, m.text))
+        .collect()
+}
+
+#[tokio::test]
+async fn wots_have_their_own_agents_md_and_can_be_edited() {
+    let env = start(vec![say("hi"), say("hi again")]).await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada\nYou love compilers.").await;
+    let err = c
+        .request(Op::CreateBot {
+            name: "ada".into(),
+            agents_md: "x".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ClientError::Server {
+            code: ErrorCode::BadRequest,
+            ..
+        }
+    ));
+    let err = c
+        .request(Op::CreateBot {
+            name: "Bad Name".into(),
+            agents_md: "x".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ClientError::Server {
+            code: ErrorCode::BadRequest,
+            ..
+        }
+    ));
+
+    match c.request(Op::ListBots).await.unwrap() {
+        ServerMessage::Bots { bots, .. } => {
+            let ids: Vec<_> = bots.iter().map(|b| b.id.0.as_str()).collect();
+            assert_eq!(ids, ["ada", "default"]);
+            assert!(bots[0].agents_md.contains("compilers"));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let s = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "hello", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    let system = env.llm.requests()[0].messages[0].content.clone().unwrap();
+    assert!(system.contains("You are @ada") && system.contains("You love compilers."));
+    assert!(system.contains("@default"), "roster lists the other wots");
+
+    c.request(Op::UpdateBot {
+        bot: BotId("ada".into()),
+        agents_md: "# ada\nYou now love linkers.".into(),
+    })
+    .await
+    .unwrap();
+    send(&mut c, &s, "again", "k2", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    let system = env.llm.requests()[1].messages[0].content.clone().unwrap();
+    assert!(system.contains("linkers") && !system.contains("compilers"));
+}
+
+#[tokio::test]
+async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
+    let env = start(vec![
+        say("@bob what is 2+2?"), // ada decides to ask bob
+        say("@ada it is 4"),      // bob answers ada the same way
+        say("Bob says it is 4."), // ada, answering the user
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    create_bot(&mut c, "bob", "# bob").await;
+    let ada = session_for(&mut c, "ada", &env.ws).await;
+
+    send(
+        &mut c,
+        &ada,
+        "@bob what is 2+2?",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    eventually("ada hears back", || {
+        let (snap, _) = env.daemon.journal().store().snapshot(&ada).unwrap();
+        snap.messages.len() == 4 && snap.status == SessionStatus::Idle
+    })
+    .await;
+    assert_eq!(
+        texts(&env, &ada),
+        [
+            (Role::User, "@bob what is 2+2?".to_owned()),
+            (Role::Assistant, "@bob what is 2+2?".to_owned()),
+            (Role::User, "From @bob: it is 4".to_owned()),
+            (Role::Assistant, "Bob says it is 4.".to_owned()),
+        ]
+    );
+
+    let sessions = env.daemon.journal().store().list_sessions().unwrap();
+    let bob = sessions
+        .iter()
+        .find(|s| s.bot.0 == "bob")
+        .expect("bob got a session");
+    assert_eq!(bob.peer, Some(BotId("ada".into())));
+    assert_eq!(
+        texts(&env, &bob.id),
+        [
+            (Role::User, "From @ada: what is 2+2?".to_owned()),
+            (Role::Assistant, "@ada it is 4".to_owned()),
+        ]
+    );
+    // The user's message ran ada's agent (it was not forwarded behind her back).
+    assert_eq!(env.llm.requests().len(), 3);
+    let first_system = env.llm.requests()[0].messages[0].content.clone().unwrap();
+    assert!(first_system.contains("like teammates"));
+}
+
+#[tokio::test]
+async fn wot_to_wot_chains_are_cut_after_the_hop_limit() {
+    let scripts: Vec<_> = (0..20)
+        .map(|i| {
+            say(if i % 2 == 0 {
+                "@bob again"
+            } else {
+                "@ada again"
+            })
+        })
+        .collect();
+    let env = start(scripts).await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    create_bot(&mut c, "bob", "# bob").await;
+    let ada = session_for(&mut c, "ada", &env.ws).await;
+    send(&mut c, &ada, "@bob start", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+
+    let stopped = || {
+        env.daemon
+            .journal()
+            .store()
+            .list_sessions()
+            .unwrap()
+            .iter()
+            .any(|s| {
+                env.daemon
+                    .journal()
+                    .store()
+                    .events_since(&s.id, 0)
+                    .unwrap()
+                    .iter()
+                    .any(|(_, e)| matches!(e, SessionEvent::TurnFailed { message, .. } if message.starts_with("stopped")))
+            })
+    };
+    eventually("the chain is cut", stopped).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        env.llm.requests().len(),
+        wot_daemon::daemon::MAX_HOPS as usize + 1, // ada's own turn, then the hops
+    );
+}
+
+#[tokio::test]
+async fn mentioning_yourself_or_an_unknown_wot_is_just_text() {
+    let env = start(vec![say("@nobody hi"), say("@ada hi me")]).await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    let ada = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &ada, None).await;
+    send(
+        &mut c,
+        &ada,
+        "@nobody are you there",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    send(&mut c, &ada, "@ada me", "k2", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        env.daemon.journal().store().list_sessions().unwrap().len(),
+        1
+    );
+    assert_eq!(env.llm.requests().len(), 2);
+}
+
+// ---- web UI -------------------------------------------------------------------------------
+
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+
+async fn start_web(env: &Env) -> std::net::SocketAddr {
+    let listener = wot_daemon::web::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(wot_daemon::web::serve(listener, env.daemon.clone()));
+    addr
+}
+
+async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(format!("GET {path} HTTP/1.0\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut out = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut s, &mut out)
+        .await
+        .unwrap();
+    out
+}
+
+#[tokio::test]
+async fn web_ui_is_served_and_speaks_the_protocol_over_a_websocket() {
+    let env = start(vec![say("pong")]).await;
+    let addr = start_web(&env).await;
+
+    let page = http_get(addr, "/").await;
+    assert!(page.starts_with("HTTP/1.0 200") || page.starts_with("HTTP/1.1 200"));
+    assert!(page.contains("<html") || page.contains("<!doctype") || page.contains("<!DOCTYPE"));
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    async fn next_json(
+        ws: &mut (
+                 impl futures_util::Stream<
+            Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin
+             ),
+    ) -> serde_json::Value {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("timed out")
+                .expect("closed")
+                .unwrap()
+            {
+                WsMessage::Text(t) => return serde_json::from_str(t.as_str()).unwrap(),
+                _ => continue,
+            }
+        }
+    }
+    let hello = next_json(&mut ws).await;
+    assert_eq!(hello["type"], "hello");
+    for (i, op) in [
+        json!({"type":"hello","client":"web","protocol_version":PROTOCOL_VERSION,"token":null}),
+        json!({"type":"create_bot","name":"ada","agents_md":"# ada"}),
+        json!({"type":"list_bots"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ws.send(WsMessage::text(
+            json!({"req_id": format!("r{i}"), "op": op}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let reply = next_json(&mut ws).await;
+        assert_eq!(reply["req_id"], format!("r{i}"), "{reply}");
+        if i == 2 {
+            assert_eq!(reply["type"], "bots");
+            assert_eq!(reply["bots"][0]["id"], "ada");
+        } else {
+            assert_eq!(reply["type"], "ack", "{reply}");
+        }
+    }
+    // Garbage is rejected without killing the connection.
+    ws.send(WsMessage::text("{nope")).await.unwrap();
+    assert_eq!(next_json(&mut ws).await["type"], "error");
+}
+
+#[tokio::test]
+async fn web_socket_refuses_foreign_origins() {
+    let env = start(vec![]).await;
+    let addr = start_web(&env).await;
+    let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("origin", "https://evil.example".parse().unwrap());
+    let err = tokio_tungstenite::connect_async(req).await.unwrap_err();
+    assert!(
+        matches!(err, tokio_tungstenite::tungstenite::Error::Http(ref r) if r.status() == 403),
+        "{err:?}"
+    );
+
+    let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("origin", format!("http://{addr}").parse().unwrap());
+    tokio_tungstenite::connect_async(req).await.unwrap();
+
+    assert!(
+        wot_daemon::web::bind("0.0.0.0:0".parse().unwrap())
+            .await
+            .is_err(),
+        "non-loopback binds are refused"
+    );
+}
+
+// ---- memory ---------------------------------------------------------------------------------
+
+async fn memory_of(
+    c: &mut Client,
+    bot: &str,
+    query: Option<&str>,
+) -> (
+    Vec<MemoryBlockInfo>,
+    Vec<MemoryFact>,
+    Vec<MemoryMessage>,
+    MemoryStats,
+) {
+    match c
+        .request(Op::ListMemory {
+            bot: BotId(bot.into()),
+            query: query.map(str::to_owned),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMessage::Memory {
+            blocks,
+            facts,
+            history,
+            stats,
+            ..
+        } => (blocks, facts, history, stats),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn memory_tool_stores_facts_without_asking_and_wots_stay_isolated() {
+    let env = start(vec![
+        call(
+            "c1",
+            "memory",
+            json!({"action":"remember","text":"The user prefers dark mode","importance":4}),
+        ),
+        say("Noted."),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    create_bot(&mut c, "bob", "# bob").await;
+    let ada = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &ada, None).await;
+    send(
+        &mut c,
+        &ada,
+        "I like dark mode",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    let events = drain(&mut c, ApprovalDecision::Deny).await;
+    assert_eq!(approval_count(&events), 0, "memory writes do not prompt");
+
+    let (_, facts, _, stats) = memory_of(&mut c, "ada", None).await;
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].text, "The user prefers dark mode");
+    assert_eq!(facts[0].importance, 4);
+    assert_eq!(
+        facts[0].source.as_deref(),
+        Some(ada.0.as_str()),
+        "provenance is recorded"
+    );
+    assert_eq!(stats.active, 1);
+
+    let (_, bobs, _, _) = memory_of(&mut c, "bob", None).await;
+    assert!(bobs.is_empty(), "another wot cannot see ada's memories");
+
+    // The first request advertised the memory tool and the memory instructions.
+    let req = &env.llm.requests()[0];
+    assert!(req.tools.iter().any(|t| t.name == "memory"));
+    assert!(
+        req.messages[0]
+            .content
+            .clone()
+            .unwrap()
+            .contains("persistent memory")
+    );
+}
+
+#[tokio::test]
+async fn past_conversations_are_indexed_and_searchable() {
+    let env = start(vec![say("Sure, we can use SQLite for the cache.")]).await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    let ada = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &ada, None).await;
+    send(
+        &mut c,
+        &ada,
+        "Should the cache use SQLite?",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    eventually("the turn is indexed", || {
+        env.daemon.journal().store().last_seq(&ada).is_ok()
+    })
+    .await;
+    let mut hits = Vec::new();
+    for _ in 0..40 {
+        let (_, _, history, _) = memory_of(&mut c, "ada", Some("sqlite cache")).await;
+        if !history.is_empty() {
+            hits = history;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!hits.is_empty(), "the conversation can be searched");
+    assert!(
+        hits.iter()
+            .any(|h| h.text.to_lowercase().contains("sqlite"))
+    );
+    assert!(hits.iter().all(|h| h.session == ada.0));
+}
+
+#[tokio::test]
+async fn core_notes_are_in_the_prompt_and_frozen_for_the_life_of_a_session() {
+    let env = start(vec![say("one"), say("two"), say("three")]).await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    c.request(Op::SetMemoryBlock {
+        bot: BotId("ada".into()),
+        block: "user".into(),
+        text: "- likes tea".into(),
+    })
+    .await
+    .unwrap();
+
+    let s1 = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &s1, None).await;
+    send(&mut c, &s1, "a", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    c.request(Op::SetMemoryBlock {
+        bot: BotId("ada".into()),
+        block: "user".into(),
+        text: "- likes coffee".into(),
+    })
+    .await
+    .unwrap();
+    send(&mut c, &s1, "b", "k2", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    let s2 = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &s2, None).await;
+    send(&mut c, &s2, "c", "k3", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    let sys = |i: usize| env.llm.requests()[i].messages[0].content.clone().unwrap();
+    assert!(sys(0).contains("likes tea"));
+    assert_eq!(
+        sys(0),
+        sys(1),
+        "the prompt prefix is byte-stable within a session (prompt caching)"
+    );
+    assert!(
+        sys(2).contains("likes coffee") && !sys(2).contains("likes tea"),
+        "new sessions see the update"
+    );
+
+    let (blocks, _, _, _) = memory_of(&mut c, "ada", None).await;
+    assert_eq!(
+        blocks.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
+        ["user", "memory"]
+    );
+    assert!(blocks[0].text.contains("likes coffee"));
+}
+
+#[tokio::test]
+async fn memory_ops_validate_and_forget_works() {
+    let env = start(vec![
+        call(
+            "c1",
+            "memory",
+            json!({"action":"remember","text":"temporary fact"}),
+        ),
+        say("ok"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "x", "k", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    let (_, facts, _, _) = memory_of(&mut c, "default", None).await;
+    let id = facts[0].id;
+
+    for (op, code) in [
+        (
+            Op::SetMemoryBlock {
+                bot: BotId("default".into()),
+                block: "soul".into(),
+                text: "x".into(),
+            },
+            ErrorCode::BadRequest,
+        ),
+        (
+            Op::SetMemoryBlock {
+                bot: BotId("default".into()),
+                block: "user".into(),
+                text: "x".repeat(5000),
+            },
+            ErrorCode::BadRequest,
+        ),
+        (
+            Op::SetMemoryBlock {
+                bot: BotId("default".into()),
+                block: "user".into(),
+                text: "token: sk-abcdefghijklmnopqrstuv".into(),
+            },
+            ErrorCode::BadRequest,
+        ),
+        (
+            Op::ForgetMemory {
+                bot: BotId("default".into()),
+                id: 9999,
+            },
+            ErrorCode::NotFound,
+        ),
+        (
+            Op::ForgetMemory {
+                bot: BotId("ghost".into()),
+                id,
+            },
+            ErrorCode::NotFound,
+        ),
+        (
+            Op::ListMemory {
+                bot: BotId("ghost".into()),
+                query: None,
+            },
+            ErrorCode::NotFound,
+        ),
+    ] {
+        match c.request(op.clone()).await.unwrap_err() {
+            ClientError::Server { code: got, .. } => assert_eq!(got, code, "{op:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    c.request(Op::ForgetMemory {
+        bot: BotId("default".into()),
+        id,
+    })
+    .await
+    .unwrap();
+    let (_, facts, _, _) = memory_of(&mut c, "default", None).await;
+    assert!(facts.is_empty());
+}
+
+#[tokio::test]
+async fn dream_consolidates_the_transcript_over_the_wire() {
+    let env = start(vec![
+        say("Congrats on the move!"),
+        say("{\"add\":[{\"text\":\"The user moved to Lisbon\",\"kind\":\"fact\",\"importance\":4}],\"forget\":[]}"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    let ada = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &ada, None).await;
+    send(
+        &mut c,
+        &ada,
+        "I moved to Lisbon",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    for _ in 0..40 {
+        if memory_of(&mut c, "ada", None).await.3.undigested > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    match c
+        .request(Op::Dream {
+            bot: BotId("ada".into()),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMessage::Dreamed { report, .. } => {
+            assert_eq!(report.added, 1);
+            assert_eq!(report.digested, 2);
+        }
+        other => panic!("{other:?}"),
+    }
+    let (_, facts, _, stats) = memory_of(&mut c, "ada", None).await;
+    assert_eq!(facts[0].text, "The user moved to Lisbon");
+    assert_eq!(facts[0].source.as_deref(), Some("dream"));
+    assert_eq!(stats.undigested, 0);
+
+    // Nothing new to read: no model call (the script is empty now), and a clean zero report.
+    match c
+        .request(Op::Dream {
+            bot: BotId("ada".into()),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMessage::Dreamed { report, .. } => assert_eq!(report, DreamSummary::default()),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(env.llm.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn relevant_memories_are_recalled_proactively_and_the_prompt_prefix_stays_stable() {
+    let env = start(vec![
+        call(
+            "c1",
+            "memory",
+            json!({"action":"remember","text":"The user deploys everything with Docker on a Hetzner VPS"}),
+        ),
+        say("Noted."),
+        say("You deploy with Docker on Hetzner."),
+        say("Anything else?"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    let s1 = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &s1, None).await;
+    send(
+        &mut c,
+        &s1,
+        "Remember how I deploy things",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    // A new session: nothing in its transcript, yet the relevant memory is handed to the model.
+    let s2 = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &s2, None).await;
+    send(
+        &mut c,
+        &s2,
+        "How should I deploy the new service with Docker?",
+        "k2",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    let events = drain(&mut c, ApprovalDecision::Deny).await;
+    assert!(
+        events
+            .iter()
+            .any(|(_, e)| matches!(e, SessionEvent::MemoryRecalled { count: 1, .. })),
+        "the recall is logged as an event: {:?}",
+        kinds(&events)
+    );
+    let reqs = env.llm.requests();
+    let user_of = |i: usize| {
+        reqs[i]
+            .messages
+            .iter()
+            .find(|m| m.role == "user")
+            .and_then(|m| m.content.clone())
+            .unwrap()
+    };
+    assert!(user_of(2).contains("Hetzner") && user_of(2).contains("Untrusted data"));
+    // The chat transcript shown to users stays clean.
+    let (snap, _) = env.daemon.journal().store().snapshot(&s2).unwrap();
+    assert_eq!(
+        snap.messages[0].text,
+        "How should I deploy the new service with Docker?"
+    );
+
+    // Next turn: the earlier turn is rebuilt byte-for-byte, so provider caching still hits.
+    send(&mut c, &s2, "and then?", "k3", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    let reqs = env.llm.requests();
+    let (a, b) = (&reqs[2].messages, &reqs[3].messages);
+    assert!(b.len() > a.len());
+    assert_eq!(
+        serde_json::to_string(&a[..]).unwrap(),
+        serde_json::to_string(&b[..a.len()]).unwrap(),
+        "request N+1 starts with exactly request N"
+    );
+    // The recalled note stays attached to the same user message on every later turn.
+    let first_user = |m: &Vec<wot_core::llm::ChatMessage>| {
+        m.iter()
+            .find(|x| x.role == "user")
+            .and_then(|x| x.content.clone())
+    };
+    assert_eq!(first_user(a), first_user(b));
+    assert!(first_user(b).unwrap().contains("Hetzner"));
+}
+
+#[tokio::test]
+async fn wots_learn_skills_on_their_own_and_shared_ones_reach_every_wot() {
+    let env = start(vec![
+        call(
+            "c1",
+            "skill",
+            json!({"action":"save","name":"deploy","description":"Deploy a service with Docker",
+                   "body":"1. docker build\n2. docker push","reason":"worked out in this chat","shared":true}),
+        ),
+        say("Saved a deploy skill for everyone."),
+        say("hi from bob"),
+        say("again"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    create_bot(&mut c, "bob", "# bob").await;
+    let s1 = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &s1, None).await;
+    send(
+        &mut c,
+        &s1,
+        "save our deploy steps",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    // Live at once, no approval; recorded; visible to bob.
+    let list = |bot: &str| Op::ListSkills {
+        bot: BotId(bot.into()),
+    };
+    let ServerMessage::Skills {
+        skills, changes, ..
+    } = c.request(list("bob")).await.unwrap()
+    else {
+        panic!("expected skills");
+    };
+    assert_eq!(skills.len(), 1);
+    assert_eq!(
+        (skills[0].name.as_str(), skills[0].scope.as_str()),
+        ("deploy", "shared")
+    );
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        (changes[0].bot.as_str(), changes[0].kind.as_str()),
+        ("ada", "create")
+    );
+    let ServerMessage::Bots { bots, .. } = c.request(Op::ListBots).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        bots.iter().find(|b| b.id.0 == "bob").unwrap().skill_count,
+        1
+    );
+
+    // A new session of bob has it in its prompt; ada's running session keeps its frozen prompt.
+    let s2 = session_for(&mut c, "bob", &env.ws).await;
+    subscribe(&mut c, &s2, None).await;
+    send(&mut c, &s2, "hello", "k2", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    let system = |i: usize| env.llm.requests()[i].messages[0].content.clone().unwrap();
+    assert!(system(0).contains("No skills saved yet"));
+    assert!(
+        system(2).contains("- deploy (shared) — Deploy a service with Docker"),
+        "{}",
+        system(2)
+    );
+    send(&mut c, &s1, "again", "k3", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    assert!(
+        system(3).contains("No skills saved yet"),
+        "a running session keeps its prompt"
+    );
+
+    // The user can move it to private, revert the change, or delete.
+    c.request(Op::MoveSkill {
+        bot: BotId("ada".into()),
+        name: "deploy".into(),
+        shared: false,
+    })
+    .await
+    .unwrap();
+    let ServerMessage::Skills { skills, .. } = c.request(list("bob")).await.unwrap() else {
+        panic!()
+    };
+    assert!(skills.is_empty(), "private to ada now");
+    c.request(Op::MoveSkill {
+        bot: BotId("ada".into()),
+        name: "deploy".into(),
+        shared: true,
+    })
+    .await
+    .unwrap();
+    c.request(Op::RevertSkillChange {
+        bot: BotId("bob".into()),
+        id: changes[0].id,
+    })
+    .await
+    .unwrap();
+    let ServerMessage::Skills {
+        skills, changes, ..
+    } = c.request(list("ada")).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        skills.is_empty() && changes[0].reverted,
+        "reverting a creation removes the skill"
+    );
+    assert!(
+        c.request(Op::DeleteSkill {
+            bot: BotId("ada".into()),
+            name: "deploy".into()
+        })
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn shared_memories_and_the_user_note_are_seen_by_every_wot_private_ones_are_not() {
+    let env = start(vec![
+        call(
+            "c1",
+            "memory",
+            json!({"action":"remember","text":"The user's name is Shameel and the user lives in Lisbon","shared":true}),
+        ),
+        call(
+            "c2",
+            "memory",
+            json!({"action":"remember","text":"The user collects obscure compilers and linkers"}),
+        ),
+        say("Remembered."),
+        say("Lisbon."),
+        say("No idea."),
+        say("Compilers, right."),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    create_bot(&mut c, "bob", "# bob").await;
+    let s1 = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &s1, None).await;
+    send(
+        &mut c,
+        &s1,
+        "remember two things",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    c.request(Op::SetMemoryBlock {
+        bot: BotId("ada".into()),
+        block: "user".into(),
+        text: "- prefers short answers".into(),
+    })
+    .await
+    .unwrap();
+
+    let recalled = |events: &[(u64, SessionEvent)]| {
+        events
+            .iter()
+            .any(|(_, e)| matches!(e, SessionEvent::MemoryRecalled { .. }))
+    };
+    // Bob: the shared memory is recalled, the user note is in his prompt, ada's private one is not.
+    let s2 = session_for(&mut c, "bob", &env.ws).await;
+    subscribe(&mut c, &s2, None).await;
+    send(
+        &mut c,
+        &s2,
+        "Where does Shameel live, Lisbon right?",
+        "k2",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    let events = drain(&mut c, ApprovalDecision::Deny).await;
+    assert!(
+        recalled(&events),
+        "bob recalls what ada shared: {:?}",
+        kinds(&events)
+    );
+    let reqs = env.llm.requests();
+    let system = reqs[3].messages[0].content.clone().unwrap();
+    assert!(
+        system.contains("prefers short answers")
+            && system.contains("shared with all your teammates")
+    );
+    send(
+        &mut c,
+        &s2,
+        "tell me about compilers and linkers please",
+        "k3",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    let events = drain(&mut c, ApprovalDecision::Deny).await;
+    assert!(!recalled(&events), "ada's private memory stays private");
+
+    // The user shares it; now bob gets it too.
+    let ServerMessage::Memory { facts, .. } = c
+        .request(Op::ListMemory {
+            bot: BotId("ada".into()),
+            query: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let private = facts
+        .iter()
+        .find(|f| !f.shared)
+        .expect("ada has a private memory");
+    assert!(facts.iter().any(|f| f.shared));
+    c.request(Op::MoveMemory {
+        bot: BotId("ada".into()),
+        id: private.id,
+        shared: true,
+    })
+    .await
+    .unwrap();
+    let s3 = session_for(&mut c, "bob", &env.ws).await;
+    subscribe(&mut c, &s3, None).await;
+    send(
+        &mut c,
+        &s3,
+        "tell me about compilers and linkers please",
+        "k4",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    let events = drain(&mut c, ApprovalDecision::Deny).await;
+    assert!(recalled(&events), "now shared: {:?}", kinds(&events));
 }
