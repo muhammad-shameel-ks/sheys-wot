@@ -261,6 +261,7 @@ mod tests {
                 bot: bot.into(),
                 session: "s1".into(),
                 embedder: None,
+                known_skills: None,
             }),
         }
     }

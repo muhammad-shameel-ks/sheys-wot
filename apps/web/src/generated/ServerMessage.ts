@@ -23,4 +23,4 @@ export type ServerMessage = { "type": "hello", protocol_version: number, server_
 /**
  * Matching past conversation snippets (only when a query was given).
  */
-history: Array<MemoryMessage>, stats: MemoryStats, } | { "type": "skills", req_id: ReqId, skills: Array<SkillInfo>, changes: Array<SkillChange>, } | { "type": "dreamed", req_id: ReqId, report: DreamSummary, } | { "type": "session_created", req_id: ReqId, session: SessionId, } | { "type": "error", req_id: ReqId | null, code: ErrorCode, message: string, };
+history: Array<MemoryMessage>, stats: MemoryStats, } | { "type": "skills", req_id: ReqId, skills: Array<SkillInfo>, changes: Array<SkillChange>, } | { "type": "tidied", req_id: ReqId, stale: number, archived: Array<string>, reverted: Array<string>, } | { "type": "dreamed", req_id: ReqId, report: DreamSummary, } | { "type": "session_created", req_id: ReqId, session: SessionId, } | { "type": "error", req_id: ReqId | null, code: ErrorCode, message: string, };

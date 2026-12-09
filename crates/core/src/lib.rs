@@ -11,6 +11,7 @@ pub mod memory;
 pub mod paths;
 pub mod settings;
 pub mod skills;
+pub mod skills_review;
 pub mod state;
 pub mod store;
 pub mod tools;

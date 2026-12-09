@@ -2,7 +2,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{MemoryStore, Result};
+use super::{GLOBAL, MemoryStore, Result};
 use crate::skills::{Change, ChangeKind, Outcome, Scope, Stats};
 
 pub(super) const SCHEMA: &str = "
@@ -18,7 +18,9 @@ CREATE TABLE IF NOT EXISTS skill_changes (
     reason       TEXT NOT NULL,
     reverted     INTEGER NOT NULL DEFAULT 0,
     created_ms   INTEGER NOT NULL,
-    source       TEXT
+    source       TEXT,
+    base_wins    INTEGER NOT NULL DEFAULT 0,
+    base_fails   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS skill_changes_bot ON skill_changes(bot, created_ms);
 CREATE TABLE IF NOT EXISTS skill_stats (
@@ -33,8 +35,14 @@ CREATE TABLE IF NOT EXISTS skill_stats (
 );
 ";
 
-const COLS: &str =
-    "id, bot, name, scope, kind, description, body, previous, reason, reverted, created_ms, source";
+/// Columns added after the first release. Each runs once; a failure means it already exists.
+pub(super) const MIGRATIONS: [&str; 2] = [
+    "ALTER TABLE skill_changes ADD COLUMN base_wins INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE skill_changes ADD COLUMN base_fails INTEGER NOT NULL DEFAULT 0",
+];
+
+const COLS: &str = "id, bot, name, scope, kind, description, body, previous, reason, reverted, \
+                    created_ms, source, base_wins, base_fails";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Change> {
     let scope: String = r.get(3)?;
@@ -44,10 +52,10 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Change> {
         bot: r.get(1)?,
         name: r.get(2)?,
         scope: Scope::parse(&scope),
-        kind: if kind == "update" {
-            ChangeKind::Update
-        } else {
-            ChangeKind::Create
+        kind: match kind.as_str() {
+            "update" => ChangeKind::Update,
+            "archive" => ChangeKind::Archive,
+            _ => ChangeKind::Create,
         },
         description: r.get(5)?,
         body: r.get(6)?,
@@ -56,6 +64,8 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Change> {
         reverted: r.get::<_, i64>(9)? != 0,
         created_ms: r.get(10)?,
         source: r.get(11)?,
+        base_wins: r.get(12)?,
+        base_fails: r.get(13)?,
     })
 }
 
@@ -74,11 +84,31 @@ impl MemoryStore {
         source: Option<&str>,
         now: i64,
     ) -> Result<Change> {
+        // The skill's ratings right now, so a later review can tell whether the change helped.
+        let owner = match scope {
+            Scope::Wot => bot,
+            Scope::Shared => GLOBAL,
+        };
+        let (base, _) = self.get_stats(owner, name)?;
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO skill_changes (bot,name,scope,kind,description,body,previous,reason,created_ms,source)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![bot, name, scope.as_str(), kind.as_str(), description, body, previous, reason, now, source],
+            "INSERT INTO skill_changes
+               (bot,name,scope,kind,description,body,previous,reason,created_ms,source,base_wins,base_fails)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                bot,
+                name,
+                scope.as_str(),
+                kind.as_str(),
+                description,
+                body,
+                previous,
+                reason,
+                now,
+                source,
+                base.wins,
+                base.fails
+            ],
         )?;
         let id = conn.last_insert_rowid();
         Ok(conn.query_row(
@@ -109,12 +139,34 @@ impl MemoryStore {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Un-reverted creates/updates made by the background review or dream pass, newest first.
+    pub fn passive_changes(&self, bot: &str, since_ms: i64) -> Result<Vec<Change>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLS} FROM skill_changes
+             WHERE (bot=?1 OR scope='shared') AND reverted=0 AND created_ms>?2
+               AND kind IN ('create','update') AND source IN ('review','dream')
+             ORDER BY id DESC"
+        ))?;
+        let rows = stmt.query_map(params![bot, since_ms], row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn changes_since(&self, bot: &str, since_ms: i64) -> Result<u32> {
         Ok(self.conn().query_row(
             "SELECT COUNT(*) FROM skill_changes WHERE bot=?1 AND created_ms>?2",
             params![bot, since_ms],
             |r| r.get(0),
         )?)
+    }
+
+    /// Append a note to a change's reason (e.g. why it was reverted automatically).
+    pub fn append_reason(&self, id: i64, note: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE skill_changes SET reason = reason || ?2 WHERE id=?1",
+            params![id, note],
+        )?;
+        Ok(())
     }
 
     pub fn mark_reverted(&self, id: i64) -> Result<()> {
@@ -154,7 +206,8 @@ impl MemoryStore {
         Ok(self
             .conn()
             .query_row(
-                "SELECT loads, wins, fails, last_note FROM skill_stats WHERE owner=?1 AND name=?2",
+                "SELECT loads, wins, fails, last_note, last_used_ms
+                 FROM skill_stats WHERE owner=?1 AND name=?2",
                 params![owner, name],
                 |r| {
                     Ok((
@@ -162,6 +215,7 @@ impl MemoryStore {
                             loads: r.get(0)?,
                             wins: r.get(1)?,
                             fails: r.get(2)?,
+                            last_used_ms: r.get(4)?,
                         },
                         r.get(3)?,
                     ))
@@ -169,5 +223,14 @@ impl MemoryStore {
             )
             .optional()?
             .unwrap_or_default())
+    }
+
+    /// How many messages wait to be dreamed over, and when the newest arrived.
+    pub fn undigested_summary(&self, bot: &str) -> Result<(u32, i64)> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*), COALESCE(MAX(ts_ms), 0) FROM messages WHERE bot=?1 AND digested=0",
+            params![bot],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
     }
 }

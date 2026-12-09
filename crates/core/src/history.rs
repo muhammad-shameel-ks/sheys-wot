@@ -52,7 +52,8 @@ pub fn build_messages(system: &str, events: &[SessionEvent]) -> Vec<ChatMessage>
                 close_unresolved(&mut unresolved, &mut out);
                 out.push(ChatMessage::user(text.clone()));
             }
-            SessionEvent::MemoryRecalled { text, .. } => {
+            SessionEvent::MemoryRecalled { text, .. }
+            | SessionEvent::SkillsChanged { text, .. } => {
                 if let Some(last) = out.last_mut()
                     && last.role == "user"
                 {

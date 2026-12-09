@@ -22,9 +22,17 @@ pub struct Settings {
     /// `None` = `ask`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<ApprovalMode>,
+    /// Background learning (post-task skill review, idle dreaming, skill housekeeping).
+    /// `None` = on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive_learning: Option<bool>,
 }
 
 impl Settings {
+    pub fn passive_enabled(&self) -> bool {
+        self.passive_learning.unwrap_or(true)
+    }
+
     /// The model to use when the user did not pass one.
     pub fn model_or_fallback(&self) -> String {
         self.default_model
@@ -87,6 +95,12 @@ impl SettingsStore {
     pub fn set_default_mode(&self, mode: ApprovalMode) -> io::Result<()> {
         let mut s = self.load()?;
         s.default_mode = Some(mode);
+        self.save(&s)
+    }
+
+    pub fn set_passive_learning(&self, on: bool) -> io::Result<()> {
+        let mut s = self.load()?;
+        s.passive_learning = Some(on);
         self.save(&s)
     }
 

@@ -347,6 +347,7 @@ mod tests {
                 bot: "ada".into(),
                 session: "s1".into(),
                 embedder: None,
+                known_skills: None,
             }),
         }
     }

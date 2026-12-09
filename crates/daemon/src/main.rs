@@ -82,6 +82,7 @@ async fn main() -> Result<()> {
         .with_context(|| format!("writing {}", pid_path.display()))?;
     tracing::info!(socket = %socket_path.display(), db = %db_path.display(), version = env!("CARGO_PKG_VERSION"), "wotd ready");
 
+    daemon.start_background();
     let serving = tokio::spawn(server::serve(listener, daemon.clone()));
     let web_setting = args
         .web

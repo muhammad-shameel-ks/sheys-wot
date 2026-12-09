@@ -210,6 +210,28 @@ impl Agent {
                 }
             }
         }
+        if let Some(mem) = &self.cfg.memory
+            && let Some(known) = &mem.known_skills
+        {
+            let hidden = crate::skills::stale_names(
+                &mem.store,
+                &mem.bot,
+                &mem.skills,
+                crate::memory::now_ms(),
+            );
+            let current = mem.skills.index_entries(&hidden);
+            let mut known = known.lock().expect("known skills poisoned");
+            if let Some(note) = crate::skills::index_delta(&known, &current) {
+                self.append(
+                    session,
+                    SessionEvent::SkillsChanged {
+                        turn: turn.clone(),
+                        text: note,
+                    },
+                )?;
+                *known = current;
+            }
+        }
         self.run_steps(session, &turn, cancel).await
     }
 

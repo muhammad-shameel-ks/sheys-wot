@@ -193,6 +193,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
     <div class="top"><h3 id="skTitle">Skills</h3><button class="btn" id="skClose">Close</button></div>
     <div class="msgline" id="skMsg" role="status"></div>
     <div class="hint">Wots write and improve their own skills; changes are live immediately and can be reverted. Shared skills are used by every wot.</div>
+    <div class="hint"><strong>Background learning:</strong> Wots review finished tasks, dream while idle, and tidy unused skills in the background; every change is listed below and can be reverted. <button class="btn" id="skTidy" title="Archive long-unused skills and undo background edits that made a skill fail more">Tidy now</button></div>
     <h4>Active skills</h4>
     <div class="list" id="skActive"></div>
     <h4>Recent changes</h4>
@@ -253,7 +254,7 @@ function onServer(m) {
       // Handshake first; nothing else may be sent until it is acked.
       ws.send(JSON.stringify({ req_id: "hello", op: { type: "hello", client: "web", protocol_version: PROTOCOL, token: null } }));
       return;
-    case "ack": case "bots": case "sessions": case "session_created": case "memory": case "dreamed": case "skills": case "error": {
+    case "ack": case "bots": case "sessions": case "session_created": case "memory": case "dreamed": case "skills": case "tidied": case "error": {
       if (m.req_id === "hello") {
         if (m.type === "error") { setConn("handshake failed: " + m.message, true); return; }
         ready = true; backoff = 500; setConn("connected", false);
@@ -338,6 +339,7 @@ function onDelta(m) {
     }
     case "paused": ses.status = "paused"; items.push({ kind: "note", text: "Paused: " + (ev.reason.detail || ev.reason.kind) }); break;
     case "memory_recalled": items.push({ kind: "recalled", count: ev.count, text: ev.text }); break;
+    case "skills_changed": items.push({ kind: "recalled", label: "skills updated", text: ev.text }); break;
     case "resumed": ses.status = "running"; break;
     case "turn_completed": ses.status = "idle"; break;
     case "turn_failed": ses.status = "idle"; items.push({ kind: "note", text: ev.message }); break;
@@ -449,7 +451,7 @@ function renderLog() {
       d.append(pre); log.append(d);
     } else if (it.kind === "recalled") {
       const d = document.createElement("details"); d.className = "recalled";
-      const s = document.createElement("summary"); s.textContent = "recalled " + it.count + " memor" + (it.count === 1 ? "y" : "ies");
+      const s = document.createElement("summary"); s.textContent = it.label || ("recalled " + it.count + " memor" + (it.count === 1 ? "y" : "ies"));
       const pre = document.createElement("pre"); pre.textContent = it.text;
       d.append(s, pre); log.append(d);
     } else {
@@ -742,16 +744,21 @@ function skillCard(s) {
   const row = el("div", "fact"), meta = el("div", "meta"), shared = s.scope === "shared";
   meta.append(el("strong", null, s.name));
   if (shared) meta.append(el("span", "chip", "shared"));
+  if (s.pinned) { const c = el("span", "chip", "pinned"); c.title = "Wots and background passes cannot change it"; meta.append(c); }
+  if (s.stale) { const c = el("span", "chip", "stale"); c.title = "Unused for 30 days: hidden from the wot's prompt index, still loadable"; meta.append(c); }
   meta.append(el("span", null, usage(s)), el("span", null, dateOf(s.updated_at_ms)));
   const move = el("button", "btn", shared ? "Make private" : "Share with all wots"); move.style.marginLeft = "auto";
   move.onclick = () => skAct({ type: "move_skill", bot: sk.bot, name: s.name, shared: !shared }, shared ? s.name + " is now private to @" + sk.bot + "." : s.name + " is now shared with every wot.");
+  const pin = el("button", "btn", s.pinned ? "Unpin" : "Pin");
+  pin.title = s.pinned ? "Let wots change this skill again" : "Wots and background passes cannot change it";
+  pin.onclick = () => skAct({ type: "pin_skill", bot: sk.bot, name: s.name, pinned: !s.pinned }, s.pinned ? s.name + " is unpinned." : s.name + " is pinned.");
   const del = el("button", "btn danger", "Delete");
   del.onclick = () => {
     const warn = shared ? "This skill is shared: deleting it removes it for every wot. " : "";
     if (!confirm("Delete skill “" + s.name + "”? " + warn + "It is kept on disk under skills/.removed/.")) return;
     skAct({ type: "delete_skill", bot: sk.bot, name: s.name }, "Deleted " + s.name + ".");
   };
-  meta.append(move, del);
+  meta.append(move, pin, del);
   row.append(meta, el("div", "txt", s.description));
   if (s.last_note) row.append(el("div", "hint", "last note: " + s.last_note));
   const d = el("details"); d.append(el("summary", null, "instructions"), el("pre", "diff", s.body));
@@ -760,9 +767,10 @@ function skillCard(s) {
 }
 function changeCard(c) {
   const row = el("div", "fact" + (c.reverted ? " old" : "")), meta = el("div", "meta");
-  meta.append(el("strong", null, c.name), el("span", "chip", c.kind === "create" ? "new" : "update"));
+  meta.append(el("strong", null, c.name), el("span", "chip", c.kind === "create" ? "new" : c.kind === "archive" ? "archived (unused)" : "update"));
+  if ((c.reason || "").includes("[auto-reverted")) { const a = el("span", "chip", "auto-reverted"); a.title = "The system undid this edit because the skill failed more often afterwards"; meta.append(a); }
   if (c.scope === "shared") meta.append(el("span", "chip", "shared"));
-  meta.append(el("span", null, c.source === "dream" ? "dream" : "@" + c.bot), el("span", null, dateOf(c.created_at_ms)));
+  meta.append(el("span", null, c.source === "dream" ? "dream" : c.source === "review" ? "background review" : c.source === "housekeeping" ? "housekeeping" : "@" + c.bot), el("span", null, dateOf(c.created_at_ms)));
   const rv = el("button", "btn", c.reverted ? "reverted" : "Revert"); rv.style.marginLeft = "auto"; rv.disabled = c.reverted;
   rv.onclick = () => skAct({ type: "revert_skill_change", bot: sk.bot, id: c.id }, "Reverted #" + c.id + ".");
   meta.append(rv);
@@ -791,6 +799,14 @@ function openSkills() { sk.bot = selBot; $("skTitle").textContent = "@" + selBot
 function closeSkills() { $("sk").hidden = true; sk.seq++; $("skBtn").focus(); }
 $("skBtn").onclick = openSkills;
 $("skClose").onclick = closeSkills;
+$("skTidy").onclick = async () => {
+  const b = $("skTidy"); b.disabled = true;
+  try {
+    const r = await request({ type: "tidy_skills", bot: sk.bot });
+    skMsg(r.stale + " stale (hidden from the prompt), " + r.archived.length + " archived" + (r.archived.length ? " (" + r.archived.join(", ") + ")" : "") + ", " + r.reverted.length + " background edits undone" + (r.reverted.length ? " (" + r.reverted.join(", ") + ")" : "") + ".");
+  } catch (e) { skMsg(e.message, true); }
+  b.disabled = false; loadSkills();
+};
 $("sk").addEventListener("keydown", (e) => { if (e.key === "Escape") closeSkills(); });
 $("sk").addEventListener("mousedown", (e) => { if (e.target === $("sk")) closeSkills(); });
 

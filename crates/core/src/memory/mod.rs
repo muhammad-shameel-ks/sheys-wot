@@ -31,6 +31,9 @@ pub trait Embedder: Send + Sync {
     fn embed<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Option<Vec<f32>>>;
 }
 
+/// The `(name, description)` index a session's system prompt was built with, shared with the agent.
+pub type KnownSkills = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
 /// Everything the `memory` tool needs for one wot and one session.
 #[derive(Clone)]
 pub struct MemoryCtx {
@@ -40,6 +43,9 @@ pub struct MemoryCtx {
     pub bot: String,
     pub session: String,
     pub embedder: Option<Arc<dyn Embedder>>,
+    /// The skill index this session's system prompt was built with; when the real index drifts
+    /// from it, the difference is attached to the next user message (see `SkillsChanged`).
+    pub known_skills: Option<KnownSkills>,
 }
 
 impl std::fmt::Debug for MemoryCtx {
@@ -433,6 +439,9 @@ impl MemoryStore {
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(skill_log::SCHEMA)?;
+        for m in skill_log::MIGRATIONS {
+            let _ = conn.execute(m, []); // fails harmlessly when the column already exists
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })

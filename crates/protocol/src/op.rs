@@ -77,6 +77,16 @@ pub enum Op {
         id: i64,
         shared: bool,
     },
+    /// Lock a skill against changes by wots and background passes (or unlock it).
+    PinSkill {
+        bot: BotId,
+        name: String,
+        pinned: bool,
+    },
+    /// Run skill housekeeping now: archive long-unused skills, undo background edits that hurt.
+    TidySkills {
+        bot: BotId,
+    },
     /// Remove a skill from use (kept on disk under `skills/.removed/`).
     DeleteSkill {
         bot: BotId,
