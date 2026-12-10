@@ -349,6 +349,11 @@ struct State {
     /// reported; before the first report it falls back to
     /// `RELAY_BODY_W`.
     relay_widths: HashMap<String, f32>,
+    /// Measured `messages` viewport height in window points, fed by the
+    /// messages column's layout report (M-E1); `None` until its first
+    /// layout. Sizes the trailing bottom spacer (see
+    /// `bottom_spacer_height`) and arms its stick-bottom stop guard.
+    messages_viewport_h: Option<f32>,
     search_open: bool,
     search: TextEdit,
     suppress_edit: Option<(String, String)>, // (turn, text) of a locally-applied edit
@@ -729,6 +734,7 @@ fn demo_state() -> State {
         expanded: HashSet::new(),
         send_anchor: None,
         relay_widths: HashMap::new(),
+        messages_viewport_h: None,
         search_open: false,
         search: TextEdit::new(""),
         suppress_edit: None,
@@ -2116,6 +2122,49 @@ fn send_current(s: &mut State, tx: &mut Tx) {
 /// Gap between the transcript top and an anchored user row: clears the
 /// floating centre pill (10 px inset + 36 px pill + breathing room).
 const SEND_ANCHOR_GAP: f32 = 56.0;
+
+/// Key of the trailing bottom spacer in the transcript (M-E1).
+const BOTTOM_SPACER_KEY: &str = "messages-bottom-spacer";
+/// Fallback transcript viewport height (window points) assumed for the
+/// bottom spacer before the `messages` column's first layout report
+/// (M-E1): an ordinary desktop window's transcript pane is near this.
+const BOTTOM_SPACER_FALLBACK_VIEWPORT_H: f32 = 720.0;
+
+/// A plausible measured viewport height: finite, and leaving room for
+/// the send-anchor gap. Anything else is treated as unmeasured.
+fn measured_viewport_h(viewport_h: Option<f32>) -> Option<f32> {
+    viewport_h.filter(|h| h.is_finite() && *h > SEND_ANCHOR_GAP)
+}
+
+/// Trailing spacer height (M-E1): `viewport − SEND_ANCHOR_GAP`, so
+/// `scroll_key_to(urow/…, 56)` can always land the newest user row 56 px
+/// below the transcript top even when the whole transcript is shorter
+/// than one viewport (a first send in a new chat). Unmeasured or
+/// implausible measures fall back to a 720 pt viewport.
+fn bottom_spacer_height(viewport_h: Option<f32>) -> f32 {
+    measured_viewport_h(viewport_h).unwrap_or(BOTTOM_SPACER_FALLBACK_VIEWPORT_H) - SEND_ANCHOR_GAP
+}
+
+/// `messages` column layout report (M-E1): keep the measured viewport
+/// height fresh for the bottom spacer. Unchanged heights (scroll moves
+/// included) are live-only, like the relay-width report. The first
+/// measure also lands the real content's bottom (the spacer's top) at
+/// the viewport's bottom edge, correcting the fallback-height frame
+/// that preceded it (a missing spacer — the empty-draft column — is a
+/// quiet no-op).
+fn messages_viewport_layout(st: &mut State, rect: [f32; 4], tx: &mut Tx) {
+    let h = rect[3];
+    match st.messages_viewport_h {
+        Some(old) if (old - h).abs() <= 0.5 => tx.live_only(),
+        Some(_) => st.messages_viewport_h = Some(h),
+        None => {
+            st.messages_viewport_h = Some(h);
+            if measured_viewport_h(Some(h)).is_some() {
+                tx.scroll_key_to(BOTTOM_SPACER_KEY, h);
+            }
+        }
+    }
+}
 
 /// Key of the last user item in a transcript.
 fn last_user_key(items: &[Item]) -> Option<String> {
@@ -7416,6 +7465,17 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 ),
             );
         }
+        // M-E1 trailing bottom spacer: transparent, viewport − gap tall,
+        // so the send anchor can land the newest user row 56 px below
+        // the transcript top even on a transcript shorter than one
+        // viewport (a first send in a new chat). The scroller's
+        // stick-bottom stop guard (below) keeps pinned loads ending at
+        // the real content bottom above it, not at the spacer's end.
+        stream_inner = stream_inner.child(
+            el().key(BOTTOM_SPACER_KEY)
+                .w_full()
+                .h(bottom_spacer_height(s.messages_viewport_h)),
+        );
     }
     // Empty transcript (draft or a session with nothing in it): no
     // scroller and no hero — the floating centre pill sits vertically
@@ -7435,18 +7495,32 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .grow(1.0)
             .shrink()
             .px(24.0)
+            // Measure the pane here too, so the height is already known
+            // on the first scrolled frame (a first send leaves draft).
+            .on_layout_tx(messages_viewport_layout)
             .child(el().key("empty-top-space").w_full().grow(1.0))
             .child(empty_bot_view(s))
             .child(el().key("empty-bottom-space").w_full().grow(1.0))
     } else {
-        col()
+        let mut scroller = col()
             .key("messages")
             .w_full()
             .grow(1.0)
             .shrink()
             .scroll(ScrollSpec { stick_bottom: true })
             .scroll_edge_fade(16.0)
-            .child(stream_inner)
+            .on_layout_tx(messages_viewport_layout)
+            .child(stream_inner);
+        // M-E1 stop guard: pinned, the viewport would end at the bottom
+        // spacer (a blank viewport). Instead detach in the same frame
+        // where the spacer's top — the real content's bottom — sits at
+        // the viewport's bottom edge. Before the first measure it arms
+        // at the fallback height; the first layout report then lands
+        // the exact measured position (see `messages_viewport_layout`).
+        let guard_vh =
+            measured_viewport_h(s.messages_viewport_h).unwrap_or(BOTTOM_SPACER_FALLBACK_VIEWPORT_H);
+        scroller = scroller.stick_bottom_stop_at(BOTTOM_SPACER_KEY, guard_vh);
+        scroller
     };
     // Active transcript: the centre pill floats over the top of the
     // messages (pinned out of flow inside the stream wrap, centred
@@ -9039,6 +9113,36 @@ mod tests {
         let mut tx = Tx::default();
         send_current(&mut s, &mut tx);
         assert!(s.send_anchor.is_none(), "demo row exists, anchor resolved");
+    }
+
+    #[test]
+    fn bottom_spacer_height_tiers() {
+        // Measured viewport: spacer is viewport − the 56 px anchor gap.
+        assert_eq!(bottom_spacer_height(Some(800.0)), 744.0);
+        assert_eq!(bottom_spacer_height(Some(57.0)), 1.0);
+        // Fallback tiers: unmeasured or implausible measures use 720.
+        assert_eq!(bottom_spacer_height(None), 664.0);
+        assert_eq!(bottom_spacer_height(Some(56.0)), 664.0);
+        assert_eq!(bottom_spacer_height(Some(0.0)), 664.0);
+        assert_eq!(bottom_spacer_height(Some(-10.0)), 664.0);
+        assert_eq!(bottom_spacer_height(Some(f32::NAN)), 664.0);
+        assert_eq!(bottom_spacer_height(Some(f32::INFINITY)), 664.0);
+    }
+
+    #[test]
+    fn messages_viewport_layout_keeps_first_measure_and_updates_on_change() {
+        let mut s = demo_state();
+        let mut tx = Tx::default();
+        messages_viewport_layout(&mut s, [0.0, 0.0, 800.0, 900.0], &mut tx);
+        assert_eq!(s.messages_viewport_h, Some(900.0));
+        messages_viewport_layout(&mut s, [0.0, 0.0, 800.0, 900.4], &mut tx);
+        assert_eq!(
+            s.messages_viewport_h,
+            Some(900.0),
+            "within 0.5 pt is unchanged"
+        );
+        messages_viewport_layout(&mut s, [0.0, 0.0, 800.0, 700.0], &mut tx);
+        assert_eq!(s.messages_viewport_h, Some(700.0));
     }
 
     #[test]
