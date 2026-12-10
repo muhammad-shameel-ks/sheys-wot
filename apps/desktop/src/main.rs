@@ -364,6 +364,10 @@ struct Approval {
     /// reads as false — don't offer session trust we cannot verify. The demo
     /// card sets it true; its secondary label hides the button anyway.
     session_approvable: bool,
+    /// Display-only pattern the daemon derived for "For session" (e.g.
+    /// `cargo test`, a write's directory, `POST host`). Absent on the wire
+    /// (older daemon / no pattern) reads as `None` — plain "For session".
+    session_pattern: Option<String>,
     /// Screenshot-style labels for the seeded demo card; real approvals use the
     /// protocol's approve_once / approve_for_session / deny.
     primary: Option<String>,
@@ -678,6 +682,28 @@ struct State {
     /// order differs, as the list's `virtual_rows_version`.
     chat_order: Vec<String>,
     chat_order_gen: u64,
+    /// Chat-order cache key (F6): a fingerprint over the chat-relevant
+    /// session fields (id/kind/title/updated_at_ms) plus the lowered
+    /// sidebar query. `refresh_chat_order` skips the collect+sort when
+    /// the key is unchanged; the fingerprint (not a hand-bumped counter)
+    /// keeps direct field writes (tests, local recency bumps) correct.
+    chat_order_fp: u64,
+    chat_order_seen: bool,
+    chat_order_query: String,
+    /// Lowered sidebar-search text, recomputed only when the raw text
+    /// changes (F11); read by `refresh_chat_order` and the sidebar view.
+    search_lowered: String,
+    search_lowered_for: String,
+    /// Raw-reply fingerprints for `apply_bots`/`apply_sessions` (F6):
+    /// an identical 3s relist hashes equal and skips the rebuild work.
+    /// Reset on (re)connect and wipe so resubscription always re-runs.
+    bots_reply_fp: u64,
+    bots_reply_seen: bool,
+    sessions_reply_fp: u64,
+    sessions_reply_seen: bool,
+    /// Bumped on every folded `models` reply (F10): keys the Settings
+    /// model-options cache.
+    models_gen: u64,
     selected_bot: String,
     draft_bot: String,
     sel: Sel,
@@ -945,8 +971,62 @@ fn sort_chats_by_recency(chats: &mut Vec<&Session>) {
 /// (e.g. a title edit, or search text that narrows to the same set)
 /// leaves the version alone so layout skips the key scan. Returns
 /// whether the order changed.
+/// Refresh the cached lowered sidebar-search text when the raw text
+/// changed (F11); a steady query costs one string compare per poll.
+fn ensure_search_lowered(s: &mut State) {
+    if s.search_lowered_for != s.search.text {
+        s.search_lowered_for = s.search.text.clone();
+        s.search_lowered = s.search.text.trim().to_lowercase();
+    }
+}
+
+/// The sidebar query, lowered: the poll-maintained cache when it is
+/// current, else a local lowering (a view rendered before any poll).
+fn sidebar_query(s: &State) -> String {
+    if s.search_lowered_for == s.search.text {
+        s.search_lowered.clone()
+    } else {
+        s.search.text.trim().to_lowercase()
+    }
+}
+
+/// Fingerprint of everything the chat order can depend on (F6): per
+/// session id/kind/title + recency stamp. Titles are short; hashing
+/// them is far cheaper than the collect+sort this key gates.
+fn chat_order_fingerprint(s: &State) -> u64 {
+    let mut h: u64 = 0xa076_1d64_78bd_642f;
+    h = fnv_mix(h, s.sessions.len() as u64);
+    for ses in &s.sessions {
+        h = fnv_str(h, &ses.id);
+        h = fnv_mix(h, (ses.kind.as_deref() == Some("chat")) as u64);
+        h = fnv_mix(h, ses.updated_at_ms as u64);
+        match &ses.title {
+            Some(t) => h = fnv_str(h, t),
+            None => h = fnv_mix(h, 0),
+        }
+    }
+    h
+}
+
+#[cfg(test)]
+static CHAT_ORDER_RECOMPUTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static BOTS_APPLY_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static SESSIONS_APPLY_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn refresh_chat_order(s: &mut State) -> bool {
-    let q = s.search.text.trim().to_lowercase();
+    ensure_search_lowered(s);
+    // Cache hit (F6): same sessions fingerprint + same lowered query
+    // as last time — the collect+sort below would produce the same
+    // order, so skip it (and keep `chat_order_gen` put).
+    let fp = chat_order_fingerprint(s);
+    if s.chat_order_seen && fp == s.chat_order_fp && s.chat_order_query == s.search_lowered {
+        return false;
+    }
+    #[cfg(test)]
+    CHAT_ORDER_RECOMPUTES.fetch_add(1, Ordering::Relaxed);
+    let q = s.search_lowered.clone();
     let mut chats: Vec<&Session> = s
         .sessions
         .iter()
@@ -954,6 +1034,9 @@ fn refresh_chat_order(s: &mut State) -> bool {
         .filter(|x| q.is_empty() || x.title.as_deref().unwrap_or("").to_lowercase().contains(&q))
         .collect();
     sort_chats_by_recency(&mut chats);
+    s.chat_order_fp = fp;
+    s.chat_order_seen = true;
+    s.chat_order_query = q;
     let unchanged = chats.len() == s.chat_order.len()
         && chats
             .iter()
@@ -1497,6 +1580,48 @@ fn fnv_str(h: u64, s: &str) -> u64 {
     h
 }
 
+/// Cheap structural fingerprint of a raw daemon reply value (F6):
+/// hashes the JSON tree in place (no serialization, no clones), so an
+/// identical 3s relist can skip the client rebuild entirely.
+fn reply_fingerprint(items: &[serde_json::Value]) -> u64 {
+    fn hash_value(mut h: u64, v: &serde_json::Value) -> u64 {
+        match v {
+            serde_json::Value::Null => fnv_mix(h, 0),
+            serde_json::Value::Bool(b) => fnv_mix(h, *b as u64 + 1),
+            serde_json::Value::Number(n) => {
+                let bits = n
+                    .as_u64()
+                    .map(|x| x.wrapping_mul(0x9e37_79b9))
+                    .or_else(|| n.as_i64().map(|x| x as u64))
+                    .unwrap_or_else(|| n.as_f64().map(f64::to_bits).unwrap_or(0));
+                fnv_mix(h, bits ^ 0x2f)
+            }
+            serde_json::Value::String(s) => fnv_str(h, s),
+            serde_json::Value::Array(a) => {
+                h = fnv_mix(h, a.len() as u64 ^ 0x51);
+                for x in a {
+                    h = hash_value(h, x);
+                }
+                h
+            }
+            serde_json::Value::Object(o) => {
+                h = fnv_mix(h, o.len() as u64 ^ 0x9d);
+                for (k, val) in o {
+                    h = fnv_str(h, k);
+                    h = hash_value(h, val);
+                }
+                h
+            }
+        }
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = fnv_mix(h, items.len() as u64);
+    for item in items {
+        h = hash_value(h, item);
+    }
+    h
+}
+
 /// Cheap fingerprint of everything `bot_activity`/`activity_expr`/
 /// `bot_settle_gen` can read, without scanning item contents: per
 /// session id/bot/status/seq/item-count/approvals/paused/streaming/
@@ -1734,6 +1859,11 @@ fn enforce_retained_item_caps(s: &mut State) {
             ses.revs.drain(..rd);
             ses.items_gen = ses.items_gen.wrapping_add(1);
             ses.tool_cache = None;
+            // F9: dropping head items shifts every kept index by
+            // `drop`; rebase the transcript window and rebuild the
+            // fold indexes so neither leaks stale entries/maps.
+            ses.visible_from = ses.visible_from.saturating_sub(drop);
+            ses.rebuild_item_index();
             if !ses.msg_ts.is_empty() {
                 let kept: HashSet<&str> = ses
                     .items
@@ -1769,6 +1899,9 @@ fn enforce_retained_item_caps(s: &mut State) {
         ses.items_gen = ses.items_gen.wrapping_add(1);
         ses.tool_cache = None;
         ses.msg_ts.clear();
+        // F9: no items remain — window at 0, fold indexes empty.
+        ses.visible_from = 0;
+        ses.rebuild_item_index();
         ses.items_evicted = true;
     }
 }
@@ -2759,6 +2892,7 @@ fn demo_state() -> State {
         summary: "Launch email · \u{201c}Meet Pendel Arc\u{201d}\nWaitlist · Thursday 9:00 AM PT"
             .into(),
         session_approvable: true,
+        session_pattern: None,
         primary: Some("Schedule it".into()),
         secondary: Some("Edit first".into()),
     }];
@@ -2802,6 +2936,7 @@ fn demo_state() -> State {
         popup_cache: None,
         models: Vec::new(),
         models_requested: false,
+        models_gen: 0,
         go_windows: Vec::new(),
         go_fetched_at_ms: 0,
         go_error: None,
@@ -2811,6 +2946,15 @@ fn demo_state() -> State {
         sessions: vec![launch, demo_chat],
         chat_order: Vec::new(),
         chat_order_gen: 0,
+        chat_order_fp: 0,
+        chat_order_seen: false,
+        chat_order_query: String::new(),
+        search_lowered: String::new(),
+        search_lowered_for: String::new(),
+        bots_reply_fp: 0,
+        bots_reply_seen: false,
+        sessions_reply_fp: 0,
+        sessions_reply_seen: false,
         selected_bot: "launch-bot".into(),
         draft_bot: "launch-bot".into(),
         sel: Sel::Session("demo-launch".into()),
@@ -3220,6 +3364,20 @@ fn get_i64(v: &serde_json::Value, key: &str) -> i64 {
 /// `preview`/`status` are carried over from the current roster, so
 /// equality against the incoming build is exact.
 fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
+    // F6 hash-skip: an identical relist would rebuild the same roster
+    // (carrying preview/status over from the current one, which local
+    // folds may have advanced since) — keep the current roster. The
+    // selected-bot validity check still runs so a selection gone
+    // stale by other means falls through to the full apply.
+    let fp = reply_fingerprint(arr);
+    if s.bots_reply_seen && fp == s.bots_reply_fp && !s.demo {
+        let selected_ok = arr.iter().any(|b| get_str(b, "id") == s.selected_bot);
+        if selected_ok || s.bots.is_empty() && arr.is_empty() {
+            return false;
+        }
+    }
+    #[cfg(test)]
+    BOTS_APPLY_COUNT.fetch_add(1, Ordering::Relaxed);
     let mut changed = s.demo;
     if s.demo {
         s.demo = false;
@@ -3228,13 +3386,15 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
             s.sel = Sel::Draft;
         }
     }
-    let old: HashMap<String, Bot> = s.bots.iter().map(|b| (b.id.clone(), b.clone())).collect();
     let new_bots: Vec<Bot> = arr
         .iter()
         .map(|b| {
             let id = get_str(b, "id");
             let (accent, shape) = appearance(&id);
-            let prev = old.get(&id);
+            // Iteration lookup (F6): rosters are small (a handful of
+            // wots), so this avoids cloning the whole old roster into
+            // a HashMap on every relist.
+            let prev = s.bots.iter().find(|p| p.id == id);
             Bot {
                 preview: prev.map(|p| p.preview.clone()).unwrap_or_default(),
                 status: prev
@@ -3278,6 +3438,8 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
             changed = true;
         }
     }
+    s.bots_reply_fp = fp;
+    s.bots_reply_seen = true;
     changed
 }
 
@@ -3285,6 +3447,19 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
 /// changed (Perf-UI1: an unchanged 3s relist must not rebuild).
 /// Subscription sends for already-known sessions don't count.
 fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
+    // F6 hash-skip: an identical relist would re-apply the same
+    // summaries (max-recency keeps local bumps, titles/statuses set
+    // to the same values) and recompute the same bot aggregates.
+    // Local folds since the last relist are preserved as-is; the
+    // next *different* reply (a daemon-visible change) re-applies.
+    // The seen flags reset on (re)connect/wipe, so resubscription
+    // after a reconnect always runs the full apply.
+    let fp = reply_fingerprint(arr);
+    if s.sessions_reply_seen && fp == s.sessions_reply_fp && !s.demo {
+        return false;
+    }
+    #[cfg(test)]
+    SESSIONS_APPLY_COUNT.fetch_add(1, Ordering::Relaxed);
     let mut changed = false;
     let keep_ids: HashSet<String> = arr.iter().map(|x| get_str(x, "id")).collect();
     let before_len = s.sessions.len();
@@ -3292,6 +3467,14 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
     if s.sessions.len() != before_len {
         changed = true;
     }
+    // id -> index (F6): replaces the per-summary linear `session()`
+    // scan (was O(S) renders of O(S) summaries).
+    let mut index: HashMap<String, usize> = s
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(i, x)| (x.id.clone(), i))
+        .collect();
     for sum in arr {
         let id = get_str(sum, "id");
         let kind = get(sum, "kind").as_str().map(|x| x.to_string());
@@ -3303,9 +3486,9 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
         let title = get(sum, "title").as_str().map(|x| x.to_string());
         let status = get_str(sum, "status");
         let updated_at_ms = get_i64(sum, "updated_at_ms");
-        match s.session(&id) {
-            Some(_) => {
-                let ses = s.session_mut(&id).unwrap();
+        match index.get(&id).copied() {
+            Some(i) => {
+                let ses = &mut s.sessions[i];
                 if ses.bot != bot || ses.kind != kind || ses.title != title {
                     changed = true;
                 }
@@ -3338,6 +3521,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
                 ses.title = title;
                 ses.status = status;
                 ses.updated_at_ms = updated_at_ms;
+                index.insert(id.clone(), s.sessions.len());
                 s.sessions.push(ses);
                 changed = true;
             }
@@ -3350,30 +3534,42 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
             );
         }
     }
-    // Bot previews + aggregate status from their sessions.
-    for b in s.bots.iter_mut() {
-        let mut agg = "idle";
-        let mut rank = 0;
-        let mut preview = String::new();
-        for ses in s.sessions.iter().filter(|x| x.bot == b.id) {
-            let (r, st) = match ses.status.as_str() {
-                "awaiting_approval" => (3, "awaiting_approval"),
-                "paused" => (2, "paused"),
-                "running" => (1, "running"),
-                _ => (0, "idle"),
-            };
-            if r > rank {
-                rank = r;
-                agg = st;
-            }
-            if preview.is_empty() {
-                preview = ses.title.clone().unwrap_or_default();
-            }
+    // Bot previews + aggregate status from their sessions (F6): one
+    // pass over sessions bucketed by roster index (was O(B·S)).
+    // Same winner rules as the old per-bot scan: highest rank wins
+    // (earliest session breaks ties), preview is the first non-empty
+    // title in session order.
+    let mut agg: Vec<(u8, &'static str, String)> = vec![(0, "idle", String::new()); s.bots.len()];
+    for ses in &s.sessions {
+        // Roster index when current; iteration fallback keeps a
+        // directly-built roster (tests/demo) correct without it.
+        let bi = match s.bot_index.get(&ses.bot) {
+            Some(&i) => i,
+            None => match s.bots.iter().position(|b| b.id == ses.bot) {
+                Some(i) => i,
+                None => continue,
+            },
+        };
+        let (r, st) = match ses.status.as_str() {
+            "awaiting_approval" => (3, "awaiting_approval"),
+            "paused" => (2, "paused"),
+            "running" => (1, "running"),
+            _ => (0, "idle"),
+        };
+        let slot = &mut agg[bi];
+        if r > slot.0 {
+            slot.0 = r;
+            slot.1 = st;
         }
-        if b.status != agg {
+        if slot.2.is_empty() {
+            slot.2 = ses.title.clone().unwrap_or_default();
+        }
+    }
+    for (b, (_, agg_status, preview)) in s.bots.iter_mut().zip(agg) {
+        if b.status != agg_status {
             changed = true;
         }
-        b.status = agg.into();
+        b.status = agg_status.into();
         if !preview.is_empty() {
             if b.preview != preview {
                 changed = true;
@@ -3381,6 +3577,8 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
             b.preview = preview;
         }
     }
+    s.sessions_reply_fp = fp;
+    s.sessions_reply_seen = true;
     changed
 }
 
@@ -3527,6 +3725,7 @@ fn apply_snapshot_inner(
                     tool: get_str(x, "tool"),
                     summary: get_str(x, "summary"),
                     session_approvable: get(x, "session_approvable").as_bool().unwrap_or(false),
+                    session_pattern: get(x, "session_pattern").as_str().map(str::to_owned),
                     primary: None,
                     secondary: None,
                 })
@@ -3820,6 +4019,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                 tool: get_str(a, "tool"),
                 summary: get_str(a, "summary"),
                 session_approvable: get(a, "session_approvable").as_bool().unwrap_or(false),
+                session_pattern: get(a, "session_pattern").as_str().map(str::to_owned),
                 primary: None,
                 secondary: None,
             });
@@ -4148,6 +4348,8 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.settings.status_error = false;
     s.sessions.clear();
     s.subscribed.clear();
+    s.bots_reply_seen = false;
+    s.sessions_reply_seen = false;
     s.pending.clear();
     s.pending_delete_chats.clear();
     s.confirm_delete = None;
@@ -4201,6 +4403,10 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     // clearing it here would strand the selection on demo-launch.
                     s.conn_label = format!("Connected · wotd {}", get_str(msg, "version"));
                     s.subscribed.clear();
+                    // F6: a reconnect must re-run the full relist
+                    // applies (resubscription), never hash-skip.
+                    s.bots_reply_seen = false;
+                    s.sessions_reply_seen = false;
                     list_all(s);
                     s.last_list_t = 0.0;
                 }
@@ -4275,6 +4481,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     })
                     .collect();
                 s.models_requested = !s.models.is_empty();
+                s.models_gen = s.models_gen.wrapping_add(1);
             }
             true
         }
@@ -4576,8 +4783,24 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     ensure_transcript_tool_cache(s);
     ensure_bot_activity(s);
     ensure_popup_cache(s);
-    library::ensure_memory_filtered(s);
-    library::ensure_skills_visible(s);
+    // F2/F7/F10: page-scoped ensures only — the Memory/Skills filter
+    // caches (and the Jobs/Settings views' caches) are read solely by
+    // their own page (Jobs also by the docked rail), so fingerprinting
+    // facts/skills on every Chat poll was pure waste at streaming
+    // rates. Each ensure is itself generation-keyed (no O(N) work
+    // when its inputs are unchanged).
+    if s.page == Page::Memory {
+        library::ensure_memory_filtered(s);
+    }
+    if s.page == Page::Skills {
+        library::ensure_skills_visible(s);
+    }
+    if s.page == Page::Jobs || s.jobs.rail_open {
+        jobs_page::ensure_jobs_cache(s);
+    }
+    if s.page == Page::Settings {
+        settings_page::ensure_model_options(s);
+    }
     if flush_expired_chat_deletes(s, t) {
         changed = true;
     }
@@ -8791,6 +9014,25 @@ fn current_session_id(s: &State) -> String {
     }
 }
 
+/// Label for the "approve for session" button: plain when the daemon sent
+/// no pattern, otherwise `For session · {pattern}` with the pattern cut to
+/// ~48 chars (char-boundary safe ellipsis) so an exact interpreter command
+/// cannot blow up the card. Display only — the daemon recomputes the key.
+fn session_button_label(pattern: Option<&str>) -> String {
+    match pattern {
+        Some(p) if !p.is_empty() => {
+            const MAX: usize = 48;
+            if p.chars().count() > MAX {
+                let head: String = p.chars().take(MAX).collect();
+                format!("For session · {head}…")
+            } else {
+                format!("For session · {p}")
+            }
+        }
+        _ => "For session".to_owned(),
+    }
+}
+
 fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
     let sid = ses.id.clone();
     let aid = a.id.clone();
@@ -8828,7 +9070,7 @@ fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
             let (sid2, aid2) = (sid.clone(), aid.clone());
             buttons = buttons.child(pill_button(
                 "approval-session".into(),
-                "For session".into(),
+                session_button_label(a.session_pattern.as_deref()),
                 false,
                 move |st: &mut State| {
                     approve(st, &aid2, "approve_for_session", &sid2);
@@ -8999,13 +9241,15 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
 fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
     let selected = s.display_bot() == bot.id && matches!(s.sel, Sel::Session(_));
     let id = bot.id.clone();
+    // F11: prettified once per row (label + name text share it).
+    let pretty = prettify(&bot.id);
     // Needs-approval row: the click goes straight to the awaiting session
     // (a main, or a legacy peer) where the card can be answered.
     let awaiting = awaiting_approval_session(s, &bot.id);
     let mut row_el = el()
         .key(format!("botrow/{}", bot.id))
         .role("button")
-        .label(prettify(&bot.id))
+        .label(pretty.clone())
         .w_full()
         .h(44.0)
         .px(10.0)
@@ -9100,7 +9344,7 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
                 .min_w(0.0)
                 .ml(10.0)
                 .child(
-                    text(prettify(&bot.id))
+                    text(pretty)
                         .key("bot-name")
                         .font(body(14.0, 600.0))
                         .color(c(TEXT))
@@ -12138,9 +12382,11 @@ fn centre_bot_pill(s: &State) -> Option<El> {
         .or_else(|| s.bots.iter().enumerate().next())?;
     let interactive = matches!(s.sel, Sel::Draft);
     let open = interactive && s.expanded.contains(CENTRE_BOT_MENU_KEY);
+    // F11: prettified once (pill label + name text share it).
+    let cur_pretty = prettify(&cur.id);
     let mut pill = el()
         .key("centre-bot-pill")
-        .label(prettify(&cur.id))
+        .label(cur_pretty.clone())
         .h(32.0)
         .px(10.0)
         .gap(8.0)
@@ -12152,7 +12398,7 @@ fn centre_bot_pill(s: &State) -> Option<El> {
         .motion(motion::SNAP)
         .child(avatar(cur, 20.0, cur_idx, cur.status == "running"))
         .child(
-            text(prettify(&cur.id))
+            text(cur_pretty)
                 .font(body(13.0, 600.0))
                 .color(c(TEXT))
                 .shrink(),
@@ -12231,10 +12477,11 @@ fn centre_bot_pill(s: &State) -> Option<El> {
             let bid = b.id.clone();
             let selected = cur_id == b.id;
             let kb_selected = kb_sel == Some(pos);
+            let b_pretty = prettify(&b.id);
             let mut row_el = el()
                 .key(format!("centre-bot-item/{}", b.id))
                 .role("button")
-                .label(prettify(&b.id))
+                .label(b_pretty.clone())
                 .w_full()
                 .h(40.0)
                 .px(8.0)
@@ -12248,7 +12495,7 @@ fn centre_bot_pill(s: &State) -> Option<El> {
                 .on_press(move |st: &mut State| select_centre_bot(st, &bid))
                 .child(avatar(b, 24.0, idx, b.status == "running"))
                 .child(
-                    text(prettify(&b.id))
+                    text(b_pretty)
                         .ml(8.0)
                         .font(body(13.0, 600.0))
                         .color(c(TEXT))
@@ -12491,12 +12738,10 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
 }
 
 fn view(s: &State, _cx: &mut Cx<State>) -> El {
-    let q = s.search.text.trim().to_lowercase();
-    let visible: Vec<&Bot> = s
-        .bots
-        .iter()
-        .filter(|b| q.is_empty() || b.id.contains(&q))
-        .collect();
+    // F11: lowered query from the poll cache (recomputed only on edit);
+    // bot rows iterate the roster directly below — no `Vec<&Bot>`
+    // collect per view.
+    let q = sidebar_query(s);
     // Sidebar Chats order (search-filtered, most-recently-active first)
     // is `s.chat_order`, refreshed by poll — the virtual rows below index
     // it through `&State`, so the view never sorts or filters here.
@@ -12637,7 +12882,17 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             ),
     );
     let mut bot_list = col().key("bot-list").w_full().gap(2.0);
-    for (i, b) in visible.iter().enumerate() {
+    // F11 deferred bot virtualization: rosters are wot counts (a
+    // handful in practice), so all-rows materialization is bounded by
+    // the number of wots a user creates; virtualize this list if a
+    // realistic roster exceeds ~100 wots (each row is ~30 elements).
+    // Until then the Chats list below carries the virtualization.
+    for (i, b) in s
+        .bots
+        .iter()
+        .filter(|b| q.is_empty() || b.id.contains(&q))
+        .enumerate()
+    {
         bot_list = bot_list.child(bot_row(s, b, i));
     }
     middle = middle.child(bot_list);
@@ -15089,6 +15344,7 @@ mod tests {
                 tool: "edit".into(),
                 summary: "Edit a file".into(),
                 session_approvable: true,
+                session_pattern: None,
                 primary: None,
                 secondary: None,
             }];
@@ -16655,6 +16911,28 @@ mod tests {
         assert!(
             r.find("approval-session").is_some(),
             "For session offered for approvable calls"
+        );
+    }
+
+    #[test]
+    fn session_button_label_shows_the_pattern_truncated() {
+        assert_eq!(session_button_label(None), "For session");
+        assert_eq!(session_button_label(Some("")), "For session");
+        assert_eq!(
+            session_button_label(Some("cargo test")),
+            "For session · cargo test"
+        );
+        // A long exact-match interpreter command is cut at ~48 chars.
+        let long = "python3 very/long/path/to/some/script.py --with-many-flags and arguments";
+        let label = session_button_label(Some(long));
+        assert!(
+            label.starts_with("For session · python3 very/long/path/to/some/script"),
+            "{label}"
+        );
+        assert!(label.ends_with('…'), "{label}");
+        assert!(
+            label.chars().count() <= "For session · ".chars().count() + 49,
+            "{label}"
         );
     }
 
@@ -22434,6 +22712,7 @@ mod tests {
             primary: None,
             secondary: None,
             session_approvable: true,
+            session_pattern: None,
         });
         let mut paused = mk("s-pause", "design-bot", "paused");
         paused.paused_reason = Some("needs_approval: secret".into());
@@ -22529,6 +22808,293 @@ mod tests {
     }
 
     #[test]
+    fn chat_poll_does_no_memory_skills_fingerprint_work() {
+        // F2: at streaming poll rates the Chat page must not hash
+        // every fact/skill to maintain caches no Chat view reads.
+        let mut s = demo_state();
+        s.page = Page::Chat;
+        s.library.memory.facts = (1..=2000)
+            .map(|id| library::MemoryFact {
+                id,
+                kind: "fact".into(),
+                text: format!("fact {id}"),
+                ..Default::default()
+            })
+            .collect();
+        s.library.skills.skills = (0..500)
+            .map(|i| library::SkillInfo {
+                name: format!("skill-{i}"),
+                description: format!("description {i}"),
+                ..Default::default()
+            })
+            .collect();
+        let mem_c0 = library::MEMORY_FILTER_RECOMPUTES.load(std::sync::atomic::Ordering::Relaxed);
+        let skill_c0 = library::SKILLS_FILTER_RECOMPUTES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut tx = Tx::default();
+        poll(&mut s, 1.0, &mut tx);
+        let mem_gen = s.library.memory.filtered_gen;
+        let skill_gen = s.library.skills.visible_gen;
+        for i in 0..1000 {
+            poll(&mut s, 2.0 + i as f64 * 0.033, &mut tx);
+        }
+        assert_eq!(
+            s.library.memory.filtered_gen, mem_gen,
+            "no memory refilter across 1000 Chat polls"
+        );
+        assert_eq!(
+            s.library.skills.visible_gen, skill_gen,
+            "no skills refilter across 1000 Chat polls"
+        );
+        assert!(!s.library.memory.filtered_fresh, "memory ensure never ran");
+        assert!(!s.library.skills.visible_fresh, "skills ensure never ran");
+        // Loose global-counter bound (parallel tests may recompute a
+        // handful): per-poll hashing would add ~1000.
+        let mem_delta =
+            library::MEMORY_FILTER_RECOMPUTES.load(std::sync::atomic::Ordering::Relaxed) - mem_c0;
+        let skill_delta =
+            library::SKILLS_FILTER_RECOMPUTES.load(std::sync::atomic::Ordering::Relaxed) - skill_c0;
+        assert!(
+            mem_delta < 100,
+            "memory recomputes during Chat polls: {mem_delta}"
+        );
+        assert!(
+            skill_delta < 100,
+            "skills recomputes during Chat polls: {skill_delta}"
+        );
+        // On the Memory page itself the generation-keyed ensure
+        // computes once, then steady calls are free.
+        library::ensure_memory_filtered(&mut s);
+        let g = s.library.memory.filtered_gen;
+        library::ensure_memory_filtered(&mut s);
+        library::ensure_memory_filtered(&mut s);
+        assert_eq!(s.library.memory.filtered_gen, g, "steady ensure is a hit");
+        assert!(s.library.memory.filtered_fresh);
+    }
+
+    #[test]
+    fn identical_relist_replies_skip_rebuilds() {
+        // F6: an identical 3s relist must not rebuild the roster or
+        // re-fold sessions (hash-skip), while a changed reply applies
+        // with the max-recency rule intact.
+        use serde_json::json;
+        let mut s = demo_state();
+        let bots_arr = vec![
+            json!({ "id": "launch-bot", "is_default": true, "agents_md": "" }),
+            json!({ "id": "data-bot", "is_default": false, "agents_md": "" }),
+        ];
+        assert!(
+            apply_bots(&mut s, &bots_arr),
+            "first apply swaps demo roster"
+        );
+        assert_eq!(s.bots.len(), 2);
+        // A full re-apply would restore data-bot from the reply; the
+        // hash-skip leaves the (locally shrunk) roster untouched.
+        s.bots.retain(|b| b.id != "data-bot");
+        let c0 = BOTS_APPLY_COUNT.load(Ordering::Relaxed);
+        assert!(!apply_bots(&mut s, &bots_arr), "identical reply: unchanged");
+        assert_eq!(s.bots.len(), 1, "hash-skip did not rebuild the roster");
+        let delta = BOTS_APPLY_COUNT.load(Ordering::Relaxed) - c0;
+        assert!(delta < 100, "bots rebuilt during identical relist: {delta}");
+        // A changed reply applies again.
+        let bots2 = vec![
+            json!({ "id": "launch-bot", "is_default": true, "agents_md": "" }),
+            json!({ "id": "data-bot", "is_default": false, "agents_md": "" }),
+            json!({ "id": "media-bot", "is_default": false, "agents_md": "" }),
+        ];
+        assert!(apply_bots(&mut s, &bots2), "changed reply applies");
+        assert_eq!(s.bots.len(), 3);
+        // Sessions: identical reply keeps a session that only exists
+        // locally (a full apply would retain-remove it).
+        let sess = || {
+            vec![json!({
+                "id": "c1", "bot": "launch-bot", "kind": "chat",
+                "title": "One", "status": "idle", "updated_at_ms": 100
+            })]
+        };
+        apply_sessions(&mut s, &sess());
+        let mut local = Session::default();
+        local.id = "local-1".into();
+        local.bot = "launch-bot".into();
+        local.kind = Some("chat".into());
+        s.sessions.push(local);
+        let c0 = SESSIONS_APPLY_COUNT.load(Ordering::Relaxed);
+        assert!(
+            !apply_sessions(&mut s, &sess()),
+            "identical reply: unchanged"
+        );
+        assert!(
+            s.session("local-1").is_some(),
+            "hash-skip kept the local-only session"
+        );
+        let delta = SESSIONS_APPLY_COUNT.load(Ordering::Relaxed) - c0;
+        assert!(
+            delta < 100,
+            "sessions rebuilt during identical relist: {delta}"
+        );
+        // Changed reply (older stamp): applies, max-recency keeps 100.
+        let older = vec![json!({
+            "id": "c1", "bot": "launch-bot", "kind": "chat",
+            "title": "One", "status": "idle", "updated_at_ms": 50
+        })];
+        apply_sessions(&mut s, &older);
+        assert_eq!(
+            s.session("c1").expect("c1").updated_at_ms,
+            100,
+            "max recency preserved across relists"
+        );
+    }
+
+    #[test]
+    fn chat_order_cache_skips_recompute_on_identical_poll() {
+        // F6: unchanged (sessions fingerprint, query) polls skip the
+        // collect+sort and leave `chat_order_gen` put; a recency
+        // change recomputes and bumps exactly once.
+        let mut s = demo_state();
+        // ≥2 chats with distinct stamps (the demo seed holds one).
+        for (id, updated) in [("c-a", 1_000i64), ("c-b", 2_000), ("c-c", 3_000)] {
+            let mut ses = Session::default();
+            ses.id = id.into();
+            ses.bot = "launch-bot".into();
+            ses.kind = Some("chat".into());
+            ses.status = "idle".into();
+            ses.updated_at_ms = updated;
+            s.sessions.push(ses);
+        }
+        assert!(refresh_chat_order(&mut s));
+        let gen0 = s.chat_order_gen;
+        let c0 = CHAT_ORDER_RECOMPUTES.load(Ordering::Relaxed);
+        for _ in 0..100 {
+            assert!(!refresh_chat_order(&mut s), "steady poll: no order change");
+        }
+        assert_eq!(s.chat_order_gen, gen0);
+        let delta = CHAT_ORDER_RECOMPUTES.load(Ordering::Relaxed) - c0;
+        assert!(
+            delta < 100,
+            "chat order recomputed {delta} times on identical polls"
+        );
+        // A direct recency write (the shape local sends/deltas make)
+        // is picked up by the fingerprint and bumps the gen once:
+        // stamp the currently-last chat newest.
+        let last = s.chat_order.last().expect("a chat").clone();
+        s.session_mut(&last).unwrap().updated_at_ms = i64::MAX - 1;
+        assert!(refresh_chat_order(&mut s), "recency change reorders");
+        assert_eq!(s.chat_order_gen, gen0 + 1);
+        assert_eq!(s.chat_order[0], last);
+    }
+
+    #[test]
+    fn eviction_prunes_fold_indexes_and_rebases_window() {
+        // F9: dropping head items rebases `visible_from` and rebuilds
+        // the fold indexes — no stale entries, no unbounded maps.
+        let mut s = demo_state();
+        let mut ses = Session::default();
+        ses.id = "s-evict".into();
+        ses.bot = "data-bot".into();
+        ses.kind = Some("chat".into());
+        ses.status = "idle".into();
+        ses.items = (0..1000)
+            .map(|i| {
+                if i % 2 == 0 {
+                    Item::User {
+                        key: format!("u/{i}"),
+                        turn: format!("u{i}"),
+                        text: format!("user {i}"),
+                        reactions: Vec::new(),
+                    }
+                } else {
+                    Item::Tool {
+                        key: format!("t/{i}"),
+                        call: format!("c{i}"),
+                        label: format!("tool {i}"),
+                        ok: Some(true),
+                        output: String::new(),
+                        guardian: None,
+                        phrase: String::new(),
+                        intent: String::new(),
+                    }
+                }
+            })
+            .collect();
+        ses.visible_from = 900;
+        ses.rebuild_item_index();
+        assert_eq!(ses.turn_index.len(), 500);
+        s.sessions.push(ses);
+        enforce_retained_item_caps(&mut s);
+        let ses = s.session("s-evict").unwrap();
+        assert_eq!(ses.items.len(), MAX_ITEMS_PER_IDLE_SESSION, "capped at 300");
+        assert_eq!(
+            ses.visible_from, 200,
+            "window rebased by the 700 dropped head items"
+        );
+        assert!(
+            ses.turn_index.len() <= ses.items.len(),
+            "turn index pruned to kept items: {} > {}",
+            ses.turn_index.len(),
+            ses.items.len()
+        );
+        assert!(ses.tool_index.len() <= ses.items.len());
+        assert_eq!(ses.turn_index.len(), 150, "only kept user turns indexed");
+        assert_eq!(ses.tool_index.len(), 150, "only kept tool calls indexed");
+        // Kept entries point at the right (shifted) items; dropped
+        // turns are gone (no stale self-heal entries either).
+        let ses = s.session_mut("s-evict").unwrap();
+        assert_eq!(ses.user_item_idx("u998"), Some(298));
+        assert_eq!(ses.tool_item_idx("c999"), Some(299));
+        assert_eq!(ses.user_item_idx("u0"), None, "dropped turn not indexed");
+        assert_eq!(ses.turn_index.len(), 150, "lookup added no stale entry");
+    }
+
+    #[test]
+    fn settings_closed_dropdowns_build_no_menu_and_cache_options() {
+        // F10: with every dropdown closed, no menu elements mount,
+        // and the model-options cache is a hit across steady polls.
+        let mut s = demo_state();
+        s.page = Page::Settings;
+        s.last_page = Page::Settings;
+        let bot = s.display_bot();
+        s.last_page_bot = bot;
+        s.models = vec![ModelEntry {
+            id: "m1".into(),
+            ..Default::default()
+        }];
+        let mut r = Runtime::new(
+            s,
+            view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("settings-val-model").is_some(),
+            "model pill mounted (Basics/General field rendered)"
+        );
+        for menu in [
+            "settings-model-menu",
+            "settings-wot-menu",
+            "settings-web-search-menu",
+            "settings-effort-menu",
+        ] {
+            assert!(r.find(menu).is_none(), "closed dropdown builds no {menu}");
+        }
+        assert!(r.state.settings.model_opts_valid, "options cache computed");
+        let g = r.state.settings.model_opts_cache_gen;
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            r.state.settings.model_opts_cache_gen, g,
+            "steady Settings polls hit the model-options cache"
+        );
+    }
+
+    #[test]
     fn retained_item_caps_evict_idle_and_refetch_restores() {
         use serde_json::json;
         use std::io::Read;
@@ -22568,6 +23134,7 @@ mod tests {
             primary: None,
             secondary: None,
             session_approvable: true,
+            session_pattern: None,
         });
         s.sessions.push(old);
         s.sessions.push(guarded);

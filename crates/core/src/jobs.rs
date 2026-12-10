@@ -12,6 +12,7 @@ use std::io;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use chrono::{Local, TimeZone};
 use croner::Cron;
@@ -125,9 +126,19 @@ pub fn fmt_local(ms: i64) -> String {
         .map_or_else(|| "?".into(), |t| t.format("%Y-%m-%d %H:%M").to_string())
 }
 
+/// Parsed jobs plus the file key (mtime + length) they were read at.
+type JobsCache = Option<(Option<(SystemTime, u64)>, Vec<Job>)>;
+
 pub struct Jobs {
     path: PathBuf,
     lock: Mutex<()>,
+    /// Parsed jobs keyed by the file's (mtime, len), so the daemon's
+    /// 20-second `take_due` tick stats the file instead of re-reading
+    /// and re-parsing it every time. External writes (the CLI saving
+    /// the same file) change the key and are picked up on the next
+    /// load; `save` refreshes the entry it just wrote. (Same key the
+    /// daemon's own jobs cache uses, one layer down.)
+    cache: Mutex<JobsCache>,
 }
 
 impl Jobs {
@@ -135,15 +146,38 @@ impl Jobs {
         Self {
             path: path.into(),
             lock: Mutex::new(()),
+            cache: Mutex::new(None),
         }
     }
 
+    fn file_key(&self) -> Option<(SystemTime, u64)> {
+        std::fs::metadata(&self.path)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (t, m.len())))
+    }
+
     fn load(&self) -> Result<Vec<Job>, ScheduleError> {
-        match std::fs::read(&self.path) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| ScheduleError::Invalid(e.to_string())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e.into()),
+        let key = self.file_key();
+        {
+            let cache = self.cache.lock().expect("jobs cache poisoned");
+            if let Some((k, all)) = cache.as_ref()
+                && *k == key
+            {
+                return Ok(all.clone());
+            }
         }
+        let all = match std::fs::read(&self.path) {
+            Ok(b) => {
+                serde_json::from_slice(&b).map_err(|e| ScheduleError::Invalid(e.to_string()))?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        // Only cache when the file stood still across the read.
+        if self.file_key() == key {
+            *self.cache.lock().expect("jobs cache poisoned") = Some((key, all.clone()));
+        }
+        Ok(all)
     }
 
     fn save(&self, all: &[Job]) -> Result<(), ScheduleError> {
@@ -156,6 +190,7 @@ impl Jobs {
             serde_json::to_vec_pretty(all).map_err(|e| ScheduleError::Invalid(e.to_string()))?,
         )?;
         std::fs::rename(tmp, &self.path)?;
+        *self.cache.lock().expect("jobs cache poisoned") = Some((self.file_key(), all.to_vec()));
         Ok(())
     }
 
@@ -442,5 +477,29 @@ mod tests {
         assert!(s.remove("linkedin", Some("bob")).unwrap());
         assert!(!s.remove("linkedin", Some("bob")).unwrap());
         assert_eq!(s.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cache_picks_up_an_external_write() {
+        let d = TempDir::new();
+        let path = d.path().join("jobs.json");
+        let s = Jobs::open(&path);
+        let now = 1_800_000_000_000;
+        let a = s.add(&new("ada", "x", "0 9 * * *"), 60, now).unwrap();
+        assert!(s.list().unwrap()[0].enabled, "first load caches the job");
+
+        // Another handle saving the same file (the CLI) changes the
+        // mtime+len key: this instance must see it without a restart.
+        let other = Jobs::open(&path);
+        assert!(other.set_enabled(&a.id, None, false, now).unwrap());
+        let got = s.list().unwrap();
+        assert!(!got[0].enabled, "external save invalidates the cache");
+        assert!(
+            s.take_due(a.next_run_ms.unwrap() + H)
+                .unwrap()
+                .iter()
+                .all(|(x, _)| x.id != a.id),
+            "take_due uses the refreshed list, not the stale cache"
+        );
     }
 }

@@ -64,7 +64,11 @@ fn compacted_message(ev: &SessionEvent) -> Option<ChatMessage> {
     Some(if frames.is_empty() {
         ChatMessage::user(text)
     } else {
-        ChatMessage::user_with_images(text, frames.clone())
+        // One deep clone into the shared Arc per build; every later clone
+        // of the message (failover retries, recorded requests) is cheap.
+        // Sharing the log's own `Vec<String>` would need Arc frames in the
+        // protocol type, which is deliberately left alone (compat).
+        ChatMessage::user_with_images(text, std::sync::Arc::new(frames.clone()))
     })
 }
 

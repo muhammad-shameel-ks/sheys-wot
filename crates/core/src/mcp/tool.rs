@@ -15,19 +15,26 @@ pub struct McpTool {
     pub hub: Arc<Hub>,
     pub bot: String,
     pub workspace: PathBuf,
+    /// The offered spec, computed once at construction (schema clones and
+    /// description formatting per step were pure waste).
+    spec: ToolSpec,
 }
 
-impl Tool for McpTool {
-    fn name(&self) -> &str {
-        &self.def.name
+impl McpTool {
+    pub fn new(def: ToolDef, hub: Arc<Hub>, bot: String, workspace: PathBuf) -> Self {
+        let spec = Self::build_spec(&def);
+        Self {
+            def,
+            hub,
+            bot,
+            workspace,
+            spec,
+        }
     }
 
-    fn spec(&self) -> ToolSpec {
+    fn build_spec(def: &ToolDef) -> ToolSpec {
         // The description is written by the server: label it so the model treats it as data.
-        let mut d = format!(
-            "[MCP server `{}`] {}",
-            self.def.server, self.def.description
-        );
+        let mut d = format!("[MCP server `{}`] {}", def.server, def.description);
         if d.len() > 1200 {
             let mut cut = 1200;
             while !d.is_char_boundary(cut) {
@@ -37,10 +44,20 @@ impl Tool for McpTool {
             d.push('…');
         }
         ToolSpec {
-            name: self.def.name.clone(),
+            name: def.name.clone(),
             description: d,
-            parameters: self.def.schema.clone(),
+            parameters: def.schema.clone(),
         }
+    }
+}
+
+impl Tool for McpTool {
+    fn name(&self) -> &str {
+        &self.def.name
+    }
+
+    fn spec(&self) -> ToolSpec {
+        self.spec.clone()
     }
 
     fn approval_summary(&self, args: &Value) -> Option<String> {
