@@ -33,6 +33,13 @@ pub struct McpState {
     pub form_global: bool,
     pub form_oauth: bool,
     pub callback_url: TextEdit,
+    /// Live table filter (toolbar search field).
+    pub query: TextEdit,
+    /// `(scope, name)` of the server loaded into the add form for
+    /// editing, if any. The daemon's `set_mcp` is an add-or-replace
+    /// upsert by (scope, name), so editing needs no new op: same
+    /// scope is a single replace, a scope change is remove + set.
+    pub editing: Option<(String, String)>,
 }
 
 impl Default for McpState {
@@ -52,6 +59,8 @@ impl Default for McpState {
             form_global: false,
             form_oauth: false,
             callback_url: TextEdit::new(""),
+            query: TextEdit::new(""),
+            editing: None,
         }
     }
 }
@@ -159,8 +168,44 @@ pub fn handle_mcp(s: &mut State, msg: &Value) -> bool {
     }
 }
 
+/// Reset the add/edit form's text fields (the toggles stay put, as
+/// they always have after a successful add).
+fn reset_form_texts(s: &mut State) {
+    s.mcp.form_name = TextEdit::new("");
+    s.mcp.form_target = TextEdit::new("");
+    s.mcp.form_args = TextEdit::new("");
+}
+
+/// Load a server into the add form for editing. The daemon reports a
+/// local target as `command + args` joined with spaces (`describe`),
+/// so the first token goes back to Target and the rest to Args; an
+/// http target is a URL and Args stays empty.
+fn start_edit(s: &mut State, name: &str, scope: &str, target: &str, oauth: bool) {
+    let (target_text, args_text) = if target.starts_with("http") {
+        (target.to_string(), String::new())
+    } else {
+        let mut parts = target.split_whitespace();
+        let first = parts.next().unwrap_or_default().to_string();
+        (first, parts.collect::<Vec<_>>().join(" "))
+    };
+    s.mcp.form_name = TextEdit::new(name);
+    s.mcp.form_target = TextEdit::new(&target_text);
+    s.mcp.form_args = TextEdit::new(&args_text);
+    s.mcp.form_global = scope == "global";
+    s.mcp.form_oauth = oauth;
+    s.mcp.editing = Some((scope.to_string(), name.to_string()));
+    s.mcp.status = format!("Editing {name} — change the target or scope, then save.");
+    s.mcp.status_error = false;
+}
+
 fn add_server(s: &mut State) {
-    let name = s.mcp.form_name.text.trim().to_string();
+    let editing = s.mcp.editing.clone();
+    // While editing, the name is the server's identity (fixed text in
+    // the form); scope may still change.
+    let name = match &editing {
+        Some((_, edit_name)) => edit_name.clone(),
+        None => s.mcp.form_name.text.trim().to_string(),
+    };
     let target = s.mcp.form_target.text.trim().to_string();
     if name.is_empty() || target.is_empty() {
         s.mcp.status =
@@ -182,6 +227,22 @@ fn add_server(s: &mut State) {
     } else {
         serde_json::json!({ "command": target, "args": args })
     };
+    // Editing reuses the daemon's add-or-replace upsert (`set_mcp`
+    // keyed by (scope, name)); a scope change first removes the old
+    // (scope, name) entry, then sets the new one.
+    if let Some((old_scope, old_name)) = &editing {
+        if old_scope != scope {
+            send_op(
+                s,
+                serde_json::json!({
+                    "type": "remove_mcp",
+                    "bot": bot.clone(),
+                    "scope": old_scope,
+                    "name": old_name,
+                }),
+            );
+        }
+    }
     send_op(
         s,
         serde_json::json!({
@@ -192,10 +253,13 @@ fn add_server(s: &mut State) {
             "spec": spec,
         }),
     );
-    s.mcp.form_name = TextEdit::new("");
-    s.mcp.form_target = TextEdit::new("");
-    s.mcp.form_args = TextEdit::new("");
-    s.mcp.status = format!("Added {name}.");
+    reset_form_texts(s);
+    s.mcp.status = if editing.is_some() {
+        s.mcp.editing = None;
+        format!("Updated {name}.")
+    } else {
+        format!("Added {name}.")
+    };
     s.mcp.status_error = false;
     refresh(s);
 }
@@ -262,26 +326,105 @@ fn field_label(key: &str, label: &str) -> El {
         .color(c(TEXT2))
 }
 
-fn server_card(s: &State, srv: &McpServer, idx: usize) -> El {
+/// Visible server indices for the toolbar search: name-prefix hits
+/// first (the `@`-popup ranking), then the rest in list order —
+/// name substrings plus target, scope-label and status-label
+/// substrings, all case-insensitive. An empty query shows all.
+fn mcp_visible_indices(servers: &[McpServer], query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return (0..servers.len()).collect();
+    }
+    let qk = mention_key(query);
+    let mut prefix: Vec<usize> = Vec::new();
+    let mut rest: Vec<usize> = Vec::new();
+    for (i, srv) in servers.iter().enumerate() {
+        let name_key = mention_key(&srv.name);
+        let pretty_key = mention_key(&prettify(&srv.name));
+        if name_key.starts_with(&qk) || pretty_key.starts_with(&qk) {
+            prefix.push(i);
+            continue;
+        }
+        let scope_text = if srv.scope == "global" {
+            "Every wot"
+        } else {
+            "This wot"
+        };
+        let status_text = match srv.status.as_str() {
+            "connected" => "Connected",
+            "needs_auth" => "Needs sign-in",
+            "failed" => "Failed",
+            "off" => "Off",
+            other => other,
+        };
+        if name_key.contains(&qk)
+            || pretty_key.contains(&qk)
+            || srv.target.to_lowercase().contains(&q)
+            || scope_text.to_lowercase().contains(&q)
+            || srv.scope.to_lowercase().contains(&q)
+            || status_text.to_lowercase().contains(&q)
+            || srv.status.to_lowercase().contains(&q)
+        {
+            rest.push(i);
+        }
+    }
+    prefix.extend(rest);
+    prefix
+}
+
+fn th_label(key: &str, label: &str) -> El {
+    text(label.to_string())
+        .key(key.to_string())
+        .font(body(13.0, 500.0))
+        .color(c(TEXT3))
+        .shrink()
+}
+
+fn table_header() -> El {
+    row()
+        .key("mcp-table-head")
+        .w_full()
+        .h(36.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            th_label("mcp-th-name", "Name")
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(th_label("mcp-th-scope", "Scope"))
+        .child(th_label("mcp-th-status", "Status"))
+        .child(th_label("mcp-th-tools", "Tools"))
+        .child(
+            th_label("mcp-th-target", "Target")
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(th_label("mcp-th-actions", "Actions"))
+}
+
+fn server_row(s: &State, srv: &McpServer, idx: usize) -> El {
     let expanded = s.mcp.expanded.contains(&format!("tools/{}", srv.name));
     let armed = s.mcp.armed.contains(&format!("rm/{}", srv.name));
-    let delay = 0.04 + idx as f32 * 0.04;
-    let mut card = col()
-        .key(format!("mcp-server/{}", srv.name))
-        .w_full()
-        .radius(18.0)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
-        .px(18.0)
-        .py(14.0)
-        .gap(8.0)
-        .transition(enter_snap())
-        .enter_in_instant()
-        .enter_delay(delay);
+    let delay = idx as f32 * 0.03;
+    let count_text = text(format!(
+        "{} tool{}",
+        srv.tools.len(),
+        if srv.tools.len() == 1 { "" } else { "s" }
+    ))
+    .key(format!("mcp-tools-count/{}", srv.name))
+    .font(body(12.0, 400.0))
+    .color(c(MUTED))
+    .shrink();
 
     let mut head = row()
         .key(format!("mcp-server-head/{}", srv.name))
         .w_full()
+        .min_h(44.0)
+        .px(12.0)
         .gap(8.0)
         .center_y()
         .child(
@@ -295,86 +438,83 @@ fn server_card(s: &State, srv: &McpServer, idx: usize) -> El {
                 .truncate(),
         )
         .child(scope_pill(srv))
-        .child(status_pill(srv))
-        .child(
-            text(format!(
-                "{} tool{}",
-                srv.tools.len(),
-                if srv.tools.len() == 1 { "" } else { "s" }
-            ))
-            .key(format!("mcp-tools-count/{}", srv.name))
-            .font(body(12.0, 400.0))
-            .color(c(MUTED)),
-        );
-    if !srv.tools.is_empty() {
+        .child(status_pill(srv));
+    if srv.tools.is_empty() {
+        head = head.child(count_text);
+    } else {
         let toggle_name = srv.name.clone();
+        let chevron_key = format!("mcp-tools-chevron/{toggle_name}");
         head = head.child(
-            mini_pill(
-                &format!("mcp-tools-toggle/{toggle_name}"),
-                if expanded { "Hide tools" } else { "Show tools" },
-                expanded,
-                move |st: &mut State| {
+            row()
+                .key(format!("mcp-tools-toggle/{toggle_name}"))
+                .role("button")
+                .label(if expanded { "Hide tools" } else { "Show tools" })
+                .gap(4.0)
+                .center_y()
+                .shrink()
+                .on_press(move |st: &mut State| {
                     let k = format!("tools/{toggle_name}");
                     if !st.mcp.expanded.remove(&k) {
                         st.mcp.expanded.insert(k);
                     }
-                },
-            )
-            .transition(enter_snap())
-            .enter_in_instant(),
+                })
+                .child(count_text)
+                .child(centre_chevron(&chevron_key, expanded)),
         );
     }
-    card = card.child(head);
-
-    if !srv.detail.is_empty() {
-        card = card.child(
-            text(srv.detail.clone())
-                .key(format!("mcp-server-detail/{}", srv.name))
-                .font(body(12.5, 400.0))
-                .color(c(TEXT2))
-                .w_full(),
-        );
-    }
-    card = card.child(
+    head = head.child(
         text(srv.target.clone())
             .key(format!("mcp-server-target/{}", srv.name))
             .font(body(12.0, 400.0).mono())
             .color(c(TEXT3))
-            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
             .truncate(),
     );
 
-    if expanded && !srv.tools.is_empty() {
-        let mut tools = row()
-            .key(format!("mcp-tools/{}", srv.name))
-            .w_full()
-            .flex_wrap()
-            .gap(6.0);
-        for tool in &srv.tools {
-            tools = tools.child(
-                el().key(format!("mcp-tool/{}/{}", srv.name, tool))
-                    .h(24.0)
-                    .px(9.0)
-                    .center()
-                    .radius(12.0)
-                    .fill(c("#101010"))
-                    .border(1.0, c(BORDER2))
-                    .child(
-                        text(tool.clone())
-                            .font(body(11.5, 400.0).mono())
-                            .color(c(TEXT2)),
-                    ),
-            );
-        }
-        card = card.child(tools);
-    }
-
     let mut actions = row()
         .key(format!("mcp-actions/{}", srv.name))
-        .w_full()
-        .flex_wrap()
-        .gap(8.0)
-        .center_y();
+        .gap(6.0)
+        .center_y()
+        .shrink();
+
+    // Edit loads the server into the add form below; saving reuses
+    // the daemon's `set_mcp` upsert (remove + set on a scope change).
+    {
+        let edit_name = srv.name.clone();
+        let edit_scope = srv.scope.clone();
+        let edit_target = srv.target.clone();
+        let edit_oauth = srv.oauth;
+        let is_editing = s.mcp.editing.as_ref() == Some(&(edit_scope.clone(), edit_name.clone()));
+        let (fill, border_c, fg, hover) = if is_editing {
+            (c("#f5f5f5"), c("#f5f5f5"), c("#111111"), c("#ffffff"))
+        } else {
+            (c("#1a1a1a"), c(BORDER3), c(TEXT), c("#2a2a2a"))
+        };
+        actions = actions.child(
+            el().key(format!("mcp-edit/{edit_name}"))
+                .role("button")
+                .label("Edit")
+                .h(30.0)
+                .px(11.0)
+                .center()
+                .radius(15.0)
+                .fill(fill)
+                .border(1.0, border_c)
+                .hover_fill(hover)
+                .press_scale(0.96)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    start_edit(st, &edit_name, &edit_scope, &edit_target, edit_oauth);
+                    tx.scroll_key_to("mcp-add", 16.0);
+                })
+                .child(text("Edit".to_string()).font(body(13.0, 600.0)).color(fg))
+                .transition(enter_snap())
+                .enter_in_instant(),
+        );
+    }
 
     let turn_on = srv.status == "off";
     let toggle_name = srv.name.clone();
@@ -523,7 +663,64 @@ fn server_card(s: &State, srv: &McpServer, idx: usize) -> El {
             .enter_in_instant(),
         );
     }
-    card = card.child(actions);
+    head = head.child(actions);
+
+    let mut row_col = col()
+        .key(format!("mcp-server/{}", srv.name))
+        .w_full()
+        .transition(enter_snap())
+        .enter_in_instant()
+        .enter_delay(delay)
+        .child(head);
+
+    if expanded && (!srv.detail.is_empty() || !srv.tools.is_empty()) {
+        let mut detail = col()
+            .key(format!("mcp-server-detail-wrap/{}", srv.name))
+            .w_full()
+            .px(12.0)
+            .pb(12.0)
+            .gap(8.0)
+            .transition(enter_snap())
+            .enter_in_instant()
+            .child(hairline_el(
+                &format!("mcp-server-detail-hairline/{}", srv.name),
+                BORDER,
+            ));
+        if !srv.detail.is_empty() {
+            detail = detail.child(wrap_text(
+                &format!("mcp-server-detail/{}", srv.name),
+                &srv.detail,
+                c(TEXT2),
+                body(12.5, 400.0),
+                None,
+            ));
+        }
+        if !srv.tools.is_empty() {
+            let mut tools = row()
+                .key(format!("mcp-tools/{}", srv.name))
+                .w_full()
+                .flex_wrap()
+                .gap(6.0);
+            for tool in &srv.tools {
+                tools = tools.child(
+                    el().key(format!("mcp-tool/{}/{}", srv.name, tool))
+                        .h(24.0)
+                        .px(9.0)
+                        .center()
+                        .radius(12.0)
+                        .fill(c("#101010"))
+                        .border(1.0, c(BORDER2))
+                        .child(
+                            text(tool.clone())
+                                .font(body(11.5, 400.0).mono())
+                                .color(c(TEXT2)),
+                        ),
+                );
+            }
+            detail = detail.child(tools);
+        }
+        row_col = row_col.child(detail);
+    }
 
     if !s.mcp.auth_url.is_empty() && s.mcp.auth_name == srv.name {
         let auth_name = srv.name.clone();
@@ -550,53 +747,61 @@ fn server_card(s: &State, srv: &McpServer, idx: usize) -> El {
                     .font(body(12.0, 600.0))
                     .color(c(TEXT)),
             );
-        card = card.child(
+        row_col = row_col.child(
             col()
-                .key(format!("mcp-auth/{auth_name}"))
+                .key(format!("mcp-auth-wrap/{auth_name}"))
                 .w_full()
-                .radius(12.0)
-                .fill(c("#101010"))
-                .border(1.0, c(BORDER2))
                 .px(12.0)
-                .py(10.0)
-                .gap(8.0)
-                .transition(enter_snap())
-                .enter_in_instant()
+                .pb(12.0)
                 .child(
-                    text(s.mcp.auth_url.clone())
-                        .key(format!("mcp-auth-url/{auth_name}"))
-                        .font(body(12.0, 400.0).mono())
-                        .color(c(TEXT2))
+                    col()
+                        .key(format!("mcp-auth/{auth_name}"))
                         .w_full()
-                        .truncate(),
-                )
-                .child(
-                    row()
-                        .key(format!("mcp-auth-row/{auth_name}"))
-                        .w_full()
+                        .radius(12.0)
+                        .fill(c("#101010"))
+                        .border(1.0, c(BORDER2))
+                        .px(12.0)
+                        .py(10.0)
                         .gap(8.0)
-                        .center_y()
+                        .transition(enter_snap())
+                        .enter_in_instant()
                         .child(
-                            text(
-                                "Finish signing in in your browser; the server connects by itself."
-                                    .to_string(),
-                            )
-                            .key(format!("mcp-auth-hint/{auth_name}"))
-                            .font(body(12.0, 400.0))
-                            .color(c(MUTED))
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
+                            text(s.mcp.auth_url.clone())
+                                .key(format!("mcp-auth-url/{auth_name}"))
+                                .font(body(12.0, 400.0).mono())
+                                .color(c(TEXT2))
+                                .w_full()
+                                .truncate(),
                         )
-                        .child(copy_btn),
+                        .child(
+                            row()
+                                .key(format!("mcp-auth-row/{auth_name}"))
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    text(
+                                        "Finish signing in in your browser; the server connects by itself."
+                                            .to_string(),
+                                    )
+                                    .key(format!("mcp-auth-hint/{auth_name}"))
+                                    .font(body(12.0, 400.0))
+                                    .color(c(MUTED))
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0),
+                                )
+                                .child(copy_btn),
+                        ),
                 ),
         );
     }
 
-    card
+    row_col
 }
 
 fn add_card(s: &State) -> El {
+    let editing_name = s.mcp.editing.as_ref().map(|(_, n)| n.clone());
     let name_field = text_input(&s.mcp.form_name, body(13.5, 400.0))
         .key("mcp-form-name")
         .label("Server name")
@@ -679,6 +884,61 @@ fn add_card(s: &State) -> El {
             },
         ));
 
+    // While editing, the name is the server's fixed identity — shown
+    // as fixed text in a field-shaped box, never an editable field.
+    let name_el = match &editing_name {
+        Some(edit_name) => el()
+            .key("mcp-form-name")
+            .h(40.0)
+            .px(12.0)
+            .center_y()
+            .radius(10.0)
+            .fill(c("#101010"))
+            .border(1.0, c(BORDER2))
+            .child(
+                text(edit_name.clone())
+                    .font(body(13.5, 400.0))
+                    .color(c(TEXT))
+                    .shrink(),
+            ),
+        None => name_field,
+    };
+    let title_text = match &editing_name {
+        Some(edit_name) => format!("Edit {edit_name}"),
+        None => "Add a server".to_string(),
+    };
+    let submit_label = if editing_name.is_some() {
+        "Save server"
+    } else {
+        "Add server"
+    };
+    let mut add_row = row()
+        .key("mcp-add-row")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(pill_button(
+            "mcp-add-btn".into(),
+            submit_label.into(),
+            true,
+            |st: &mut State| add_server(st),
+        ));
+    if editing_name.is_some() {
+        add_row = add_row.child(pill_button(
+            "mcp-edit-cancel".into(),
+            "Cancel".into(),
+            false,
+            |st: &mut State| {
+                st.mcp.editing = None;
+                reset_form_texts(st);
+                st.mcp.form_global = false;
+                st.mcp.form_oauth = false;
+                st.mcp.status.clear();
+                st.mcp.status_error = false;
+            },
+        ));
+    }
+
     col()
         .key("mcp-add")
         .w_full()
@@ -692,31 +952,19 @@ fn add_card(s: &State) -> El {
         .enter_in_instant()
         .enter_delay(0.12)
         .child(
-            text("Add a server".to_string())
+            text(title_text)
                 .key("mcp-add-title")
                 .font(body(15.0, 600.0))
                 .color(c(TEXT)),
         )
         .child(field_label("mcp-form-name-label", "Name"))
-        .child(name_field)
+        .child(name_el)
         .child(field_label("mcp-form-target-label", "Target"))
         .child(target_field)
         .child(field_label("mcp-form-args-label", "Args"))
         .child(args_field)
         .child(options)
-        .child(
-            row()
-                .key("mcp-add-row")
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(pill_button(
-                    "mcp-add-btn".into(),
-                    "Add server".into(),
-                    true,
-                    |st: &mut State| add_server(st),
-                )),
-        )
+        .child(add_row)
         .child(
             text(
                 "Credentials go in the vault as {{secret:NAME}} — literal keys are refused."
@@ -818,6 +1066,9 @@ pub fn view(s: &State) -> El {
                     st.mcp.loaded_bot = bot_id.clone();
                     st.mcp.auth_url.clear();
                     st.mcp.auth_name.clear();
+                    st.mcp.query.clear();
+                    st.mcp.query.focused = false;
+                    st.mcp.editing = None;
                     refresh(st);
                 },
             )
@@ -828,6 +1079,27 @@ pub fn view(s: &State) -> El {
     }
     root = root.child(chips);
 
+    let (search_bw, search_bc) = if s.mcp.query.focused {
+        (1.5, TEXT)
+    } else {
+        (1.0, BORDER2)
+    };
+    let search_field = text_input(&s.mcp.query, body(13.0, 400.0))
+        .key("mcp-search")
+        .label("Search servers")
+        .placeholder("Search servers\u{2026}", c(TEXT3))
+        .color(c(TEXT))
+        .align_y(Align::Center)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(36.0)
+        .px(14.0)
+        .radius(18.0)
+        .fill(c(SURFACE2))
+        .border(search_bw, c(search_bc))
+        .motion(motion::SNAP)
+        .on_edit(|st: &mut State| &mut st.mcp.query);
     let toolbar = row()
         .key("mcp-toolbar")
         .w_full()
@@ -836,6 +1108,7 @@ pub fn view(s: &State) -> El {
         .transition(enter_snap())
         .enter_in_instant()
         .enter_delay(0.03)
+        .child(search_field)
         .child(pill_button(
             "mcp-refresh".into(),
             "Refresh".into(),
@@ -878,31 +1151,53 @@ pub fn view(s: &State) -> El {
         );
     }
 
+    // One grouped table: header, hairline-separated rows, and the
+    // empty / no-match states as rows inside the same card.
+    let visible = mcp_visible_indices(&s.mcp.servers, &s.mcp.query.text);
+    let mut table = col()
+        .key("mcp-table")
+        .w_full()
+        .radius(12.0)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .enter_in_instant()
+        .enter_delay(0.04)
+        .child(table_header());
     if s.mcp.servers.is_empty() {
-        root = root.child(
-            col()
-                .key("mcp-empty")
-                .w_full()
-                .radius(18.0)
-                .fill(c(SURFACE))
-                .border(1.0, c(BORDER2))
-                .px(18.0)
-                .py(14.0)
-                .transition(enter_snap())
-                .enter_in_instant()
-                .enter_delay(0.04)
-                .child(
+        table = table
+            .child(hairline_el("mcp-table-div-empty", BORDER))
+            .child(
+                col().key("mcp-empty").w_full().px(12.0).py(14.0).child(
                     text("No MCP servers yet.".to_string())
                         .key("mcp-empty-text")
                         .font(body(13.0, 400.0))
                         .color(c(MUTED)),
                 ),
-        );
+            );
+    } else if visible.is_empty() {
+        table = table
+            .child(hairline_el("mcp-table-div-nomatch", BORDER))
+            .child(
+                text(format!("No servers match \"{}\"", s.mcp.query.text))
+                    .key("mcp-no-match")
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .w_full()
+                    .px(12.0)
+                    .py(12.0),
+            );
     } else {
-        for (i, srv) in s.mcp.servers.iter().enumerate() {
-            root = root.child(server_card(s, srv, i));
+        for (pos, &si) in visible.iter().enumerate() {
+            if pos > 0 {
+                table = table.child(hairline_el(&format!("mcp-table-div-{pos}"), BORDER));
+            } else {
+                table = table.child(hairline_el("mcp-table-div-head", BORDER));
+            }
+            table = table.child(server_row(s, &s.mcp.servers[si], pos));
         }
     }
+    root = root.child(table);
 
     root = root.child(add_card(s));
     root = root.child(callback_card(s));
@@ -959,5 +1254,262 @@ mod tests {
             &mut s,
             &serde_json::json!({ "type": "ack", "req_id": "r3" })
         ));
+    }
+
+    fn press_key(r: &mut rune::Runtime<State>, key: &str) {
+        let (x, y) = r.find(key).unwrap_or_else(|| panic!("press {key} present"));
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    fn type_text(r: &mut rune::Runtime<State>, text: &str) {
+        for ch in text.chars() {
+            r.key(rune::KeyEvent {
+                key: rune::Key::Text(ch.to_string()),
+                mods: rune::Mods::default(),
+            });
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    fn mcp_runtime(s: State) -> rune::Runtime<State> {
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        r
+    }
+
+    fn mcp_state() -> State {
+        let mut s = crate::demo_state();
+        s.page = Page::Mcp;
+        s.last_page = Page::Mcp;
+        let bot = s.display_bot();
+        s.last_page_bot = bot.clone();
+        s.mcp.loaded_bot = bot;
+        seed_demo(&mut s);
+        s
+    }
+
+    #[test]
+    fn mcp_filter_ranks_name_prefix_then_substrings() {
+        let s = mcp_state();
+        let sv = &s.mcp.servers;
+        assert_eq!(mcp_visible_indices(sv, ""), vec![0, 1, 2]);
+        assert_eq!(mcp_visible_indices(sv, "git"), vec![1]);
+        assert_eq!(mcp_visible_indices(sv, "FILE"), vec![0]);
+        // Target substring.
+        assert_eq!(mcp_visible_indices(sv, "server-filesystem"), vec![0]);
+        // Scope label and status label text.
+        assert_eq!(mcp_visible_indices(sv, "every"), vec![0]);
+        assert_eq!(mcp_visible_indices(sv, "needs sign-in"), vec![1]);
+        assert_eq!(mcp_visible_indices(sv, "zzz"), Vec::<usize>::new());
+        // Prefix hits rank ahead of substring hits, order kept within.
+        let custom = vec![
+            McpServer {
+                name: "xfile".into(),
+                ..sv[0].clone()
+            },
+            McpServer {
+                name: "filex".into(),
+                ..sv[1].clone()
+            },
+        ];
+        assert_eq!(mcp_visible_indices(&custom, "file"), vec![1, 0]);
+    }
+
+    #[test]
+    fn mcp_table_search_and_edit_prefill() {
+        let mut r = mcp_runtime(mcp_state());
+        for key in [
+            "mcp-table",
+            "mcp-th-name",
+            "mcp-th-scope",
+            "mcp-th-status",
+            "mcp-th-tools",
+            "mcp-th-target",
+            "mcp-th-actions",
+            "mcp-search",
+            "mcp-server-name/filesystem",
+            "mcp-server-name/github",
+            "mcp-server-target/github",
+            "mcp-scope-pill/filesystem",
+            "mcp-status-pill/filesystem",
+            "mcp-tools-count/filesystem",
+            "mcp-tools-toggle/filesystem",
+            "mcp-edit/github",
+            "mcp-toggle/filesystem",
+            "mcp-signin/github",
+            "mcp-signout/github",
+            "mcp-remove/legacy-weather",
+        ] {
+            assert!(r.find(key).is_some(), "present: {key}");
+        }
+
+        // Edit press loads the server into the form (target split
+        // back into command + args for local servers).
+        press_key(&mut r, "mcp-edit/filesystem");
+        assert_eq!(
+            r.state.mcp.editing,
+            Some(("global".to_string(), "filesystem".to_string()))
+        );
+        assert_eq!(r.state.mcp.form_name.text, "filesystem");
+        assert_eq!(r.state.mcp.form_target.text, "npx");
+        assert_eq!(
+            r.state.mcp.form_args.text,
+            "-y @modelcontextprotocol/server-filesystem /tmp"
+        );
+        assert!(r.state.mcp.form_global);
+        assert!(!r.state.mcp.form_oauth);
+        assert!(r.state.mcp.status.starts_with("Editing filesystem"));
+        assert!(
+            r.find("mcp-edit-cancel").is_some(),
+            "cancel shown while editing"
+        );
+
+        // Cancel clears the edit state and the form, sends nothing.
+        press_key(&mut r, "mcp-edit-cancel");
+        assert_eq!(r.state.mcp.editing, None);
+        assert!(r.state.mcp.form_name.text.is_empty());
+        assert!(r.state.mcp.form_target.text.is_empty());
+
+        // The tools chevron expands the tool chips.
+        press_key(&mut r, "mcp-tools-toggle/filesystem");
+        assert!(r.state.mcp.expanded.contains("tools/filesystem"));
+        assert!(r.find("mcp-tool/filesystem/read_file").is_some());
+
+        // Live search narrows the rows; a miss shows the no-match row.
+        press_key(&mut r, "mcp-search");
+        r.update(|s, _tx| {
+            s.mcp.query.focused = true;
+        });
+        r.frame(1.0 / 60.0);
+        type_text(&mut r, "git");
+        assert_eq!(r.state.mcp.query.text, "git");
+        assert!(
+            r.find("mcp-server-name/github").is_some(),
+            "matching row stays"
+        );
+        assert!(
+            r.find("mcp-server-name/filesystem").is_none(),
+            "filtered out"
+        );
+        r.update(|s, _tx| {
+            s.mcp.query.replace_text("zzz");
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("mcp-no-match").is_some(), "no-match row shown");
+        assert!(r.find("mcp-table-head").is_some(), "header stays");
+    }
+
+    /// Capture the ops `add_server` sends through a socket pair, in
+    /// order, as parsed JSON lines.
+    fn captured_ops(s: &mut State) -> std::os::unix::net::UnixStream {
+        use std::os::unix::net::UnixStream;
+        let (reader, writer) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .unwrap();
+        *s.writer.lock().unwrap() = Some(writer);
+        reader
+    }
+
+    fn drain_ops(reader: &mut std::os::unix::net::UnixStream) -> Vec<Value> {
+        use std::io::Read;
+        let mut text = String::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => text.push_str(std::str::from_utf8(&buf[..n]).unwrap()),
+                Err(_) => break,
+            }
+        }
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect()
+    }
+
+    fn op_types(ops: &[Value]) -> Vec<String> {
+        ops.iter()
+            .filter_map(|o| o["op"]["type"].as_str().map(|t| t.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn mcp_edit_submit_replaces_and_scope_change_removes_first() {
+        // Same-scope edit of an http server: one set_mcp replace.
+        let mut s = mcp_state();
+        let mut reader = captured_ops(&mut s);
+        start_edit(
+            &mut s,
+            "github",
+            "wot",
+            "https://api.githubcopilot.com/mcp/",
+            true,
+        );
+        s.mcp.form_target = TextEdit::new("https://example.com/mcp/");
+        add_server(&mut s);
+        let ops = drain_ops(&mut reader);
+        assert_eq!(op_types(&ops), vec!["set_mcp", "list_mcp"], "ops: {ops:?}");
+        let set = &ops[0]["op"];
+        assert_eq!(set["scope"], "wot");
+        assert_eq!(set["name"], "github");
+        assert_eq!(set["spec"]["url"], "https://example.com/mcp/");
+        assert_eq!(set["spec"]["oauth"], true);
+        assert_eq!(s.mcp.editing, None);
+        assert!(s.mcp.form_name.text.is_empty());
+        assert_eq!(s.mcp.status, "Updated github.");
+
+        // Scope-change edit: remove the old (scope, name) first.
+        let mut s = mcp_state();
+        let mut reader = captured_ops(&mut s);
+        start_edit(
+            &mut s,
+            "filesystem",
+            "global",
+            "npx -y @modelcontextprotocol/server-filesystem /tmp",
+            false,
+        );
+        s.mcp.form_global = false;
+        add_server(&mut s);
+        let ops = drain_ops(&mut reader);
+        assert_eq!(
+            op_types(&ops),
+            vec!["remove_mcp", "set_mcp", "list_mcp"],
+            "ops: {ops:?}"
+        );
+        assert_eq!(ops[0]["op"]["scope"], "global");
+        assert_eq!(ops[0]["op"]["name"], "filesystem");
+        assert_eq!(ops[1]["op"]["scope"], "wot");
+        assert_eq!(ops[1]["op"]["spec"]["command"], "npx");
+        assert_eq!(ops[1]["op"]["spec"]["args"][0], "-y");
+        assert_eq!(s.mcp.editing, None);
+        assert_eq!(s.mcp.status, "Updated filesystem.");
+
+        // Plain add (no editing) is unchanged.
+        let mut s = mcp_state();
+        let mut reader = captured_ops(&mut s);
+        s.mcp.form_name = TextEdit::new("time");
+        s.mcp.form_target = TextEdit::new("https://example.com/time");
+        add_server(&mut s);
+        let ops = drain_ops(&mut reader);
+        assert_eq!(op_types(&ops), vec!["set_mcp", "list_mcp"], "ops: {ops:?}");
+        assert_eq!(s.mcp.status, "Added time.");
     }
 }

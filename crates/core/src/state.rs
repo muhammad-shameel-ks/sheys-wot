@@ -1,8 +1,10 @@
 //! Pure folding of the event log into view state.
 
+use std::collections::HashSet;
+
 use wot_protocol::{
     BotId, CompactMethod, Message, Notice, PendingApproval, QueuedMessage, Role, SessionEvent,
-    SessionId, SessionSnapshot, SessionStatus, Spend,
+    SessionId, SessionSnapshot, SessionStatus, Spend, TurnId,
 };
 
 /// Status after applying one event. Also used by the store to keep the
@@ -44,10 +46,25 @@ pub fn fold<'a>(
 }
 
 /// Fold numbered `(seq, event)` pairs (oldest first) into a snapshot, honoring `Rewound`.
+/// No event timestamps are known here, so messages carry `ts_ms = 0`.
 pub fn fold_numbered<'a>(
     id: SessionId,
     bot: BotId,
     events: impl IntoIterator<Item = (u64, &'a SessionEvent)>,
+) -> SessionSnapshot {
+    fold_numbered_timed(id, bot, events.into_iter().map(|(s, e)| (s, 0i64, e)))
+}
+
+/// Like [`fold_numbered`], but each event also carries its stored `ts_ms`
+/// (the event log's append time). Message timestamps come from here: a user
+/// message takes its event's ts; an assistant message takes the
+/// turn-completed ts when its turn completed (its last delta's ts until
+/// then, cleared back to 0 for turns that never completed), so snapshot
+/// history can show run durations without a second source.
+pub fn fold_numbered_timed<'a>(
+    id: SessionId,
+    bot: BotId,
+    events: impl IntoIterator<Item = (u64, i64, &'a SessionEvent)>,
 ) -> SessionSnapshot {
     let mut snap = SessionSnapshot {
         id,
@@ -61,8 +78,8 @@ pub fn fold_numbered<'a>(
         pending_secrets: Vec::new(),
     };
 
-    let mut active: Vec<(u64, &'a SessionEvent)> = Vec::new();
-    for (seq, ev) in events {
+    let mut active: Vec<(u64, i64, &'a SessionEvent)> = Vec::new();
+    for (seq, ts_ms, ev) in events {
         snap.status = next_status(snap.status, ev);
         match ev {
             SessionEvent::Usage { spend, .. } => {
@@ -83,18 +100,20 @@ pub fn fold_numbered<'a>(
             }),
             SessionEvent::MessageDequeued { id, .. } => snap.queue.retain(|q| &q.id != id),
             SessionEvent::Rewound { to_seq } => {
-                active.retain(|(s, _)| *s <= *to_seq);
+                active.retain(|(s, _, _)| *s <= *to_seq);
             }
-            _ => active.push((seq, ev)),
+            _ => active.push((seq, ts_ms, ev)),
         }
     }
 
-    for (_, ev) in active {
+    let mut completed_turns: HashSet<TurnId> = HashSet::new();
+    for (_, ts_ms, ev) in active {
         match ev {
             SessionEvent::UserMessage { turn, text } => snap.messages.push(Message {
                 turn: turn.clone(),
                 role: Role::User,
                 text: text.clone(),
+                ts_ms,
             }),
             SessionEvent::AssistantTextDelta { turn, text } => {
                 match snap
@@ -102,12 +121,33 @@ pub fn fold_numbered<'a>(
                     .last_mut()
                     .filter(|m| m.role == Role::Assistant && &m.turn == turn)
                 {
-                    Some(m) => m.text.push_str(text),
+                    Some(m) => {
+                        m.text.push_str(text);
+                        if ts_ms != 0 {
+                            m.ts_ms = ts_ms;
+                        }
+                    }
                     None => snap.messages.push(Message {
                         turn: turn.clone(),
                         role: Role::Assistant,
                         text: text.clone(),
+                        ts_ms,
                     }),
+                }
+            }
+            // A completed turn's duration ends here, not at its last text
+            // delta: stamp the turn's last assistant message with this
+            // event's ts so snapshot "Worked" matches the live meta.
+            SessionEvent::TurnCompleted { turn } => {
+                completed_turns.insert(turn.clone());
+                if ts_ms != 0
+                    && let Some(m) = snap
+                        .messages
+                        .iter_mut()
+                        .rev()
+                        .find(|m| m.role == Role::Assistant && &m.turn == turn)
+                {
+                    m.ts_ms = ts_ms;
                 }
             }
             SessionEvent::SecretRequested { request } => snap.pending_secrets.push(request.clone()),
@@ -168,6 +208,14 @@ pub fn fold_numbered<'a>(
                 detail: reason.clone(),
             }),
             _ => {}
+        }
+    }
+    // Assistant timestamps exist only for completed turns (their
+    // completion ts): a running/failed/paused turn's last-delta ts would
+    // let a client render a finished "Worked" meta for unfinished work.
+    for m in &mut snap.messages {
+        if m.role == Role::Assistant && !completed_turns.contains(&m.turn) {
+            m.ts_ms = 0;
         }
     }
     snap
@@ -304,5 +352,84 @@ mod tests {
         let texts: Vec<_> = snap.messages.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(texts, ["first", "one", "right", "good"]);
         assert_eq!(snap.spend.input_tokens, 42);
+    }
+
+    #[test]
+    fn timed_fold_stamps_messages_and_completion() {
+        let t = TurnId::new();
+        let events = [
+            (
+                1,
+                1_000i64,
+                SessionEvent::UserMessage {
+                    turn: t.clone(),
+                    text: "hi".into(),
+                },
+            ),
+            (
+                2,
+                3_000,
+                SessionEvent::AssistantTextDelta {
+                    turn: t.clone(),
+                    text: "hel".into(),
+                },
+            ),
+            (
+                3,
+                5_000,
+                SessionEvent::AssistantTextDelta {
+                    turn: t.clone(),
+                    text: "lo".into(),
+                },
+            ),
+            (4, 15_000, SessionEvent::TurnCompleted { turn: t }),
+        ];
+        let snap = fold_numbered_timed(
+            SessionId::new(),
+            BotId("b".into()),
+            events.iter().map(|(s, ts, e)| (*s, *ts, e)),
+        );
+        assert_eq!(snap.messages[0].ts_ms, 1_000);
+        // Latest delta wins until completion, then the completion ts:
+        // 15000 - 1000 is the run duration a snapshot client displays.
+        assert_eq!(snap.messages[1].ts_ms, 15_000);
+        assert_eq!(snap.messages[1].text, "hello");
+
+        // A turn that never completed keeps no assistant ts, so no
+        // finished "Worked" meta can be derived for it.
+        let t2 = TurnId::new();
+        let open = [
+            (
+                1,
+                2_000i64,
+                SessionEvent::UserMessage {
+                    turn: t2.clone(),
+                    text: "hi".into(),
+                },
+            ),
+            (
+                2,
+                9_000,
+                SessionEvent::AssistantTextDelta {
+                    turn: t2,
+                    text: "partial".into(),
+                },
+            ),
+        ];
+        let snap = fold_numbered_timed(
+            SessionId::new(),
+            BotId("b".into()),
+            open.iter().map(|(s, ts, e)| (*s, *ts, e)),
+        );
+        assert_eq!(snap.messages[0].ts_ms, 2_000);
+        assert_eq!(snap.messages[1].ts_ms, 0);
+
+        // The untimed fold (old callers) stamps nothing.
+        let plain = fold_numbered(
+            SessionId::new(),
+            BotId("b".into()),
+            events.iter().map(|(s, _, e)| (*s, e)),
+        );
+        assert!(plain.messages.iter().all(|m| m.ts_ms == 0));
     }
 }

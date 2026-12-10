@@ -484,17 +484,37 @@ impl Store {
         session: &SessionId,
         since: u64,
     ) -> Result<Vec<(u64, SessionEvent)>> {
+        Ok(self
+            .events_since_timed(session, since)?
+            .into_iter()
+            .map(|(seq, _, ev)| (seq, ev))
+            .collect())
+    }
+
+    /// Like [`Self::events_since`], but each event also carries its stored
+    /// append time (`events.ts_ms`, stamped in `append`). Snapshot assembly
+    /// uses this so history keeps real timestamps; the agent loop and other
+    /// consumers keep the untimed shape above.
+    pub fn events_since_timed(
+        &self,
+        session: &SessionId,
+        since: u64,
+    ) -> Result<Vec<(u64, i64, SessionEvent)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT seq, payload FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq",
+            "SELECT seq, ts_ms, payload FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq",
         )?;
         let rows = stmt.query_map(params![session.0, since as i64], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (seq, payload) = row?;
-            out.push((seq as u64, serde_json::from_str(&payload)?));
+            let (seq, ts_ms, payload) = row?;
+            out.push((seq as u64, ts_ms, serde_json::from_str(&payload)?));
         }
         Ok(out)
     }
@@ -520,12 +540,12 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| StoreError::NotFound(session.clone()))?;
-        let events = self.events_since(session, 0)?;
-        let seq = events.last().map(|(s, _)| *s).unwrap_or(0);
-        let snap = state::fold_numbered(
+        let events = self.events_since_timed(session, 0)?;
+        let seq = events.last().map(|(s, _, _)| *s).unwrap_or(0);
+        let snap = state::fold_numbered_timed(
             session.clone(),
             BotId(bot),
-            events.iter().map(|(s, e)| (*s, e)),
+            events.iter().map(|(s, ts, e)| (*s, *ts, e)),
         );
         Ok((snap, seq))
     }
@@ -681,6 +701,44 @@ mod tests {
         assert_eq!(snap.status, SessionStatus::Idle);
         assert_eq!(snap.messages.len(), 2);
         assert_eq!(snap.messages[1].role, Role::Assistant);
+    }
+
+    #[test]
+    fn snapshot_and_timed_events_carry_stored_timestamps() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_session(&bot(), None).unwrap();
+        let t = TurnId::new();
+        s.append(
+            &id,
+            &SessionEvent::UserMessage {
+                turn: t.clone(),
+                text: "hi".into(),
+            },
+            None,
+        )
+        .unwrap();
+        s.append(
+            &id,
+            &SessionEvent::AssistantTextDelta {
+                turn: t.clone(),
+                text: "yo".into(),
+            },
+            None,
+        )
+        .unwrap();
+        s.append(&id, &SessionEvent::TurnCompleted { turn: t }, None)
+            .unwrap();
+
+        let timed = s.events_since_timed(&id, 0).unwrap();
+        assert_eq!(timed.len(), 3);
+        assert!(timed.iter().all(|(_, ts, _)| *ts > 0));
+        assert!(timed.windows(2).all(|w| w[0].1 <= w[1].1));
+
+        let (snap, _) = s.snapshot(&id).unwrap();
+        assert_eq!(snap.messages[0].ts_ms, timed[0].1);
+        // Completion ts (third event), not the last delta's.
+        assert_eq!(snap.messages[1].ts_ms, timed[2].1);
+        assert!(snap.messages[1].ts_ms >= snap.messages[0].ts_ms);
     }
 
     #[test]
