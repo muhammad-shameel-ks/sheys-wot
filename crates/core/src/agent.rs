@@ -2374,6 +2374,10 @@ impl Agent {
             );
         }
         let mut since = asked.seq;
+        // Subscribe before the first scan below: commits after this point
+        // broadcast to `live`, and the scan catches anything committed
+        // between subscribing and waiting — so no resolve can slip gaps.
+        let mut live = self.journal.subscribe();
         let stored = loop {
             let events = self.journal.store().events_since(session, since)?;
             if let Some((seq, _)) = events.last() {
@@ -2400,6 +2404,21 @@ impl Agent {
                     self.append_logged(session, log, SessionEvent::SecretResolved { id: request.id.clone(), stored: false })?;
                     self.append_logged(session, log, finished(false, "cancelled".into()))?;
                     return Ok(CallFlow::Cancelled);
+                }
+                // Wake at once on any journal commit (the daemon's
+                // SecretResolved arrives via this broadcast) instead of
+                // waiting out the poll; the sleep stays as a belt — it
+                // bounds the rescan if the broadcast lags or closes.
+                // Lagged just rescans; Closed falls back to the timed
+                // poll rather than spinning (the sender lives in
+                // `self.journal`, so Closed should never happen here).
+                recv = live.recv() => {
+                    if matches!(
+                        recv,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed)
+                    ) {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
                 }
                 () = tokio::time::sleep(Duration::from_millis(150)) => {}
             }
