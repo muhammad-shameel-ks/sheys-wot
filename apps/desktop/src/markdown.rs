@@ -402,7 +402,9 @@ impl ParsedMd {
                 }
                 Block::List(items) => {
                     for item in items {
-                        spans.entry(item.clone()).or_insert_with(|| parse_spans(item));
+                        spans
+                            .entry(item.clone())
+                            .or_insert_with(|| parse_spans(item));
                     }
                 }
                 Block::Code(_) | Block::Rule => {}
@@ -598,7 +600,10 @@ mod tests {
         let src = "# T\n\n**hi** there\n\n- one @x\n- two";
         let p = ParsedMd::parse(src);
         assert_eq!(p.blocks, parse_blocks(src));
-        assert_eq!(p.spans_for("**hi** there"), parse_spans("**hi** there").as_slice());
+        assert_eq!(
+            p.spans_for("**hi** there"),
+            parse_spans("**hi** there").as_slice()
+        );
         assert_eq!(p.spans_for("one @x"), parse_spans("one @x").as_slice());
         assert!(p.spans_for("absent").is_empty());
     }

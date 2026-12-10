@@ -88,6 +88,38 @@ pub struct JobsState {
     /// ~10s freshness poll in `main::poll` can pace itself.
     pub last_refresh_t: f64,
     pub seeded: bool,
+    /// Fold-site generations (F7): bumped wherever `jobs`/`runs` are
+    /// replaced or mutated in production (list replies, demo seed,
+    /// offline create/enable/delete/run/cancel), keying the
+    /// poll-cached derived indices below.
+    pub jobs_gen: u64,
+    pub runs_gen: u64,
+    /// Poll-cached table filter (indices into `jobs` matching
+    /// `query`), computed by `ensure_jobs_cache` — the view no longer
+    /// clones every job (task/script text included) or lowercases
+    /// five fields per job per frame.
+    pub filtered_idx: Vec<usize>,
+    /// Poll-cached running set: job ids with a running run, built
+    /// once per change instead of an O(runs) scan per job per view.
+    pub running_jobs: HashSet<String>,
+    /// Poll-cached rail indices: this wot's jobs (L1 routines) and
+    /// its running job runs (L1 running section), into `jobs`/`runs`.
+    pub rail_job_idx: Vec<usize>,
+    pub rail_running_idx: Vec<usize>,
+    /// True once `ensure_jobs_cache` validated the cache this poll.
+    pub cache_fresh: bool,
+    /// Cache-input snapshot the derived indices were computed from.
+    pub cache_jobs_gen: u64,
+    pub cache_runs_gen: u64,
+    pub cache_jobs_len: usize,
+    pub cache_runs_len: usize,
+    pub cache_query: String,
+    pub cache_owner: String,
+    pub cache_armed: Vec<String>,
+    pub cache_valid: bool,
+    /// Bumped on every cache recompute; the table's virtual-rows
+    /// version input (with `rail_open`).
+    pub filtered_gen: u64,
 }
 
 impl Default for JobsState {
@@ -111,6 +143,22 @@ impl Default for JobsState {
             query: TextEdit::new(""),
             last_refresh_t: -100.0,
             seeded: false,
+            jobs_gen: 0,
+            runs_gen: 0,
+            filtered_idx: Vec::new(),
+            running_jobs: HashSet::new(),
+            rail_job_idx: Vec::new(),
+            rail_running_idx: Vec::new(),
+            cache_fresh: false,
+            cache_jobs_gen: 0,
+            cache_runs_gen: 0,
+            cache_jobs_len: 0,
+            cache_runs_len: 0,
+            cache_query: String::new(),
+            cache_owner: String::new(),
+            cache_armed: Vec::new(),
+            cache_valid: false,
+            filtered_gen: 0,
         }
     }
 }
@@ -274,6 +322,8 @@ fn seed_demo(j: &mut JobsState) {
         .unwrap_or_default();
     j.armed_delete.clear();
     j.expanded.clear();
+    j.jobs_gen = j.jobs_gen.wrapping_add(1);
+    j.runs_gen = j.runs_gen.wrapping_add(1);
 }
 
 /// Freshness entry for the shell poll (`main::poll`): re-list jobs/runs
@@ -352,6 +402,7 @@ pub fn handle_jobs(s: &mut State, msg: &Value) -> bool {
         .as_array()
         .map(|a| a.iter().map(parse_job).collect())
         .unwrap_or_default();
+    s.jobs.jobs_gen = s.jobs.jobs_gen.wrapping_add(1);
     let ids: HashSet<String> = s.jobs.jobs.iter().map(|j| j.id.clone()).collect();
     s.jobs.armed_delete.retain(|id| ids.contains(id));
     prune_selection(s);
@@ -366,6 +417,7 @@ pub fn handle_runs(s: &mut State, msg: &Value) -> bool {
         .as_array()
         .map(|a| a.iter().map(parse_run).collect())
         .unwrap_or_default();
+    s.jobs.runs_gen = s.jobs.runs_gen.wrapping_add(1);
     let ids: HashSet<String> = s.jobs.runs.iter().map(|r| r.id.clone()).collect();
     s.jobs.expanded.retain(|id| ids.contains(id));
     prune_selection(s);
@@ -438,6 +490,9 @@ fn submit_create(s: &mut State) {
             last_run_ms: None,
             last_summary: None,
         });
+    }
+    if !s.connected {
+        s.jobs.jobs_gen = s.jobs.jobs_gen.wrapping_add(1);
     }
     s.jobs.form_name.clear();
     s.jobs.form_cron.clear();
@@ -664,11 +719,111 @@ fn dot_for_status(status: &str) -> El {
 
 /// Derived running state: `JobInfo.last_status` still describes the previous
 /// finished run while one is in flight, so it comes from the runs list.
+/// Poll-cached (F7): once `ensure_jobs_cache` has validated the cache
+/// this poll, this is a set lookup; before any poll it falls back to
+/// the scan (direct calls stay correct).
 fn job_is_running(s: &State, job_id: &str) -> bool {
+    if s.jobs.cache_fresh {
+        return s.jobs.running_jobs.contains(job_id);
+    }
     s.jobs
         .runs
         .iter()
         .any(|r| r.job_id.as_deref() == Some(job_id) && r.status == "running")
+}
+
+#[cfg(test)]
+pub(crate) static JOBS_CACHE_RECOMPUTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Poll-cached derived indices for the Jobs table + rail (F7): the
+/// query-filtered job indices, the running-job set, and the rail's
+/// per-wot index lists, recomputed only when their inputs change
+/// (fold generations, lengths, query text, owner wot, armed-delete
+/// set). Called from `main::poll` only while the Jobs page or the
+/// docked rail is visible; the views then read indices/sets instead
+/// of cloning rows and rescanning runs per job per frame. The
+/// query's per-field lowercasing now happens here, once per change,
+/// not per view.
+pub fn ensure_jobs_cache(s: &mut State) {
+    let owner = owner_bot(s);
+    let armed_hit = s.jobs.cache_armed.len() == s.jobs.armed_delete.len()
+        && s.jobs
+            .cache_armed
+            .iter()
+            .all(|id| s.jobs.armed_delete.contains(id));
+    if s.jobs.cache_valid
+        && s.jobs.cache_jobs_gen == s.jobs.jobs_gen
+        && s.jobs.cache_runs_gen == s.jobs.runs_gen
+        && s.jobs.cache_jobs_len == s.jobs.jobs.len()
+        && s.jobs.cache_runs_len == s.jobs.runs.len()
+        && s.jobs.cache_query == s.jobs.query.text
+        && s.jobs.cache_owner == owner
+        && armed_hit
+    {
+        s.jobs.cache_fresh = true;
+        return;
+    }
+    #[cfg(test)]
+    JOBS_CACHE_RECOMPUTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let q = s.jobs.query.text.trim().to_lowercase();
+    let filtered_idx: Vec<usize> = s
+        .jobs
+        .jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, j)| {
+            q.is_empty()
+                || j.name.to_lowercase().contains(&q)
+                || j.task.to_lowercase().contains(&q)
+                || j.script.to_lowercase().contains(&q)
+                || j.bot.to_lowercase().contains(&q)
+                || j.kind.to_lowercase().contains(&q)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let running_jobs: HashSet<String> = s
+        .jobs
+        .runs
+        .iter()
+        .filter(|r| r.status == "running")
+        .filter_map(|r| r.job_id.clone())
+        .collect();
+    let rail_job_idx: Vec<usize> = s
+        .jobs
+        .jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, j)| j.bot == owner)
+        .map(|(i, _)| i)
+        .collect();
+    let rail_running_idx: Vec<usize> = s
+        .jobs
+        .runs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.bot == owner && r.status == "running" && r.job_id.is_some() && r.kind == "job"
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut armed: Vec<String> = s.jobs.armed_delete.iter().cloned().collect();
+    armed.sort();
+    let j = &mut s.jobs;
+    j.filtered_idx = filtered_idx;
+    j.running_jobs = running_jobs;
+    j.rail_job_idx = rail_job_idx;
+    j.rail_running_idx = rail_running_idx;
+    j.cache_jobs_gen = j.jobs_gen;
+    j.cache_runs_gen = j.runs_gen;
+    j.cache_jobs_len = j.jobs.len();
+    j.cache_runs_len = j.runs.len();
+    j.cache_query = j.query.text.clone();
+    j.cache_owner = owner;
+    j.cache_armed = armed;
+    j.cache_valid = true;
+    j.cache_fresh = true;
+    j.filtered_gen = j.filtered_gen.wrapping_add(1);
 }
 
 fn set_job_enabled(s: &mut State, id: &str, next: bool) {
@@ -676,6 +831,7 @@ fn set_job_enabled(s: &mut State, id: &str, next: bool) {
         if let Some(j) = s.jobs.jobs.iter_mut().find(|x| x.id == id) {
             j.enabled = next;
         }
+        s.jobs.jobs_gen = s.jobs.jobs_gen.wrapping_add(1);
     } else {
         let _ = send_op(
             s,
@@ -718,6 +874,7 @@ fn run_job_now(s: &mut State, job: &JobRow) {
                 finished_ms: None,
             },
         );
+        s.jobs.runs_gen = s.jobs.runs_gen.wrapping_add(1);
     } else {
         let _ = send_op(s, serde_json::json!({ "type": "run_job", "id": id }));
         refresh(s);
@@ -738,6 +895,8 @@ fn delete_job_armed(s: &mut State, id: &str) {
     if !s.connected {
         s.jobs.jobs.retain(|x| x.id != id);
         s.jobs.runs.retain(|x| x.job_id.as_deref() != Some(id));
+        s.jobs.jobs_gen = s.jobs.jobs_gen.wrapping_add(1);
+        s.jobs.runs_gen = s.jobs.runs_gen.wrapping_add(1);
     } else {
         let _ = send_op(s, serde_json::json!({ "type": "delete_job", "id": id }));
         refresh(s);
@@ -750,6 +909,7 @@ fn cancel_run_now(s: &mut State, id: &str) {
             r.status = "cancelled".to_string();
             r.finished_ms = Some(now_ms());
         }
+        s.jobs.runs_gen = s.jobs.runs_gen.wrapping_add(1);
         s.jobs.cancel_error = None;
     } else if send_op(s, serde_json::json!({ "type": "cancel_run", "id": id })) {
         s.jobs.cancel_error = None;
@@ -1071,18 +1231,30 @@ fn rail_l1(s: &State) -> El {
     if let Some(preview) = rail_preview(s, &owner) {
         panel_col = panel_col.child(preview);
     }
-    let running: Vec<RunRow> = s
-        .jobs
-        .runs
-        .iter()
-        .filter(|r| {
-            r.bot == owner && r.status == "running" && r.job_id.is_some() && r.kind == "job"
-        })
-        .cloned()
-        .collect();
-    if !running.is_empty() {
+    // F7: poll-cached rail indices when fresh (no cloned rows);
+    // reference-filtered indices otherwise.
+    let running_fallback: Vec<usize> = if s.jobs.cache_fresh {
+        Vec::new()
+    } else {
+        s.jobs
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.bot == owner && r.status == "running" && r.job_id.is_some() && r.kind == "job"
+            })
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let running_idx: &[usize] = if s.jobs.cache_fresh {
+        &s.jobs.rail_running_idx
+    } else {
+        &running_fallback
+    };
+    if !running_idx.is_empty() {
         panel_col = panel_col.child(rail_section_label("jobs-rail-running-label", "Running"));
-        for run in &running {
+        for &ri in running_idx {
+            let run = &s.jobs.runs[ri];
             let jid = run.job_id.clone().unwrap_or_default();
             let rid = run.id.clone();
             let meta = format!("running {}", duration_str(run.started_ms, None));
@@ -1141,14 +1313,23 @@ fn rail_l1(s: &State) -> El {
         panel_col = panel_col.child(hairline_el("jobs-rail-div-running", BORDER));
     }
     panel_col = panel_col.child(rail_section_label("jobs-rail-routines-label", "Routines"));
-    let bot_jobs: Vec<JobRow> = s
-        .jobs
-        .jobs
-        .iter()
-        .filter(|j| j.bot == owner)
-        .cloned()
-        .collect();
-    if bot_jobs.is_empty() {
+    let bot_jobs_fallback: Vec<usize> = if s.jobs.cache_fresh {
+        Vec::new()
+    } else {
+        s.jobs
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| j.bot == owner)
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let bot_job_idx: &[usize] = if s.jobs.cache_fresh {
+        &s.jobs.rail_job_idx
+    } else {
+        &bot_jobs_fallback
+    };
+    if bot_job_idx.is_empty() {
         panel_col = panel_col.child(
             text("No routines yet for this wot.".to_string())
                 .key("jobs-rail-empty")
@@ -1158,7 +1339,8 @@ fn rail_l1(s: &State) -> El {
                 .w_full(),
         );
     } else {
-        for job in &bot_jobs {
+        for &ji in bot_job_idx {
+            let job = &s.jobs.jobs[ji];
             let running_job = job_is_running(s, &job.id);
             let jid = job.id.clone();
             let name_color = if job.enabled { TEXT } else { TEXT3 };
@@ -1333,12 +1515,15 @@ fn rail_l2(s: &State) -> El {
                 move |st: &mut State| delete_job_armed(st, &jid_del),
             )),
     );
-    let runs: Vec<RunRow> = s
+    // F7: indices into `runs` (bounded by the daemon's per-wot
+    // window), never cloned run rows.
+    let runs: Vec<usize> = s
         .jobs
         .runs
         .iter()
-        .filter(|r| r.job_id.as_deref() == Some(job.id.as_str()))
-        .cloned()
+        .enumerate()
+        .filter(|(_, r)| r.job_id.as_deref() == Some(job.id.as_str()))
+        .map(|(i, _)| i)
         .collect();
     panel_col = panel_col.child(rail_section_label(
         "jobs-rail-runs-label",
@@ -1353,7 +1538,8 @@ fn rail_l2(s: &State) -> El {
                 .w_full(),
         );
     } else {
-        for run in &runs {
+        for &ri in &runs {
+            let run = &s.jobs.runs[ri];
             let rid = run.id.clone();
             let mut sub = col()
                 .key(format!("jobs-rail-run-sub/{}", run.id))
@@ -1852,21 +2038,34 @@ fn jobs_table(s: &State) -> El {
     } else {
         (12.0, 88.0, 76.0, 168.0, 232.0)
     };
-    let q = s.jobs.query.text.trim().to_lowercase();
-    let filtered: Vec<JobRow> = s
-        .jobs
-        .jobs
-        .iter()
-        .filter(|j| {
-            q.is_empty()
-                || j.name.to_lowercase().contains(&q)
-                || j.task.to_lowercase().contains(&q)
-                || j.script.to_lowercase().contains(&q)
-                || j.bot.to_lowercase().contains(&q)
-                || j.kind.to_lowercase().contains(&q)
-        })
-        .cloned()
-        .collect();
+    // F7: poll-cached filtered indices when fresh; otherwise the
+    // same filter over references (indices only, never cloned rows)
+    // for a view rendered before any poll.
+    let fallback_idx: Vec<usize> = if s.jobs.cache_fresh {
+        Vec::new()
+    } else {
+        let q = s.jobs.query.text.trim().to_lowercase();
+        s.jobs
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| {
+                q.is_empty()
+                    || j.name.to_lowercase().contains(&q)
+                    || j.task.to_lowercase().contains(&q)
+                    || j.script.to_lowercase().contains(&q)
+                    || j.bot.to_lowercase().contains(&q)
+                    || j.kind.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let filtered_idx: &[usize] = if s.jobs.cache_fresh {
+        &s.jobs.filtered_idx
+    } else {
+        &fallback_idx
+    };
+    let filtered_len = filtered_idx.len();
     let mut table = col()
         .key("jobs-table")
         .w_full()
@@ -1937,7 +2136,7 @@ fn jobs_table(s: &State) -> El {
                 ),
         )
         .child(hairline_el("jobs-table-div-head", BORDER));
-    if filtered.is_empty() {
+    if filtered_len == 0 {
         let msg = if s.jobs.jobs.is_empty() {
             "No jobs yet — create one below.".to_string()
         } else {
@@ -1957,168 +2156,219 @@ fn jobs_table(s: &State) -> El {
         );
         return table;
     }
-    for (i, job) in filtered.iter().enumerate() {
+    if s.jobs.cache_fresh {
+        // F7: virtualized table rows (library pattern) — only the
+        // mounted window is built; the header stays a sibling above
+        // the list and each row carries its top hairline. The row
+        // height estimate covers the two-line name column + py-12.
+        let version = (s.jobs.filtered_gen, s.jobs.rail_open as u64);
+        let rows = col()
+            .key("jobs-table-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                filtered_len,
+                70.0,
+                |s: &State, i| {
+                    s.jobs
+                        .filtered_idx
+                        .get(i)
+                        .and_then(|&ji| s.jobs.jobs.get(ji))
+                        .map(|j| std::borrow::Cow::Owned(format!("jobs-row/{}", j.id)))
+                        .unwrap_or_else(|| std::borrow::Cow::Borrowed("jobs-row-missing"))
+                },
+                |s: &State, i| match s
+                    .jobs
+                    .filtered_idx
+                    .get(i)
+                    .and_then(|&ji| s.jobs.jobs.get(ji))
+                {
+                    Some(job) => {
+                        let mut wrap = col().key(format!("jobs-row-wrap/{}", job.id)).w_full();
+                        if i > 0 {
+                            wrap = wrap.child(hairline_el(&format!("jobs-table-div-{i}"), BORDER));
+                        }
+                        wrap.child(job_table_row(s, job, i))
+                    }
+                    None => el().key(format!("jobs-row-missing/{i}")).h(70.0),
+                },
+            )
+            .virtual_rows_version(version);
+        return table.child(rows);
+    }
+    // Fallback (view before any poll): materialized rows over the
+    // reference-filtered indices.
+    for (i, &ji) in filtered_idx.iter().enumerate() {
         if i > 0 {
             table = table.child(hairline_el(&format!("jobs-table-div-{i}"), BORDER));
         }
-        let armed = s.jobs.armed_delete.contains(&job.id);
-        let jid_name = job.id.clone();
-        let jid_run = job.id.clone();
-        let job_run = job.clone();
-        let jid_toggle = job.id.clone();
-        let enabled_now = job.enabled;
-        let jid_del = job.id.clone();
-        // Short subline so it fits the squeezed Name column beside the
-        // docked rail instead of ellipsis-truncating mid-stamp; when the
-        // rail is docked the Last date drops (Next is the actionable one).
-        // The full stamps stay available on the row's a11y label.
-        let nextlast_full = match (job.next_run_ms, job.last_run_ms) {
-            (Some(n), Some(l)) => format!("Next {} \u{00b7} Last {}", fmt_ms(n), fmt_ms(l)),
-            (Some(n), None) => format!("Next {}", fmt_ms(n)),
-            (None, Some(l)) => format!("Last {}", fmt_ms(l)),
-            (None, None) => "No next run scheduled".to_string(),
-        };
-        // Beside the docked rail the Name column fits only a date, and the
-        // Schedule column beside it already carries the time of day.
-        let nextlast = if s.jobs.rail_open {
-            match (job.next_run_ms, job.last_run_ms) {
-                (Some(n), _) => format!("Next {}", fmt_ms_short_date(n)),
-                (None, Some(l)) => format!("Last {}", fmt_ms_short_date(l)),
-                (None, None) => "No next run".to_string(),
+        let job = &s.jobs.jobs[ji];
+        table = table.child(job_table_row(s, job, i));
+    }
+    table
+}
+
+fn job_table_row(s: &State, job: &JobRow, i: usize) -> El {
+    let (gap_w, kind_w, sched_w, actions_w) = if s.jobs.rail_open {
+        (8.0, 68.0, 136.0, 200.0)
+    } else {
+        (12.0, 76.0, 168.0, 232.0)
+    };
+    let armed = s.jobs.armed_delete.contains(&job.id);
+    let jid_name = job.id.clone();
+    let jid_run = job.id.clone();
+    let job_run = job.clone();
+    let jid_toggle = job.id.clone();
+    let enabled_now = job.enabled;
+    let jid_del = job.id.clone();
+    // Short subline so it fits the squeezed Name column beside the
+    // docked rail instead of ellipsis-truncating mid-stamp; when the
+    // rail is docked the Last date drops (Next is the actionable one).
+    // The full stamps stay available on the row's a11y label.
+    let nextlast_full = match (job.next_run_ms, job.last_run_ms) {
+        (Some(n), Some(l)) => format!("Next {} \u{00b7} Last {}", fmt_ms(n), fmt_ms(l)),
+        (Some(n), None) => format!("Next {}", fmt_ms(n)),
+        (None, Some(l)) => format!("Last {}", fmt_ms(l)),
+        (None, None) => "No next run scheduled".to_string(),
+    };
+    // Beside the docked rail the Name column fits only a date, and the
+    // Schedule column beside it already carries the time of day.
+    let nextlast = if s.jobs.rail_open {
+        match (job.next_run_ms, job.last_run_ms) {
+            (Some(n), _) => format!("Next {}", fmt_ms_short_date(n)),
+            (None, Some(l)) => format!("Last {}", fmt_ms_short_date(l)),
+            (None, None) => "No next run".to_string(),
+        }
+    } else {
+        match (job.next_run_ms, job.last_run_ms) {
+            (Some(n), Some(l)) => {
+                format!(
+                    "Next {} \u{00b7} Last {}",
+                    fmt_ms_short(n),
+                    fmt_ms_short_date(l)
+                )
             }
-        } else {
-            match (job.next_run_ms, job.last_run_ms) {
-                (Some(n), Some(l)) => {
-                    format!(
-                        "Next {} \u{00b7} Last {}",
-                        fmt_ms_short(n),
-                        fmt_ms_short_date(l)
-                    )
-                }
-                (Some(n), None) => format!("Next {}", fmt_ms_short(n)),
-                (None, Some(l)) => format!("Last {}", fmt_ms_short(l)),
-                (None, None) => "No next run".to_string(),
-            }
-        };
-        let row_label = format!("{} \u{2014} {}", job.name, nextlast_full);
-        table = table.child(
-            row()
-                .key(format!("jobs-row/{}", job.id))
-                .w_full()
-                .gap(gap_w)
+            (Some(n), None) => format!("Next {}", fmt_ms_short(n)),
+            (None, Some(l)) => format!("Last {}", fmt_ms_short(l)),
+            (None, None) => "No next run".to_string(),
+        }
+    };
+    let row_label = format!("{} \u{2014} {}", job.name, nextlast_full);
+    let row_el = row()
+        .key(format!("jobs-row/{}", job.id))
+        .w_full()
+        .gap(gap_w)
+        .center_y()
+        .py(12.0)
+        .motion(motion::SNAP)
+        .transition(enter_snap())
+        .enter_in_instant()
+        .enter_delay(((i.min(8)) as f32) * 0.04)
+        .child(table_status_cell(s, job))
+        .child(
+            el().key(format!("jobs-row-name/{}", job.id))
+                .role("button")
+                .label(row_label)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
                 .center_y()
-                .py(12.0)
+                .radius(8.0)
+                .hover_fill(c(SURFACE2))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
-                .transition(enter_snap())
-                .enter_in_instant()
-                .enter_delay(((i.min(8)) as f32) * 0.04)
-                .child(table_status_cell(s, job))
-                .child(
-                    el().key(format!("jobs-row-name/{}", job.id))
-                        .role("button")
-                        .label(row_label)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .center_y()
-                        .radius(8.0)
-                        .hover_fill(c(SURFACE2))
-                        .press_scale(0.97)
-                        .token_press_motion(motion::INSTANT, motion::SNAP)
-                        .motion(motion::SNAP)
-                        .on_press(move |st: &mut State| {
-                            st.jobs.selected_job = Some(jid_name.clone());
-                            st.jobs.selected_run = None;
-                            st.jobs.rail_level = 2;
-                            st.jobs.rail_open = true;
-                            if !st.connected && !st.jobs.seeded {
-                                seed_demo(&mut st.jobs);
-                            }
-                        })
-                        .child(
-                            col()
-                                .key(format!("jobs-row-name-col/{}", job.id))
-                                .w_full()
-                                .gap(2.0)
-                                .child(
-                                    text(job.name.clone())
-                                        .key(format!("jobs-row-name-text/{}", job.id))
-                                        .font(body(14.5, 600.0))
-                                        .color(c(TEXT))
-                                        .w_full()
-                                        .truncate(),
-                                )
-                                .child(
-                                    text(nextlast)
-                                        .key(format!("jobs-row-nextlast/{}", job.id))
-                                        .font(body(12.5, 400.0).mono())
-                                        .color(c(TEXT3))
-                                        .w_full()
-                                        .truncate(),
-                                ),
-                        ),
-                )
-                .child(
-                    el().key(format!("jobs-row-kind-slot/{}", job.id))
-                        .w(kind_w)
-                        .shrink()
-                        .child(kind_pill(&job.kind, format!("jobs-row-kind/{}", job.id))),
-                )
+                .on_press(move |st: &mut State| {
+                    st.jobs.selected_job = Some(jid_name.clone());
+                    st.jobs.selected_run = None;
+                    st.jobs.rail_level = 2;
+                    st.jobs.rail_open = true;
+                    if !st.connected && !st.jobs.seeded {
+                        seed_demo(&mut st.jobs);
+                    }
+                })
                 .child(
                     col()
-                        .key(format!("jobs-row-schedule/{}", job.id))
-                        .w(sched_w)
-                        .shrink()
-                        .min_w(0.0)
+                        .key(format!("jobs-row-name-col/{}", job.id))
+                        .w_full()
                         .gap(2.0)
                         .child(
-                            text(human_schedule(&job.cron))
-                                .key(format!("jobs-row-sched-human/{}", job.id))
-                                .font(body(13.0, 500.0))
-                                .color(c(TEXT2))
+                            text(job.name.clone())
+                                .key(format!("jobs-row-name-text/{}", job.id))
+                                .font(body(14.5, 600.0))
+                                .color(c(TEXT))
                                 .w_full()
                                 .truncate(),
                         )
                         .child(
-                            text(job.cron.clone())
-                                .key(format!("jobs-row-sched-cron/{}", job.id))
+                            text(nextlast)
+                                .key(format!("jobs-row-nextlast/{}", job.id))
                                 .font(body(12.5, 400.0).mono())
                                 .color(c(TEXT3))
                                 .w_full()
                                 .truncate(),
                         ),
+                ),
+        )
+        .child(
+            el().key(format!("jobs-row-kind-slot/{}", job.id))
+                .w(kind_w)
+                .shrink()
+                .child(kind_pill(&job.kind, format!("jobs-row-kind/{}", job.id))),
+        )
+        .child(
+            col()
+                .key(format!("jobs-row-schedule/{}", job.id))
+                .w(sched_w)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(human_schedule(&job.cron))
+                        .key(format!("jobs-row-sched-human/{}", job.id))
+                        .font(body(13.0, 500.0))
+                        .color(c(TEXT2))
+                        .w_full()
+                        .truncate(),
                 )
                 .child(
-                    row()
-                        .key(format!("jobs-row-actions/{}", job.id))
-                        .w(actions_w)
-                        .shrink()
-                        .gap(8.0)
-                        .center_y()
-                        .justify_end()
-                        .child(mini_pill(
-                            &format!("jobs-row-run/{}", job.id),
-                            "Run",
-                            false,
-                            move |st: &mut State| run_job_now(st, &job_run),
-                        ))
-                        .child(mini_pill(
-                            &format!("jobs-row-toggle/{}", job.id),
-                            if enabled_now { "Pause" } else { "Resume" },
-                            false,
-                            move |st: &mut State| set_job_enabled(st, &jid_toggle, !enabled_now),
-                        ))
-                        .child(mini_pill(
-                            &format!("jobs-row-delete/{}", job.id),
-                            if armed { "Confirm?" } else { "Delete" },
-                            false,
-                            move |st: &mut State| delete_job_armed(st, &jid_del),
-                        )),
+                    text(job.cron.clone())
+                        .key(format!("jobs-row-sched-cron/{}", job.id))
+                        .font(body(12.5, 400.0).mono())
+                        .color(c(TEXT3))
+                        .w_full()
+                        .truncate(),
                 ),
+        )
+        .child(
+            row()
+                .key(format!("jobs-row-actions/{}", job.id))
+                .w(actions_w)
+                .shrink()
+                .gap(8.0)
+                .center_y()
+                .justify_end()
+                .child(mini_pill(
+                    &format!("jobs-row-run/{}", job.id),
+                    "Run",
+                    false,
+                    move |st: &mut State| run_job_now(st, &job_run),
+                ))
+                .child(mini_pill(
+                    &format!("jobs-row-toggle/{}", job.id),
+                    if enabled_now { "Pause" } else { "Resume" },
+                    false,
+                    move |st: &mut State| set_job_enabled(st, &jid_toggle, !enabled_now),
+                ))
+                .child(mini_pill(
+                    &format!("jobs-row-delete/{}", job.id),
+                    if armed { "Confirm?" } else { "Delete" },
+                    false,
+                    move |st: &mut State| delete_job_armed(st, &jid_del),
+                )),
         );
-        let _ = jid_run;
-    }
-    table
+    let _ = jid_run;
+    row_el
 }
 
 pub fn view(s: &State) -> El {
@@ -2592,5 +2842,95 @@ mod tests {
             &mut s,
             &serde_json::json!({ "type": "jobs", "jobs": [] })
         ));
+    }
+
+    #[test]
+    fn jobs_table_virtual_rows_mount_bounded_window_at_2000_jobs() {
+        // F7: with 2000 jobs the mounted table rows stay a small
+        // window (not 2000 elements), the poll cache holds every
+        // filtered index, and the running set is queryable.
+        let mut s = crate::demo_state();
+        s.page = Page::Jobs;
+        s.last_page = Page::Jobs;
+        let bot = s.display_bot();
+        s.last_page_bot = bot.clone();
+        s.jobs.seeded = true;
+        s.jobs.jobs = (0..2000)
+            .map(|i| JobRow {
+                id: format!("job-{i}"),
+                bot: bot.clone(),
+                name: format!("Job number {i}"),
+                kind: "agent".into(),
+                cron: "0 9 * * *".into(),
+                task: format!("Task body for job {i} with enough text."),
+                script: String::new(),
+                secrets: Vec::new(),
+                enabled: true,
+                next_run_ms: Some(1_700_086_400_000),
+                last_status: Some("succeeded".into()),
+                last_run_ms: Some(1_699_913_600_000),
+                last_summary: None,
+            })
+            .collect();
+        s.jobs.runs = vec![RunRow {
+            id: "run-x".into(),
+            bot: bot.clone(),
+            kind: "job".into(),
+            job_id: Some("job-7".into()),
+            name: "Job number 7".into(),
+            task: String::new(),
+            status: "running".into(),
+            report: String::new(),
+            session: None,
+            started_ms: 1_700_000_000_000,
+            finished_ms: None,
+        }];
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            r.state.jobs.filtered_idx.len(),
+            2000,
+            "poll cache holds every job index"
+        );
+        assert!(
+            r.state.jobs.cache_fresh,
+            "jobs cache validated by poll on the Jobs page"
+        );
+        assert!(
+            super::job_is_running(&r.state, "job-7"),
+            "running set built once per change, not scanned per row"
+        );
+        assert!(!super::job_is_running(&r.state, "job-8"));
+        let mounted = r
+            .elements()
+            .iter()
+            .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("jobs-row/")))
+            .count();
+        assert!(
+            (1..100).contains(&mounted),
+            "virtual table mounts a bounded window, got {mounted} of 2000"
+        );
+        assert!(r.find("jobs-row/job-0").is_some(), "first row mounted");
+        // Steady polls do not recompute the cache.
+        let g = r.state.jobs.filtered_gen;
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            r.state.jobs.filtered_gen, g,
+            "unchanged Jobs polls skip the cache recompute"
+        );
     }
 }
