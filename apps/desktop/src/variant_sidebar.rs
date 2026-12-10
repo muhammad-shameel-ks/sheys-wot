@@ -12,7 +12,8 @@
 //! daemon banner box when down, Settings row, user row). SB24
 //! mechanism: `State` carries no window height and Rune flex cannot
 //! branch on container height, so the pinned zone always ships the
-//! compact icon row (48px with tiny labels under the icons) directly
+//! compact icon row (54px with 13px labels under the icons, SB29)
+//! directly
 //! above the banner — the roster wins the space at short heights;
 //! full labelled Library/Workspace rows restore in build once a height
 //! query exists (build debt, see footer builder). The empty-state bot
@@ -523,12 +524,19 @@ fn fixed_section_label(key: String, label: &str) -> El {
 
 /// SB24 compact Library/Workspace icon row: one horizontal row of five
 /// equal cells (Memory/Skills/MCP/Jobs/Secrets), each a drawn 16px icon
-/// with its full name as a tiny 11px label centred under it, pinned
-/// directly above the daemon banner. Total height mt4 + h44 = 48px
-/// (round-5 labelled block was ~228px). `State` carries no window
-/// height, so this compact form ships at every height in the variant;
-/// the ≥1100px full labelled rows are build debt pending a height
-/// query. Active page: icon + label `TEXT`, else `TEXT3`.
+/// with its full name as a 13px label centred under it (SB29: reading
+/// text never below 13px), pinned directly above the daemon banner.
+/// Total height mt2 + h52 = 54px (round-5 labelled block was ~228px;
+/// the 8px cell growth is offset by mt4→2 here and banner mt4→2 /
+/// py8→6 in the footer, so the 800px viewport bottom stays at y625,
+/// in the 2px gap below chat row 4 — clean clip, SB24).
+/// Fit at 13px in the 260px sidebar: inner 232 − row px2×2 − gaps 2×4
+/// = 220 / 5 = 44px per cell, so "Secrets" (widest label) fits whole
+/// with no overflow. `State` carries no window height, so this compact
+/// form ships at every height in the variant; the ≥1100px full labelled
+/// rows are build debt pending a height query. Destination name is
+/// "MCP" here and in the `…` menu alike — one term per destination,
+/// everywhere (SB30). Active page: icon + label `TEXT`, else `TEXT3`.
 fn fixed_icon_row(s: &State) -> El {
     let items: [(&str, FixedIcon, Page); 5] = [
         ("Memory", FixedIcon::Memory, Page::Memory),
@@ -540,9 +548,9 @@ fn fixed_icon_row(s: &State) -> El {
     let mut r = row()
         .key("fixed-icon-row")
         .w_full()
-        .mt(4.0)
-        .px(10.0)
-        .gap(4.0);
+        .mt(2.0)
+        .px(2.0)
+        .gap(2.0);
     for &(label, icon, page) in items.iter() {
         let active = s.page == page;
         let colour = if active { TEXT } else { TEXT3 };
@@ -551,10 +559,13 @@ fn fixed_icon_row(s: &State) -> El {
                 .role("button")
                 .label(label.to_string())
                 .grow(1.0)
-                // h44 (with banner/settings margins below) tuned in round 6
-                // so the 800px scroll viewport bottom lands on a chat-row
-                // boundary — last row fully visible or fully hidden (SB24).
-                .h(44.0)
+                // h52 (SB29: taller than the round-6 h44 tune so the
+                // 16px icon + 13px label breathe; the taller pinned
+                // footer shrinks the scroll viewport by the same 8px,
+                // and the margins below are retuned so the 800px
+                // viewport bottom still lands on a chat-row boundary
+                // — last row fully visible or fully hidden (SB24)).
+                .h(52.0)
                 .center()
                 .radius(8.0)
                 .hover_fill(c(SURFACE))
@@ -580,7 +591,7 @@ fn fixed_icon_row(s: &State) -> El {
                                 .center()
                                 .child(
                                     text(label.to_string())
-                                        .font(body(11.0, 500.0))
+                                        .font(body(13.0, 500.0))
                                         .color(c(colour)),
                                 ),
                         ),
@@ -768,7 +779,7 @@ fn fixed_icon(kind: FixedIcon, key: &str, colour: &str) -> El {
                     colour,
                 ));
         }
-        // MCP servers: plug — two prongs, body, centred cable.
+        // MCP: plug — two prongs, body, centred cable.
         FixedIcon::Mcp => {
             s = s
                 .child(fi_bar(
@@ -1181,7 +1192,7 @@ fn fixed_overflow_menu(prefix: &str, s: &State) -> El {
     let items: [(&str, FixedIcon, Option<Page>); 3] = [
         ("Memory", FixedIcon::Memory, Some(Page::Memory)),
         ("Skills", FixedIcon::Skills, Some(Page::Skills)),
-        ("MCP servers", FixedIcon::Mcp, Some(Page::Mcp)),
+        ("MCP", FixedIcon::Mcp, Some(Page::Mcp)),
     ];
     let mut menu = col()
         .key(format!("{prefix}-menu"))
@@ -1585,7 +1596,7 @@ fn sidebar_current_fixed(s: &State) -> El {
         );
     // SB20/SB12 pinned bottom block (solid fill, painted after the
     // scroller, so it never scrolls and nothing bleeds behind it): line-2
-    // hairline, then the SB24 compact Library/Workspace icon row (48px,
+    // hairline, then the SB24 compact Library/Workspace icon row (54px,
     // directly above the banner so primary nav can never sit below an
     // unbounded chat list, and the roster keeps the space at short
     // heights) — then the raised banner box (`SURFACE2` fill, `BORDER2`
@@ -1610,10 +1621,13 @@ fn sidebar_current_fixed(s: &State) -> El {
             row()
                 .key("fixed-connected-banner")
                 .w_full()
-                .mt(4.0)
+                // SB29 retune: mt4→2 + py8→6 (with icon-row mt4→2)
+                // offsets the +8px icon-cell growth so the 800px
+                // scroll viewport bottom stays on the chat-row gap.
+                .mt(2.0)
                 .mb(2.0)
                 .px(10.0)
-                .py(8.0)
+                .py(6.0)
                 .radius(10.0)
                 .fill(c(SURFACE2))
                 .border(1.0, c(BORDER2))
@@ -1644,10 +1658,11 @@ fn sidebar_current_fixed(s: &State) -> El {
             row()
                 .key("fixed-offline-banner")
                 .w_full()
-                .mt(4.0)
+                // SB29 retune: mt4→2 + py8→6 (see connected banner).
+                .mt(2.0)
                 .mb(2.0)
                 .px(10.0)
-                .py(8.0)
+                .py(6.0)
                 .radius(10.0)
                 .fill(c(SURFACE2))
                 .border(1.0, c(BORDER2))
