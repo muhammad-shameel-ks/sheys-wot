@@ -14832,6 +14832,67 @@ mod tests {
     }
 
     #[test]
+    fn open_settings_dropdown_pushes_following_fields_down_no_overlap() {
+        // Regression (screenshot reports on the Web-search and
+        // Default-wot dropdowns): the open menu floated absolutely
+        // over the fields below it and later siblings painted over
+        // the menu, so labels/inputs showed through the options.
+        // The menu is in-flow now: it sits 4px under the pill and
+        // the next field (Search secret input) starts below it.
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        fn settle(r: &mut Runtime<State>) {
+            for _ in 0..30 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} present"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+            s.expanded.insert("settings-rail/sel/Basics".to_string());
+        });
+        settle(&mut r);
+        tap(&mut r, "settings-val-web-search");
+        settle(&mut r);
+        let pill = rect_of(&r, "settings-val-web-search");
+        let menu = rect_of(&r, "settings-web-search-menu");
+        let secret = rect_of(&r, "settings-web-search-secret-input");
+        assert!(
+            (menu[1] - (pill[1] + pill[3]) - 4.0).abs() < 2.0,
+            "menu 4px under the pill: pill {pill:?} menu {menu:?}"
+        );
+        assert!(
+            secret[1] >= menu[1] + menu[3] - 1.0,
+            "following field starts below the open menu (no overlap): \
+             secret {secret:?} menu {menu:?}"
+        );
+        // Closing the dropdown returns the field to its place under
+        // the pill (menu height released).
+        tap(&mut r, "settings-val-web-search");
+        settle(&mut r);
+        assert!(r.find("settings-web-search-menu").is_none(), "menu closed");
+        let secret_closed = rect_of(&r, "settings-web-search-secret-input");
+        assert!(
+            secret_closed[1] < secret[1] - 20.0,
+            "closed menu releases its height: {secret_closed:?} vs open {secret:?}"
+        );
+    }
+
+    #[test]
     fn rail_selection_pill_flies_behind_basics_label() {
         // Regression ("Basic text disappears"): the rail sel-pill's matched
         // flight lifted above the whole window, painting over the Basics
