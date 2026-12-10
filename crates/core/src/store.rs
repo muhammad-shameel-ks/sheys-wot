@@ -36,6 +36,10 @@ pub struct Appended {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// Test-only count of full-log loads (`events_since`), so perf tests can
+    /// assert the agent loop loads the log once per run, not once per step.
+    #[cfg(test)]
+    events_since_calls: std::sync::atomic::AtomicUsize,
 }
 
 const SCHEMA: &str = "
@@ -173,6 +177,8 @@ impl Store {
         migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            #[cfg(test)]
+            events_since_calls: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -484,6 +490,9 @@ impl Store {
         session: &SessionId,
         since: u64,
     ) -> Result<Vec<(u64, SessionEvent)>> {
+        #[cfg(test)]
+        self.events_since_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self
             .events_since_timed(session, since)?
             .into_iter()
@@ -517,6 +526,13 @@ impl Store {
             out.push((seq as u64, ts_ms, serde_json::from_str(&payload)?));
         }
         Ok(out)
+    }
+
+    /// Test-only: how many `events_since` loads this store has served.
+    #[cfg(test)]
+    pub fn events_since_calls_for_test(&self) -> usize {
+        self.events_since_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Highest `seq` in the session's log (0 when empty).
