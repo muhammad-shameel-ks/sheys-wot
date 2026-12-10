@@ -183,13 +183,20 @@ fn quiet_button(
         .center()
         .radius(13.0)
         .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
+        // B18: Undo (the only raised button) pops on press and enters
+        // with enter_snap when the Forget swap mounts it; every other
+        // quiet action keeps the SNAP press.
+        .token_press_motion(
+            motion::INSTANT,
+            if raised { motion::POP } else { motion::SNAP },
+        )
         .motion(motion::SNAP)
         .on_press(on_press);
     b = if raised {
         b.fill(c(SURFACE2))
             .border(1.0, c(BORDER2))
             .hover_fill(c(BUBBLE_BOT))
+            .transition(enter_snap())
     } else {
         b.hover_fill(c(SURFACE2))
     };
@@ -356,8 +363,8 @@ fn card_a(f: &Fact, idx: usize) -> El {
 }
 
 // ---------------------------------------------------------------- B-only
-// Round-3/4 Memory B helpers (header, kind chip, two-tone stars, segmented
-// filter, states strip). Everything in this section is variant B only;
+// Round-3/4/5 Memory B helpers (header, kind chip, two-tone stars, segmented
+// filter, states specimen box). Everything in this section is variant B only;
 // the variant A card/header above it is unchanged.
 //
 // Round-4 wiring (B10): no main.rs edits — variant fns take `&State`,
@@ -419,19 +426,21 @@ fn kind_icon_b(key: String, is_preference: bool, fg: &str) -> El {
 }
 
 /// Drawn 16px search icon (B14): ring + rotated handle bar, TEXT3.
-fn search_icon_b() -> El {
-    el().key("mem-search-icon-b")
+/// Keyed by caller so the header pill and the focused-search specimen
+/// pill (B18) can each own one without key collisions.
+fn search_icon_b(key: &str) -> El {
+    el().key(key.to_string())
         .size(16.0, 16.0)
         .shrink()
         .child(
-            el().key("mem-search-ring-b")
+            el().key(format!("{key}-ring"))
                 .absolute(1.5, 1.5)
                 .size(10.0, 10.0)
                 .radius(5.0)
                 .border(1.5, c(TEXT3)),
         )
         .child(
-            el().key("mem-search-handle-b")
+            el().key(format!("{key}-handle"))
                 .absolute(9.0, 9.0)
                 .size(6.0, 2.0)
                 .radius(1.0)
@@ -558,6 +567,22 @@ fn header_b(s: &State) -> El {
         .px(0.0)
         .motion(motion::SNAP)
         .on_edit(|st: &mut State| &mut st.search);
+    // B18 search focus step: the icon is the focus-specimen toggle
+    // (no focus callback exists in the harness patterns); pressing it
+    // flips `varmem:searchfocus` and the pill steps border/fill on
+    // SNAP — a neutral TEXT ring, never a wot colour (identity §1.5.5).
+    // The labelled focused frame lives in the states specimen box.
+    let search_focused_b = s.expanded.contains("varmem:searchfocus");
+    let focus_key_b = "varmem:searchfocus".to_string();
+    let search_icon_btn = el()
+        .key("mem-search-iconbtn-b")
+        .role("button")
+        .label("Toggle search focus specimen")
+        .size(16.0, 16.0)
+        .shrink()
+        .motion(motion::SNAP)
+        .on_press(move |st: &mut State| toggle_key_b(st, &focus_key_b))
+        .child(search_icon_b("mem-search-icon-b"));
     let search_pill = row()
         .key("mem-search-pill-b")
         .w_full()
@@ -566,9 +591,17 @@ fn header_b(s: &State) -> El {
         .gap(8.0)
         .center_y()
         .radius(17.0)
-        .fill(c(SURFACE2))
-        .border(1.0, c(BORDER2))
-        .child(search_icon_b())
+        .fill(c(if search_focused_b {
+            BUBBLE_BOT
+        } else {
+            SURFACE2
+        }))
+        .border(
+            if search_focused_b { 1.5 } else { 1.0 },
+            c(if search_focused_b { TEXT } else { BORDER2 }),
+        )
+        .motion(motion::SNAP)
+        .child(search_icon_btn)
         .child(field);
     row()
         .key("mem-head-b")
@@ -633,14 +666,27 @@ fn header_b(s: &State) -> El {
 /// pressed one; `variant_memory` filters the list from the same keys.
 fn b_segmented_filter_b(s: &State) -> El {
     let selected = selected_segment_b(s);
+    let sel_idx: usize = match selected {
+        "facts" => 1,
+        "preferences" => 2,
+        "shared" => 3,
+        _ => 0,
+    };
+    // Transparent label buttons on top; the raised pill behind them is
+    // one stable-keyed element whose slot is set by grow-weighted
+    // spacers either side. Changing selection only changes the spacer
+    // weights, so the pill itself (same key, same parent) slides to
+    // its new slot: the track reflows (REFLOW) and the pill tweens on
+    // SNAP — selection slides instead of swapping discretely (B18).
     let seg = |key: &str, id: &'static str, label: &str| {
         let is_selected = selected == id;
         let pressed_key = format!("varmem:seg:{id}");
-        let mut b = el()
-            .key(key.to_string())
+        el().key(key.to_string())
             .role("button")
             .label(label.to_string())
             .grow(1.0)
+            .shrink()
+            .min_w(0.0)
             .h(28.0)
             .center()
             .radius(14.0)
@@ -650,28 +696,52 @@ fn b_segmented_filter_b(s: &State) -> El {
                     st.expanded.remove(&format!("varmem:seg:{other}"));
                 }
                 st.expanded.insert(pressed_key.clone());
-            });
-        b = if is_selected {
-            b.fill(c(BUBBLE_BOT)).hover_fill(c(BUBBLE_BOT))
-        } else {
-            b.hover_fill(c(SURFACE2))
-        };
-        b.child(
-            text(label.to_string())
-                .font(body(13.0, if is_selected { 600.0 } else { 500.0 }))
-                .color(c(if is_selected { TEXT } else { TEXT3 })),
-        )
+            })
+            .child(
+                text(label.to_string())
+                    .font(body(13.0, if is_selected { 600.0 } else { 500.0 }))
+                    .color(c(if is_selected { TEXT } else { TEXT3 }))
+                    .shrink(),
+            )
     };
-    row()
-        .key("mem-filter-b")
+    let mut pill_row = row()
+        .key("mem-filter-pillrow-b")
         .w_full()
         .h(36.0)
         .px(4.0)
         .gap(4.0)
         .center_y()
-        .radius(18.0)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
+        .motion(motion::REFLOW);
+    if sel_idx > 0 {
+        pill_row = pill_row.child(
+            el().key("mem-filter-pill-sp-before-b")
+                .grow(sel_idx as f32)
+                .h(28.0),
+        );
+    }
+    pill_row = pill_row.child(
+        el().key("mem-filter-pill-b")
+            .grow(1.0)
+            .h(28.0)
+            .radius(14.0)
+            .fill(c(BUBBLE_BOT))
+            .motion(motion::SNAP)
+            .transition(enter_snap()),
+    );
+    if sel_idx < 3 {
+        pill_row = pill_row.child(
+            el().key("mem-filter-pill-sp-after-b")
+                .grow((3 - sel_idx) as f32)
+                .h(28.0),
+        );
+    }
+    let label_row = row()
+        .key("mem-filter-labels-b")
+        .w_full()
+        .h(36.0)
+        .px(4.0)
+        .gap(4.0)
+        .center_y()
         .child(seg("mem-filter-all-b", "all", "All facts"))
         .child(seg("mem-filter-facts-b", "facts", "Facts"))
         .child(seg(
@@ -679,38 +749,120 @@ fn b_segmented_filter_b(s: &State) -> El {
             "preferences",
             "Preferences",
         ))
-        .child(seg("mem-filter-shared-b", "shared", "Shared"))
+        .child(seg("mem-filter-shared-b", "shared", "Shared"));
+    el().key("mem-filter-b")
+        .w_full()
+        .h(36.0)
+        .radius(18.0)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER2))
+        .motion(motion::REFLOW)
+        .child(pill_row.absolute(0.0, 0.0))
+        .child(label_row.absolute(0.0, 0.0))
 }
 
-/// Compact states strip (B11/B16, round-4 restructure): four mini
-/// tiles in one row directly under the filter, so every state is in
-/// shot above the fold; the facts list scrolls below it. Empty has a
-/// guide + chat button, no-results names the query + Clear, error has
-/// Retry, loading is a real-row-shaped skeleton (meta/body/bottom
-/// bars) at SURFACE2, static with no shimmer loop, so the reduced-
-/// motion frame is identical. Clear/Retry/Go to chat are wired
-/// toggles that swap the specimen to its done state (B10).
-fn b_states_strip_b(s: &State, bot_name: &str) -> El {
+/// Gentle float for the Empty specimen's centred owner bot (B11):
+/// y 0 -> -4 -> 0 over 2.4s, repeating (the blink Sequence pattern).
+static FLOAT_BEATS_B: [Beat; 3] = [
+    Beat::new(0.0).translate(0.0, 0.0),
+    Beat::new(1.2).translate(0.0, -4.0),
+    Beat::new(2.4).translate(0.0, 0.0),
+];
+
+/// States specimen box (B11/B16/B18, round-5 restructure): the four
+/// states are NOT part of the product page. A bordered specimen box
+/// docked below the scroll area holds four mini frames side by side;
+/// each frame shows the list area *replaced* by that state (Empty /
+/// No results / Error / Loading), clearly labelled specimen, outside
+/// the main list flow — the main list above stays a clean product
+/// page. State buttons left-align to the frame padding (B11). Empty
+/// centres the floating owner bot (avatar breathe/blink + the float
+/// sequence above). Loading is real-row-shaped skeleton bars (72x24
+/// chip bar, meta bar, body bars, bottom bar) at SURFACE2 pulsing on
+/// LoopSpec::opacity .fps(30) (B16/B18; Rune holds loops under
+/// reduced motion, so the same frame is the static RM specimen).
+/// Clear/Retry/Go to chat stay wired toggles (B10). The box header
+/// also carries the labelled focused-search pill frame (B18), whose
+/// press toggles the main search pill's focus step.
+fn b_states_specimen_b(s: &State, bot_name: &str) -> El {
     let chat_done = s.expanded.contains("varmem:chat");
     let clear_done = s.expanded.contains("varmem:clear");
     let retry_done = s.expanded.contains("varmem:retry");
-    let tile = |key: &str, label: &str, content: El| {
+    // Owner bot face at hero size for the Empty frame (identity §2:
+    // empty-state hero >= 44px, the wot's own ACCENTS entry).
+    let bot_id_s = s.display_bot();
+    let bot_id_s = if bot_id_s.is_empty() {
+        "default".to_string()
+    } else {
+        bot_id_s
+    };
+    let face44 = match s.bot(&bot_id_s) {
+        Some(b) => avatar(b, 44.0, 0, false),
+        None => el()
+            .key("mem-state-empty-face-fallback-b")
+            .size(44.0, 44.0)
+            .radius(22.0)
+            .fill(c(SURFACE2))
+            .border(1.0, c(BORDER2)),
+    };
+    let face_float = el()
+        .key("mem-state-empty-face-float-b")
+        .size(44.0, 44.0)
+        .sequence(Sequence::new(&FLOAT_BEATS_B).repeating())
+        .child(face44);
+    // Skeleton bar (B16/B18): SURFACE2, opacity pulse paced at fps30
+    // so it self-wakes and keeps moving; phase offsets wave down rows.
+    let bar = |key: &str, width: Option<f32>, height: f32, phase: f64| {
+        let mut b = el()
+            .key(key.to_string())
+            .h(height)
+            .radius(height / 2.0)
+            .fill(c(SURFACE2))
+            .looping(LoopSpec::opacity(1.6, phase, 0.55, 1.0).fps(30.0));
+        b = match width {
+            Some(w) => b.w(w),
+            None => b.w_full(),
+        };
+        b
+    };
+    let tile = |key: &str, label: &str, alert: bool, search: bool, content: El| {
+        let mut head = row().key(format!("{key}-head")).gap(8.0).center_y();
+        if alert {
+            head = head.child(
+                el().key(format!("{key}-dot"))
+                    .size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(c(RED))
+                    .looping(LoopSpec::opacity(1.1, 0.0, 0.3, 1.0).fps(30.0)),
+            );
+        }
+        if search {
+            head = head.child(search_icon_b(&format!("{key}-searchicon")));
+        }
+        head = head.child(
+            text(label.to_string())
+                .font(body(13.0, 600.0))
+                .color(c(TEXT3))
+                .shrink(),
+        );
         col()
             .key(key.to_string())
             .grow(1.0)
             .shrink()
-            .min_w(0.0)
+            .min_w(150.0)
             .px(10.0)
-            .py(6.0)
-            .gap(4.0)
+            .py(10.0)
+            .gap(8.0)
             .radius(12.0)
-            .fill(c(SURFACE))
+            .fill(c(APP_BG))
             .border(1.0, c(BORDER2))
+            .motion(motion::SNAP)
+            .child(head)
             .child(
-                text(label.to_string())
-                    .font(body(13.0, 600.0))
-                    .color(c(TEXT3))
-                    .shrink(),
+                el().key(format!("{key}-rule"))
+                    .w_full()
+                    .h(1.0)
+                    .fill(c(BORDER)),
             )
             .child(content)
     };
@@ -719,23 +871,50 @@ fn b_states_strip_b(s: &State, bot_name: &str) -> El {
         .key("mem-state-empty-b")
         .w_full()
         .gap(6.0)
+        .child(
+            row()
+                .key("mem-state-empty-face-row-b")
+                .w_full()
+                .center()
+                .child(face_float),
+        )
+        .child(
+            row()
+                .key("mem-state-empty-name-row-b")
+                .w_full()
+                .center()
+                .child(
+                    text(bot_name.to_string())
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT))
+                        .shrink(),
+                ),
+        )
         .child(wrap_text(
             "mem-state-empty-text-b".to_string(),
-            &format!("No facts yet \u{2014} ask {bot_name} to remember something."),
+            &format!(
+                "No facts yet \u{2014} ask {bot_name} to remember something and it lands here."
+            ),
             c(TEXT3),
             body(13.0, 400.0),
         ))
-        .child(quiet_button(
-            "mem-state-chat-b".to_string(),
-            if chat_done {
-                "Chat opened"
-            } else {
-                "Go to chat"
-            },
-            c(TEXT2),
-            false,
-            move |st: &mut State| toggle_key_b(st, &chat_key),
-        ));
+        .child(
+            row()
+                .key("mem-state-empty-btnrow-b")
+                .w_full()
+                .justify_start()
+                .child(quiet_button(
+                    "mem-state-chat-b".to_string(),
+                    if chat_done {
+                        "Chat opened"
+                    } else {
+                        "Go to chat"
+                    },
+                    c(TEXT2),
+                    false,
+                    move |st: &mut State| toggle_key_b(st, &chat_key),
+                )),
+        );
     let clear_key = "varmem:clear".to_string();
     let noresults_body = col()
         .key("mem-state-noresults-b")
@@ -751,17 +930,23 @@ fn b_states_strip_b(s: &State, bot_name: &str) -> El {
             if clear_done { c(TEXT3) } else { c(TEXT2) },
             body(13.0, 400.0),
         ))
-        .child(quiet_button(
-            "mem-state-clear-b".to_string(),
-            if clear_done {
-                "Undo clear"
-            } else {
-                "Clear search"
-            },
-            c(TEXT2),
-            false,
-            move |st: &mut State| toggle_key_b(st, &clear_key),
-        ));
+        .child(
+            row()
+                .key("mem-state-noresults-btnrow-b")
+                .w_full()
+                .justify_start()
+                .child(quiet_button(
+                    "mem-state-clear-b".to_string(),
+                    if clear_done {
+                        "Undo clear"
+                    } else {
+                        "Clear search"
+                    },
+                    c(TEXT2),
+                    false,
+                    move |st: &mut State| toggle_key_b(st, &clear_key),
+                )),
+        );
     let retry_key = "varmem:retry".to_string();
     let error_body = col()
         .key("mem-state-error-b")
@@ -777,59 +962,198 @@ fn b_states_strip_b(s: &State, bot_name: &str) -> El {
             if retry_done { c(TEXT3) } else { c(TEXT2) },
             body(13.0, 400.0),
         ))
-        .child(quiet_button(
-            "mem-state-retry-b".to_string(),
-            if retry_done { "Loaded" } else { "Retry" },
-            c(TEXT2),
-            false,
-            move |st: &mut State| toggle_key_b(st, &retry_key),
-        ));
-    // B16: skeleton in the real row's three-line shape (meta, body,
-    // bottom meta) at SURFACE2 — a visible step on the SURFACE tile.
+        .child(wrap_text(
+            "mem-state-error-sub-b".to_string(),
+            if retry_done {
+                "Showing everything again."
+            } else {
+                "Nothing was changed. Try again."
+            },
+            c(TEXT3),
+            body(13.0, 400.0),
+        ))
+        .child(
+            row()
+                .key("mem-state-error-btnrow-b")
+                .w_full()
+                .justify_start()
+                .child(quiet_button(
+                    "mem-state-retry-b".to_string(),
+                    if retry_done { "Loaded" } else { "Retry" },
+                    c(TEXT2),
+                    false,
+                    move |st: &mut State| toggle_key_b(st, &retry_key),
+                )),
+        );
+    // B16: skeleton rows in the real row's shape (72x24 chip bar +
+    // meta bar / two body bars / bottom bar) at SURFACE2 on APP_BG,
+    // pulsing via the bar helper's fps30 opacity loop (B18).
+    let skeleton_row = |suffix: &str, phase: f64, with_bottom: bool| {
+        let mut r = col()
+            .key(format!("mem-skel-row-{suffix}-b"))
+            .w_full()
+            .gap(6.0)
+            .child(
+                row()
+                    .key(format!("mem-skel-meta-row-{suffix}-b"))
+                    .gap(8.0)
+                    .center_y()
+                    .child(bar(
+                        &format!("mem-skel-chip-{suffix}-b"),
+                        Some(72.0),
+                        24.0,
+                        phase,
+                    ))
+                    .child(bar(
+                        &format!("mem-skel-meta-{suffix}-b"),
+                        Some(56.0),
+                        10.0,
+                        phase,
+                    )),
+            )
+            .child(bar(
+                &format!("mem-skel-body1-{suffix}-b"),
+                None,
+                12.0,
+                phase,
+            ))
+            .child(bar(
+                &format!("mem-skel-body2-{suffix}-b"),
+                Some(120.0),
+                12.0,
+                phase,
+            ));
+        if with_bottom {
+            r = r.child(bar(
+                &format!("mem-skel-bottom-{suffix}-b"),
+                Some(72.0),
+                10.0,
+                phase,
+            ));
+        }
+        r
+    };
     let loading_body = col()
         .key("mem-state-loading-b")
         .w_full()
-        .gap(6.0)
+        .gap(8.0)
+        .child(skeleton_row("1", 0.0, true))
         .child(
-            el().key("mem-skel-meta-b")
-                .w(120.0)
-                .h(10.0)
-                .radius(5.0)
-                .fill(c(SURFACE2)),
-        )
-        .child(
-            el().key("mem-skel-body1-b")
+            el().key("mem-skel-hairline-b")
                 .w_full()
-                .h(12.0)
-                .radius(6.0)
-                .fill(c(SURFACE2)),
+                .h(1.0)
+                .fill(c(BORDER)),
         )
+        .child(skeleton_row("2", 0.4, false));
+    // Labelled focused-search frame (B18): same pill anatomy as the
+    // header search, shown in its focused step (TEXT ring on
+    // BUBBLE_BOT, motion SNAP). Pressing it toggles the main pill.
+    let focus_toggle2 = "varmem:searchfocus".to_string();
+    let focused_pill = row()
+        .key("mem-search-focused-specimen-b")
+        .role("button")
+        .label("Search facts, focused frame")
+        .w(200.0)
+        .shrink()
+        .min_w(0.0)
+        .h(34.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(17.0)
+        .fill(c(BUBBLE_BOT))
+        .border(1.5, c(TEXT))
+        .motion(motion::SNAP)
+        .on_press(move |st: &mut State| toggle_key_b(st, &focus_toggle2))
+        .child(search_icon_b("mem-search-icon-focused-b"))
         .child(
-            el().key("mem-skel-body2-b")
-                .w(144.0)
-                .h(12.0)
-                .radius(6.0)
-                .fill(c(SURFACE2)),
-        )
-        .child(
-            el().key("mem-skel-bottom-b")
-                .w(80.0)
-                .h(10.0)
-                .radius(5.0)
-                .fill(c(SURFACE2)),
+            text("Search facts")
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .shrink(),
         );
-    row()
-        .key("mem-states-b")
+    col()
+        .key("mem-states-specimen-b")
         .w_full()
-        .gap(12.0)
-        .child(tile("mem-state-empty-tile-b", "Empty", empty_body))
-        .child(tile(
-            "mem-state-noresults-tile-b",
-            "No results",
-            noresults_body,
-        ))
-        .child(tile("mem-state-error-tile-b", "Error", error_body))
-        .child(tile("mem-state-loading-tile-b", "Loading", loading_body))
+        .max_w(980.0)
+        .px(24.0)
+        .py(10.0)
+        .child(
+            col()
+                .key("mem-states-box-b")
+                .w_full()
+                .radius(12.0)
+                .fill(c(SURFACE))
+                .border(1.0, c(BORDER2))
+                .px(12.0)
+                .py(10.0)
+                .gap(10.0)
+                .motion(motion::SNAP)
+                .child(
+                    row()
+                        .key("mem-states-box-head-b")
+                        .w_full()
+                        .flex_wrap()
+                        .gap(12.0)
+                        .center_y()
+                        .child(
+                            col()
+                                .key("mem-states-box-headcol-b")
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text("State frames \u{2014} specimen only")
+                                        .font(body(13.0, 600.0))
+                                        .color(c(TEXT2))
+                                        .shrink(),
+                                )
+                                .child(wrap_text(
+                                    "mem-states-box-sub-b".to_string(),
+                                    "Each frame replaces the list in the real page \u{b7} pill at right shows search focused",
+                                    c(TEXT3),
+                                    body(13.0, 400.0),
+                                )),
+                        )
+                        .child(focused_pill),
+                )
+                .child(
+                    row()
+                        .key("mem-states-frames-b")
+                        .w_full()
+                        .flex_wrap()
+                        .gap(12.0)
+                        .child(tile(
+                            "mem-state-empty-tile-b",
+                            "Empty",
+                            false,
+                            false,
+                            empty_body,
+                        ))
+                        .child(tile(
+                            "mem-state-noresults-tile-b",
+                            "No results",
+                            false,
+                            true,
+                            noresults_body,
+                        ))
+                        .child(tile(
+                            "mem-state-error-tile-b",
+                            "Error",
+                            true,
+                            false,
+                            error_body,
+                        ))
+                        .child(tile(
+                            "mem-state-loading-tile-b",
+                            "Loading",
+                            false,
+                            false,
+                            loading_body,
+                        )),
+                ),
+        )
 }
 
 /// Variant B row states (round 4, B10): specimen defaults folded into
@@ -847,8 +1171,10 @@ fn b_states_strip_b(s: &State, bot_name: &str) -> El {
 /// per-row stagger. `enter_in_instant` does not cancel the transition —
 /// it enables the entrance in Tx::instant commits; first-frame specimen
 /// rows still land at their final state by design, and Rune applies
-/// Reduce Motion to the transition itself. Show all/less swaps layout
-/// instantly, no height tween (transform/opacity only).
+/// Reduce Motion to the transition itself. The row container carries
+/// `motion::REFLOW` so Show all/less height changes and the
+/// Forget/Undo bottom-line swap reflow smoothly instead of jumping;
+/// the bottom line itself enters on `enter_snap` (B18).
 /// Wiring (B10): Show all/less, Make shared/private and Forget/Undo all
 /// toggle `varmem:*` keys; actions stay visible and pinned (Show toggle
 /// pinned whenever the row can expand/collapse) with hover_fill press
@@ -960,7 +1286,10 @@ fn row_b(s: &State, f: &Fact, idx: usize) -> El {
         .w_full()
         .flex_wrap()
         .gap(8.0)
-        .center_y();
+        .center_y()
+        // B18: bottom line enters on enter_snap so the Forget -> Undo
+        // swap (and row mount) fades/slides instead of cutting.
+        .transition(enter_snap());
     if forgotten {
         // B1/B10/B13: the fact prints once, muted, in the body above.
         // This line is only "Forgotten" + Undo wired to the same forget
@@ -1042,7 +1371,9 @@ fn row_b(s: &State, f: &Fact, idx: usize) -> El {
         .w_full()
         .py(12.0)
         .gap(8.0)
-        .motion(motion::SNAP)
+        // B18: REFLOW (not SNAP) so Show all/less layout/height
+        // changes animate; the enter stagger token is unchanged.
+        .motion(motion::REFLOW)
         .transition(enter_snap())
         .enter_in_instant()
         .enter_delay(idx as f32 * 0.03)
@@ -1058,7 +1389,7 @@ fn row_b(s: &State, f: &Fact, idx: usize) -> El {
 
 pub fn variant_memory(s: &State, which: u8) -> El {
     let facts = demo_facts();
-    // B-only owner name for the states-strip copy. The header face
+    // B-only owner name for the states-specimen copy. The header face
     // resolves the wot's own ACCENTS entry inside `avatar()`; no other
     // element spends it (B13: Undo is neutral now).
     let owner_name_b = if which == 2 {
@@ -1133,15 +1464,14 @@ pub fn variant_memory(s: &State, which: u8) -> El {
             header(s, which)
         });
     if which == 2 {
-        // Round-4 order (boss visibility fix): header, filter, compact
-        // states strip in shot above the fold, then the facts list
-        // scrolling below it.
-        page = page
-            .child(b_segmented_filter_b(s))
-            .child(b_states_strip_b(s, &owner_name_b));
+        // Round-5 order (B11): clean product page only — header,
+        // filter, facts list. The four state frames live in the
+        // bordered specimen box docked below the scroll area,
+        // outside this list flow.
+        page = page.child(b_segmented_filter_b(s));
     }
     page = page.child(list);
-    col()
+    let mut root = col()
         .key("variant-memory")
         .w_full()
         .h_full()
@@ -1157,5 +1487,9 @@ pub fn variant_memory(s: &State, which: u8) -> El {
                 })
                 .scroll_edge_fade(16.0)
                 .child(page),
-        )
+        );
+    if which == 2 {
+        root = root.child(b_states_specimen_b(s, &owner_name_b));
+    }
+    root
 }

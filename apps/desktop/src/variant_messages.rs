@@ -71,6 +71,11 @@ fn vm_para(key: &str, segments: &[(&str, bool)], color: Color, size: f32) -> El 
 /// The relayed-text content, identical in every variant.
 const BOB_TEXT: &str = "Morning, nothing blocking on my side, the queue is clear. Ping me if something needs a second pair of hands.";
 
+/// A-only relay body width token (round-5 M15): the one width both relay
+/// bodies' `max_w` and the 3-line clamp budget read. Production recomputes
+/// it from the measured laid-out width on resize (build item).
+const VM_RELAY_BODY_W_A: f32 = 600.0;
+
 /// User: compact right pill (Grok consumer chat), wrapping inside the pill.
 fn vm_user(key: &str, txt: &str) -> El {
     row()
@@ -186,8 +191,9 @@ fn vm_accent_a(idx: usize) -> &'static str {
 /// A-only wot reply (baseline M1/M2/M5, round-4 M11/M17): shey presence
 /// (20px blob + name in neutral `TEXT`) once per run, then bubble-free body —
 /// colour stays on the blob face only, never on the name text. Bullets: the
-/// dot is its own 6px element centred in a fixed 14px slot, 8px row gap to
-/// the words — no glyph, no trailing-space hack. Internal gaps 4 (compacted
+/// dot is its own 6px element centred in a fixed 16px slot (round-5 M17
+/// fallback: dot-edge to word = 5px slot edge + 8px gap = 13px), 8px row gap
+/// to the words — no glyph, no trailing-space hack. Internal gaps 4 (compacted
 /// round-4 so the long user pill fits the same frame). Meta 13px `TEXT3`
 /// (type lock: body 15 / caption 13 / header 13.5).
 fn vm_wot_reply_a(key: &str) -> El {
@@ -207,7 +213,7 @@ fn vm_wot_reply_a(key: &str) -> El {
                 .gap(8.0)
                 .child(
                     el().key(format!("{key}-dot{i}-slot"))
-                        .size(14.0, 22.0)
+                        .size(16.0, 22.0)
                         .center()
                         .shrink()
                         .child(
@@ -387,7 +393,7 @@ fn vm_thinking_a(key: &str, verb: &str) -> El {
                 .size(5.0, 5.0)
                 .radius(2.5)
                 .fill(accent)
-                .looping(LoopSpec::scale(1.4, 0.0, 0.85, 1.12)),
+                .looping(LoopSpec::scale(1.4, 0.0, 0.85, 1.12).fps(30.0)),
         );
     row()
         .key(key.to_string())
@@ -476,9 +482,17 @@ fn vm_bob_a() -> El {
                 .key("vm-bob-a-body-row")
                 .w_full()
                 .justify_start()
-                .child(col().key("vm-bob-a-body").w_full().max_w(600.0).child(
-                    markdown::render_inline(BOB_TEXT, c(TEXT2), body(15.0, 400.0)),
-                )),
+                .child(
+                    col()
+                        .key("vm-bob-a-body")
+                        .w_full()
+                        .max_w(VM_RELAY_BODY_W_A)
+                        .child(markdown::render_inline(
+                            BOB_TEXT,
+                            c(TEXT2),
+                            body(15.0, 400.0),
+                        )),
+                ),
         )
 }
 
@@ -487,15 +501,17 @@ fn vm_bob_a() -> El {
 /// divider. Long body clamped at a word boundary to 3 lines: the budget is
 /// derived from the measured body width below (chars/line at 15px × 3), and
 /// production recomputes it from the laid-out width on resize. A real 13px
-/// neutral "Show relay" pill button sits below; wiring it to toggle the full
-/// body in place (no height tween) needs a scene state field, a build item.
+/// neutral "Show relay" pill button sits below, wired (round-5 M15) to the
+/// `vm-a-relay-toggle` expanded key: Show relay ↔ Show less swaps
+/// clamped/full strings in place (no height tween).
 /// Bob's short relay above stays full.
-fn vm_bob_a_long() -> El {
+fn vm_bob_a_long(s: &State) -> El {
     let full = "Checked the nightly report against staging twice, and the index on orders(created_at, status) is the only safe drop before tonight's cut; the other two are still carrying the report reads, so leave those alone until the release window closes.";
-    // (budget derived from the 600px body width below — M15)
+    // (budget derived from VM_RELAY_BODY_W_A below — M15)
     // Measured-width clamp (M15): 15px body averages ~8.8px/char, so the
     // 600px body fits ~68 chars/line; 3 lines ≈ 204 chars, cut on a word.
-    let body_w = 600.0;
+    let relay_shown = s.expanded.contains("vm-a-relay-toggle");
+    let body_w = VM_RELAY_BODY_W_A;
     let char_w = 8.8;
     let budget = ((body_w / char_w) as usize) * 3;
     let mut shown = String::new();
@@ -505,7 +521,11 @@ fn vm_bob_a_long() -> El {
         }
         shown.push_str(word);
     }
-    let shown = format!("{}…", shown.trim_end());
+    let shown = if relay_shown {
+        full.to_string()
+    } else {
+        format!("{}…", shown.trim_end())
+    };
     col()
         .key("vm-bob-a-long")
         .w_full()
@@ -566,9 +586,17 @@ fn vm_bob_a_long() -> El {
                 .key("vm-bob-a-long-body-row")
                 .w_full()
                 .justify_start()
-                .child(col().key("vm-bob-a-long-body").w_full().max_w(600.0).child(
-                    markdown::render_inline(shown.as_str(), c(TEXT2), body(15.0, 400.0)),
-                )),
+                .child(
+                    col()
+                        .key("vm-bob-a-long-body")
+                        .w_full()
+                        .max_w(VM_RELAY_BODY_W_A)
+                        .child(markdown::render_inline(
+                            shown.as_str(),
+                            c(TEXT2),
+                            body(15.0, 400.0),
+                        )),
+                ),
         )
         .child(
             row()
@@ -578,7 +606,11 @@ fn vm_bob_a_long() -> El {
                 .child(
                     el().key("vm-bob-a-long-showrelay")
                         .role("button")
-                        .label("Show relay".to_string())
+                        .label(if relay_shown {
+                            "Show less".to_string()
+                        } else {
+                            "Show relay".to_string()
+                        })
                         .h(28.0)
                         .px(12.0)
                         .center()
@@ -588,24 +620,35 @@ fn vm_bob_a_long() -> El {
                         .hover_fill(c(BUBBLE_BOT))
                         .shrink()
                         .press_scale(0.97)
+                        .motion(motion::SNAP)
                         .token_press_motion(motion::INSTANT, motion::SNAP)
+                        .on_press(move |st: &mut State| {
+                            let toggle = "vm-a-relay-toggle";
+                            if !st.expanded.remove(toggle) {
+                                st.expanded.insert(toggle.to_string());
+                            }
+                        })
                         .child(
-                            text("Show relay".to_string())
-                                .font(body(13.0, 600.0))
-                                .color(c(TEXT2)),
+                            text(if relay_shown {
+                                "Show less".to_string()
+                            } else {
+                                "Show relay".to_string()
+                            })
+                            .font(body(13.0, 600.0))
+                            .color(c(TEXT2)),
                         ),
                 ),
         )
 }
 
 /// A relay stack: bob's full short relay then mara's 3-line clamped relay.
-fn vm_bob_a_stack() -> El {
+fn vm_bob_a_stack(s: &State) -> El {
     col()
         .key("vm-bob-a-stack")
         .w_full()
         .gap(4.0)
         .child(vm_bob_a())
-        .child(vm_bob_a_long())
+        .child(vm_bob_a_long(s))
 }
 
 /// B — timeline row (Linear activity): small avatar, semibold sender name,
@@ -926,23 +969,36 @@ fn vm_user_a(key: &str, txt: &str) -> El {
 // ---------------------------------------------------------- A composer slot
 
 /// A-only quiet/main pill button for specimen tiles (baseline M3/M10,
-/// round-4 M13): h26 (state-chip height), radius pill, 13px label, press
-/// 0.97, hover one step on both variants. `primary` = neutral raised
-/// inverse (`TEXT` fill, `APP_BG` label — the global-primary pattern, never
-/// a wot accent) hovering to `TEXT2`; quiet = `SURFACE2` fill, `BORDER2`
-/// hairline, hover one surface step lighter (`BUBBLE_BOT`).
-fn vm_a_button(key: &str, label: &str, primary: bool) -> El {
+/// round-4 M13, round-5 M21/M13-motion): h26 (state-chip height), radius
+/// pill, 13px label, press 0.97, hover one step on both variants, and
+/// `.motion(SNAP)` so hover/press/label steps tween. Wired to a State
+/// toggle (`{key}-toggle` in `s.expanded`): pressing swaps the label to
+/// `done_label` (Retry→Retrying…, Approve→Approved, Resume→Resumed…).
+/// `primary` = neutral raised inverse (`TEXT` fill, `APP_BG` label — the
+/// global-primary pattern, never a wot accent) hovering to `TEXT2`;
+/// quiet = `SURFACE2` fill, `BORDER2` hairline, hover one step lighter.
+fn vm_a_button(s: &State, key: &str, label: &str, done_label: &str, primary: bool) -> El {
+    let toggle = format!("{key}-toggle");
+    let active = s.expanded.contains(&toggle);
+    let shown = if active { done_label } else { label };
+    let on_key = toggle.clone();
     let mut btn = el()
         .key(key.to_string())
         .role("button")
-        .label(label.to_string())
+        .label(shown.to_string())
         .h(26.0)
         .px(10.0)
         .center()
         .radius(13.0)
         .shrink()
         .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP);
+        .motion(motion::SNAP)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .on_press(move |st: &mut State| {
+            if !st.expanded.remove(&on_key) {
+                st.expanded.insert(on_key.clone());
+            }
+        });
     let fg = if primary { APP_BG } else { TEXT2 };
     btn = if primary {
         btn.fill(c(TEXT)).hover_fill(c(TEXT2))
@@ -951,12 +1007,15 @@ fn vm_a_button(key: &str, label: &str, primary: bool) -> El {
             .border(1.0, c(BORDER2))
             .hover_fill(c(BUBBLE_BOT))
     };
-    btn.child(text(label.to_string()).font(body(13.0, 600.0)).color(c(fg)))
+    btn.child(text(shown.to_string()).font(body(13.0, 600.0)).color(c(fg)))
 }
 
-/// A-only remove icon button (queued tile): 26px quiet circle, drawn cross
-/// (two 12×2 bars rotated ±45°) in `TEXT3` — a real hit target, not a glyph.
+/// A-only remove icon button (queued tile, round-5 M21): 26px quiet circle,
+/// drawn cross (two 12×2 bars rotated ±45°) in `TEXT3` — a real hit target,
+/// not a glyph. Pressing toggles `{key}-toggle` in `s.expanded`; the queued
+/// specimen reads that key and clears to "Removed".
 fn vm_a_remove_button(key: &str) -> El {
+    let on_key = format!("{key}-toggle");
     el().key(key.to_string())
         .role("button")
         .label("Remove queued message".to_string())
@@ -968,7 +1027,13 @@ fn vm_a_remove_button(key: &str) -> El {
         .hover_fill(c(BUBBLE_BOT))
         .shrink()
         .press_scale(0.97)
+        .motion(motion::SNAP)
         .token_press_motion(motion::INSTANT, motion::SNAP)
+        .on_press(move |st: &mut State| {
+            if !st.expanded.remove(&on_key) {
+                st.expanded.insert(on_key.clone());
+            }
+        })
         .child(
             el().key(format!("{key}-bar-a"))
                 .absolute(7.0, 12.0)
@@ -995,6 +1060,7 @@ fn vm_a_arrow_up(key: &str, color: Color) -> El {
     el().key(key.to_string())
         .size(20.0, 20.0)
         .shrink()
+        .motion(motion::MORPH)
         .child(
             el().key(format!("{key}-shaft"))
                 .absolute(9.0, 3.0)
@@ -1020,47 +1086,57 @@ fn vm_a_arrow_up(key: &str, color: Color) -> El {
         )
 }
 
-/// A-only composer slot specimens (baseline M4, round-4 M14): ONE 36px slot
-/// token for Mic → Send → Stop, same size as the live slot in
-/// `vm_composer_a`. Send = neutral raised inverse (`TEXT` fill, dark drawn
-/// arrow), never teal — this chat is shey's, but the slot stays neutral per
-/// brief; Mic/Stop = quiet `SURFACE2` circles. All three glyphs are drawn
-/// shapes (mic capsule + stem + base, arrow bars, stop square), never text.
+/// Drawn slot glyph shared by the specimens and the live composer slot
+/// (round-4 M14, round-5 M13): mic capsule+stem+base, arrow bars, stop
+/// square — all `el()` shapes, never text. Root carries
+/// `.motion(MORPH)` so the live slot's glyph state tweens on cycle press.
+fn vm_a_slot_glyph(key: &str, kind: &str, color: Color) -> El {
+    match kind {
+        "mic" => col()
+            .key(format!("{key}-mic"))
+            .gap(1.0)
+            .center()
+            .motion(motion::MORPH)
+            .child(
+                el().key(format!("{key}-mic-cap"))
+                    .size(8.0, 13.0)
+                    .radius(4.0)
+                    .fill(color),
+            )
+            .child(
+                el().key(format!("{key}-mic-stem"))
+                    .size(2.0, 3.0)
+                    .radius(1.0)
+                    .fill(color),
+            )
+            .child(
+                el().key(format!("{key}-mic-base"))
+                    .size(12.0, 2.0)
+                    .radius(1.0)
+                    .fill(color),
+            ),
+        "stop" => el()
+            .key(format!("{key}-stop"))
+            .size(11.0, 11.0)
+            .radius(3.0)
+            .fill(color)
+            .motion(motion::MORPH),
+        _ => vm_a_arrow_up(key, color),
+    }
+}
+
+/// A-only composer slot specimens (baseline M4, round-4 M14, round-5 M13):
+/// ONE 36px slot token for Mic → Send → Stop + Disabled, same size as the
+/// live slot in `vm_composer_a`, each circle carrying `.motion(SNAP)` so
+/// state fills tween. Send = neutral raised inverse (`TEXT` fill, dark
+/// drawn arrow), never teal; Mic/Stop/Disabled = quiet `SURFACE2` circles
+/// (Disabled = `TEXT3` arrow, the empty-draft state).
 fn vm_a_slot_specimen(key: &str, kind: &str, label: &str) -> El {
-    let (fill, glyph): (Color, El) = match kind {
-        "mic" => (
-            c(SURFACE2),
-            col()
-                .key(format!("{key}-mic"))
-                .gap(1.0)
-                .center()
-                .child(
-                    el().key(format!("{key}-mic-cap"))
-                        .size(8.0, 13.0)
-                        .radius(4.0)
-                        .fill(c(TEXT3)),
-                )
-                .child(
-                    el().key(format!("{key}-mic-stem"))
-                        .size(2.0, 3.0)
-                        .radius(1.0)
-                        .fill(c(TEXT3)),
-                )
-                .child(
-                    el().key(format!("{key}-mic-base"))
-                        .size(12.0, 2.0)
-                        .radius(1.0)
-                        .fill(c(TEXT3)),
-                ),
-        ),
-        "stop" => (
-            c(SURFACE2),
-            el().key(format!("{key}-stop"))
-                .size(11.0, 11.0)
-                .radius(3.0)
-                .fill(c(TEXT)),
-        ),
-        _ => (c(TEXT), vm_a_arrow_up(&format!("{key}-send"), c(APP_BG))),
+    let (fill, glyph_color): (Color, Color) = match kind {
+        "stop" => (c(SURFACE2), c(TEXT)),
+        "send" => (c(TEXT), c(APP_BG)),
+        "disabled" => (c(SURFACE2), c(TEXT3)),
+        _ => (c(SURFACE2), c(TEXT3)),
     };
     let mut circle = el()
         .key(format!("{key}-circle"))
@@ -1069,7 +1145,8 @@ fn vm_a_slot_specimen(key: &str, kind: &str, label: &str) -> El {
         .fill(fill)
         .center()
         .shrink()
-        .child(glyph);
+        .motion(motion::SNAP)
+        .child(vm_a_slot_glyph(&format!("{key}-glyph"), kind, glyph_color));
     if kind != "send" {
         circle = circle.border(1.0, c(BORDER2));
     }
@@ -1087,101 +1164,202 @@ fn vm_a_slot_specimen(key: &str, kind: &str, label: &str) -> El {
         )
 }
 
-/// A-only state tile (baseline M3/M5, round-4 compacted): single row —
-/// fixed 68px caption slot (13px `TEXT3`, never truncated: labels are short
-/// by design) + content that wraps instead of truncating. Uniform `px(12)
-/// py(6)` (slimmer round-4 so every specimen still fits one frame beside the
-/// restored long pill), radius 12 (card role), hairline `BORDER2`.
-/// `width` 0 = grow to fill the row.
-fn vm_a_state_tile(key: &str, label: &str, content: El, width: f32) -> El {
-    let mut tile = row()
+/// A-only specimen box (round-5 M12): one bordered frame in the specimen
+/// shelf below/outside the app chrome — radius 12 (card role), hairline
+/// `BORDER2`, `SURFACE` fill, caption 13px/600 `TEXT3` above content that
+/// wraps instead of truncating.
+fn vm_a_specimen_box(key: &str, label: &str, content: El) -> El {
+    col()
         .key(key.to_string())
+        .w_full()
         .radius(12.0)
         .fill(c(SURFACE))
         .border(1.0, c(BORDER2))
         .px(12.0)
-        .py(6.0)
-        .gap(8.0)
-        .center_y()
+        .py(8.0)
+        .gap(6.0)
         .shrink()
-        .min_w(0.0);
-    tile = if width > 0.0 {
-        tile.w(width)
-    } else {
-        tile.grow(1.0)
-    };
-    tile.child(
-        el().key(format!("{key}-label-slot"))
-            .size(68.0, 20.0)
-            .shrink()
-            .child(
-                text(label.to_string())
-                    .font(body(13.0, 600.0))
-                    .color(c(TEXT3)),
-            ),
-    )
-    .child(content)
+        .min_w(0.0)
+        .child(
+            text(label.to_string())
+                .key(format!("{key}-label"))
+                .font(body(13.0, 600.0))
+                .color(c(TEXT3))
+                .shrink(),
+        )
+        .child(content)
 }
 
-/// Specimen strip above the A composer (baseline M3/M4/M10, round-2 M4):
-/// three rows inside the 720px column, tiles `px(12) py(6)`, 13px caption
-/// and body throughout, copy short enough to fit one line — nothing
-/// truncates mid-word; content rows `flex_wrap` instead. Row 1: slot states
-/// (36px token) + Empty + Streaming (caret loops per animation audit P1,
-/// `TEXT3` like `main.rs`'s stream caret — not an accent). Row 2: Queued
-/// (message + Send now + remove icon, no redundant chip) + Error
-/// ("Couldn't send. Draft kept." + real Retry button, neutral). Row 3:
-/// Approval (tool name + `Write risk` chip with amber semantic
-/// dot + Approve/Deny, all neutral) + Paused (amber dot, "Needs approval"
-/// under the Paused caption — the state word carries the meaning, M19 —
-/// Resume button). The production approval card adds the plain-words
-/// operation line and guardian verdict inline in the transcript (build);
-/// this tile is the compact specimen. All six specimens visible in
-/// one snap; production ships these as separate frames/inline cards.
-fn vm_states_strip_a() -> El {
-    let streaming = row()
-        .key("vm-a-state-streaming-row")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
+/// A-only centred floating bot (round-5 M20, boss signature; tokens match
+/// Sidebar SB21): shey's real blob avatar at hero 56px centred, floating on
+/// the `avatar()` breathe loop (`main.rs` `LoopSpec::scale` 3.2s,
+/// 0.99–1.015) amplified by an outer 30fps scale loop, name "shey" 15/600
+/// `TEXT` mt12 under it, one muted guide line 13px `TEXT3` mt4.
+fn vm_a_empty_bot() -> El {
+    col()
+        .key("vm-a-empty-bot")
+        .w_full()
+        .center()
         .child(
-            text("Drafting…".to_string())
-                .font(body(13.0, 400.0))
-                .color(c(TEXT2))
-                .shrink(),
-        )
-        .child(
-            el().key("vm-a-state-streaming-caret")
-                .size(2.0, 14.0)
-                .radius(1.0)
-                .fill(c(TEXT3))
+            el().key("vm-a-empty-float")
+                .size(56.0, 56.0)
                 .shrink()
-                .looping(LoopSpec::opacity(1.06, 0.0, 0.15, 1.0)),
-        );
-    let queued = row()
-        .key("vm-a-state-queued-row")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
+                .looping(LoopSpec::scale(2.8, 0.0, 0.98, 1.04).fps(30.0))
+                .child(avatar(&vm_shey_bot_a(), 56.0, 0, false)),
+        )
         .child(
-            text("Staging numbers".to_string())
-                .font(body(13.0, 400.0))
-                .color(c(TEXT2))
+            text("shey".to_string())
+                .key("vm-a-empty-name")
+                .mt(12.0)
+                .font(body(15.0, 600.0))
+                .color(c(TEXT))
                 .shrink(),
         )
-        .child(vm_a_button("vm-a-state-queued-sendnow", "Send now", false))
-        .child(vm_a_remove_button("vm-a-state-queued-remove"));
+        .child(
+            text("Message shey to start".to_string())
+                .key("vm-a-empty-guide")
+                .mt(4.0)
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+/// Specimen shelf (round-5 M12/M20/M21/M15/M16/M19): NOT part of the app —
+/// a bordered shelf below the composer, outside the app chrome, headed
+/// "Specimens". Every state lives in its own labelled box (slots, Empty
+/// centred floating bot, Streaming + reduced-motion static mark, Queued,
+/// Error, Approval card, Paused) so the production frame above reads as a
+/// real product with no test strip. All specimen buttons are wired to
+/// `s.expanded` toggles (M21) and carry `.motion(SNAP)`; Approval/Paused
+/// carry `.transition(enter_snap())` (M19). Production ships these inline
+/// in the transcript/composer (build).
+fn vm_specimens_a(s: &State) -> El {
+    // Reduced-motion static mark (M16): same 3-dot orbit geometry, no
+    // rotation/scale loops — the RM specimen frame.
+    let rm_dots: [f32; 3] = [
+        -std::f32::consts::FRAC_PI_2,
+        std::f32::consts::FRAC_PI_6,
+        std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_6,
+    ];
+    let mut rm_orbit = el().key("vm-a-state-rm-orbit").size(22.0, 22.0).shrink();
+    for (i, a) in rm_dots.iter().enumerate() {
+        let x = 11.0 + 7.5 * a.cos() - 2.0;
+        let y = 11.0 + 7.5 * a.sin() - 2.0;
+        rm_orbit = rm_orbit.child(
+            el().key(format!("vm-a-state-rm-dot-{i}"))
+                .absolute(x, y)
+                .size(4.0, 4.0)
+                .radius(2.0)
+                .fill(c(vm_accent_a(0)))
+                .shrink(),
+        );
+    }
+    let streaming = col()
+        .key("vm-a-state-streaming")
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .key("vm-a-state-streaming-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text("Drafting…".to_string())
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT2))
+                        .shrink(),
+                )
+                .child(
+                    el().key("vm-a-state-streaming-caret")
+                        .size(2.0, 14.0)
+                        .radius(1.0)
+                        .fill(c(TEXT3))
+                        .shrink()
+                        .looping(LoopSpec::opacity(1.06, 0.0, 0.15, 1.0)),
+                ),
+        )
+        .child(
+            row()
+                .key("vm-a-state-rm-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(rm_orbit)
+                .child(
+                    text("Checking the three indexes · 12s".to_string())
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT2))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
+    let queued_removed = s.expanded.contains("vm-a-state-queued-remove-toggle");
+    let queued_sent = s.expanded.contains("vm-a-state-queued-sendnow-toggle");
+    let queued = if queued_removed {
+        row()
+            .key("vm-a-state-queued-row")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text("Removed".to_string())
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .shrink(),
+            )
+    } else if queued_sent {
+        row()
+            .key("vm-a-state-queued-row")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text("Sent".to_string())
+                    .font(body(13.0, 600.0))
+                    .color(c(TEXT))
+                    .shrink(),
+            )
+            .child(
+                text("Staging numbers".to_string())
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            )
+    } else {
+        row()
+            .key("vm-a-state-queued-row")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text("Staging numbers".to_string())
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT2))
+                    .shrink(),
+            )
+            .child(vm_a_button(
+                s,
+                "vm-a-state-queued-sendnow",
+                "Send now",
+                "Sent",
+                false,
+            ))
+            .child(vm_a_remove_button("vm-a-state-queued-remove"))
+    };
     let error = row()
         .key("vm-a-state-error-row")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
+        .w_full()
         .gap(8.0)
         .center_y()
         .flex_wrap()
@@ -1191,56 +1369,107 @@ fn vm_states_strip_a() -> El {
                 .color(c(TEXT2))
                 .shrink(),
         )
-        .child(vm_a_button("vm-a-state-error-retry", "Retry", false));
-    let approval = row()
-        .key("vm-a-state-approval-row")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            text("bash".to_string())
-                .font(body(13.0, 600.0))
-                .color(c(TEXT))
-                .shrink(),
-        )
-        .child(
-            row()
-                .key("vm-a-state-approval-risk")
-                .h(26.0)
-                .px(10.0)
-                .gap(6.0)
-                .center()
-                .center_y()
-                .radius(13.0)
-                .fill(c(SURFACE2))
-                .border(1.0, c(BORDER2))
-                .shrink()
-                .child(
-                    el().key("vm-a-state-approval-risk-dot")
-                        .size(6.0, 6.0)
-                        .radius(3.0)
-                        .fill(c(AMBER))
-                        .shrink(),
-                )
-                .child(
-                    text("Write risk".to_string())
-                        .font(body(13.0, 500.0))
-                        .color(c(TEXT2)),
+        .child(vm_a_button(
+            s,
+            "vm-a-state-error-retry",
+            "Retry",
+            "Retrying…",
+            false,
+        ));
+    // Approval inline card (M19): tool + risk chip, plain-words operation
+    // line, guardian verdict line, Allow once (primary) / Deny — entrance
+    // on SNAP via enter_snap(), buttons wired toggles (M21).
+    let approval =
+        col()
+            .key("vm-a-state-approval-card")
+            .w_full()
+            .gap(6.0)
+            .transition(enter_snap())
+            .child(
+                row()
+                    .key("vm-a-state-approval-head")
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text("bash".to_string())
+                            .font(body(13.0, 600.0))
+                            .color(c(TEXT))
+                            .shrink(),
+                    )
+                    .child(
+                        row()
+                            .key("vm-a-state-approval-risk")
+                            .h(26.0)
+                            .px(10.0)
+                            .gap(6.0)
+                            .center()
+                            .center_y()
+                            .radius(13.0)
+                            .fill(c(SURFACE2))
+                            .border(1.0, c(BORDER2))
+                            .shrink()
+                            .child(
+                                el().key("vm-a-state-approval-risk-dot")
+                                    .size(6.0, 6.0)
+                                    .radius(3.0)
+                                    .fill(c(AMBER))
+                                    .shrink(),
+                            )
+                            .child(
+                                text("Write risk".to_string())
+                                    .font(body(13.0, 500.0))
+                                    .color(c(TEXT2)),
+                            ),
+                    ),
+            )
+            .child(
+                col()
+                    .key("vm-a-state-approval-op")
+                    .w_full()
+                    .child(markdown::render_inline(
+                        "Run this command: git status --short",
+                        c(TEXT2),
+                        body(13.0, 400.0),
+                    )),
+            )
+            .child(col().key("vm-a-state-approval-guardian").w_full().child(
+                markdown::render_inline(
+                    "Guardian: allowed — release notes only",
+                    c(TEXT3),
+                    body(13.0, 400.0),
                 ),
-        )
-        .child(vm_a_button("vm-a-state-approval-approve", "Approve", true))
-        .child(vm_a_button("vm-a-state-approval-deny", "Deny", false));
+            ))
+            .child(
+                row()
+                    .key("vm-a-state-approval-actions")
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(vm_a_button(
+                        s,
+                        "vm-a-state-approval-approve",
+                        "Allow once",
+                        "Approved",
+                        true,
+                    ))
+                    .child(vm_a_button(
+                        s,
+                        "vm-a-state-approval-deny",
+                        "Deny",
+                        "Denied",
+                        false,
+                    )),
+            );
     let paused = row()
         .key("vm-a-state-paused-row")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
+        .w_full()
         .gap(8.0)
         .center_y()
         .flex_wrap()
+        .transition(enter_snap())
         .child(
             el().key("vm-a-state-paused-dot")
                 .size(7.0, 7.0)
@@ -1254,88 +1483,123 @@ fn vm_states_strip_a() -> El {
                 .color(c(TEXT2))
                 .shrink(),
         )
-        .child(vm_a_button("vm-a-state-paused-resume", "Resume", false));
-    row().key("vm-a-specimens").w_full().center().child(
-        col()
-            .key("vm-a-specimens-inner")
-            .w_full()
-            .max_w(720.0)
-            .gap(4.0)
-            .child(
-                row()
-                    .key("vm-a-specimens-row1")
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        row()
-                            .key("vm-a-slots")
-                            .gap(12.0)
-                            .center_y()
-                            .shrink()
-                            .child(vm_a_slot_specimen("vm-a-slot-mic", "mic", "Mic"))
-                            .child(vm_a_slot_specimen("vm-a-slot-send", "send", "Send"))
-                            .child(vm_a_slot_specimen("vm-a-slot-stop", "stop", "Stop")),
-                    )
-                    .child(vm_a_state_tile(
-                        "vm-a-state-empty",
-                        "Empty",
-                        row()
-                            .key("vm-a-state-empty-row")
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .flex_wrap()
-                            .child(
-                                text("Message shey".to_string())
-                                    .font(body(13.0, 400.0))
-                                    .color(c(TEXT2))
-                                    .shrink(),
-                            ),
-                        0.0,
-                    ))
-                    .child(vm_a_state_tile(
-                        "vm-a-state-streaming",
-                        "Streaming",
-                        streaming,
-                        0.0,
-                    )),
-            )
-            .child(
-                row()
-                    .key("vm-a-specimens-row2")
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(vm_a_state_tile("vm-a-state-queued", "Queued", queued, 0.0))
-                    .child(vm_a_state_tile("vm-a-state-error", "Error", error, 0.0)),
-            )
-            .child(
-                row()
-                    .key("vm-a-specimens-row3")
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(vm_a_state_tile(
-                        "vm-a-state-approval",
-                        "Approval",
-                        approval,
-                        384.0,
-                    ))
-                    .child(vm_a_state_tile("vm-a-state-paused", "Paused", paused, 0.0)),
-            ),
-    )
+        .child(vm_a_button(
+            s,
+            "vm-a-state-paused-resume",
+            "Resume",
+            "Resumed",
+            false,
+        ));
+    col()
+        .key("vm-a-specimens")
+        .w_full()
+        .px(24.0)
+        .pt(8.0)
+        .pb(12.0)
+        .gap(8.0)
+        .child(
+            el().key("vm-a-specimens-rule")
+                .w_full()
+                .h(1.0)
+                .fill(c(BORDER2)),
+        )
+        .child(
+            row()
+                .key("vm-a-specimens-head")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Specimens — outside the app frame".to_string())
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT3))
+                        .shrink(),
+                )
+                .child(
+                    text("not shipped UI".to_string())
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        )
+        .child(
+            row()
+                .key("vm-a-specimens-cols")
+                .w_full()
+                .gap(8.0)
+                .child(
+                    col()
+                        .key("vm-a-specimens-col1")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .child(vm_a_specimen_box(
+                            "vm-a-state-empty",
+                            "Empty",
+                            vm_a_empty_bot(),
+                        ))
+                        .child(vm_a_specimen_box("vm-a-state-error", "Error", error)),
+                )
+                .child(
+                    col()
+                        .key("vm-a-specimens-col2")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .child(vm_a_specimen_box(
+                            "vm-a-state-slots",
+                            "Composer slot",
+                            row()
+                                .key("vm-a-slots")
+                                .w_full()
+                                .flex_wrap()
+                                .gap(12.0)
+                                .center_y()
+                                .child(vm_a_slot_specimen("vm-a-slot-mic", "mic", "Mic"))
+                                .child(vm_a_slot_specimen("vm-a-slot-send", "send", "Send"))
+                                .child(vm_a_slot_specimen("vm-a-slot-stop", "stop", "Stop"))
+                                .child(vm_a_slot_specimen(
+                                    "vm-a-slot-disabled",
+                                    "disabled",
+                                    "Disabled",
+                                )),
+                        ))
+                        .child(vm_a_specimen_box(
+                            "vm-a-state-streaming",
+                            "Streaming + reduced motion",
+                            streaming,
+                        ))
+                        .child(vm_a_specimen_box("vm-a-state-paused", "Paused", paused)),
+                )
+                .child(
+                    col()
+                        .key("vm-a-specimens-col3")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .child(vm_a_specimen_box(
+                            "vm-a-state-approval",
+                            "Approval",
+                            approval,
+                        ))
+                        .child(vm_a_specimen_box("vm-a-state-queued", "Queued", queued)),
+                ),
+        )
 }
 
-/// A-only composer (baseline M4, round-4 M13/M14): ONE trailing 36px slot
-/// button only, showing the Send state; no plus, no mic beside it. Send =
-/// neutral raised inverse (`TEXT` fill, drawn `APP_BG` arrow) — never teal
-/// in this branch, hover one step to `TEXT2`, press 0.97. Empty draft =
-/// disabled slot (quiet `SURFACE2`/`BORDER2`, `TEXT3` arrow, no press
-/// handler); the strip above specimens Mic/Send/Stop at the same 36px token
-/// plus the enabled Send. The Mic→Send→Stop crossfade swap and a neutral
-/// focus ring remain build items (no focus-ring helper exists in this
-/// harness yet).
+/// A-only composer (baseline M4, round-4 M13/M14, round-5 M12/M13): ONE
+/// trailing 36px slot button only; no plus, no mic beside it, and NO
+/// specimen strip in the production frame (specimens live in the shelf
+/// below the app, `vm_specimens_a`). The slot cycles Mic → Send → Stop on
+/// press (see below); Send = neutral raised inverse (`TEXT` fill, drawn
+/// `APP_BG` arrow), never teal in this branch. The neutral focus ring
+/// remains a build item (no focus-ring helper exists in this harness).
 fn vm_composer_a(s: &State) -> El {
     let field = text_input(&s.draft, body(15.0, 400.0))
         .key("vm-a-composer-field")
@@ -1350,36 +1614,74 @@ fn vm_composer_a(s: &State) -> El {
         .px(8.0)
         .on_edit(|st: &mut State| &mut st.draft)
         .on_submit(send_current);
-    let draft_empty = s.draft.text.is_empty();
+    // Slot cycle (round-5 M13, boss brief): Mic → Send → Stop on press,
+    // driven by `s.expanded` keys so a --script tap films the swap. The
+    // slot element is keyed by state and carries `.motion(MORPH)` plus a
+    // MORPH-spring scale/opacity transition, press scale 0.97 — the fill,
+    // border and glyph tween instead of swapping instantly. Default state
+    // is Mic (empty draft, per review). Production derives the state from
+    // draft/running (typed → Send, running → Stop) and adds the neutral
+    // focus ring (build; no focus helper in this harness).
+    let slot_state = if s.expanded.contains("vm-a-slot-stop") {
+        "stop"
+    } else if s.expanded.contains("vm-a-slot-send") {
+        "send"
+    } else {
+        "mic"
+    };
+    let slot_label = match slot_state {
+        "stop" => "Stop",
+        "send" => "Send",
+        _ => "Voice input",
+    };
+    let slot_glyph_color = match slot_state {
+        "stop" => c(TEXT),
+        "send" => c(APP_BG),
+        _ => c(TEXT3),
+    };
     let mut slot = el()
-        .key("vm-a-composer-slot")
+        .key(format!("vm-a-composer-slot-{slot_state}"))
         .role("button")
-        .label("Send".to_string())
+        .label(slot_label.to_string())
         .size(36.0, 36.0)
         .center()
         .radius(18.0)
         .shrink()
-        .token_press_motion(motion::INSTANT, motion::SNAP);
-    slot = if draft_empty {
-        slot.fill(c(SURFACE2)).border(1.0, c(BORDER2))
+        .press_scale(0.97)
+        .motion(motion::MORPH)
+        .transition(
+            Transition::scale(0.92)
+                .combined(Transition::opacity())
+                .springs(motion::pair::MORPH),
+        )
+        .token_press_motion(motion::INSTANT, motion::MORPH)
+        .on_press(move |st: &mut State| {
+            if st.expanded.remove("vm-a-slot-stop") {
+                st.expanded.remove("vm-a-slot-send");
+            } else if st.expanded.remove("vm-a-slot-send") {
+                st.expanded.insert("vm-a-slot-stop".to_string());
+            } else {
+                st.expanded.insert("vm-a-slot-send".to_string());
+            }
+        });
+    slot = if slot_state == "send" {
+        slot.fill(c(TEXT)).hover_fill(c(TEXT2))
     } else {
-        slot.fill(c(TEXT))
-            .hover_fill(c(TEXT2))
-            .press_scale(0.97)
-            .on_press(|st: &mut State, tx: &mut Tx| send_current(st, tx))
+        slot.fill(c(SURFACE2))
+            .border(1.0, c(BORDER2))
+            .hover_fill(c(BUBBLE_BOT))
     };
-    let slot = slot.child(vm_a_arrow_up(
-        "vm-a-composer-slot-arrow",
-        if draft_empty { c(TEXT3) } else { c(APP_BG) },
+    let slot = slot.child(vm_a_slot_glyph(
+        &format!("vm-a-composer-slot-{slot_state}-glyph"),
+        slot_state,
+        slot_glyph_color,
     ));
     col()
         .key("vm-a-composer-zone")
         .w_full()
         .px(24.0)
-        .pb(4.0)
-        .pt(4.0)
-        .gap(4.0)
-        .child(vm_states_strip_a())
+        .pb(16.0)
+        .pt(8.0)
         .child(
             row().key("vm-a-composer-centre").w_full().center().child(
                 row()
@@ -1408,7 +1710,7 @@ pub fn variant_messages(s: &State, which: u8) -> El {
         _ => ("c", "C · labelled inline card"),
     };
     let relay = match which {
-        1 => vm_bob_a_stack(),
+        1 => vm_bob_a_stack(s),
         2 => vm_bob_b(),
         _ => vm_bob_c(),
     };
@@ -1491,7 +1793,7 @@ pub fn variant_messages(s: &State, which: u8) -> El {
                 ),
         );
 
-    col()
+    let root = col()
         .key(format!("variant-messages-{suffix}"))
         .w_full()
         .h_full()
@@ -1512,5 +1814,13 @@ pub fn variant_messages(s: &State, which: u8) -> El {
             vm_composer_a(s)
         } else {
             vm_composer(s, suffix)
-        })
+        });
+    // Round-5 M12: A specimens live in a separate shelf BELOW the app frame
+    // (outside the app chrome) — the production frame above ends at the
+    // composer. B/C unchanged (no shelf).
+    if which == 1 {
+        root.child(vm_specimens_a(s))
+    } else {
+        root
+    }
 }
