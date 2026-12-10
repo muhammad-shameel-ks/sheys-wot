@@ -1075,6 +1075,9 @@ async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
     create_bot(&mut c, "ada", "# ada").await;
     create_bot(&mut c, "bob", "# bob").await;
     let ada = session_for(&mut c, "ada", &env.ws).await;
+    // Bob's pre-existing main: the delivery must land here, not in a new
+    // hidden peer session.
+    let bob_main = session_for(&mut c, "bob", &env.ws).await;
 
     send(
         &mut c,
@@ -1102,11 +1105,12 @@ async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
     );
 
     let sessions = env.daemon.journal().store().list_sessions().unwrap();
-    let bob = sessions
-        .iter()
-        .find(|s| s.bot.0 == "bob")
-        .expect("bob got a session");
-    assert_eq!(bob.peer, Some(BotId("ada".into())));
+    assert_eq!(sessions.len(), 2, "no new session was created for bob");
+    let bob_sessions: Vec<_> = sessions.iter().filter(|s| s.bot.0 == "bob").collect();
+    assert_eq!(bob_sessions.len(), 1);
+    let bob = bob_sessions[0];
+    assert_eq!(bob.id, bob_main, "delivery landed in bob's main session");
+    assert_eq!(bob.peer, None, "bob's main has no peer origin");
     assert_eq!(
         texts(&env, &bob.id),
         [
@@ -1114,6 +1118,9 @@ async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
             (Role::Assistant, "@ada it is 4".to_owned()),
         ]
     );
+    // And bob's reply-back landed in ada's main (asserted above via ada).
+    let ada_summary = sessions.iter().find(|s| s.id == ada).unwrap();
+    assert_eq!(ada_summary.peer, None);
     // The user's message ran ada's agent (it was not forwarded behind her back).
     assert_eq!(env.llm.requests().len(), 3);
     let first_system = env.llm.requests()[0].messages[0].content.clone().unwrap();
@@ -1239,6 +1246,203 @@ async fn wot_to_wot_chains_are_cut_after_the_hop_limit() {
     assert_eq!(
         env.llm.requests().len(),
         wot_daemon::daemon::MAX_HOPS as usize + 1, // ada's own turn, then the hops
+    );
+    // Bob had no main: the first delivery created one (origin-less, so it is
+    // his main and listed without a peer), and no peer sessions exist.
+    let sessions = env.daemon.journal().store().list_sessions().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|s| s.peer.is_none()));
+}
+
+#[tokio::test]
+async fn a_bot_message_to_a_busy_main_queues_and_its_hop_still_counts() {
+    // 1: bob's user turn (gated on approval)  2: ada asks bob  3: bob's held
+    // turn finishes  4: bob's queued turn replies to ada, then ada/bob swap
+    // hops 2..=8 — the chain must still be cut at MAX_HOPS, proving the
+    // queued hop (1) was preserved across the queue rather than reset.
+    let mut scripts = vec![
+        call("c1", "write", json!({"path": "held.txt", "content": "x\n"})),
+        say("@bob go"),
+        say("held turn done"),
+        say("@ada again"),
+    ];
+    for i in 0..7 {
+        scripts.push(say(if i % 2 == 0 {
+            "@bob again"
+        } else {
+            "@ada again"
+        }));
+    }
+    let env = start(scripts).await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    create_bot(&mut c, "bob", "# bob").await;
+    let ada = session_for(&mut c, "ada", &env.ws).await;
+    let bob = session_for(&mut c, "bob", &env.ws).await;
+
+    // Bob's main is busy: his user turn waits on an approval card.
+    send(&mut c, &bob, "hold", "kb", TurnOptions::default())
+        .await
+        .unwrap();
+    eventually("bob awaits approval", || {
+        !env.daemon
+            .journal()
+            .store()
+            .snapshot(&bob)
+            .unwrap()
+            .0
+            .pending_approvals
+            .is_empty()
+    })
+    .await;
+    let approval = env
+        .daemon
+        .journal()
+        .store()
+        .snapshot(&bob)
+        .unwrap()
+        .0
+        .pending_approvals[0]
+        .id
+        .clone();
+
+    // Ada's bot-to-bot delivery to the busy main queues instead of dropping.
+    send(&mut c, &ada, "ask bob", "ka", TurnOptions::default())
+        .await
+        .unwrap();
+    eventually("ada's message queued in bob's main", || {
+        let (snap, _) = env.daemon.journal().store().snapshot(&bob).unwrap();
+        snap.queue.len() == 1 && snap.queue[0].text == "From @ada: go"
+    })
+    .await;
+    assert!(
+        env.daemon
+            .journal()
+            .store()
+            .events_since(&bob, 0)
+            .unwrap()
+            .iter()
+            .any(|(_, e)| matches!(e, SessionEvent::MessageQueued { text, .. } if text == "From @ada: go")),
+        "a MessageQueued event is in bob main's log"
+    );
+
+    // Answer bob's card: his held turn ends, the queued message runs next,
+    // and the ping-pong continues until the hop limit cuts it.
+    c.request(Op::Approve {
+        approval,
+        decision: ApprovalDecision::ApproveOnce,
+    })
+    .await
+    .unwrap();
+    let stopped = || {
+        env.daemon
+            .journal()
+            .store()
+            .list_sessions()
+            .unwrap()
+            .iter()
+            .any(|s| {
+                env.daemon
+                    .journal()
+                    .store()
+                    .events_since(&s.id, 0)
+                    .unwrap()
+                    .iter()
+                    .any(|(_, e)| matches!(e, SessionEvent::TurnFailed { message, .. } if message.starts_with("stopped")))
+            })
+    };
+    eventually("the chain is cut at the hop limit", stopped).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        env.llm.requests().len(),
+        11,
+        "bob's held call + ada's ask + bob's finish + the queued hop + hops 2..=8"
+    );
+    assert!(env.ws.join("held.txt").exists(), "the held turn completed");
+    assert!(
+        env.daemon
+            .journal()
+            .store()
+            .snapshot(&bob)
+            .unwrap()
+            .0
+            .queue
+            .is_empty(),
+        "the queued delivery drained after bob's turn"
+    );
+}
+
+#[tokio::test]
+async fn a_delivered_turn_needing_approval_waits_in_the_targets_main() {
+    let env = start(vec![
+        say("@bob write it"),
+        call(
+            "c1",
+            "write",
+            json!({"path": "note.txt", "content": "hi\n"}),
+        ),
+        say("wrote it"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    create_bot(&mut c, "bob", "# bob").await;
+    let ada = session_for(&mut c, "ada", &env.ws).await;
+    let bob_main = session_for(&mut c, "bob", &env.ws).await;
+
+    send(&mut c, &ada, "ask bob", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+
+    // The approval card is pending on bob's main snapshot — the session the
+    // user already sees — so it can be opened and answered there.
+    eventually("bob main awaits approval", || {
+        let (snap, _) = env.daemon.journal().store().snapshot(&bob_main).unwrap();
+        snap.status == SessionStatus::AwaitingApproval && !snap.pending_approvals.is_empty()
+    })
+    .await;
+    let sessions = env.daemon.journal().store().list_sessions().unwrap();
+    assert_eq!(
+        sessions.iter().filter(|s| s.bot.0 == "bob").count(),
+        1,
+        "no hidden peer session was created for bob"
+    );
+    assert_eq!(
+        sessions.iter().find(|s| s.id == bob_main).unwrap().peer,
+        None
+    );
+
+    let approval = env
+        .daemon
+        .journal()
+        .store()
+        .snapshot(&bob_main)
+        .unwrap()
+        .0
+        .pending_approvals[0]
+        .id
+        .clone();
+    c.request(Op::Approve {
+        approval,
+        decision: ApprovalDecision::ApproveOnce,
+    })
+    .await
+    .unwrap();
+    eventually("bob main finishes", || {
+        let (snap, _) = env.daemon.journal().store().snapshot(&bob_main).unwrap();
+        snap.status == SessionStatus::Idle && snap.pending_approvals.is_empty()
+    })
+    .await;
+    assert_eq!(
+        texts(&env, &bob_main),
+        [
+            (Role::User, "From @ada: write it".to_owned()),
+            (Role::Assistant, "wrote it".to_owned()),
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("note.txt")).unwrap(),
+        "hi\n"
     );
 }
 

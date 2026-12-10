@@ -276,6 +276,11 @@ struct Session {
     id: String,
     bot: String,
     kind: Option<String>,
+    /// The wot that opened this session by @-mention (daemon `peer`): a
+    /// legacy peer session. New bot-to-bot deliveries land in the target's
+    /// main session (`peer: None`), but an awaiting-approval peer is still
+    /// opened from the bot row so its card can be answered.
+    peer: Option<String>,
     title: Option<String>,
     status: String,
     seq: u64,
@@ -2402,6 +2407,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
             continue; // runs are not chats
         }
         let bot = get_str(sum, "bot");
+        let peer = get(sum, "peer").as_str().map(|x| x.to_string());
         let title = get(sum, "title").as_str().map(|x| x.to_string());
         let status = get_str(sum, "status");
         let updated_at_ms = get_i64(sum, "updated_at_ms");
@@ -2410,6 +2416,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
                 let ses = s.session_mut(&id).unwrap();
                 ses.bot = bot;
                 ses.kind = kind;
+                ses.peer = peer;
                 ses.title = title;
                 ses.status = if ses.status.is_empty() {
                     status
@@ -2425,6 +2432,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
                 ses.id = id.clone();
                 ses.bot = bot;
                 ses.kind = kind;
+                ses.peer = peer;
                 ses.title = title;
                 ses.status = status;
                 ses.updated_at_ms = updated_at_ms;
@@ -2486,6 +2494,7 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
                 id: x.id.clone(),
                 bot: x.bot.clone(),
                 kind: x.kind.clone(),
+                peer: x.peer.clone(),
                 title: x.title.clone(),
                 status: x.status.clone(),
                 updated_at_ms: x.updated_at_ms,
@@ -3458,6 +3467,38 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
 
 // ---------------------------------------------------------------- actions
 
+/// A session is waiting on the user: a pending approval card, the
+/// awaiting-approval status, or paused for approval (mirrors
+/// `bot_activity`'s needs-approval cases).
+fn session_needs_approval(ses: &Session) -> bool {
+    !ses.approvals.is_empty()
+        || ses.status == "awaiting_approval"
+        || (ses.status == "paused"
+            && ses
+                .paused_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("needs_approval")))
+}
+
+/// The newest session of `bot_id` waiting on an approval — including a
+/// legacy peer session a bot-to-bot turn left hanging — if any. Sub/job
+/// runs are excluded: they surface under their job, not the bot row.
+fn awaiting_approval_session(s: &State, bot_id: &str) -> Option<String> {
+    s.sessions
+        .iter()
+        .filter(|x| {
+            x.bot == bot_id
+                && !matches!(x.kind.as_deref(), Some("sub" | "job"))
+                && session_needs_approval(x)
+        })
+        .max_by(|a, b| {
+            a.updated_at_ms
+                .cmp(&b.updated_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|x| x.id.clone())
+}
+
 fn open_bot(s: &mut State, bot_id: &str) {
     s.selected_bot = bot_id.to_string();
     s.draft_bot = bot_id.to_string();
@@ -3471,17 +3512,25 @@ fn open_bot(s: &mut State, bot_id: &str) {
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
-    // Newest ordinary (non-chat, non-peer) session for this wot, else draft.
-    let main = s
-        .sessions
-        .iter()
-        .filter(|x| {
-            x.bot == bot_id
-                && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job"))
-                && !x.id.starts_with("demo-chat")
-        })
-        .map(|x| x.id.clone())
-        .next();
+    // A session waiting on approval wins (including a legacy peer session:
+    // that is where its card is); otherwise the newest ordinary main
+    // session for this wot (non-chat, non-peer), else draft.
+    let main = awaiting_approval_session(s, bot_id).or_else(|| {
+        s.sessions
+            .iter()
+            .filter(|x| {
+                x.bot == bot_id
+                    && x.peer.is_none()
+                    && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job"))
+                    && !x.id.starts_with("demo-chat")
+            })
+            .max_by(|a, b| {
+                a.updated_at_ms
+                    .cmp(&b.updated_at_ms)
+                    .then_with(|| a.id.cmp(&b.id))
+            })
+            .map(|x| x.id.clone())
+    });
     // Demo launch session is the main session for launch-bot in the seed.
     let main = main.or_else(|| {
         if bot_id == "launch-bot" {
@@ -7225,6 +7274,9 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
 fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
     let selected = s.display_bot() == bot.id && matches!(s.sel, Sel::Session(_));
     let id = bot.id.clone();
+    // Needs-approval row: the click goes straight to the awaiting session
+    // (a main, or a legacy peer) where the card can be answered.
+    let awaiting = awaiting_approval_session(s, &bot.id);
     let mut row_el = el()
         .key(format!("botrow/{}", bot.id))
         .role("button")
@@ -7240,7 +7292,10 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         .motion(motion::SNAP)
         .transition(enter_snap())
         .enter_delay(idx as f32 * 0.04)
-        .on_press(move |st: &mut State| open_bot(st, &id));
+        .on_press(move |st: &mut State| match &awaiting {
+            Some(sid) => open_session_by_id(st, sid),
+            None => open_bot(st, &id),
+        });
     if selected {
         row_el = row_el.fill(c(SURFACE2));
     }
@@ -18357,6 +18412,53 @@ mod tests {
                      "event": { "type": "user_message", "turn": "t1", "text": "hi", "ts_ms": 900 } }),
         );
         assert_eq!(s.session("chat-a").unwrap().updated_at_ms, 500);
+    }
+
+    #[test]
+    fn open_bot_prefers_awaiting_approval_then_newest_main() {
+        use serde_json::json;
+        let mut s = demo_state();
+        s.demo = false;
+        let v = json!([
+            { "id": "main-old", "bot": "data-bot", "status": "idle", "updated_at_ms": 100 },
+            { "id": "main-new", "bot": "data-bot", "status": "idle", "peer": null, "updated_at_ms": 300 },
+            { "id": "peer-legacy", "bot": "data-bot", "status": "awaiting_approval", "peer": "launch-bot", "updated_at_ms": 200 },
+            { "id": "chat-newest", "bot": "data-bot", "status": "idle", "kind": "chat", "updated_at_ms": 900 },
+            { "id": "run-newest", "bot": "data-bot", "status": "awaiting_approval", "kind": "sub", "updated_at_ms": 1000 },
+        ]);
+        apply_sessions(&mut s, v.as_array().expect("sessions array"));
+        // `peer` folds in from the summary; mains have none.
+        assert_eq!(
+            s.session("peer-legacy").unwrap().peer.as_deref(),
+            Some("launch-bot")
+        );
+        assert_eq!(s.session("main-new").unwrap().peer, None);
+        // Runs are not chats: the sub session was not folded in at all.
+        assert!(s.session("run-newest").is_none());
+
+        // Awaiting approval wins — even a legacy peer session, even over a
+        // newer main and the newest chat.
+        open_bot(&mut s, "data-bot");
+        assert_eq!(s.sel, Sel::Session("peer-legacy".into()));
+
+        // Paused-for-approval counts as awaiting too.
+        {
+            let ses = s.session_mut("peer-legacy").unwrap();
+            ses.status = "paused".into();
+            ses.paused_reason = Some("needs_approval".into());
+        }
+        open_bot(&mut s, "data-bot");
+        assert_eq!(s.sel, Sel::Session("peer-legacy".into()));
+
+        // Once answered, the newest non-peer main wins (not the peer, not
+        // the newer chat).
+        {
+            let ses = s.session_mut("peer-legacy").unwrap();
+            ses.status = "idle".into();
+            ses.paused_reason = None;
+        }
+        open_bot(&mut s, "data-bot");
+        assert_eq!(s.sel, Sel::Session("main-new".into()));
     }
 
     #[test]
