@@ -5213,6 +5213,120 @@ fn delete_icon(key: &str, colour: &str) -> El {
         ))
 }
 
+/// Queued-row send-now glyph: drawn paper plane (send-icon outline:
+/// tip / tail / notch / leading edge plus the centre crease) in a
+/// 16px slot, five `ni_bar` strokes, no text glyph.
+fn queue_send_icon(key: &str, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(ni_bar(
+            &format!("{key}-top"),
+            0.9,
+            2.65,
+            14.2,
+            2.0,
+            1.0,
+            -0.337,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-lead"),
+            1.0,
+            6.35,
+            6.6,
+            2.0,
+            1.0,
+            0.422,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-tail",),
+            5.35,
+            10.7,
+            6.6,
+            2.0,
+            1.0,
+            1.149,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-edge"),
+            5.25,
+            7.0,
+            14.2,
+            2.0,
+            1.0,
+            -1.234,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-crease"),
+            5.75,
+            4.0,
+            10.5,
+            2.0,
+            1.0,
+            -0.785,
+            colour,
+        ))
+}
+
+/// Queued-row remove glyph: drawn × (two 11×2 bars at ±45°) in a
+/// 16px slot, the 16px-family scalemate of `delete_icon`.
+fn queue_remove_icon(key: &str, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(ni_bar(
+            &format!("{key}-a"),
+            2.5,
+            7.0,
+            11.0,
+            2.0,
+            1.0,
+            std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-b"),
+            2.5,
+            7.0,
+            11.0,
+            2.0,
+            1.0,
+            -std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+}
+
+/// One queued-row icon-only action (28px square, radius = half):
+/// no visible text — the accessible name (`.label`) and the hover
+/// tooltip (`.help`, Rune's `El::help` tooltip mechanism) carry the
+/// verb, hover lifts to SURFACE2, press scales 0.97 on SNAP.
+fn queue_icon_button(
+    key: String,
+    label: &'static str,
+    glyph: El,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_string())
+        .help(label)
+        .size(28.0, 28.0)
+        .center()
+        .radius(14.0)
+        .hover_fill(c(SURFACE2))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .preserve_focus_on_press(true)
+        .on_press(on_press)
+        .shrink()
+        .child(glyph)
+}
+
 /// Drawn composer-slot glyphs (Messages A): arrow-up bars and the stop
 /// square — all `el()` shapes, never text. No mic glyph (M-C1): there
 /// is no voice-input path to draw a control for.
@@ -9469,31 +9583,88 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     if s.page == Page::Chat {
         if let Some(x) = ses {
             if !x.queue.is_empty() {
+                // Composer-anchored queue rows: one compact 36px row per
+                // queued message in the same centred 720px column as the
+                // composer bar below (same px24 gutter, same SURFACE /
+                // BORDER2 pill tokens), stacked at a 6px gap in the
+                // bottom-anchored slot above the bar — the stream above
+                // absorbs the height, so the bar's own rect never moves
+                // when the queue mounts/unmounts. Row anatomy: drawn
+                // clock glyph (the Jobs nav icon) + one-line ellipsised
+                // muted text + two icon-only 28px actions (paper-plane
+                // send-now, × remove; `.label` + `.help` tooltips carry
+                // the verbs — no pill text).
                 let mut qcol = col().key("queue").w_full().px(24.0).gap(6.0).pb(6.0);
                 for (i, q) in x.queue.iter().enumerate() {
                     let (qid, sid) = (q.id.clone(), x.id.clone());
                     let (qid2, sid2) = (q.id.clone(), x.id.clone());
                     qcol = qcol.child(
-                    row().key(format!("queue/{}", q.id)).w_full().gap(8.0).center_y()
-                        .transition(enter_snap())
-                        .enter_delay(i as f32 * 0.05)
-                        .enter_in_instant()
-                        .child(text(q.text.clone()).font(body(13.0, 400.0)).color(c(TEXT3)).grow(1.0).shrink().min_w(0.0).truncate())
-                        .child(pill_button(format!("queue-now/{}", q.id), "Send now".into(), false, move |st: &mut State| {
-                            if !st.demo {
-                                let _ = send_op(st, serde_json::json!({ "type": "send_queued_now", "session": sid, "id": qid }));
-                            }
-                        }))
-                        .child(pill_button(format!("queue-del/{}", q.id), "Remove".into(), false, move |st: &mut State| {
-                            if st.demo {
-                                if let Some(ss) = st.session_mut(&sid2) {
-                                    ss.queue.retain(|y| y.id != qid2);
-                                }
-                            } else {
-                                let _ = send_op(st, serde_json::json!({ "type": "remove_queued", "session": sid2, "id": qid2 }));
-                            }
-                        })),
-                );
+                        row()
+                            .key(format!("queue-centre/{}", q.id))
+                            .w_full()
+                            .center()
+                            .child(
+                                row()
+                                    .key(format!("queue/{}", q.id))
+                                    .w_full()
+                                    .max_w(720.0)
+                                    .h(36.0)
+                                    .px(8.0)
+                                    .gap(8.0)
+                                    .center_y()
+                                    .radius(18.0)
+                                    .fill(c(SURFACE))
+                                    .border(1.0, c(BORDER2))
+                                    .transition(enter_snap())
+                                    .enter_delay(i as f32 * 0.05)
+                                    .enter_in_instant()
+                                    .child(nav_icon(
+                                        NavIcon::Jobs,
+                                        &format!("queue-clock/{}", q.id),
+                                        TEXT3,
+                                    ))
+                                    .child(
+                                        text(q.text.clone())
+                                            .key(format!("queue-text/{}", q.id))
+                                            .font(body(13.0, 400.0))
+                                            .color(c(TEXT3))
+                                            .grow(1.0)
+                                            .shrink()
+                                            .min_w(0.0)
+                                            .truncate(),
+                                    )
+                                    .child(queue_icon_button(
+                                        format!("queue-now/{}", q.id),
+                                        "Send now",
+                                        queue_send_icon(
+                                            &format!("queue-send-icon/{}", q.id),
+                                            TEXT2,
+                                        ),
+                                        move |st: &mut State| {
+                                            if !st.demo {
+                                                let _ = send_op(st, serde_json::json!({ "type": "send_queued_now", "session": sid, "id": qid }));
+                                            }
+                                        },
+                                    ))
+                                    .child(queue_icon_button(
+                                        format!("queue-del/{}", q.id),
+                                        "Remove",
+                                        queue_remove_icon(
+                                            &format!("queue-remove-icon/{}", q.id),
+                                            TEXT2,
+                                        ),
+                                        move |st: &mut State| {
+                                            if st.demo {
+                                                if let Some(ss) = st.session_mut(&sid2) {
+                                                    ss.queue.retain(|y| y.id != qid2);
+                                                }
+                                            } else {
+                                                let _ = send_op(st, serde_json::json!({ "type": "remove_queued", "session": sid2, "id": qid2 }));
+                                            }
+                                        },
+                                    )),
+                            ),
+                    );
                 }
                 main = main.child(qcol);
             }
@@ -9869,6 +10040,30 @@ fn main() {
                     x.approvals.clear();
                     x.status = "paused".into();
                     x.paused_reason = Some("stuck detector: 4 identical tool calls".into());
+                }
+            }),
+            // Queued messages mid-turn (docs/built-queue/queue.png): two
+            // compact icon rows above the composer, the second long
+            // enough to ellipsise inside its row.
+            ("queue-ui", |s: &mut State| {
+                s.sel = Sel::Session("demo-launch".into());
+                if let Some(x) = s.cur_mut() {
+                    x.approvals.clear();
+                    x.status = "running".into();
+                    x.queue = vec![
+                        QueuedMsg {
+                            id: "q1".into(),
+                            text: "thank you".into(),
+                        },
+                        QueuedMsg {
+                            id: "q2".into(),
+                            text: "also ping @Social Bot when the replies slow down, \
+                                   and add the exact counts from the thread to the \
+                                   launch note so the morning summary has the real \
+                                   numbers in it"
+                                .into(),
+                        },
+                    ];
                 }
             }),
             ("settings", |s: &mut State| s.page = Page::Settings),
@@ -15208,5 +15403,258 @@ mod tests {
             .expect("static row dot");
         assert!(dot.loop_phase.is_none(), "row dot must not loop");
         assert!(r.find("thinking").is_some(), "thinking verb row stays");
+    }
+
+    /// Seed two queued messages on the running demo session (short +
+    /// long-enough-to-ellipsise), settled past the row enter tweens.
+    fn seed_two_queued(r: &mut Runtime<State>) {
+        r.update(|s, _| {
+            if let Some(x) = s.cur_mut() {
+                x.status = "running".into();
+                x.queue = vec![
+                    QueuedMsg {
+                        id: "q1".into(),
+                        text: "thank you".into(),
+                    },
+                    QueuedMsg {
+                        id: "q2".into(),
+                        text: "also ping @Social Bot when the replies slow down, \
+                               and add the exact counts from the thread to the launch \
+                               note so the morning summary has the real numbers in it"
+                            .into(),
+                    },
+                ];
+            }
+        });
+        settle_frames(r, 60);
+    }
+
+    /// Owned snapshot of one keyed element (rect, role, label, help
+    /// tooltip, text, text-cut flag, radius) for queue-row asserts.
+    struct ElInfo {
+        rect: [f32; 4],
+        role: String,
+        label: Option<String>,
+        help: Option<String>,
+        text: Option<String>,
+        text_cut: bool,
+        radius: f32,
+    }
+
+    fn elinfo(r: &Runtime<State>, key: &str) -> ElInfo {
+        let e = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("element {key} present"));
+        ElInfo {
+            rect: e.rect,
+            role: e.role.to_string(),
+            label: e.label.clone(),
+            help: e.help.clone(),
+            text: e.text.clone(),
+            text_cut: e.text_cut,
+            radius: e.radius,
+        }
+    }
+
+    #[test]
+    fn queued_rows_are_compact_icon_rows_aligned_with_composer() {
+        let mut r = rt();
+        r.frame(0.0);
+        // Focus the field so the bar paints at scale 1.0 (its unfocused
+        // rest pose is a 0.98 paint scale over the same layout box):
+        // presented rects then compare layout column edges directly.
+        r.update(|s, _| s.draft.focused = true);
+        settle_frames(&mut r, 90);
+        let bar_before = elinfo(&r, "composer-bar").rect;
+
+        seed_two_queued(&mut r);
+
+        // Anchoring: the composer bar's rect is identical with the
+        // queue mounted — the stream above absorbs the row heights.
+        let bar_after = elinfo(&r, "composer-bar").rect;
+        for i in 0..4 {
+            assert!(
+                (bar_after[i] - bar_before[i]).abs() < 0.5,
+                "composer-bar rect[{i}] moved with queue present: {bar_before:?} -> {bar_after:?}"
+            );
+        }
+
+        let row1 = elinfo(&r, "queue/q1").rect;
+        let row2 = elinfo(&r, "queue/q2").rect;
+        for (row, id) in [(row1, "q1"), (row2, "q2")] {
+            assert!(
+                (row[3] - 36.0).abs() < 1.0,
+                "queue/{id} row height ~36px: {row:?}"
+            );
+            // Same centred column as the composer bar: edges align.
+            assert!(
+                (row[0] - bar_after[0]).abs() < 1.0 && (row[2] - bar_after[2]).abs() < 1.0,
+                "queue/{id} row width/left matches composer bar: {row:?} vs {bar_after:?}"
+            );
+            assert!(
+                row[1] + row[3] <= bar_after[1] + 0.5,
+                "queue/{id} row sits above the composer bar: {row:?} vs {bar_after:?}"
+            );
+        }
+        // Stacked compactly at the 6px column gap, directly above the bar.
+        assert!(
+            (row2[1] - (row1[1] + row1[3]) - 6.0).abs() < 1.0,
+            "queued rows stack at a 6px gap: {row1:?} -> {row2:?}"
+        );
+
+        // Anatomy per row: drawn clock glyph + ellipsised text + exactly
+        // two icon-only buttons whose label AND help tooltip are the
+        // verbs (no visible pill text anywhere).
+        assert!(
+            r.elements()
+                .iter()
+                .all(|e| e.text.as_deref() != Some("Send now")
+                    && e.text.as_deref() != Some("Remove")),
+            "no visible Send now / Remove pill labels"
+        );
+        for id in ["q1", "q2"] {
+            let clock = elinfo(&r, &format!("queue-clock/{id}")).rect;
+            assert!(
+                (clock[2] - 16.0).abs() < 1.0 && (clock[3] - 16.0).abs() < 1.0,
+                "queue-clock/{id} is a 16px drawn glyph: {clock:?}"
+            );
+            let now = elinfo(&r, &format!("queue-now/{id}"));
+            assert_eq!(now.role, "button", "queue-now/{id} role");
+            assert_eq!(
+                now.label.as_deref(),
+                Some("Send now"),
+                "queue-now/{id} label"
+            );
+            assert_eq!(
+                now.help.as_deref(),
+                Some("Send now"),
+                "queue-now/{id} tooltip"
+            );
+            assert!(
+                (now.rect[2] - 28.0).abs() < 1.0
+                    && (now.rect[3] - 28.0).abs() < 1.0
+                    && (now.radius - 14.0).abs() < 0.5,
+                "queue-now/{id} is a 28px round icon button: {:?} r{}",
+                now.rect,
+                now.radius
+            );
+            let del = elinfo(&r, &format!("queue-del/{id}"));
+            assert_eq!(del.role, "button", "queue-del/{id} role");
+            assert_eq!(del.label.as_deref(), Some("Remove"), "queue-del/{id} label");
+            assert_eq!(
+                del.help.as_deref(),
+                Some("Remove"),
+                "queue-del/{id} tooltip"
+            );
+            assert!(
+                (del.rect[2] - 28.0).abs() < 1.0
+                    && (del.rect[3] - 28.0).abs() < 1.0
+                    && (del.radius - 14.0).abs() < 0.5,
+                "queue-del/{id} is a 28px round icon button: {:?} r{}",
+                del.rect,
+                del.radius
+            );
+            // Buttons at the row's right end, send-now left of remove.
+            let row = elinfo(&r, &format!("queue/{id}")).rect;
+            assert!(
+                now.rect[0] < del.rect[0] && del.rect[0] + del.rect[2] <= row[0] + row[2] + 0.5,
+                "queue/{id} icons pinned right in send/remove order"
+            );
+            assert!(
+                has_key(&r, &format!("queue-send-icon/{id}")),
+                "send glyph {id}"
+            );
+            assert!(
+                has_key(&r, &format!("queue-remove-icon/{id}")),
+                "remove glyph {id}"
+            );
+        }
+
+        // Text: short message whole on one line; long message cut to
+        // the row width (one line, ending before the send icon).
+        let t1 = elinfo(&r, "queue-text/q1");
+        assert_eq!(
+            t1.text.as_deref(),
+            Some("thank you"),
+            "short queued text whole"
+        );
+        assert!(!t1.text_cut, "short queued text not cut");
+        let t2 = elinfo(&r, "queue-text/q2");
+        assert!(t2.text_cut, "long queued text truncated to row width");
+        assert!(t2.rect[3] < 24.0, "queued text is one line: {:?}", t2.rect);
+        let now2 = elinfo(&r, "queue-now/q2").rect;
+        assert!(
+            t2.rect[0] + t2.rect[2] <= now2[0] + 0.5,
+            "truncated text ends before the send icon: {:?} vs {now2:?}",
+            t2.rect
+        );
+    }
+
+    #[test]
+    fn queue_remove_icon_drops_that_message() {
+        let mut r = rt();
+        r.frame(0.0);
+        seed_two_queued(&mut r);
+        let (x, y) = r.find("queue-del/q1").expect("remove icon q1");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        settle_frames(&mut r, 30);
+        let ids: Vec<&str> = r
+            .state
+            .cur()
+            .map(|x| x.queue.iter().map(|q| q.id.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(ids, ["q2"], "remove icon drops only its own queued message");
+        assert!(!has_key(&r, "queue/q1"), "removed row unmounted");
+        assert!(has_key(&r, "queue/q2"), "other queued row stays");
+    }
+
+    #[test]
+    fn queue_send_now_icon_sends_send_queued_now_op() {
+        use std::io::Read;
+        let mut r = rt();
+        r.frame(0.0);
+        seed_two_queued(&mut r);
+        // Live path: capture the op the handler writes to the daemon
+        // socket (existing send_op pattern), by id.
+        let (writer, mut reader) = UnixStream::pair().expect("socket pair");
+        reader
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("read timeout");
+        {
+            let mut w = r.state.writer.lock().unwrap();
+            *w = Some(writer);
+        }
+        r.state.demo = false;
+        let (x, y) = r.find("queue-now/q1").expect("send-now icon q1");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        let mut buf = String::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    if buf.contains("send_queued_now") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let op_line = buf
+            .lines()
+            .find(|l| l.contains("send_queued_now"))
+            .unwrap_or_else(|| panic!("send_queued_now op written, got: {buf:?}"));
+        let line: serde_json::Value = serde_json::from_str(op_line).expect("op line is JSON");
+        let op = &line["op"];
+        assert_eq!(op["type"], "send_queued_now", "send-now icon op type");
+        assert_eq!(op["session"], "demo-launch", "send-now icon op session");
+        assert_eq!(op["id"], "q1", "send-now icon op carries its row id");
     }
 }
