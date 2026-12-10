@@ -52,6 +52,25 @@ impl Bots {
         valid_name(name) && self.dir(name).join(AGENTS_FILE).is_file()
     }
 
+    /// Every wot's name, sorted, without reading any `AGENTS.md` (the file
+    /// only has to exist, as in [`Self::exists`]). For callers that need the
+    /// roster but not the personas — the prompt's teammate list, the passive
+    /// tick, the default-wot fallback.
+    pub fn names(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (valid_name(&name) && e.path().join(AGENTS_FILE).is_file()).then_some(name)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     /// Every wot, sorted by name, with its `AGENTS.md`.
     pub fn list(&self) -> Vec<(String, String)> {
         let Ok(entries) = std::fs::read_dir(&self.root) else {
@@ -123,14 +142,20 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// Returns the lowercase name and the message body with the mention (and a following `:` or `,`)
 /// removed. `None` if there is no leading mention, the wot is unknown, or the body is empty.
 pub fn parse_mention(text: &str, known: impl Fn(&str) -> bool) -> Option<(String, String)> {
+    let (name, body) = leading_mention(text)?;
+    known(&name).then_some((name, body))
+}
+
+/// A leading `@name` and its body, whether or not that wot exists. `None` if
+/// there is no leading mention or the body is empty. Used to notice a message
+/// addressed to a wot that does not exist (deleted, or never there) instead
+/// of dropping it silently.
+pub fn leading_mention(text: &str) -> Option<(String, String)> {
     let rest = text.trim_start().strip_prefix('@')?;
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         .unwrap_or(rest.len());
     let name = rest[..end].to_ascii_lowercase();
-    if !known(&name) {
-        return None;
-    }
     let body = rest[end..].trim_start_matches([':', ',']).trim().to_owned();
     (!body.is_empty()).then_some((name, body))
 }
@@ -172,6 +197,13 @@ mod tests {
             None,
             "prefix is not a match"
         );
+        // The bare leading mention does not consult `known`.
+        assert_eq!(
+            leading_mention("@zed: hi there"),
+            Some(("zed".into(), "hi there".into()))
+        );
+        assert_eq!(leading_mention("hi @zed"), None, "not at the start");
+        assert_eq!(leading_mention("@zed"), None, "empty body");
     }
 
     #[test]
@@ -193,6 +225,25 @@ mod tests {
         assert_eq!(bots.agents_md("ada"), "# ada v2");
         let big = "x".repeat(MAX_AGENTS_MD_BYTES + 1);
         assert!(matches!(bots.update("ada", &big), Err(BotError::TooLarge)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn names_only_listing_skips_dirs_without_a_persona() {
+        let dir = std::env::temp_dir().join(format!("wot-bots-{}", wot_protocol::TurnId::new()));
+        let bots = Bots::new(&dir);
+        bots.create("ada", "# ada").unwrap();
+        // A validly named directory with no AGENTS.md, and an invalid name:
+        // neither is a wot, and neither needs its (absent) persona read.
+        std::fs::create_dir_all(dir.join("ghost")).unwrap();
+        std::fs::create_dir_all(dir.join("Not A Wot")).unwrap();
+        std::fs::write(dir.join("Not A Wot").join(AGENTS_FILE), "# x").unwrap();
+        assert_eq!(bots.names(), ["ada"]);
+        assert_eq!(
+            bots.names(),
+            bots.list().into_iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            "names-only agrees with the full listing's names"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

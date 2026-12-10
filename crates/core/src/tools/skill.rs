@@ -270,6 +270,8 @@ mod tests {
             jobs: None,
             delegator: None,
             background: None,
+            wots: None,
+            sessions: None,
             memory: Some(MemoryCtx {
                 store,
                 blocks: Blocks::new(d.path().join(bot).join("memory")),

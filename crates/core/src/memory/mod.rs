@@ -209,6 +209,7 @@ pub struct SearchOpts<'a> {
 #[derive(Debug, Clone)]
 pub struct MessageHit {
     pub session: String,
+    pub turn: String,
     pub role: String,
     pub text: String,
     pub ts_ms: i64,
@@ -770,7 +771,7 @@ impl MemoryStore {
         };
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT m.session, m.role, snippet(messages_fts, 0, '', '', ' … ', 40), m.ts_ms
+            "SELECT m.session, m.turn, m.role, snippet(messages_fts, 0, '', '', ' … ', 40), m.ts_ms
              FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
              WHERE messages_fts MATCH ?1 AND m.bot = ?2
              ORDER BY bm25(messages_fts) LIMIT ?3",
@@ -780,9 +781,10 @@ impl MemoryStore {
             |r| {
                 Ok(MessageHit {
                     session: r.get(0)?,
-                    role: r.get(1)?,
-                    text: r.get(2)?,
-                    ts_ms: r.get(3)?,
+                    turn: r.get(1)?,
+                    role: r.get(2)?,
+                    text: r.get(3)?,
+                    ts_ms: r.get(4)?,
                 })
             },
         )?;
