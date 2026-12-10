@@ -1134,6 +1134,13 @@ async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
         ),
         "prompt tells wots to check live state: {first_system}"
     );
+    assert!(
+        first_system.contains(
+            "If the user asks you to create a new wot, use \
+             `wots{action:\"create\", name, description}` — the user approves it with a card first."
+        ),
+        "prompt tells wots how to create one: {first_system}"
+    );
 }
 
 #[tokio::test]
@@ -1167,6 +1174,158 @@ async fn wots_tool_reports_live_status_of_a_created_bot() {
     assert!(output.contains("@ada — exists"), "{output}");
     assert!(output.contains("0 running session(s)"), "{output}");
     assert!(output.contains("0 session(s) total"), "{output}");
+}
+
+#[tokio::test]
+async fn a_wot_can_create_a_new_wot_with_a_card_and_message_it() {
+    let env = start(vec![
+        call(
+            "c1",
+            "wots",
+            json!({"action": "create", "name": "nova", "description": "researches compilers"}),
+        ),
+        call(
+            "c2",
+            "wots",
+            json!({"action": "create", "name": "nova", "description": "a duplicate"}),
+        ),
+        call("c3", "wots", json!({"action": "list"})),
+        say("nova is created"),
+        say("@nova hello from default, who are you?"),
+        say("@default I am nova, hello"),
+        say("Nova says hello."),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    // The default wot is the only wot at first: its prompt must still say how
+    // to create one.
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(
+        &mut c,
+        &s,
+        "create a wot called nova that researches compilers",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    let events = drain(&mut c, ApprovalDecision::ApproveOnce).await;
+
+    let first_system = env.llm.requests()[0].messages[0].content.clone().unwrap();
+    assert!(
+        first_system.contains("If the user asks you to create a new wot, use"),
+        "sole-wot prompt explains creation: {first_system}"
+    );
+
+    // Both creates got their own card, naming the wot; neither could be
+    // covered by an "approve for session".
+    let cards: Vec<_> = events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            SessionEvent::ApprovalRequested { approval } => Some(approval),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cards.len(), 2, "one card per creation attempt: {events:?}");
+    for card in &cards {
+        assert!(card.summary.contains("@nova"), "{}", card.summary);
+        assert!(!card.session_approvable, "{}", card.summary);
+    }
+    assert!(
+        cards[0].summary.contains("researches compilers"),
+        "{}",
+        cards[0].summary
+    );
+
+    // First create succeeds, the duplicate errors without overwriting, and
+    // the roster now shows nova.
+    let finished: Vec<_> = events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            SessionEvent::ToolCallFinished { ok, output, .. } => Some((*ok, output.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished.len(), 3, "{finished:?}");
+    assert!(
+        finished[0].0 && finished[0].1.contains("created @nova"),
+        "{finished:?}"
+    );
+    assert!(
+        !finished[1].0 && finished[1].1.contains("already exists"),
+        "{finished:?}"
+    );
+    assert!(
+        finished[2].0 && finished[2].1.contains("@nova — exists"),
+        "{finished:?}"
+    );
+
+    // On disk: the bot directory and the composed AGENTS.md, created by
+    // @default with the requested purpose.
+    let md_path = env._dir.0.join("bots/nova/AGENTS.md");
+    let md = std::fs::read_to_string(&md_path).unwrap();
+    assert!(md.starts_with("# @nova"), "{md}");
+    assert!(md.contains("created by @default"), "{md}");
+    assert!(md.contains("researches compilers"), "{md}");
+    match c.request(Op::ListBots).await.unwrap() {
+        ServerMessage::Bots { bots, .. } => {
+            let nova = bots.iter().find(|b| b.id.0 == "nova").expect("nova listed");
+            assert_eq!(nova.agents_md, md);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // And the new wot can be reached by starting a reply with @nova.
+    send(
+        &mut c,
+        &s,
+        "ask nova who it is",
+        "k2",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    eventually("nova answers default", || {
+        let nova = env
+            .daemon
+            .journal()
+            .store()
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.bot.0 == "nova")
+            .map(|x| x.id);
+        match nova {
+            Some(id) => texts(&env, &id).len() == 2 && texts(&env, &s).len() == 6,
+            None => false,
+        }
+    })
+    .await;
+    let nova = env
+        .daemon
+        .journal()
+        .store()
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|x| x.bot.0 == "nova")
+        .unwrap();
+    assert_eq!(
+        texts(&env, &nova.id),
+        [
+            (
+                Role::User,
+                "From @default: hello from default, who are you?".to_owned()
+            ),
+            (Role::Assistant, "@default I am nova, hello".to_owned()),
+        ]
+    );
+    assert_eq!(
+        texts(&env, &s).last().unwrap(),
+        &(Role::Assistant, "Nova says hello.".to_owned())
+    );
 }
 
 #[tokio::test]

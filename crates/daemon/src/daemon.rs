@@ -462,6 +462,30 @@ impl WotsProvider for WotsHandle {
             .map(|d| d.wot_sessions(caller, bot, limit))
             .unwrap_or_default()
     }
+
+    fn create(&self, _caller: &str, name: &str, agents_md: &str) -> Result<(), String> {
+        let Some(d) = self.0.upgrade() else {
+            return Err("wot creation is not available here".into());
+        };
+        // `Bots::create` never overwrites: an existing name is an error.
+        d.bots.create(name, agents_md).map_err(|e| match e {
+            BotError::InvalidName => format!(
+                "invalid wot name `{name}`: a wot name is 1-32 characters: a-z, 0-9, '-' or \
+                 '_', starting with a letter or digit — suggest a lowercase-hyphenated name \
+                 such as `my-helper` and retry"
+            ),
+            BotError::Exists(_) => format!(
+                "a wot named @{name} already exists — pick another name, or check \
+                 `wots list` to see who exists"
+            ),
+            BotError::TooLarge => format!(
+                "the persona for @{name} is too large (max {} KiB) — shorten it and retry",
+                crate::bots::MAX_AGENTS_MD_BYTES / 1024
+            ),
+            BotError::Missing(n) => format!("no such wot: @{n}"),
+            BotError::Io(e) => format!("could not create @{name}: {e}"),
+        })
+    }
 }
 
 impl Daemon {
@@ -2518,6 +2542,8 @@ impl Daemon {
             .filter(|n| *n != bot.0)
             .map(|n| format!("@{n}"))
             .collect();
+        let create_hint = "If the user asks you to create a new wot, use \
+            `wots{action:\"create\", name, description}` — the user approves it with a card first.";
         if !others.is_empty() {
             body.push_str(&format!(
                 "\n\n# Other wots\n\nYou work alongside other wots, like teammates: {}.\n\
@@ -2530,9 +2556,12 @@ impl Daemon {
                  - A message that starts with `From @name:` was sent by that teammate. To answer it, start your reply with `@name`.\n\
                  - A reply that does not start with a mention is a normal reply to the user. \
                  Only message a teammate when you need something from it, and stop once the matter is resolved.\n\
-                 - Memory and transcripts may be stale — check live state with the `wots` tool before answering about other wots or their sessions.",
+                 - Memory and transcripts may be stale — check live state with the `wots` tool before answering about other wots or their sessions. {create_hint}",
                 others.join(", ")
             ));
+        } else {
+            // A sole wot (often the default) must still know it can create wots.
+            body.push_str(&format!("\n\n# Creating wots\n\n- {create_hint}"));
         }
         if kind.as_deref() == Some("chat") {
             body.push_str(
