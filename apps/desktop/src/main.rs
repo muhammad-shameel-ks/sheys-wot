@@ -339,10 +339,14 @@ struct State {
     /// guaranteed—keyed by request id; the parallel-vec index is resolved in the view.
     secret_drafts: Vec<(String, TextEdit)>,
     expanded: HashSet<String>,
-    /// Send scroll anchor: `Some((prev_last_user_key, armed_at_clock))`
-    /// after a send, until the new user row exists and is scrolled to
-    /// the top of the transcript (see `send_anchor_target`).
-    send_anchor: Option<(Option<String>, f64)>,
+    /// Send scroll anchor: `Some((prev_last_user_key, bound_session_id,
+    /// armed_at_clock))` after a send, until the new user row exists and
+    /// is scrolled to the top of the transcript (see
+    /// `send_anchor_target`). Bound to the session the send happened in,
+    /// captured from `cur()` at arm time (`None` for a live draft whose
+    /// session does not exist yet), so a switch before the fold lands
+    /// can never consume it against the wrong transcript.
+    send_anchor: Option<(Option<String>, Option<String>, f64)>,
     /// Measured relay-body widths (relay item key → laid-out width in
     /// window points), fed by the relay body's `on_layout_tx` (M-D2).
     /// The 3-line clamp budgets against the measured width once
@@ -1929,6 +1933,7 @@ fn new_chat(s: &mut State) {
         s.selected_bot.clone()
     };
     s.sel = Sel::Draft;
+    s.send_anchor = None;
     s.editing = None;
     s.page = Page::Chat;
     s.expanded.remove(CENTRE_BOT_MENU_KEY);
@@ -1955,6 +1960,7 @@ fn open_session_by_id(s: &mut State, id: &str) {
         );
     }
     s.sel = Sel::Session(id.to_string());
+    s.send_anchor = None;
     s.page = Page::Chat;
     s.editing = None;
     s.expanded.remove(CENTRE_BOT_MENU_KEY);
@@ -2115,7 +2121,7 @@ fn send_current(s: &mut State, tx: &mut Tx) {
     // Send scroll anchor (Claude-style): arm, then land the new user row
     // at the top of the transcript once it exists (demo: now; live: when
     // the daemon's `user_message` / snapshot folds it in `poll`).
-    s.send_anchor = Some((prev_user, s.clock_t));
+    s.send_anchor = Some((prev_user, s.cur().map(|x| x.id.clone()), s.clock_t));
     try_send_anchor(s, tx);
 }
 
@@ -2186,13 +2192,24 @@ fn send_anchor_target(items: &[Item], prev_last_user: Option<&str>) -> Option<St
 /// (`Tx::scroll_key_to`) and release bottom-follow so the streaming
 /// reply grows below without chasing. Manual scroll stays free (wheel to
 /// the end re-arms stick-bottom per Rune). Gives up after 15 s.
+///
+/// Session binding: an anchor armed in another session is neither
+/// consumed nor scrolled against the current transcript (no stick-bottom
+/// release either) — it stays armed for its own session and expires at
+/// 15 s. Deliberate switch paths (`new_chat`, `open_session_by_id`) clear
+/// it outright; this check is the backstop for switches they miss.
 fn try_send_anchor(s: &mut State, tx: &mut Tx) {
-    let Some((prev, armed)) = s.send_anchor.clone() else {
+    let Some((prev, bound, armed)) = s.send_anchor.clone() else {
         return;
     };
     if s.clock_t - armed > 15.0 {
         s.send_anchor = None;
         return;
+    }
+    if let Some(bound) = bound.as_deref() {
+        if !matches!(s.cur(), Some(x) if x.id == bound) {
+            return;
+        }
     }
     let target = s
         .cur()
@@ -9113,6 +9130,37 @@ mod tests {
         let mut tx = Tx::default();
         send_current(&mut s, &mut tx);
         assert!(s.send_anchor.is_none(), "demo row exists, anchor resolved");
+    }
+
+    #[test]
+    fn send_anchor_survives_switch_to_other_session() {
+        let mut s = demo_state();
+        s.clock_t = 5.0;
+        // Anchor armed by a send in demo-launch (its last user row msg/t4),
+        // daemon fold still pending.
+        s.send_anchor = Some((
+            Some("msg/t4".to_string()),
+            Some("demo-launch".to_string()),
+            5.0,
+        ));
+        // User switches to another loaded session before the fold lands.
+        s.sel = Sel::Session("demo-chat-1".to_string());
+        let mut tx = Tx::default();
+        try_send_anchor(&mut s, &mut tx);
+        assert!(
+            s.send_anchor.is_some(),
+            "anchor armed for demo-launch was consumed against demo-chat-1 (no session binding)"
+        );
+        // Back in the bound session with the fold landed, it resolves.
+        s.sel = Sel::Session("demo-launch".to_string());
+        if let Some(ses) = s.session_mut("demo-launch") {
+            ses.items.push(t_user("msg/t5"));
+        }
+        try_send_anchor(&mut s, &mut tx);
+        assert!(
+            s.send_anchor.is_none(),
+            "anchor resolves once its bound session is current again"
+        );
     }
 
     #[test]
