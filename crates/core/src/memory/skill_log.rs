@@ -1,9 +1,11 @@
 //! The skill change log and usage counters (stored beside the memories).
 
-use rusqlite::{OptionalExtension, params};
+use std::collections::HashMap;
+
+use rusqlite::{OptionalExtension, params, params_from_iter};
 
 use super::{GLOBAL, MemoryStore, Result};
-use crate::skills::{Change, ChangeKind, Outcome, Scope, Stats};
+use crate::skills::{Change, ChangeKind, Outcome, Scope, Stats, StatsByKey};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS skill_changes (
@@ -223,6 +225,47 @@ impl MemoryStore {
             )
             .optional()?
             .unwrap_or_default())
+    }
+
+    /// Counters for many `(owner, name)` keys in one query (missing keys are
+    /// simply absent): the skill-index pass asks about every skill at once
+    /// instead of one query (and one filesystem scope check) per skill.
+    pub fn get_stats_bulk(&self, keys: &[(String, String)]) -> Result<StatsByKey> {
+        let mut out = HashMap::with_capacity(keys.len());
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        // Bind every key as parameters (never interpolated): (owner, name)
+        // row values against a VALUES list built from placeholders only.
+        let placeholders = keys.iter().map(|_| "(?,?)").collect::<Vec<_>>().join(",");
+        let flat: Vec<&str> = keys
+            .iter()
+            .flat_map(|(o, n)| [o.as_str(), n.as_str()])
+            .collect();
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT owner, name, loads, wins, fails, last_note, last_used_ms
+             FROM skill_stats WHERE (owner, name) IN (VALUES {placeholders})"
+        ))?;
+        let rows = stmt.query_map(params_from_iter(flat), |r| {
+            Ok((
+                (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                (
+                    Stats {
+                        loads: r.get(2)?,
+                        wins: r.get(3)?,
+                        fails: r.get(4)?,
+                        last_used_ms: r.get(6)?,
+                    },
+                    r.get::<_, Option<String>>(5)?,
+                ),
+            ))
+        })?;
+        for row in rows {
+            let (key, stats) = row?;
+            out.insert(key, stats);
+        }
+        Ok(out)
     }
 
     /// How many messages wait to be dreamed over, and when the newest arrived.

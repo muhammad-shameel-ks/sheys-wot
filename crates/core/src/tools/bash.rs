@@ -373,6 +373,7 @@ mod tests {
             jobs: None,
             delegator: None,
             background: None,
+            sessions: None,
             memory: None,
         };
         let r = BashTool
@@ -399,6 +400,7 @@ mod tests {
             jobs: None,
             delegator: None,
             background: None,
+            sessions: None,
             memory: None,
         };
         let r = BashTool.call(&c, json!({"command": "env"})).await;
@@ -426,6 +428,7 @@ mod tests {
             jobs: None,
             delegator: None,
             background: None,
+            sessions: None,
             memory: None,
         };
         let r = BashTool
@@ -450,6 +453,7 @@ mod tests {
             jobs: None,
             delegator: None,
             background: None,
+            sessions: None,
             memory: None,
         };
         let started = std::time::Instant::now();
