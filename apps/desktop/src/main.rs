@@ -839,6 +839,8 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
         .size(size, size);
     if expr == Expr::Reading {
         eyes = eyes.sequence(Sequence::new(&EYE_SCAN_BEATS).fps(30.0).repeating());
+    } else if expr == Expr::Search {
+        eyes = eyes.sequence(prop_loop(&EYE_SEARCH_BEATS));
     }
     let eyes = eyes.child(eye(0, cx - spread)).child(eye(1, cx + spread));
     let mut face = el()
@@ -881,8 +883,11 @@ enum Expr {
     Editing,
     /// bash and unknown tools.
     Command,
-    /// `http`, web fetch/search (the open web).
+    /// `http`, web fetch (one page off the open web): the globe.
     Web,
+    /// `websearch` (querying the web for results): a magnifier sweeps
+    /// over result lines that light up as it passes.
+    Search,
     /// `mcp__*` tools (a connected MCP server): the Library's plug.
     Mcp,
     /// `delegate`, `job`, `task` (sub-agents and background work).
@@ -909,6 +914,7 @@ impl Expr {
             Expr::Editing => "editing",
             Expr::Command => "command",
             Expr::Web => "web",
+            Expr::Search => "search",
             Expr::Mcp => "mcp",
             Expr::Delegate => "delegate",
             Expr::Secret => "secret",
@@ -941,7 +947,8 @@ fn tool_expr(label: &str) -> Expr {
         "memory" if memory_label_saves(label) => Expr::MemorySave,
         "memory" => Expr::MemoryRecall,
         "skill" => Expr::Skill,
-        "http" | "fetch" | "web_fetch" | "web_search" | "webfetch" | "websearch" => Expr::Web,
+        "websearch" | "web_search" | "websearch_tool" => Expr::Search,
+        "http" | "fetch" | "web_fetch" | "webfetch" => Expr::Web,
         _ if name.starts_with("mcp__") => Expr::Mcp,
         "delegate" | "job" | "task" | "subagent" | "agent" => Expr::Delegate,
         "secret" => Expr::Secret,
@@ -1060,6 +1067,8 @@ fn eye_pose(expr: Expr, running: bool, i: usize, k: f32) -> (f32, f32, f32, f32)
         Expr::Command => (1.15, 0.55, 0.8 * k, 0.0),
         // Wide, watching the globe.
         Expr::Web => (1.12, 1.12, 2.0 * k, -0.8 * k),
+        // Peering up-right into the lens; the eye group follows its sweep.
+        Expr::Search => (1.18, 1.0, 1.8 * k, -1.2 * k),
         // Down-right at the plug going in.
         Expr::Mcp => (1.05, 0.95, 1.8 * k, 1.0 * k),
         // A sideways look, handing work off.
@@ -1088,6 +1097,39 @@ static EYE_SCAN_BEATS: [Beat; 4] = [
     Beat::new(0.7).translate(-2.2, 0.0),
     Beat::new(1.4).translate(2.2, 0.0),
     Beat::new(2.1),
+];
+/// Web search: the magnifier sweeps left over the top result, dips to
+/// the lower lines, and returns (one 1.6 s loop, rest pose first so
+/// Reduce Motion holds the lens over the results).
+static PROP_LENS_SWEEP_BEATS: [Beat; 5] = [
+    Beat::new(0.0),
+    Beat::new(0.45)
+        .translate(-4.5, 1.0)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(0.9)
+        .translate(-2.0, 4.2)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(1.35).easing(Easing::EASE_IN_OUT),
+    Beat::new(1.6),
+];
+/// The eyes follow the lens (same 1.6 s period, a smaller echo).
+static EYE_SEARCH_BEATS: [Beat; 5] = [
+    Beat::new(0.0),
+    Beat::new(0.45)
+        .translate(-1.8, 0.4)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(0.9)
+        .translate(-0.8, 1.6)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(1.35).easing(Easing::EASE_IN_OUT),
+    Beat::new(1.6),
+];
+/// A result line lighting up as the lens passes it (staggered per line).
+static PROP_HIT_BEATS: [Beat; 4] = [
+    Beat::new(0.0).opacity(0.45),
+    Beat::new(0.2).opacity(1.0).scale(1.06),
+    Beat::new(0.6).opacity(0.45),
+    Beat::new(1.6).opacity(0.45),
 ];
 static PROP_BOB_BEATS: [Beat; 3] = [
     Beat::new(0.0),
@@ -1514,6 +1556,45 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                     .radius(0.6 * u)
                     .fill(paper),
             ),
+        Expr::Search => {
+            // Result lines under a sweeping magnifier: the lens (ring +
+            // handle, static tilt) translates over the lines and each
+            // line lights up as it passes. No ripple, no globe: http's
+            // one-page fetch keeps those.
+            let mut wrap = group("search-wrap");
+            for (i, (y, w, delay)) in [(2.4f32, 9.0f32, 0.35f64), (6.0, 7.0, 0.7), (9.6, 8.0, 1.0)]
+                .into_iter()
+                .enumerate()
+            {
+                wrap = wrap.child(
+                    part(&format!("hit-{i}"), 0.5, y, w, 1.8)
+                        .radius(0.9 * u)
+                        .fill(paper)
+                        .sequence(prop_loop(&PROP_HIT_BEATS).delay(delay)),
+                );
+            }
+            wrap.child(
+                group("lens")
+                    .sequence(prop_loop(&PROP_LENS_SWEEP_BEATS))
+                    .child(
+                        part("glass", 6.5, 1.0, 8.0, 8.0)
+                            .radius(4.0 * u)
+                            .fill(accent)
+                            .opacity(0.35),
+                    )
+                    .child(
+                        part("rim", 6.5, 1.0, 8.0, 8.0)
+                            .radius(4.0 * u)
+                            .border(1.7 * u, paper),
+                    )
+                    .child(
+                        part("handle", 13.0, 7.0, 2.2, 6.0)
+                            .radius(1.1 * u)
+                            .fill(paper)
+                            .rotate(-std::f32::consts::FRAC_PI_4),
+                    ),
+            )
+        }
         Expr::Mcp => group("mcp-wrap")
             .child(
                 part("spark", 5.6, 0.0, 4.8, 1.3)
@@ -11876,6 +11957,12 @@ fn main() {
             ("blob-http", |s: &mut State| {
                 expressions_scene_set(s, Some("http {\"url\":\"https://x.dev\"}"), 0)
             }),
+            // Web search vs http (docs/built-blob-websearch/): the
+            // chat face runs `websearch`; sidebar set 1 keeps data-bot
+            // on http's globe for contrast.
+            ("blob-websearch", |s: &mut State| {
+                expressions_scene_set(s, Some("websearch {\"query\":\"rust gui\"}"), 1)
+            }),
             ("blob-mcp", |s: &mut State| {
                 expressions_scene_set(s, Some("mcp__github__list_issues {}"), 0)
             }),
@@ -18594,6 +18681,10 @@ mod tests {
             ("bash {\"command\":\"ls\"}", Expr::Command),
             ("frobnicate {}", Expr::Command),
             ("http {\"url\":\"https://x.dev\"}", Expr::Web),
+            ("fetch {\"url\":\"https://x.dev\"}", Expr::Web),
+            ("websearch {\"query\":\"rust\"}", Expr::Search),
+            ("web_search {\"query\":\"rust\"}", Expr::Search),
+            ("search {\"pattern\":\"x\"}", Expr::Reading),
             ("mcp__gh__issues {}", Expr::Mcp),
             ("delegate {\"task\":\"x\"}", Expr::Delegate),
             ("job {\"action\":\"list\"}", Expr::Delegate),
@@ -18922,7 +19013,12 @@ mod tests {
     /// swells, edit's page hops, read's eyes sweep, reply dots type.
     #[test]
     fn chat_face_differs_and_moves_per_running_tool_kind() {
-        let cases: [(Option<&str>, &str, &str); 10] = [
+        let cases: [(Option<&str>, &str, &str); 11] = [
+            (
+                Some("websearch {\"query\":\"x\"}"),
+                "search",
+                "avatar-prop/launch-bot/search/lens",
+            ),
             (
                 Some("mcp__github__list_issues {}"),
                 "mcp",
@@ -19014,6 +19110,76 @@ mod tests {
         }
     }
 
+    /// Web search has its own face, distinct from http's globe, and only
+    /// while the `websearch` call is the one EXECUTING: queued behind
+    /// another call, finished, or left over from a stopped run it is not.
+    #[test]
+    fn websearch_face_only_while_executing_and_distinct_from_http() {
+        let user = |k: &str| Item::User {
+            key: k.into(),
+            turn: k.into(),
+            text: "go".into(),
+            reactions: Vec::new(),
+        };
+        let search = "websearch {\"query\":\"rust gui\"}";
+        let mut ses = Session::default();
+        ses.bot = "b".into();
+        ses.status = "running".into();
+        ses.items = vec![user("msg/u1"), t_tool("tool/s", search, None)];
+        assert_eq!(session_expr(&ses), Expr::Search);
+        assert_eq!(activity_expr("running", &[&ses]), Expr::Search);
+        // http executing: the globe, not the magnifier.
+        ses.items = vec![
+            user("msg/u1"),
+            t_tool("tool/h", "http {\"url\":\"https://x.dev\"}", None),
+        ];
+        assert_eq!(session_expr(&ses), Expr::Web);
+        assert_ne!(Expr::Web.slug(), Expr::Search.slug());
+        // Queued behind an executing http call: still the globe.
+        ses.items.push(t_tool("tool/s", search, None));
+        assert_eq!(session_expr(&ses), Expr::Web);
+        // Finished search: no longer drives the face.
+        ses.items = vec![user("msg/u1"), t_tool("tool/s", search, Some(true))];
+        assert_eq!(session_expr(&ses), Expr::Thinking);
+        // Stale row from an older run: the new run thinks.
+        ses.items = vec![
+            user("msg/u1"),
+            t_tool("tool/s", search, None),
+            user("msg/u2"),
+        ];
+        assert_eq!(session_expr(&ses), Expr::Thinking);
+        // Stopped / idle session: settles to idle.
+        ses.items = vec![user("msg/u1"), t_tool("tool/s", search, None)];
+        ses.status = "idle".into();
+        assert_eq!(session_expr(&ses), Expr::Idle);
+        assert_eq!(activity_expr("idle", &[&ses]), Expr::Idle);
+
+        // Rendered: the search face mounts lens + result lines, no globe,
+        // and the lines light up while the lens sweeps.
+        let mut r = chat_running(Some(search), false);
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/search/lens").is_some());
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/web/ripple").is_none());
+        let a = latest_face_el(&r, "avatar-prop/launch-bot/search/hit-0").unwrap();
+        let mut lit = false;
+        for _ in 0..20 {
+            r.frame(1.0 / 30.0);
+            let b = latest_face_el(&r, "avatar-prop/launch-bot/search/hit-0").unwrap();
+            lit |= (a.1 - b.1).abs() > 0.2;
+        }
+        assert!(lit, "result line never lit up: {a:?}");
+        let r = chat_running(Some("http {\"url\":\"https://x.dev\"}"), false);
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/web/ripple").is_some());
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/search/lens").is_none());
+        // Finishing the search run settles the face: no search prop left.
+        let mut r = chat_running(Some(search), false);
+        finish_live_run(&mut r);
+        for _ in 0..30 {
+            r.frame(1.0 / 30.0);
+        }
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/search/lens").is_none());
+        assert_eq!(session_expr(r.state.cur().unwrap()), Expr::Idle);
+    }
+
     /// Reduce Motion: the prop and halo hold their calm first beat (two
     /// samples identical), and a finished run shows no settle burst.
     #[test]
@@ -19025,6 +19191,15 @@ mod tests {
                 "edit {\"path\":\"a\"}",
                 "avatar-prop/launch-bot/editing/page",
             ),
+            (
+                "websearch {\"query\":\"x\"}",
+                "avatar-prop/launch-bot/search/lens",
+            ),
+            (
+                "websearch {\"query\":\"x\"}",
+                "avatar-prop/launch-bot/search/hit-1",
+            ),
+            ("websearch {\"query\":\"x\"}", "eyes/launch-bot"),
         ] {
             let mut r = chat_running(Some(label), true);
             let a = latest_face_el(&r, mover).expect("prop mounted under RM");
