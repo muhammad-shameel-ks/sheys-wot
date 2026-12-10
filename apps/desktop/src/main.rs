@@ -38,6 +38,10 @@ mod markdown;
 mod mcp_page;
 mod secrets_page;
 mod settings_page;
+mod variant_memory;
+mod variant_messages;
+mod variant_settings;
+mod variant_sidebar;
 mod wot_admin;
 
 // ---------------------------------------------------------------- tokens
@@ -218,6 +222,17 @@ enum Page {
     Settings,
 }
 
+/// Variant-exploration scenes (`--scene variant-*`): set by a scene arm,
+/// rendered by `variant_root` instead of the normal `view`. Each kind is
+/// owned by one `variant_*.rs` file (see `docs/tasks/desktop-revamp.md`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Variant {
+    Messages(u8),
+    Sidebar(u8),
+    Memory(u8),
+    Settings(u8),
+}
+
 impl Page {
     fn title(self) -> &'static str {
         match self {
@@ -263,6 +278,7 @@ struct State {
     demo_turn: u64,
     demo_reply_idx: usize,
     page: Page,
+    variant: Option<Variant>,
     last_page: Page,
     last_page_bot: String,
     settings: settings_page::SettingsState,
@@ -603,6 +619,7 @@ fn demo_state() -> State {
         demo_turn: 100,
         demo_reply_idx: 0,
         page: Page::Chat,
+        variant: None,
         last_page: Page::Chat,
         last_page_bot: String::new(),
         settings: settings_page::SettingsState::default(),
@@ -2739,7 +2756,22 @@ fn page_view(s: &State) -> El {
     }
 }
 
+/// Root for `--scene variant-*` exploration scenes: the variant file owns
+/// the whole root element. Unset (every normal launch) `view` is unchanged.
+fn variant_root(s: &State) -> Option<El> {
+    match s.variant {
+        Some(Variant::Messages(which)) => Some(variant_messages::variant_messages(s, which)),
+        Some(Variant::Sidebar(which)) => Some(variant_sidebar::variant_sidebar(s, which)),
+        Some(Variant::Memory(which)) => Some(variant_memory::variant_memory(s, which)),
+        Some(Variant::Settings(which)) => Some(variant_settings::variant_settings(s, which)),
+        None => None,
+    }
+}
+
 fn view(s: &State, _cx: &mut Cx<State>) -> El {
+    if let Some(root) = variant_root(s) {
+        return root;
+    }
     let q = s.search.text.trim().to_lowercase();
     let visible: Vec<&Bot> = s
         .bots
@@ -3576,6 +3608,33 @@ fn main() {
             ("secrets", |s: &mut State| s.page = Page::Secrets),
             ("persona", |s: &mut State| {
                 wot_admin::open_edit(s, "launch-bot")
+            }),
+            ("variant-messages-a", |s: &mut State| {
+                s.variant = Some(Variant::Messages(1))
+            }),
+            ("variant-messages-b", |s: &mut State| {
+                s.variant = Some(Variant::Messages(2))
+            }),
+            ("variant-messages-c", |s: &mut State| {
+                s.variant = Some(Variant::Messages(3))
+            }),
+            ("variant-sidebar-a", |s: &mut State| {
+                s.variant = Some(Variant::Sidebar(1))
+            }),
+            ("variant-sidebar-b", |s: &mut State| {
+                s.variant = Some(Variant::Sidebar(2))
+            }),
+            ("variant-memory-a", |s: &mut State| {
+                s.variant = Some(Variant::Memory(1))
+            }),
+            ("variant-memory-b", |s: &mut State| {
+                s.variant = Some(Variant::Memory(2))
+            }),
+            ("variant-settings-a", |s: &mut State| {
+                s.variant = Some(Variant::Settings(1))
+            }),
+            ("variant-settings-b", |s: &mut State| {
+                s.variant = Some(Variant::Settings(2))
             }),
         ],
         setup: Some(setup),
