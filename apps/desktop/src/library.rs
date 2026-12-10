@@ -54,6 +54,10 @@ pub struct MemoryState {
     pub stats_superseded: u32,
     pub stats_messages: u32,
     pub stats_undigested: u32,
+    /// A `list_memory` request is in flight (set by refresh, cleared on reply).
+    pub loading: bool,
+    /// The last `list_memory` send failed before reaching the daemon.
+    pub load_failed: bool,
     pub query: TextEdit,
 }
 
@@ -71,6 +75,8 @@ impl Default for MemoryState {
             stats_superseded: 0,
             stats_messages: 0,
             stats_undigested: 0,
+            loading: false,
+            load_failed: false,
             query: TextEdit::new(""),
         }
     }
@@ -178,10 +184,17 @@ pub fn refresh_memory(s: &mut State) {
     }
     let q = s.library.memory.query.text.trim().to_string();
     let query: Option<String> = if q.is_empty() { None } else { Some(q) };
-    let _ = send_op(
+    s.library.memory.loading = true;
+    s.library.memory.load_failed = false;
+    if !send_op(
         s,
         serde_json::json!({ "type": "list_memory", "bot": bot, "query": query }),
-    );
+    ) {
+        s.library.memory.loading = false;
+        s.library.memory.load_failed = true;
+        s.library.memory.status =
+            "Couldn't load memories \u{2014} check the connection, then try Retry.".into();
+    }
 }
 
 pub fn refresh_skills(s: &mut State) {
@@ -259,6 +272,17 @@ pub fn handle_memory(s: &mut State, msg: &Value) -> bool {
                         .collect()
                 })
                 .unwrap_or_default();
+            // Daemon list replies are the truth: drop stale Forget->Undo
+            // marks for facts this reply no longer contains.
+            let fact_ids: Vec<i64> = facts.iter().map(|f| f.id).collect();
+            s.expanded
+                .retain(|k| match k.strip_prefix("memforgotten:") {
+                    Some(rest) => rest
+                        .parse::<i64>()
+                        .map(|id| fact_ids.contains(&id))
+                        .unwrap_or(false),
+                    None => true,
+                });
             let history: Vec<HistoryHit> = get(msg, "history")
                 .as_array()
                 .map(|arr| {
@@ -293,6 +317,8 @@ pub fn handle_memory(s: &mut State, msg: &Value) -> bool {
             m.blocks = blocks;
             m.facts = facts;
             m.history = history;
+            m.loading = false;
+            m.load_failed = false;
             m.stats_active = field_u32(&stats, "active");
             m.stats_superseded = field_u32(&stats, "superseded");
             m.stats_messages = field_u32(&stats, "messages");
@@ -462,6 +488,8 @@ fn seed_memory_demo(s: &mut State) {
     m.stats_superseded = 3;
     m.stats_messages = 480;
     m.stats_undigested = 6;
+    m.loading = false;
+    m.load_failed = false;
     m.status = "Demo data — wotd not connected.".into();
 }
 
@@ -642,195 +670,589 @@ fn change_source_label(ch: &SkillChange) -> String {
 
 // ---------------------------------------------------------------- memory view
 
-fn fact_card(s: &State, f: &MemoryFact, idx: usize) -> El {
-    let fid = f.id;
-    let superseded = f.superseded_by.is_some();
-    let expanded = s.expanded.contains(&format!("mem/{}", f.id));
-    let armed = s.expanded.contains(&format!("forget/{}", f.id));
-    let body_color = if superseded { TEXT3 } else { TEXT };
-    let meta_color = if superseded { MUTED } else { TEXT3 };
+// ------------------------------------------------------- memory fact rows
+// Memory B (winner, variant_memory.rs which==2) ported to live data:
+// hairline rows, drawn kind chip, neutral stars, press-reveal actions,
+// width-budget 3-line clamp (B17b stand-in, see the clamp fn), Forget->Undo.
 
-    let mut top = row()
-        .key(format!("fact-top/{}", f.id))
-        .w_full()
-        .gap(8.0)
-        .center_y();
-    top = top.child(static_tag(
-        &format!("fact-kind/{}", f.id),
-        &f.kind,
-        TEXT2,
-        SURFACE2,
-    ));
-    let (stars, star_color) = if f.importance == 0 {
-        ("☆☆☆☆☆".to_string(), MUTED)
+/// Page column cap mirrored from main.rs (`page-width` col, max_w 980).
+const MEM_PAGE_MAX_W: f32 = 980.0;
+/// This page's horizontal padding (`memory-page` col below).
+const MEM_PAGE_PX: f32 = 24.0;
+/// Narrower framed tier the clamp budget holds 3 lines at.
+const MEM_NARROW_TIER_W: f32 = 800.0;
+
+/// B17b clamp budget (honest stand-in, not a measured clamp): Rune/State
+/// exposes no measured-width signal (no width/viewport field or measure
+/// callback in the main.rs patterns), so the budget derives from the real
+/// width chain, single-sourced here: main.rs caps the page column at
+/// 980px, this page pads 24px per side, rows are py-only. The narrower
+/// framed tier (800px) is used so 3 lines hold at >=800px wide; below
+/// that, and at 200% text, a truly measured clamp remains build debt.
+fn memory_clamp_budget_chars(font_px: f32) -> usize {
+    let content = (MEM_PAGE_MAX_W - 2.0 * MEM_PAGE_PX).min(MEM_NARROW_TIER_W - 2.0 * MEM_PAGE_PX);
+    ((content / (0.55 * font_px)).floor() as usize) * 3
+}
+
+/// Manual 3-line clamp stand-in: char-budget cut at a word boundary.
+fn memory_clamp_chars(source: &str, max_chars: usize) -> String {
+    if source.chars().count() <= max_chars {
+        return source.to_string();
+    }
+    let head: String = source.chars().take(max_chars).collect();
+    match head.rfind(' ') {
+        Some(at) => format!("{}\u{2026}", head[..at].trim_end()),
+        None => format!("{head}\u{2026}"),
+    }
+}
+
+/// Word-span wrapping row (the main.rs `rich_text` mechanism): every word
+/// is its own shrinkable span inside a `flex_wrap` row. Words over 28
+/// chars are chunked into 28-char spans first, so long unbroken tokens
+/// hard-break instead of running past the right edge. One colour for the
+/// whole text: @mentions in fact text stay plain body colour.
+fn mem_wrap_text(
+    key: String,
+    source: &str,
+    color: Color,
+    style: rune::TextStyle,
+    centered: bool,
+) -> El {
+    let mut out = col().key(key.clone()).w_full().gap(0.0);
+    for (pi, para) in source.split('\n').enumerate() {
+        let mut prow = row()
+            .key(format!("{key}/p{pi}"))
+            .w_full()
+            .flex_wrap()
+            .gap(0.0);
+        if centered {
+            prow = prow.center();
+        }
+        if para.is_empty() {
+            prow = prow.child(text(" ".to_string()).font(style).color(color));
+        }
+        for word in para.split_inclusive(' ') {
+            let trailing_space = word.ends_with(' ');
+            let core = word.trim_end_matches(' ');
+            if core.is_empty() {
+                continue;
+            }
+            if core.chars().count() <= 28 {
+                prow = prow.child(text(word.to_string()).font(style).color(color).shrink());
+                continue;
+            }
+            let chars: Vec<char> = core.chars().collect();
+            let chunks = chars.chunks(28).len();
+            for (i, chunk) in chars.chunks(28).enumerate() {
+                let mut piece: String = chunk.iter().collect();
+                if i + 1 == chunks && trailing_space {
+                    piece.push(' ');
+                }
+                prow = prow.child(text(piece).font(style).color(color).shrink());
+            }
+        }
+        out = out.child(prow);
+    }
+    out
+}
+
+/// Drawn 16px kind icon: Fact = filled circle, Preference = filled
+/// diamond (rotated square, the avatar sparkle/diamond vocabulary).
+fn mem_kind_icon(key: String, is_preference: bool, fg: &str) -> El {
+    let shape = if is_preference {
+        el().key(format!("{key}-shape"))
+            .absolute(4.0, 4.0)
+            .size(8.0, 8.0)
+            .radius(2.0)
+            .fill(c(fg))
+            .rotate(std::f32::consts::FRAC_PI_4)
     } else {
-        let n = (f.importance.min(5)) as usize;
-        (format!("{}{}", "★".repeat(n), "☆".repeat(5 - n)), AMBER)
+        el().key(format!("{key}-shape"))
+            .absolute(3.5, 3.5)
+            .size(9.0, 9.0)
+            .radius(4.5)
+            .fill(c(fg))
     };
-    top = top
+    el().key(key).size(16.0, 16.0).shrink().child(shape)
+}
+
+/// Small neutral kind chip: drawn icon + word. Fact on SURFACE2/TEXT2;
+/// Preference one surface step up (BUBBLE_BOT/TEXT) — no hue per kind.
+fn mem_kind_chip(key: String, kind_label: &str, forgotten: bool) -> El {
+    let is_preference = kind_label == "Preference";
+    let (fill, line, glyph_fg, word_fg) = if forgotten {
+        (SURFACE, BORDER, MUTED, MUTED)
+    } else if is_preference {
+        (BUBBLE_BOT, BORDER2, TEXT2, TEXT)
+    } else {
+        (SURFACE2, BORDER2, TEXT3, TEXT2)
+    };
+    let icon_key = format!("{key}-icon");
+    row()
+        .key(key)
+        .h(24.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(12.0)
+        .fill(c(fill))
+        .border(1.0, c(line))
+        .child(mem_kind_icon(icon_key, is_preference, glyph_fg))
         .child(
-            text(stars)
-                .key(format!("fact-stars/{}", f.id))
-                .font(body(12.0, 400.0))
-                .color(c(star_color)),
+            text(kind_label.to_string())
+                .label(format!("Kind: {kind_label}"))
+                .font(body(13.0, 600.0))
+                .color(c(word_fg))
+                .shrink(),
+        )
+}
+
+/// Importance stars as labelled data: filled in TEXT2, empty in TEXT3.
+/// No amber — the owner face is the only saturated colour on the page.
+fn mem_stars(key: String, importance: u8, forgotten: bool) -> El {
+    let n = (importance.min(5)) as usize;
+    let label = format!("Importance {} of 5", importance.min(5));
+    if forgotten {
+        return text(format!(
+            "{}{}",
+            "\u{2605}".repeat(n),
+            "\u{2606}".repeat(5 - n)
+        ))
+        .key(key)
+        .label(label)
+        .font(body(13.0, 400.0))
+        .color(c(MUTED))
+        .shrink();
+    }
+    if n == 0 {
+        return text("\u{2606}".repeat(5))
+            .key(key)
+            .label(label)
+            .font(body(13.0, 400.0))
+            .color(c(TEXT3))
+            .shrink();
+    }
+    row()
+        .key(key)
+        .label(label)
+        .gap(0.0)
+        .center_y()
+        .child(
+            text("\u{2605}".repeat(n))
+                .font(body(13.0, 400.0))
+                .color(c(TEXT2))
+                .shrink(),
         )
         .child(
-            text(format!("#{}", f.id))
-                .key(format!("fact-id/{}", f.id))
-                .font(body(11.5, 400.0))
-                .color(c(MUTED)),
-        );
-    if superseded {
-        top = top.child(static_tag(
-            &format!("fact-superseded/{}", f.id),
-            "superseded",
-            AMBER,
-            "#2a1f08",
-        ));
-    }
-    if f.shared {
-        top = top.child(static_tag(
-            &format!("fact-shared/{}", f.id),
-            "Shared",
-            GREEN_OK,
-            "#12251a",
-        ));
-    }
+            text("\u{2606}".repeat(5 - n))
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .shrink(),
+        )
+}
 
-    let mut meta_parts: Vec<String> = Vec::new();
-    if !f.tags.is_empty() {
-        meta_parts.push(
-            f.tags
-                .iter()
-                .map(|t| format!("#{t}"))
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
-    }
-    meta_parts.push(format!("used \u{d7}{}", f.use_count));
-    let source = fact_source_label(&f.source);
-    if !source.is_empty() {
-        meta_parts.push(source);
-    }
-    meta_parts.push(if f.shared { "Shared" } else { "Private" }.to_string());
-    if let Some(score) = f.score {
-        meta_parts.push(format!("score {score:.3}"));
-    }
+/// Drawn 16px search icon (ring + rotated handle bar), TEXT3.
+fn mem_search_icon(key: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(
+            el().key(format!("{key}-ring"))
+                .absolute(1.5, 1.5)
+                .size(10.0, 10.0)
+                .radius(5.0)
+                .border(1.5, c(TEXT3)),
+        )
+        .child(
+            el().key(format!("{key}-handle"))
+                .absolute(9.0, 9.0)
+                .size(6.0, 2.0)
+                .radius(1.0)
+                .fill(c(TEXT3))
+                .rotate(std::f32::consts::FRAC_PI_4),
+        )
+}
 
-    let mut card = col()
-        .key(format!("fact/{}", f.id))
+/// Quiet text action. `raised` is the neutral pill used for Undo (the
+/// only raised action); per-button `hover_fill` is the kit's hover step.
+fn mem_action(
+    key: String,
+    label: &str,
+    fg: Color,
+    raised: bool,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut b = el()
+        .key(key)
+        .role("button")
+        .label(label.to_string())
+        .h(26.0)
+        .px(8.0)
+        .center()
+        .radius(13.0)
+        .press_scale(0.97)
+        .token_press_motion(
+            motion::INSTANT,
+            if raised { motion::POP } else { motion::SNAP },
+        )
+        .motion(motion::SNAP)
+        .on_press(on_press);
+    b = if raised {
+        b.fill(c(SURFACE2))
+            .border(1.0, c(BORDER2))
+            .hover_fill(c(BUBBLE_BOT))
+            .transition(enter_snap())
+    } else {
+        b.hover_fill(c(SURFACE2))
+    };
+    b.child(
+        text(label.to_string())
+            .font(body(13.0, if raised { 600.0 } else { 500.0 }))
+            .color(fg),
+    )
+}
+
+const MEM_REVEAL_PREFIX: &str = "memreveal:";
+
+/// B12 press-reveal state: while the user has pressed a row, exactly its
+/// `memreveal:` key is present (exclusive, like moving focus between
+/// rows); before any press, the first shown row starts revealed. The kit
+/// has per-button `hover_fill` but no group-hover/focus-within callback
+/// (main.rs patterns carry no hover-state signal into `view`), so true
+/// group hover cannot be wired here and is not faked — pressing the meta
+/// line or body reveals the row instead. Show all/less and Undo stay
+/// pinned in both states.
+fn mem_revealed(s: &State, id: i64, is_first: bool) -> bool {
+    let any = s.expanded.iter().any(|k| k.starts_with(MEM_REVEAL_PREFIX));
+    if any {
+        s.expanded.contains(&format!("{MEM_REVEAL_PREFIX}{id}"))
+    } else {
+        is_first
+    }
+}
+
+fn mem_toggle_reveal(st: &mut State, id: i64, is_first: bool) {
+    let now_revealed = mem_revealed(st, id, is_first);
+    st.expanded.retain(|k| !k.starts_with(MEM_REVEAL_PREFIX));
+    if now_revealed {
+        // Explicit "none revealed" sentinel: without it, clearing every
+        // key would fall back to the first-row default on the next frame.
+        st.expanded.insert(format!("{MEM_REVEAL_PREFIX}none"));
+    } else {
+        st.expanded.insert(format!("{MEM_REVEAL_PREFIX}{id}"));
+    }
+}
+
+/// Selected filter segment; no `memseg:` key means All facts (default).
+fn memory_segment(s: &State) -> &'static str {
+    if s.expanded.contains("memseg:shared") {
+        "shared"
+    } else if s.expanded.contains("memseg:preferences") {
+        "preferences"
+    } else if s.expanded.contains("memseg:facts") {
+        "facts"
+    } else {
+        "all"
+    }
+}
+
+/// Segment predicate over the loaded fact fields (kind string, shared
+/// flag). Facts = every non-preference kind (fact, episode, ...).
+fn memory_fact_matches(segment: &str, kind: &str, shared: bool) -> bool {
+    match segment {
+        "facts" => kind != "preference",
+        "preferences" => kind == "preference",
+        "shared" => shared,
+        _ => true,
+    }
+}
+
+/// Segmented kind filter: full-width neutral track, equal segments, one
+/// stable-keyed raised pill whose slot is set by grow-weighted spacers,
+/// so selection slides (REFLOW container, pill on SNAP) instead of
+/// swapping discretely. Neutral always — never a wot colour.
+fn memory_segmented(s: &State) -> El {
+    let selected = memory_segment(s);
+    let sel_idx: usize = match selected {
+        "facts" => 1,
+        "preferences" => 2,
+        "shared" => 3,
+        _ => 0,
+    };
+    let seg = |key: &str, id: &'static str, label: &str| {
+        let is_selected = selected == id;
+        let pressed_key = format!("memseg:{id}");
+        el().key(key.to_string())
+            .role("button")
+            .label(label.to_string())
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(28.0)
+            .center()
+            .radius(14.0)
+            .motion(motion::SNAP)
+            .on_press(move |st: &mut State| {
+                for other in ["all", "facts", "preferences", "shared"] {
+                    st.expanded.remove(&format!("memseg:{other}"));
+                }
+                st.expanded.insert(pressed_key.clone());
+            })
+            .child(
+                text(label.to_string())
+                    .font(body(13.0, if is_selected { 600.0 } else { 500.0 }))
+                    .color(c(if is_selected { TEXT } else { TEXT3 }))
+                    .shrink(),
+            )
+    };
+    let mut pill_row = row()
+        .key("memory-filter-pillrow")
         .w_full()
-        .radius(12.0)
+        .h(36.0)
+        .px(4.0)
+        .gap(4.0)
+        .center_y()
+        .motion(motion::REFLOW);
+    if sel_idx > 0 {
+        pill_row = pill_row.child(
+            el().key("memory-filter-pill-sp-before")
+                .grow(sel_idx as f32)
+                .h(28.0),
+        );
+    }
+    pill_row = pill_row.child(
+        el().key("memory-filter-pill")
+            .grow(1.0)
+            .h(28.0)
+            .radius(14.0)
+            .fill(c(BUBBLE_BOT))
+            .motion(motion::SNAP)
+            .transition(enter_snap()),
+    );
+    if sel_idx < 3 {
+        pill_row = pill_row.child(
+            el().key("memory-filter-pill-sp-after")
+                .grow((3 - sel_idx) as f32)
+                .h(28.0),
+        );
+    }
+    let label_row = row()
+        .key("memory-filter-labels")
+        .w_full()
+        .h(36.0)
+        .px(4.0)
+        .gap(4.0)
+        .center_y()
+        .child(seg("memory-filter-all", "all", "All facts"))
+        .child(seg("memory-filter-facts", "facts", "Facts"))
+        .child(seg(
+            "memory-filter-preferences",
+            "preferences",
+            "Preferences",
+        ))
+        .child(seg("memory-filter-shared", "shared", "Shared"));
+    el().key("memory-filter")
+        .w_full()
+        .h(36.0)
+        .radius(18.0)
         .fill(c(SURFACE))
         .border(1.0, c(BORDER2))
-        .px(14.0)
-        .py(12.0)
-        .gap(8.0)
-        .motion(motion::SNAP)
-        .transition(enter_snap())
-        .enter_in_instant()
-        .enter_delay(idx as f32 * 0.03)
-        .child(top)
-        .child(
-            text(f.text.clone())
-                .key(format!("fact-text/{}", f.id))
-                .font(body(13.5, 400.0))
-                .color(c(body_color))
-                .w_full(),
-        )
-        .child(
-            text(meta_parts.join(" · "))
-                .key(format!("fact-meta/{}", f.id))
-                .font(body(11.5, 400.0))
-                .color(c(meta_color))
-                .w_full(),
-        );
+        .motion(motion::REFLOW)
+        .child(pill_row.absolute(0.0, 0.0))
+        .child(label_row.absolute(0.0, 0.0))
+}
 
-    if expanded {
-        let mut detail: Vec<String> = Vec::new();
-        if let Some(by) = f.superseded_by {
-            detail.push(format!("Replaced by #{by}"));
-        }
-        if let Some(src) = &f.source {
-            detail.push(format!("Source: {src}"));
-        }
-        if let Some(score) = f.score {
-            detail.push(format!("Relevance {score:.3}"));
-        }
-        detail.push(format!("Used \u{d7}{}", f.use_count));
-        card = card.child(
-            text(detail.join(" · "))
-                .key(format!("fact-detail/{}", f.id))
-                .font(body(12.0, 400.0))
-                .color(c(TEXT3))
-                .w_full()
-                .transition(enter_snap())
-                .enter_in_instant(),
-        );
+/// One Memory B fact row over live `MemoryFact` data: meta line (kind
+/// chip · stars · #id · Shared · #tags), body 14px clamped to the width
+/// budget, bottom line (recalled/learned left, actions right). Share and
+/// Forget render only while the row is revealed (press meta/body); Show
+/// all/less stays pinned whenever the row can expand; a forgotten row
+/// keeps its body muted with Forgotten + Undo pinned on the bottom line.
+fn fact_row(s: &State, f: &MemoryFact, idx: usize, is_first: bool) -> El {
+    let fid = f.id;
+    let superseded = f.superseded_by.is_some();
+    let forgotten = s.expanded.contains(&format!("memforgotten:{fid}"));
+    let revealed = mem_revealed(s, fid, is_first);
+    let showall_key = format!("memshow:{fid}");
+    let expanded_toggled = s.expanded.contains(&showall_key);
+    let style = body(14.0, 400.0);
+    let clamped = memory_clamp_chars(&f.text, memory_clamp_budget_chars(14.0));
+    let is_clamped = clamped.chars().count() < f.text.chars().count();
+    let shown = if expanded_toggled || !is_clamped {
+        f.text.clone()
+    } else {
+        clamped
+    };
+    let meta_dim = if forgotten { c(MUTED) } else { c(TEXT3) };
+    // One naming style everywhere: kinds are title case like headings.
+    let mut kind_label = if f.kind.is_empty() {
+        "Fact".to_string()
+    } else {
+        f.kind.clone()
+    };
+    if let Some(first) = kind_label.get_mut(0..1) {
+        first.make_ascii_uppercase();
     }
 
-    if !superseded {
-        let was_shared = f.shared;
-        let actions = if armed {
-            let cancel_key = format!("forget/{fid}");
-            let confirm_key = format!("forget/{fid}");
-            row()
-                .key(format!("fact-armed/{fid}"))
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text("Forget this memory? It stops being recalled.")
-                        .key(format!("fact-armed-text/{fid}"))
-                        .font(body(12.0, 400.0))
-                        .color(c(RED))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(mini_pill(
-                    &format!("fact-forget-confirm/{fid}"),
-                    "Confirm forget",
-                    false,
-                    move |st: &mut State| {
-                        st.expanded.remove(&confirm_key);
-                        let bot = st.library.memory.loaded_bot.clone();
-                        if bot.is_empty() {
-                            return;
-                        }
-                        if st.connected {
-                            let _ = send_op(
-                                st,
-                                serde_json::json!({
-                                    "type": "forget_memory", "bot": bot, "id": fid
-                                }),
-                            );
-                        } else {
-                            st.library.memory.facts.retain(|x| x.id != fid);
-                        }
-                        st.library.memory.status = format!("Forgot #{fid}.");
-                        refresh_memory(st);
-                    },
-                ))
-                .child(mini_pill(
-                    &format!("fact-forget-cancel/{fid}"),
-                    "Cancel",
-                    false,
-                    move |st: &mut State| {
-                        st.expanded.remove(&cancel_key);
-                    },
-                ))
+    let seg = |key: String, txt: String, fg: Color, wt: f32| {
+        text(txt).key(key).font(body(13.0, wt)).color(fg).shrink()
+    };
+    let sep = |key: String| seg(key, " \u{b7} ".to_string(), meta_dim, 400.0);
+
+    // Pressing the meta line toggles this row's revealed state (the
+    // press stand-in for hover/focus-within; see `mem_revealed`).
+    let mut meta = row()
+        .key(format!("fact-meta/{fid}"))
+        .w_full()
+        .flex_wrap()
+        .gap(0.0)
+        .center_y()
+        .on_press(move |st: &mut State| mem_toggle_reveal(st, fid, is_first))
+        .child(mem_kind_chip(
+            format!("fact-kind/{fid}"),
+            &kind_label,
+            forgotten,
+        ))
+        .child(sep(format!("fact-sep1/{fid}")))
+        .child(mem_stars(
+            format!("fact-stars/{fid}"),
+            f.importance,
+            forgotten,
+        ))
+        .child(sep(format!("fact-sep2/{fid}")))
+        .child(seg(
+            format!("fact-id/{fid}"),
+            format!("#{fid}"),
+            meta_dim,
+            400.0,
+        ));
+    // "Shared" is a word in TEXT2 semibold, never green. A forgotten row
+    // says "Forgotten" once, on its bottom line.
+    if !forgotten && f.shared {
+        meta = meta.child(sep(format!("fact-sep3/{fid}"))).child(seg(
+            format!("fact-shared/{fid}"),
+            "Shared".to_string(),
+            c(TEXT2),
+            600.0,
+        ));
+    }
+    if superseded {
+        meta = meta
+            .child(sep(format!("fact-superseded-sep/{fid}")))
+            .child(seg(
+                format!("fact-superseded/{fid}"),
+                "superseded".to_string(),
+                meta_dim,
+                400.0,
+            ));
+    }
+    if !f.tags.is_empty() {
+        meta = meta.child(sep(format!("fact-sep-tags/{fid}")));
+        for (ti, tag) in f.tags.iter().enumerate() {
+            if ti > 0 {
+                meta = meta.child(seg(
+                    format!("fact-tagsep/{fid}/{ti}"),
+                    " ".to_string(),
+                    meta_dim,
+                    400.0,
+                ));
+            }
+            meta = meta.child(seg(
+                format!("fact-tag/{fid}/{ti}"),
+                format!("#{tag}"),
+                meta_dim,
+                400.0,
+            ));
+        }
+    }
+
+    // Bottom line, two clusters: recalled/learned left, actions right
+    // after a flexible spacer. Inside the cluster the gap is 8px, with
+    // one extra 8px spacer before Forget; Show all/less is pinned at
+    // the cluster's right edge in both reveal states.
+    let mut bottom = row()
+        .key(format!("fact-bottom/{fid}"))
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .center_y()
+        .transition(enter_snap());
+    if forgotten {
+        // The fact prints once, muted, in the body above; this line is
+        // only "Forgotten" + Undo. Undo is a neutral raised pill.
+        let undo_key = format!("memforgotten:{fid}");
+        let restore_text = f.text.clone();
+        let restore_kind = f.kind.clone();
+        let restore_tags = f.tags.clone();
+        let restore_importance = f.importance;
+        let restore_shared = f.shared;
+        bottom = bottom
+            .child(
+                text("Forgotten")
+                    .key(format!("fact-forgotten/{fid}"))
+                    .font(body(13.0, 600.0))
+                    .color(c(MUTED))
+                    .shrink(),
+            )
+            .child(el().key(format!("fact-undo-spacer/{fid}")).grow(1.0))
+            .child(mem_action(
+                format!("fact-undo/{fid}"),
+                "Undo",
+                c(TEXT),
+                true,
+                move |st: &mut State| {
+                    st.expanded.remove(&undo_key);
+                    let bot = st.library.memory.loaded_bot.clone();
+                    if st.connected && !bot.is_empty() {
+                        // No remember/restore op exists in the wire
+                        // protocol (op.rs has ListMemory/ForgetMemory/
+                        // MoveMemory/SetMemoryBlock only), so Undo
+                        // re-sends the fact as a remember op with its
+                        // loaded text/kind/tags per the port brief.
+                        // Until the protocol owner adds a restore op,
+                        // the next list_memory reply stays the truth
+                        // and drops the row again.
+                        let _ = send_op(
+                            st,
+                            serde_json::json!({
+                                "type": "remember_memory", "bot": bot,
+                                "text": restore_text, "kind": restore_kind,
+                                "tags": restore_tags,
+                                "importance": restore_importance,
+                                "shared": restore_shared,
+                            }),
+                        );
+                    }
+                    st.library.memory.status = format!("Restored #{fid}.");
+                },
+            ));
+    } else {
+        let mut left_parts: Vec<String> = vec![format!("recalled \u{d7}{}", f.use_count)];
+        let source = fact_source_label(&f.source);
+        left_parts.push(if source.is_empty() {
+            "learned".to_string()
         } else {
-            let arm_key = format!("forget/{fid}");
-            row()
-                .key(format!("fact-actions/{fid}"))
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(mini_pill(
-                    &format!("fact-share/{fid}"),
-                    if was_shared { "Make private" } else { "Share" },
+            source
+        });
+        if let Some(by) = f.superseded_by {
+            left_parts.push(format!("replaced by #{by}"));
+        }
+        let mut actions = row().key(format!("fact-actions/{fid}")).gap(8.0).center_y();
+        if revealed && !superseded {
+            // Share/Forget exist only while revealed — absent (never
+            // dimmed) when hidden. Real ops: move_memory / forget_memory,
+            // followed by the same re-list the old card used (share
+            // only; Forget keeps the row for its Undo until a refresh).
+            let was_shared = f.shared;
+            actions = actions
+                .child(mem_action(
+                    format!("fact-share/{fid}"),
+                    if was_shared {
+                        "Make private"
+                    } else {
+                        "Make shared"
+                    },
+                    c(TEXT2),
                     false,
                     move |st: &mut State| {
                         let bot = st.library.memory.loaded_bot.clone();
@@ -841,9 +1263,7 @@ fn fact_card(s: &State, f: &MemoryFact, idx: usize) -> El {
                             let _ = send_op(
                                 st,
                                 serde_json::json!({
-                                    "type": "move_memory",
-                                    "bot": bot,
-                                    "id": fid,
+                                    "type": "move_memory", "bot": bot, "id": fid,
                                     "shared": !was_shared,
                                 }),
                             );
@@ -860,22 +1280,245 @@ fn fact_card(s: &State, f: &MemoryFact, idx: usize) -> El {
                         refresh_memory(st);
                     },
                 ))
-                .child(mini_pill(
-                    &format!("fact-forget/{fid}"),
+                .child(el().key(format!("fact-share-gap/{fid}")).w(8.0))
+                .child(mem_action(
+                    format!("fact-forget/{fid}"),
                     "Forget",
+                    c(TEXT3),
                     false,
                     move |st: &mut State| {
-                        toggle_key(st, &arm_key);
+                        st.expanded.insert(format!("memforgotten:{fid}"));
+                        let bot = st.library.memory.loaded_bot.clone();
+                        if st.connected && !bot.is_empty() {
+                            let _ = send_op(
+                                st,
+                                serde_json::json!({
+                                    "type": "forget_memory", "bot": bot, "id": fid
+                                }),
+                            );
+                        }
+                        st.library.memory.status = format!("Forgot #{fid}.");
                     },
-                ))
-        };
-        card = card.child(actions);
+                ));
+        }
+        if is_clamped || expanded_toggled {
+            let showall_toggle = showall_key.clone();
+            actions = actions.child(mem_action(
+                format!("fact-showtoggle/{fid}"),
+                if expanded_toggled {
+                    "Show less"
+                } else {
+                    "Show all"
+                },
+                c(TEXT3),
+                false,
+                move |st: &mut State| toggle_key(st, &showall_toggle),
+            ));
+        }
+        bottom = bottom
+            .child(
+                text(left_parts.join(" \u{b7} "))
+                    .key(format!("fact-used/{fid}"))
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .shrink(),
+            )
+            .child(el().key(format!("fact-actions-spacer/{fid}")).grow(1.0))
+            .child(actions);
     }
 
-    let toggle = format!("mem/{fid}");
-    card.on_press(move |st: &mut State| {
-        toggle_key(st, &toggle);
-    })
+    // The body press toggles reveal too (same exclusive toggle as the
+    // meta press); bottom-line buttons keep their own presses. REFLOW
+    // so Show all/less height changes animate instead of jumping.
+    let mut row_el = col()
+        .key(format!("fact/{fid}"))
+        .w_full()
+        .py(12.0)
+        .gap(8.0)
+        .motion(motion::REFLOW)
+        .transition(enter_snap())
+        .enter_in_instant()
+        .enter_delay(idx as f32 * 0.03)
+        .child(meta)
+        .child(
+            mem_wrap_text(
+                format!("fact-text/{fid}"),
+                &shown,
+                if forgotten {
+                    c(MUTED)
+                } else if superseded {
+                    c(TEXT3)
+                } else {
+                    c(TEXT)
+                },
+                style,
+                false,
+            )
+            .on_press(move |st: &mut State| mem_toggle_reveal(st, fid, is_first)),
+        )
+        .child(bottom);
+    // Revealed row: one surface step so focus-within reads at a glance;
+    // hidden rows keep the borderless hairline anatomy.
+    if revealed && !forgotten {
+        row_el = row_el.fill(c(SURFACE)).radius(10.0);
+    }
+    row_el
+}
+
+/// Gentle float for the Empty state's centred owner bot: y 0 -> -4 -> 0
+/// over 2.4s, repeating (the avatar-blink sequence pattern).
+static MEM_FLOAT_BEATS: [Beat; 3] = [
+    Beat::new(0.0).translate(0.0, 0.0),
+    Beat::new(1.2).translate(0.0, -4.0),
+    Beat::new(2.4).translate(0.0, 0.0),
+];
+
+/// Loading skeleton: two real-row-shaped rows (chip bar, meta bar, body
+/// bars, bottom bar) at SURFACE2, opacity pulse paced at fps30.
+fn memory_skeleton_rows() -> El {
+    let bar = |key: &str, width: Option<f32>, height: f32, phase: f64| {
+        let mut b = el()
+            .key(key.to_string())
+            .h(height)
+            .radius(height / 2.0)
+            .fill(c(SURFACE2))
+            .looping(LoopSpec::opacity(1.6, phase, 0.55, 1.0).fps(30.0));
+        b = match width {
+            Some(w) => b.w(w),
+            None => b.w_full(),
+        };
+        b
+    };
+    let skeleton_row = |suffix: &str, phase: f64| {
+        col()
+            .key(format!("memory-skel-row-{suffix}"))
+            .w_full()
+            .py(12.0)
+            .gap(6.0)
+            .child(
+                row()
+                    .key(format!("memory-skel-meta-{suffix}"))
+                    .gap(8.0)
+                    .center_y()
+                    .child(bar(
+                        &format!("memory-skel-chip-{suffix}"),
+                        Some(72.0),
+                        24.0,
+                        phase,
+                    ))
+                    .child(bar(
+                        &format!("memory-skel-metabar-{suffix}"),
+                        Some(56.0),
+                        10.0,
+                        phase,
+                    )),
+            )
+            .child(bar(
+                &format!("memory-skel-body1-{suffix}"),
+                None,
+                12.0,
+                phase,
+            ))
+            .child(bar(
+                &format!("memory-skel-body2-{suffix}"),
+                Some(120.0),
+                12.0,
+                phase,
+            ))
+            .child(bar(
+                &format!("memory-skel-bottom-{suffix}"),
+                Some(72.0),
+                10.0,
+                phase,
+            ))
+    };
+    col()
+        .key("memory-skeleton")
+        .w_full()
+        .gap(0.0)
+        .child(skeleton_row("1", 0.0))
+        .child(
+            el().key("memory-skel-hairline")
+                .w_full()
+                .h(1.0)
+                .fill(c(BORDER)),
+        )
+        .child(skeleton_row("2", 0.4))
+}
+
+/// Empty state: centred floating owner bot (56px hero, translate
+/// sequence over the avatar breathe), name, one-line guide, one action.
+fn memory_empty_state(s: &State, bot_name: &str) -> El {
+    let bot_id = s.display_bot();
+    let bot_id = if bot_id.is_empty() {
+        "default".to_string()
+    } else {
+        bot_id
+    };
+    let face = match s.bot(&bot_id) {
+        Some(b) => avatar(b, 56.0, 0, false),
+        None => el()
+            .key("memory-empty-face-fallback")
+            .size(56.0, 56.0)
+            .radius(28.0)
+            .fill(c(SURFACE2))
+            .border(1.0, c(BORDER2)),
+    };
+    let face_float = el()
+        .key("memory-empty-face-float")
+        .size(56.0, 56.0)
+        .sequence(Sequence::new(&MEM_FLOAT_BEATS).repeating())
+        .child(face);
+    col()
+        .key("memory-empty")
+        .w_full()
+        .py(24.0)
+        .gap(6.0)
+        .child(
+            row()
+                .key("memory-empty-face-row")
+                .w_full()
+                .center()
+                .child(face_float),
+        )
+        .child(
+            row()
+                .key("memory-empty-name-row")
+                .w_full()
+                .mt(6.0)
+                .center()
+                .child(
+                    text(bot_name.to_string())
+                        .key("memory-empty-name")
+                        .font(body(15.0, 600.0))
+                        .color(c(TEXT))
+                        .shrink(),
+                ),
+        )
+        .child(mem_wrap_text(
+            "memory-empty-text".to_string(),
+            &format!(
+                "No facts yet \u{2014} ask {bot_name} to remember something and it lands here."
+            ),
+            c(TEXT3),
+            body(13.0, 400.0),
+            true,
+        ))
+        .child(
+            row()
+                .key("memory-empty-btnrow")
+                .w_full()
+                .center()
+                .child(mem_action(
+                    "memory-empty-chat".to_string(),
+                    "Go to chat",
+                    c(TEXT2),
+                    false,
+                    |st: &mut State| {
+                        st.page = Page::Chat;
+                    },
+                )),
+        )
 }
 
 pub fn memory_view(s: &State) -> El {
@@ -890,73 +1533,103 @@ pub fn memory_view(s: &State) -> El {
         .pb(24.0)
         .gap(14.0);
 
-    page = page.child(
-        row()
-            .key("memory-head")
-            .w_full()
-            .gap(10.0)
-            .center_y()
-            .child(
-                text(format!("@{bot} · Memory"))
-                    .key("memory-title")
-                    .font(body(20.0, 600.0))
-                    .color(c(TEXT))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(pill_button(
-                "memory-dream".into(),
-                "Dream now".into(),
-                false,
-                move |st: &mut State| {
-                    let b = st.library.memory.loaded_bot.clone();
-                    if b.is_empty() {
-                        return;
-                    }
-                    if st.connected {
-                        let _ = send_op(st, serde_json::json!({ "type": "dream", "bot": b }));
-                        st.library.memory.status =
-                            "Dreaming — reading recent conversations…".into();
-                    } else {
-                        st.library.memory.status = "Demo — connect wotd to dream.".into();
-                    }
-                },
-            )),
-    );
-
-    page = page.child(bot_chips(s, "memory", &bot, true));
-
-    let field = text_input(&m.query, body(13.5, 400.0))
+    let bot_name = prettify(&bot);
+    let face = match s.bot(&bot) {
+        Some(b) => avatar(b, 28.0, 0, false),
+        None => el()
+            .key("memory-owner-face-fallback")
+            .size(28.0, 28.0)
+            .radius(14.0)
+            .fill(c(SURFACE2))
+            .border(1.0, c(BORDER2)),
+    };
+    // Search pill: drawn icon inside, field transparent. No focus-ring
+    // step is wired: the kit patterns in main.rs expose no focus/hover
+    // callback for fields (grep: no focus props), so a ring would be a
+    // fake specimen — B20 focus ring remains build debt, not faked here.
+    let field = text_input(&m.query, body(13.0, 400.0))
         .key("memory-search")
-        .label("Search memories")
-        .placeholder("Search memories…", c(TEXT3))
+        .label("Search facts")
+        .placeholder("Search facts", c(TEXT3))
         .color(c(TEXT))
         .align_y(Align::Center)
         .grow(1.0)
-        .h(36.0)
-        .px(12.0)
-        .radius(18.0)
-        .fill(c("#1a1a1a"))
-        .border(1.0, c(BORDER2))
+        .shrink()
+        .min_w(0.0)
+        .h(34.0)
+        .px(0.0)
         .motion(motion::SNAP)
         .on_edit(|st: &mut State| &mut st.library.memory.query)
         .on_submit(submit_memory_search);
-    let mut search_row = row()
-        .key("memory-search-row")
+    let search_pill = row()
+        .key("memory-search-pill")
         .w_full()
+        .h(34.0)
+        .px(12.0)
         .gap(8.0)
         .center_y()
-        .child(field)
-        .child(mini_pill(
-            "memory-search-btn",
-            "Search",
-            false,
-            |st: &mut State| refresh_memory(st),
-        ));
+        .radius(17.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .motion(motion::SNAP)
+        .child(mem_search_icon("memory-search-icon"))
+        .child(field);
+    let mut head_row = row()
+        .key("memory-head")
+        .w_full()
+        .flex_wrap()
+        .gap(12.0)
+        .center_y()
+        .child(face)
+        .child(
+            col()
+                .key("memory-head-col")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text("Memory")
+                        .key("memory-title")
+                        .font(body(24.0, 600.0))
+                        .color(c(TEXT))
+                        .shrink(),
+                )
+                .child(
+                    row()
+                        .key("memory-subtitle")
+                        .flex_wrap()
+                        .gap(0.0)
+                        .center_y()
+                        .child(
+                            text(bot_name.clone())
+                                .key("memory-head-name")
+                                .font(body(13.0, 600.0))
+                                .color(c(TEXT2))
+                                .shrink(),
+                        )
+                        .child(
+                            text(" \u{b7} private unless marked shared")
+                                .key("memory-head-sub")
+                                .font(body(13.0, 400.0))
+                                .color(c(TEXT3))
+                                .shrink(),
+                        ),
+                ),
+        )
+        .child(
+            // Search grows to the 240px cap at wide widths and shrinks
+            // (min_w 0) instead of squeezing the title out when narrow.
+            col()
+                .key("memory-search-box")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .max_w(240.0)
+                .child(search_pill),
+        );
     if !m.query.text.trim().is_empty() {
-        search_row = search_row.child(mini_pill(
+        head_row = head_row.child(mini_pill(
             "memory-search-clear",
             "Clear",
             false,
@@ -966,7 +1639,24 @@ pub fn memory_view(s: &State) -> El {
             },
         ));
     }
-    page = page.child(search_row);
+    head_row = head_row.child(pill_button(
+        "memory-dream".into(),
+        "Dream now".into(),
+        false,
+        move |st: &mut State| {
+            let b = st.library.memory.loaded_bot.clone();
+            if b.is_empty() {
+                return;
+            }
+            if st.connected {
+                let _ = send_op(st, serde_json::json!({ "type": "dream", "bot": b }));
+                st.library.memory.status = "Dreaming — reading recent conversations…".into();
+            } else {
+                st.library.memory.status = "Demo — connect wotd to dream.".into();
+            }
+        },
+    ));
+    page = page.child(head_row);
 
     if !m.status.is_empty() {
         page = page.child(
@@ -1134,24 +1824,122 @@ pub fn memory_view(s: &State) -> El {
         page = page.child(card);
     }
 
-    // ---- facts
-    page = page.child(section_label("memory-facts-head", "Memories"));
-    if m.facts.is_empty() {
-        let hint = if m.query.text.trim().is_empty() {
-            "No memories yet."
-        } else {
-            "No matching memories."
-        };
+    // ---- facts: segmented filter, then the list area (loading /
+    // error / empty / no-results states replace the list in place).
+    page = page.child(memory_segmented(s));
+    let seg = memory_segment(s);
+    let query_text = m.query.text.trim().to_string();
+    let filtered: Vec<&MemoryFact> = m
+        .facts
+        .iter()
+        .filter(|f| memory_fact_matches(seg, &f.kind, f.shared))
+        .collect();
+    let nothing_loaded = m.facts.is_empty() && m.blocks.is_empty();
+    let show_loading = m.loading && nothing_loaded;
+    let show_error = !show_loading
+        && nothing_loaded
+        && (m.load_failed || (m.loading && !s.error_note.is_empty()));
+    if show_loading {
+        page = page.child(memory_skeleton_rows());
+    } else if show_error {
         page = page.child(
-            text(hint.to_string())
-                .key("memory-facts-empty")
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .w_full(),
+            col()
+                .key("memory-error")
+                .w_full()
+                .gap(6.0)
+                .child(mem_wrap_text(
+                    "memory-error-text".to_string(),
+                    "Couldn't load memories.",
+                    c(TEXT2),
+                    body(13.0, 400.0),
+                    false,
+                ))
+                .child(mem_wrap_text(
+                    "memory-error-sub".to_string(),
+                    "Nothing was changed. Try again.",
+                    c(TEXT3),
+                    body(13.0, 400.0),
+                    false,
+                ))
+                .child(
+                    row()
+                        .key("memory-error-btnrow")
+                        .w_full()
+                        .justify_start()
+                        .child(mem_action(
+                            "memory-error-retry".to_string(),
+                            "Retry",
+                            c(TEXT2),
+                            false,
+                            |st: &mut State| {
+                                st.error_note.clear();
+                                refresh_memory(st);
+                            },
+                        )),
+                ),
         );
-    }
-    for (idx, f) in m.facts.iter().enumerate() {
-        page = page.child(fact_card(s, f, idx));
+    } else if m.facts.is_empty() && query_text.is_empty() {
+        page = page.child(memory_empty_state(s, &bot_name));
+    } else if filtered.is_empty() {
+        let (hint, button_label) = if query_text.is_empty() {
+            ("No facts match this filter.".to_string(), "Show all facts")
+        } else {
+            (
+                format!("No results for \u{201c}{query_text}\u{201d}."),
+                "Clear search",
+            )
+        };
+        let had_query = !query_text.is_empty();
+        page = page.child(
+            col()
+                .key("memory-noresults")
+                .w_full()
+                .gap(6.0)
+                .child(mem_wrap_text(
+                    "memory-noresults-text".to_string(),
+                    &hint,
+                    c(TEXT2),
+                    body(13.0, 400.0),
+                    false,
+                ))
+                .child(
+                    row()
+                        .key("memory-noresults-btnrow")
+                        .w_full()
+                        .justify_start()
+                        .child(mem_action(
+                            "memory-noresults-clear".to_string(),
+                            button_label,
+                            c(TEXT2),
+                            false,
+                            move |st: &mut State| {
+                                if had_query {
+                                    st.library.memory.query.clear();
+                                } else {
+                                    for other in ["all", "facts", "preferences", "shared"] {
+                                        st.expanded.remove(&format!("memseg:{other}"));
+                                    }
+                                    st.expanded.insert("memseg:all".to_string());
+                                }
+                                refresh_memory(st);
+                            },
+                        )),
+                ),
+        );
+    } else {
+        let mut list = col().key("memory-facts").w_full().gap(0.0);
+        for (shown_idx, f) in filtered.iter().enumerate() {
+            if shown_idx > 0 {
+                list = list.child(
+                    el().key(format!("memory-hairline/{}", f.id))
+                        .w_full()
+                        .h(1.0)
+                        .fill(c(BORDER)),
+                );
+            }
+            list = list.child(fact_row(s, f, shown_idx, shown_idx == 0));
+        }
+        page = page.child(list);
     }
 
     // ---- history hits (only returned by the daemon for a query)
@@ -1818,5 +2606,75 @@ mod tests {
         });
         assert!(handle_skills(&mut s, &msg));
         assert_eq!(s.library.skills.status, "Tidied: archived 1, stale 2.");
+    }
+
+    #[test]
+    fn memory_segment_predicate() {
+        assert!(memory_fact_matches("all", "fact", false));
+        assert!(memory_fact_matches("facts", "fact", false));
+        // Facts = every non-preference kind (episode included).
+        assert!(memory_fact_matches("facts", "episode", false));
+        assert!(!memory_fact_matches("facts", "preference", true));
+        assert!(memory_fact_matches("preferences", "preference", false));
+        assert!(!memory_fact_matches("preferences", "fact", false));
+        assert!(memory_fact_matches("shared", "fact", true));
+        assert!(!memory_fact_matches("shared", "preference", false));
+    }
+
+    #[test]
+    fn memory_clamp_budget_and_cut() {
+        // (800 - 48) / (0.55 * 14) = 97 chars/line, x 3 lines.
+        assert_eq!(memory_clamp_budget_chars(14.0), 291);
+        assert_eq!(memory_clamp_chars("short fact", 291), "short fact");
+        let long = "word ".repeat(200);
+        let cut = memory_clamp_chars(long.trim(), 291);
+        assert!(cut.ends_with('\u{2026}'));
+        assert!(cut.chars().count() <= 292);
+        // No space in budget: hard cut at the budget, ellipsis appended.
+        let token = "x".repeat(400);
+        let cut_token = memory_clamp_chars(&token, 291);
+        assert_eq!(cut_token.chars().count(), 292);
+        assert!(cut_token.starts_with(&"x".repeat(291)));
+    }
+
+    #[test]
+    fn memory_reveal_defaults_first_and_is_exclusive() {
+        let mut s = crate::demo_state();
+        // Before any press, the first shown row starts revealed.
+        assert!(mem_revealed(&s, 11, true));
+        assert!(!mem_revealed(&s, 12, false));
+        mem_toggle_reveal(&mut s, 12, false);
+        assert!(!mem_revealed(&s, 11, true));
+        assert!(mem_revealed(&s, 12, false));
+        // Pressing the revealed row hides every row's actions.
+        mem_toggle_reveal(&mut s, 12, false);
+        assert!(!mem_revealed(&s, 12, false));
+        assert!(!mem_revealed(&s, 11, true));
+    }
+
+    #[test]
+    fn handle_memory_clears_loading_and_prunes_forgotten() {
+        let mut s = crate::demo_state();
+        s.library.memory.loading = true;
+        s.expanded.insert("memforgotten:99".to_string());
+        s.expanded.insert("memforgotten:7".to_string());
+        let msg = json!({
+            "type": "memory",
+            "blocks": [],
+            "facts": [{
+                "id": 7, "kind": "fact", "text": "A fact.", "tags": [],
+                "importance": 1, "updated_at_ms": 1, "use_count": 0,
+                "shared": false, "superseded_by": null, "source": null, "score": null
+            }],
+            "history": [],
+            "stats": { "active": 1, "superseded": 0, "messages": 0, "undigested": 0 }
+        });
+        assert!(handle_memory(&mut s, &msg));
+        assert!(!s.library.memory.loading);
+        assert!(!s.library.memory.load_failed);
+        // #99 vanished from the daemon list: its Undo mark is pruned.
+        assert!(!s.expanded.contains("memforgotten:99"));
+        // #7 is still listed: its forgotten mark survives the reply.
+        assert!(s.expanded.contains("memforgotten:7"));
     }
 }

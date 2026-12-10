@@ -38,10 +38,6 @@ mod markdown;
 mod mcp_page;
 mod secrets_page;
 mod settings_page;
-mod variant_memory;
-mod variant_messages;
-mod variant_settings;
-mod variant_sidebar;
 mod wot_admin;
 
 // ---------------------------------------------------------------- tokens
@@ -67,6 +63,15 @@ const HEART: &str = "#ff4d6d";
 const AMBER: &str = "#f5a623";
 const RED: &str = "#ff5f57";
 const GREEN_OK: &str = "#3ddc84";
+
+/// Switch ON track (Settings A promoted token, S26b): named here so every
+/// surface reads the same neutral step; hover partner below.
+pub const SWITCH_ON_TRACK: &str = "#5a5a5a";
+pub const SWITCH_ON_TRACK_HOVER: &str = "#616161";
+
+/// Relay body measure (Messages A token): the one width both the relay
+/// body's `max_w` and the 3-line clamp budget read.
+const RELAY_BODY_W: f32 = 600.0;
 
 /// (light, base) per avatar accent.
 const ACCENTS: [(&str, &str); 6] = [
@@ -134,6 +139,15 @@ enum Item {
         turn: String,
         text: String,
     },
+    /// A message another wot sent this wot. The daemon delivers it as a
+    /// plain user turn whose text starts `From @<sender>: ` (daemon.rs
+    /// `deliver`); there is no sender field on the event, so the fold
+    /// parses that anchored prefix (see `parse_relay`).
+    Relay {
+        key: String,
+        sender: String,
+        text: String,
+    },
     Tool {
         key: String,
         call: String,
@@ -156,6 +170,7 @@ impl Item {
             Item::Date(s) => s.as_str(),
             Item::User { key, .. }
             | Item::Assistant { key, .. }
+            | Item::Relay { key, .. }
             | Item::Tool { key, .. }
             | Item::Notice { key, .. } => key.as_str(),
         }
@@ -222,17 +237,6 @@ enum Page {
     Settings,
 }
 
-/// Variant-exploration scenes (`--scene variant-*`): set by a scene arm,
-/// rendered by `variant_root` instead of the normal `view`. Each kind is
-/// owned by one `variant_*.rs` file (see `docs/tasks/desktop-revamp.md`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Variant {
-    Messages(u8),
-    Sidebar(u8),
-    Memory(u8),
-    Settings(u8),
-}
-
 impl Page {
     fn title(self) -> &'static str {
         match self {
@@ -249,6 +253,11 @@ impl Page {
 
 struct State {
     bots: Vec<Bot>,
+    /// Model ids the daemon has told us about, if any (folded from a
+    /// `models` reply; see `apply_message`). Empty today — the protocol
+    /// has no list-models op yet — and the Settings model pill falls back
+    /// to its known-models list while this is empty.
+    pub models: Vec<String>,
     sessions: Vec<Session>,
     selected_bot: String,
     draft_bot: String,
@@ -278,7 +287,6 @@ struct State {
     demo_turn: u64,
     demo_reply_idx: usize,
     page: Page,
-    variant: Option<Variant>,
     last_page: Page,
     last_page_bot: String,
     settings: settings_page::SettingsState,
@@ -419,7 +427,12 @@ static BLINK_BEATS: [Beat; 5] = [
 
 fn blink_anim(delay: f64) -> Sequence {
     // Uniform-scale squint: 1 -> 0.15 -> 1, repeating every ~3.9s, staggered per bot.
-    Sequence::new(&BLINK_BEATS).delay(delay).repeating()
+    // Paced at fps 30 (animation audit §6 P0-3) so the loop self-wakes on an
+    // idle window instead of depending on the display link.
+    Sequence::new(&BLINK_BEATS)
+        .delay(delay)
+        .fps(30.0)
+        .repeating()
 }
 
 static SHAKE_BEATS: [Beat; 4] = [
@@ -433,7 +446,8 @@ static SHAKE_BEATS: [Beat; 4] = [
 /// Breathing (`looping` scale) + blinking eyes make the roster feel alive.
 fn avatar(bot: &Bot, size: f32, idx: usize, running: bool) -> El {
     let (light, base) = ACCENTS[bot.accent % ACCENTS.len()];
-    let breathe = LoopSpec::scale(3.2 + (idx % 3) as f64 * 0.4, idx as f64 * 0.37, 0.99, 1.015);
+    let breathe =
+        LoopSpec::scale(3.2 + (idx % 3) as f64 * 0.4, idx as f64 * 0.37, 0.99, 1.015).fps(30.0);
     let blink = blink_anim((idx as f64 * 0.53) % 2.4);
     let grad = |e: El| e.gradient(c(light), c(base));
     let shape_el = match bot.shape {
@@ -592,6 +606,7 @@ fn demo_state() -> State {
     }];
     State {
         bots,
+        models: Vec::new(),
         sessions: vec![launch],
         selected_bot: "launch-bot".into(),
         draft_bot: "launch-bot".into(),
@@ -619,7 +634,6 @@ fn demo_state() -> State {
         demo_turn: 100,
         demo_reply_idx: 0,
         page: Page::Chat,
-        variant: None,
         last_page: Page::Chat,
         last_page_bot: String::new(),
         settings: settings_page::SettingsState::default(),
@@ -1019,12 +1033,7 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
         let text = get_str(m, "text");
         let key = format!("msg/{turn}");
         if get_str(m, "role") == "user" {
-            ses.items.push(Item::User {
-                key,
-                turn,
-                text,
-                reacted: false,
-            });
+            ses.items.push(user_item(&ses.bot.clone(), key, turn, text));
         } else {
             ses.items.push(Item::Assistant { key, turn, text });
         }
@@ -1116,12 +1125,12 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 }
             }
             if !suppressed_hit {
-                ses.items.push(Item::User {
-                    key: format!("msg/{turn}"),
+                ses.items.push(user_item(
+                    &ses.bot.clone(),
+                    format!("msg/{turn}"),
                     turn,
                     text,
-                    reacted: false,
-                });
+                ));
                 ses.status = "running".into();
             }
         }
@@ -1445,6 +1454,29 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             }
             true
         }
+        // Forward seam: no protocol op requests a model list today, but if
+        // the daemon ever sends one (`models` as id strings or objects
+        // with `id`/`name`), fold it into `State.models` for the Settings
+        // model pill. Entries that carry neither shape are skipped.
+        "models" => {
+            if let Some(a) = get(msg, "models").as_array() {
+                s.models = a
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_str().map(str::to_string).or_else(|| {
+                            let id = get_str(v, "id");
+                            if !id.is_empty() {
+                                Some(id)
+                            } else {
+                                let name = get_str(v, "name");
+                                (!name.is_empty()).then_some(name)
+                            }
+                        })
+                    })
+                    .collect();
+            }
+            true
+        }
         "session_created" => {
             // Wire shape: `session` is a bare SessionId string (protocol SessionCreated),
             // not a SessionSummary — the summary arrives via the next list_sessions.
@@ -1505,7 +1537,10 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
         "secrets" => secrets_page::handle_secrets(s, msg),
         "global_prompt" => wot_admin::handle_global(s, msg),
         "ack" => false,
-        _ => false,
+        // Unknown/future message kinds may still mount animated elements;
+        // report changed so the poll rescue below animates their entrances
+        // (animation audit §6 P0-2).
+        _ => true,
     }
 }
 
@@ -1563,8 +1598,11 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         s.last_page_bot = bot_now;
         changed = true;
     }
-    if changed {
-        // Daemon commits are unprompted: entrances would land instantly without this.
+    if changed || !drained.is_empty() {
+        // Daemon commits are unprompted: entrances would land instantly without
+        // this. Animation audit §6 P0-2: rescue every drained fold that could
+        // mount animated elements, not only folds whose handler happened to
+        // return true — `enter_in_instant` stays on the elements themselves.
         tx.animated();
     }
     changed
@@ -1715,6 +1753,38 @@ fn send_current(s: &mut State, tx: &mut Tx) {
     }
     s.draft.clear();
     tx.scroll_to_bottom("messages");
+}
+
+/// Stop the current session's running turn (composer Stop slot).
+fn stop_turn(s: &mut State, sid: &str) {
+    if s.demo {
+        if let Some(ses) = s.session_mut(sid) {
+            ses.status = "idle".into();
+            ses.streaming_turn = None;
+        }
+        s.demo_reply = None;
+    } else {
+        let _ = send_op(s, serde_json::json!({ "type": "cancel", "session": sid }));
+    }
+}
+
+/// The composer's one trailing slot, derived from real draft/running
+/// state (build debt M13): running → Stop, typed draft → Send, else Mic.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SlotKind {
+    Mic,
+    Send,
+    Stop,
+}
+
+fn slot_state(has_draft: bool, running: bool) -> SlotKind {
+    if running {
+        SlotKind::Stop
+    } else if has_draft {
+        SlotKind::Send
+    } else {
+        SlotKind::Mic
+    }
 }
 
 /// Demo replies are scheduled on the poll clock (`clock_t`, stamped every poll).
@@ -1897,6 +1967,131 @@ fn rich_text(source: &str, color: Color, style: rune::TextStyle) -> El {
     out
 }
 
+/// Parse a wot-to-wot delivery out of a user turn's text. The daemon
+/// prepends exactly `From @<bot>: ` when it hands one wot's words to
+/// another (`daemon.rs::deliver`); the event carries no sender field, so
+/// this anchored prefix parse (bot-name charset per AGENTS.md:
+/// `[a-z0-9][a-z0-9_-]{0,31}`) is the only signal. Returns
+/// `(sender, body)`.
+///
+/// The caller still rejects a sender equal to the session's own bot: a
+/// wot never relays to itself, and that keeps a user who literally types
+/// the prefix at their own wot from being misread as a relay.
+fn parse_relay(text: &str) -> Option<(String, String)> {
+    let rest = text.strip_prefix("From @")?;
+    let (name, body) = rest.split_once(": ")?;
+    let valid = (1..=32).contains(&name.len())
+        && name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-');
+    if !valid || body.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), body.to_string()))
+}
+
+/// Fold a user-role message into the right item shape: a relay from
+/// another wot becomes `Item::Relay`, anything else a plain user item.
+fn user_item(session_bot: &str, key: String, turn: String, text: String) -> Item {
+    if let Some((sender, body)) = parse_relay(&text) {
+        if sender != session_bot {
+            return Item::Relay {
+                key,
+                sender,
+                text: body,
+            };
+        }
+    }
+    Item::User {
+        key,
+        turn,
+        text,
+        reacted: false,
+    }
+}
+
+/// 3-line clamp budget in characters, derived from the measured body
+/// width (Messages A M15): at 15px a character averages ~8.8px, so the
+/// 600px relay measure fits ~68 chars/line; 3 lines ≈ 204 chars.
+fn relay_clamp_budget(body_w: f32, char_w: f32) -> usize {
+    ((body_w / char_w) as usize) * 3
+}
+
+/// The relay text to show plus whether a Show relay/Show less toggle is
+/// needed. Un-expanded text is cut at a word boundary within the budget
+/// and marked with an ellipsis.
+fn relay_body_shown(text: &str, expanded: bool) -> (String, bool) {
+    let budget = relay_clamp_budget(RELAY_BODY_W, 8.8);
+    if text.chars().count() <= budget {
+        return (text.to_string(), false);
+    }
+    if expanded {
+        return (text.to_string(), true);
+    }
+    let mut shown = String::new();
+    let mut n = 0usize;
+    for word in text.split_inclusive(' ') {
+        let w = word.chars().count();
+        if n + w > budget {
+            break;
+        }
+        shown.push_str(word);
+        n += w;
+    }
+    (format!("{}…", shown.trim_end()), true)
+}
+
+/// True when any whitespace-separated token is longer than 28 chars —
+/// the point where plain word spans stop breaking inside their box and
+/// the text needs pre-chunking (Memory B pattern).
+fn has_long_token(text: &str) -> bool {
+    text.split_whitespace().any(|w| w.chars().count() > 28)
+}
+
+/// Word-span wrapping text with long-token chunking (ported from the
+/// Memory B `wrap_text` pattern): words over 28 chars are emitted
+/// as consecutive 28-char spans, so even a 60-char unbroken token wraps
+/// mid-token instead of running past the box. Paragraphs split on `\n`.
+fn wrap_text(key: &str, source: &str, color: Color, style: rune::TextStyle) -> El {
+    let mut out = col().key(key.to_string()).w_full().gap(8.0);
+    for (pi, para) in source.split('\n').enumerate() {
+        let mut row = row()
+            .key(format!("{key}-p{pi}"))
+            .w_full()
+            .flex_wrap()
+            .gap(0.0);
+        if para.is_empty() {
+            row = row.child(text(" ".to_string()).font(style).color(color).shrink());
+        }
+        for word in para.split_inclusive(' ') {
+            let trailing_space = word.ends_with(' ');
+            let core = word.trim_end_matches(' ');
+            if core.is_empty() {
+                continue;
+            }
+            if core.chars().count() <= 28 {
+                row = row.child(text(word.to_string()).font(style).color(color).shrink());
+                continue;
+            }
+            let chars: Vec<char> = core.chars().collect();
+            let chunks = chars.chunks(28).len();
+            for (i, chunk) in chars.chunks(28).enumerate() {
+                let mut piece: String = chunk.iter().collect();
+                if i + 1 == chunks && trailing_space {
+                    piece.push(' ');
+                }
+                row = row.child(text(piece).font(style).color(color).shrink());
+            }
+        }
+        out = out.child(row);
+    }
+    out
+}
+
 fn pill_button(
     key: String,
     label: String,
@@ -1925,30 +2120,556 @@ fn pill_button(
         .child(text(label).font(body(13.5, 600.0)).color(fg))
 }
 
-fn icon_circle(
-    key: &str,
-    glyph: &str,
-    label: &str,
-    size: f32,
-    on_press: impl Fn(&mut State) + 'static,
-) -> El {
+/// Drawn-shape 16px icon family (Sidebar winner SB14): every icon is
+/// `el()` bars/rings in a fixed 16×16 slot, one colour, no text glyphs.
+#[derive(Clone, Copy)]
+enum NavIcon {
+    Memory,
+    Skills,
+    Mcp,
+    Jobs,
+    Secrets,
+    Settings,
+    Persona,
+    Search,
+    Plus,
+    Overflow,
+    Chevron,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ni_bar(key: &str, x: f32, y: f32, w: f32, h: f32, r: f32, angle: f32, colour: &str) -> El {
     el().key(key.to_string())
-        .role("button")
-        .label(label.to_string())
+        .absolute(x, y)
+        .size(w, h)
+        .radius(r)
+        .fill(c(colour))
+        .rotate(angle)
+}
+
+fn ni_ring(key: &str, x: f32, y: f32, size: f32, colour: &str) -> El {
+    el().key(key.to_string())
+        .absolute(x, y)
         .size(size, size)
-        .center()
         .radius(size / 2.0)
-        .fill(c("#2a2a2a"))
-        .border(1.0, c(BORDER2))
-        .hover_fill(c("#3a3a3a"))
-        .press_scale(0.94)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
-        .on_press(on_press)
+        .border(2.0, c(colour))
+}
+
+fn nav_icon(kind: NavIcon, key: &str, colour: &str) -> El {
+    let mut s = el().key(key.to_string()).size(16.0, 16.0).shrink();
+    match kind {
+        // Memory: layered diamond sheets (top diamond over two wider Vs).
+        NavIcon::Memory => {
+            let a = 0.46365_f32; // atan(3/6)
+            s = s
+                .child(ni_bar(
+                    &format!("{key}-t1"),
+                    7.45,
+                    1.7,
+                    7.1,
+                    2.0,
+                    1.0,
+                    a,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-t2"),
+                    7.45,
+                    4.7,
+                    7.1,
+                    2.0,
+                    1.0,
+                    -a,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-t3"),
+                    1.45,
+                    4.7,
+                    7.1,
+                    2.0,
+                    1.0,
+                    a,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-t4"),
+                    1.45,
+                    1.7,
+                    7.1,
+                    2.0,
+                    1.0,
+                    -a,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-m1"),
+                    1.15,
+                    8.7,
+                    7.3,
+                    2.0,
+                    1.0,
+                    a,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-m2"),
+                    7.55,
+                    8.7,
+                    7.3,
+                    2.0,
+                    1.0,
+                    -a,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-b1"),
+                    1.15,
+                    12.1,
+                    7.3,
+                    2.0,
+                    1.0,
+                    a,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-b2"),
+                    7.55,
+                    12.1,
+                    7.3,
+                    2.0,
+                    1.0,
+                    -a,
+                    colour,
+                ));
+        }
+        // Skills: star badge — upright square over a 45°-rotated square.
+        NavIcon::Skills => {
+            s = s
+                .child(ni_bar(
+                    &format!("{key}-dia"),
+                    2.5,
+                    2.5,
+                    11.0,
+                    11.0,
+                    0.6,
+                    std::f32::consts::FRAC_PI_4,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-sq"),
+                    2.5,
+                    2.5,
+                    11.0,
+                    11.0,
+                    0.6,
+                    0.0,
+                    colour,
+                ));
+        }
+        // MCP: plug — two prongs, body, centred cable.
+        NavIcon::Mcp => {
+            s = s
+                .child(ni_bar(
+                    &format!("{key}-p1"),
+                    4.0,
+                    1.0,
+                    2.0,
+                    4.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-p2"),
+                    10.0,
+                    1.0,
+                    2.0,
+                    4.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-body"),
+                    2.0,
+                    5.0,
+                    12.0,
+                    7.0,
+                    2.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-cable"),
+                    7.0,
+                    12.0,
+                    2.0,
+                    4.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ));
+        }
+        // Jobs: clock — ring, hands up + right.
+        NavIcon::Jobs => {
+            s = s
+                .child(ni_ring(&format!("{key}-ring"), 1.5, 1.5, 13.0, colour))
+                .child(ni_bar(
+                    &format!("{key}-hup"),
+                    7.0,
+                    3.0,
+                    2.0,
+                    5.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-hright"),
+                    8.0,
+                    7.0,
+                    4.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ));
+        }
+        // Secrets: key — ring bow, shaft, one tooth.
+        NavIcon::Secrets => {
+            s = s
+                .child(ni_ring(&format!("{key}-bow"), 1.0, 4.5, 7.0, colour))
+                .child(ni_bar(
+                    &format!("{key}-shaft"),
+                    7.0,
+                    7.0,
+                    8.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-tooth"),
+                    12.0,
+                    8.0,
+                    2.0,
+                    4.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ));
+        }
+        // Settings: gear — disc with eight teeth.
+        NavIcon::Settings => {
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                let cx = 8.0 + 5.25 * a.sin();
+                let cy = 8.0 - 5.25 * a.cos();
+                s = s.child(ni_bar(
+                    &format!("{key}-tooth{k}"),
+                    cx - 1.75,
+                    cy - 2.25,
+                    3.5,
+                    4.5,
+                    0.8,
+                    a,
+                    colour,
+                ));
+            }
+            s = s.child(ni_bar(
+                &format!("{key}-disc"),
+                2.5,
+                2.5,
+                11.0,
+                11.0,
+                5.5,
+                0.0,
+                colour,
+            ));
+        }
+        // Persona: head circle + shoulders bar.
+        NavIcon::Persona => {
+            s = s
+                .child(ni_bar(
+                    &format!("{key}-head"),
+                    5.0,
+                    1.0,
+                    6.0,
+                    6.0,
+                    3.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-shoulders"),
+                    2.0,
+                    10.0,
+                    12.0,
+                    3.0,
+                    1.5,
+                    0.0,
+                    colour,
+                ));
+        }
+        // Search: magnifier — ring + diagonal handle.
+        NavIcon::Search => {
+            s = s
+                .child(ni_ring(&format!("{key}-lens"), 1.0, 1.0, 9.0, colour))
+                .child(ni_bar(
+                    &format!("{key}-handle"),
+                    10.0,
+                    8.0,
+                    2.0,
+                    6.0,
+                    1.0,
+                    -std::f32::consts::FRAC_PI_4,
+                    colour,
+                ));
+        }
+        NavIcon::Plus => {
+            s = s
+                .child(ni_bar(
+                    &format!("{key}-h"),
+                    2.0,
+                    7.0,
+                    12.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-v"),
+                    7.0,
+                    2.0,
+                    2.0,
+                    12.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ));
+        }
+        NavIcon::Overflow => {
+            s = s
+                .child(ni_bar(
+                    &format!("{key}-d1"),
+                    2.5,
+                    6.5,
+                    3.0,
+                    3.0,
+                    1.5,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-d2"),
+                    6.5,
+                    6.5,
+                    3.0,
+                    3.0,
+                    1.5,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-d3"),
+                    10.5,
+                    6.5,
+                    3.0,
+                    3.0,
+                    1.5,
+                    0.0,
+                    colour,
+                ));
+        }
+        NavIcon::Chevron => {
+            s = s
+                .child(ni_bar(
+                    &format!("{key}-up"),
+                    4.5,
+                    2.0,
+                    2.0,
+                    7.0,
+                    1.0,
+                    -std::f32::consts::FRAC_PI_4,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-lo"),
+                    4.5,
+                    7.0,
+                    2.0,
+                    7.0,
+                    1.0,
+                    std::f32::consts::FRAC_PI_4,
+                    colour,
+                ));
+        }
+    }
+    s
+}
+
+/// Chat-row delete ×: two 10×2 bars rotated ±45° in a 24px slot.
+fn delete_icon(key: &str, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(24.0, 24.0)
+        .shrink()
+        .child(ni_bar(
+            &format!("{key}-a"),
+            7.0,
+            11.0,
+            10.0,
+            2.0,
+            1.0,
+            std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-b"),
+            7.0,
+            11.0,
+            10.0,
+            2.0,
+            1.0,
+            -std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+}
+
+/// Drawn composer-slot glyphs (Messages A): mic capsule+stem+base,
+/// arrow-up bars, stop square — all `el()` shapes, never text.
+fn slot_glyph(key: &str, kind: &str, color: Color) -> El {
+    match kind {
+        "mic" => col()
+            .key(format!("{key}-mic"))
+            .gap(1.0)
+            .center()
+            .motion(motion::MORPH)
+            .child(
+                el().key(format!("{key}-mic-cap"))
+                    .size(8.0, 13.0)
+                    .radius(4.0)
+                    .fill(color),
+            )
+            .child(
+                el().key(format!("{key}-mic-stem"))
+                    .size(2.0, 3.0)
+                    .radius(1.0)
+                    .fill(color),
+            )
+            .child(
+                el().key(format!("{key}-mic-base"))
+                    .size(12.0, 2.0)
+                    .radius(1.0)
+                    .fill(color),
+            ),
+        "stop" => el()
+            .key(format!("{key}-stop"))
+            .size(11.0, 11.0)
+            .radius(3.0)
+            .fill(color)
+            .motion(motion::MORPH),
+        _ => el()
+            .key(key.to_string())
+            .size(20.0, 20.0)
+            .shrink()
+            .motion(motion::MORPH)
+            .child(
+                el().key(format!("{key}-shaft"))
+                    .absolute(9.0, 3.0)
+                    .size(2.0, 13.0)
+                    .radius(1.0)
+                    .fill(color),
+            )
+            .child(
+                el().key(format!("{key}-head-l"))
+                    .absolute(2.0, 4.0)
+                    .size(9.0, 2.0)
+                    .radius(1.0)
+                    .fill(color)
+                    .rotate(-0.785),
+            )
+            .child(
+                el().key(format!("{key}-head-r"))
+                    .absolute(9.0, 4.0)
+                    .size(9.0, 2.0)
+                    .radius(1.0)
+                    .fill(color)
+                    .rotate(0.785),
+            ),
+    }
+}
+
+/// Hero float beats (Sidebar SB21 / Messages A): a gentle repeating
+/// translate-y bob, −4px → +4px → −4px over 2.4s.
+static FLOAT_BEATS: [Beat; 3] = [
+    Beat::new(0.0).translate(0.0, -4.0),
+    Beat::new(1.2).translate(0.0, 4.0).easing(Easing::EASE_OUT),
+    Beat::new(2.4).translate(0.0, -4.0).easing(Easing::EASE_OUT),
+];
+
+/// Centred floating-bot empty state (Messages A / Sidebar SB21): the
+/// display bot's 56px face floating on the ±4px sequence over the
+/// `avatar()` breathe/blink loops, ground shadow scaling beneath it
+/// (paced `.fps(30)`), name 15/600, one muted guide line.
+fn empty_bot_view(s: &State) -> El {
+    let bot_id = s.display_bot();
+    let bot_name = prettify(&bot_id);
+    let running = s.cur().is_some_and(|x| x.status == "running");
+    let face = match s.bot(&bot_id) {
+        Some(bot) => avatar(bot, 56.0, 0, running),
+        None => el()
+            .key("empty-face-fallback")
+            .size(56.0, 56.0)
+            .radius(28.0)
+            .fill(c(SURFACE2))
+            .shrink(),
+    };
+    col()
+        .key("empty-bot")
+        .w_full()
+        .center()
         .child(
-            text(glyph.to_string())
-                .font(body(size * 0.45, 500.0))
-                .color(c("#e5e5e5")),
+            el().key("empty-face-float")
+                .size(56.0, 56.0)
+                .center()
+                .shrink()
+                .sequence(Sequence::new(&FLOAT_BEATS).repeating())
+                .child(face),
         )
+        .child(
+            el().key("empty-shadow")
+                .size(40.0, 7.0)
+                .mt(2.0)
+                .radius(3.5)
+                .fill(c(SURFACE2))
+                .shrink()
+                .looping(LoopSpec::scale(2.4, 0.0, 0.84, 1.06).fps(30.0)),
+        )
+        .child(
+            text(bot_name.clone())
+                .key("empty-name")
+                .mt(7.0)
+                .font(body(15.0, 600.0))
+                .color(c(TEXT))
+                .shrink(),
+        )
+        .child(
+            text(format!("Message {bot_name} to start"))
+                .key("empty-guide")
+                .mt(4.0)
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+fn hairline_el(key: &str, colour: &str) -> El {
+    el().key(key.to_string()).w_full().h(1.0).fill(c(colour))
 }
 
 fn thinking_row(verb: &str, accent_hex: &str) -> El {
@@ -1962,7 +2683,9 @@ fn thinking_row(verb: &str, accent_hex: &str) -> El {
         .key("orbit-rot")
         .size(22.0, 22.0)
         .absolute(0.0, 0.0)
-        .looping(LoopSpec::rotation(1.4));
+        // Paced at fps 30 (audit §6 P0-3) so the orbit self-wakes on its
+        // own timer instead of depending on the display link.
+        .looping(LoopSpec::rotation(1.4).fps(30.0));
     for (i, a) in dots.iter().enumerate() {
         let x = 11.0 + 7.5 * a.cos() - 2.0;
         let y = 11.0 + 7.5 * a.sin() - 2.0;
@@ -1984,7 +2707,7 @@ fn thinking_row(verb: &str, accent_hex: &str) -> El {
                 .size(5.0, 5.0)
                 .radius(2.5)
                 .fill(accent)
-                .looping(LoopSpec::scale(1.4, 0.0, 0.85, 1.12)),
+                .looping(LoopSpec::scale(1.4, 0.0, 0.85, 1.12).fps(30.0)),
         );
     row()
         .key("thinking")
@@ -2009,16 +2732,19 @@ fn thinking_row(verb: &str, accent_hex: &str) -> El {
 
 fn status_dot(status: &str) -> El {
     match status {
+        // No bot in context here (identity law): the running dot is neutral
+        // brightest text, never the global teal `ACCENTS[0]`. Rows that do
+        // name a wot paint that wot's own accent instead (sidebar bot rows).
         "running" => el()
             .size(8.0, 8.0)
             .radius(4.0)
-            .fill(c(ACCENTS[0].0))
-            .looping(LoopSpec::opacity(1.6, 0.0, 0.35, 1.0)),
+            .fill(c(TEXT))
+            .looping(LoopSpec::opacity(1.6, 0.0, 0.35, 1.0).fps(30.0)),
         "awaiting_approval" => el()
             .size(8.0, 8.0)
             .radius(4.0)
             .fill(c(AMBER))
-            .looping(LoopSpec::opacity(1.1, 0.0, 0.3, 1.0)),
+            .looping(LoopSpec::opacity(1.1, 0.0, 0.3, 1.0).fps(30.0)),
         "paused" => el().size(8.0, 8.0).radius(4.0).fill(c(RED)),
         _ => el().size(8.0, 8.0).radius(4.0).fill(c("#3a3a3a")),
     }
@@ -2039,7 +2765,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             ..
         } => {
             let editing = s.editing.as_deref() == Some(item.key());
-            let bubble_fill = if editing { c("#2c2c2c") } else { c("#f5f5f5") };
+            let bubble_fill = if editing { c("#2c2c2c") } else { c(TEXT) };
             let mut bubble = col()
                 .key(key.clone())
                 .radius(if editing { 16.0 } else { 28.0 })
@@ -2099,12 +2825,12 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                         .child(cancel_btn),
                 );
             } else {
-                bubble = bubble.child(
-                    text(txt.clone())
-                        .font(body(15.0, 400.0))
-                        .color(c("#111111"))
-                        .w_full(),
-                );
+                bubble = bubble.child(wrap_text(
+                    &format!("wrap/{key}"),
+                    txt,
+                    c(APP_BG),
+                    body(15.0, 400.0),
+                ));
                 // Hover affordance is press-based here (no per-element hover state in
                 // the view): a small ghost "Edit" pill under the bubble opens the morph.
                 let k2 = key.clone();
@@ -2162,7 +2888,14 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .enter_in_instant()
                 .enter_delay((idx % 5) as f32 * 0.03)
                 .opacity(if ses.status == "paused" { 0.65 } else { 1.0 })
-                .child(markdown::render_markdown(txt));
+                // Word-span markdown normally; a message carrying a >28-char
+                // unbroken token goes through the chunked wrapper so the
+                // token breaks inside the bubble instead of past its edge.
+                .child(if has_long_token(txt) {
+                    wrap_text(&format!("wrap/{key}"), txt, c(TEXT), body(15.0, 400.0))
+                } else {
+                    markdown::render_markdown(txt)
+                });
             if streaming {
                 inner = inner.child(
                     el().key("stream-caret")
@@ -2170,7 +2903,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                         .size(2.0, 14.0)
                         .radius(1.0)
                         .fill(c(TEXT3))
-                        .looping(LoopSpec::opacity(1.06, 0.0, 0.15, 1.0)),
+                        .looping(LoopSpec::opacity(1.06, 0.0, 0.15, 1.0).fps(30.0)),
                 );
             }
             let _ = colr;
@@ -2179,6 +2912,145 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .w_full()
                 .justify_start()
                 .child(inner)
+        }
+        // Centred relay notice (Messages A fingerprint): hairlines either
+        // side of the sender's own avatar face + neutral name, never a user
+        // bubble. The relayed body sits below as a quiet left row, clamped
+        // to 3 measured lines unless expanded (`relay/{key}` in `expanded`),
+        // with a REFLOW-layout toggle. No event timestamp exists, so the
+        // notice carries no time.
+        Item::Relay {
+            key,
+            sender,
+            text: txt,
+            ..
+        } => {
+            let toggle = format!("relay/{key}");
+            let show_all = s.expanded.contains(&toggle);
+            let (shown, needs_toggle) = relay_body_shown(txt, show_all);
+            let face = match s.bot(sender) {
+                Some(bot) => avatar(bot, 18.0, idx, false),
+                None => el()
+                    .key(format!("relay-face-fallback/{key}"))
+                    .size(18.0, 18.0)
+                    .radius(9.0)
+                    .fill(c(SURFACE2))
+                    .border(1.0, c(BORDER2))
+                    .shrink(),
+            };
+            let sig = row()
+                .key(format!("relay-sig/{key}"))
+                .gap(6.0)
+                .center_y()
+                .shrink()
+                .min_w(0.0)
+                .child(face)
+                .child(
+                    text(sender.clone())
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT))
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text("messaged you".to_string())
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3))
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            let mut body_col = col()
+                .key(key.clone())
+                .w_full()
+                .gap(4.0)
+                .motion(motion::REFLOW)
+                .transition(enter_rise())
+                .enter_in_instant()
+                .enter_delay((idx % 5) as f32 * 0.03)
+                .child(
+                    row()
+                        .key(format!("relay-divider/{key}"))
+                        .w_full()
+                        .gap(12.0)
+                        .center_y()
+                        .child(
+                            el().key(format!("relay-rule-l/{key}"))
+                                .grow(1.0)
+                                .h(1.0)
+                                .fill(c(BORDER2)),
+                        )
+                        .child(sig)
+                        .child(
+                            el().key(format!("relay-rule-r/{key}"))
+                                .grow(1.0)
+                                .h(1.0)
+                                .fill(c(BORDER2)),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(format!("relay-body-row/{key}"))
+                        .w_full()
+                        .justify_start()
+                        .child(
+                            col()
+                                .key(format!("relay-body/{key}"))
+                                .w_full()
+                                .max_w(RELAY_BODY_W)
+                                .child(wrap_text(
+                                    &format!("relay-wrap/{key}"),
+                                    &shown,
+                                    c(TEXT2),
+                                    body(15.0, 400.0),
+                                )),
+                        ),
+                );
+            if needs_toggle {
+                let on_key = toggle.clone();
+                body_col = body_col.child(
+                    row()
+                        .key(format!("relay-more-row/{key}"))
+                        .w_full()
+                        .justify_start()
+                        .child(
+                            el().key(format!("relay-toggle/{key}"))
+                                .role("button")
+                                .label(if show_all {
+                                    "Show less".to_string()
+                                } else {
+                                    "Show relay".to_string()
+                                })
+                                .h(28.0)
+                                .px(12.0)
+                                .center()
+                                .radius(14.0)
+                                .fill(c(SURFACE2))
+                                .border(1.0, c(BORDER2))
+                                .hover_fill(c(BUBBLE_BOT))
+                                .shrink()
+                                .press_scale(0.97)
+                                .motion(motion::SNAP)
+                                .token_press_motion(motion::INSTANT, motion::SNAP)
+                                .on_press(move |st: &mut State| {
+                                    if !st.expanded.remove(&on_key) {
+                                        st.expanded.insert(on_key.clone());
+                                    }
+                                })
+                                .child(
+                                    text(if show_all {
+                                        "Show less".to_string()
+                                    } else {
+                                        "Show relay".to_string()
+                                    })
+                                    .font(body(13.0, 600.0))
+                                    .color(c(TEXT2)),
+                                ),
+                        ),
+                );
+            }
+            body_col
         }
         Item::Tool {
             key,
@@ -2195,7 +3067,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                         .key("tool-spin")
                         .size(14.0, 14.0)
                         .absolute(0.0, 0.0)
-                        .looping(LoopSpec::rotation(0.9))
+                        .looping(LoopSpec::rotation(0.9).fps(30.0))
                         .child(
                             el().absolute(5.0, 0.0)
                                 .size(4.0, 4.0)
@@ -2280,11 +3152,13 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             }
             if expanded && !output.is_empty() {
                 card = card.child(
-                    text(output.clone())
-                        .mt(7.0)
-                        .font(body(11.5, 400.0).mono())
-                        .color(c(TEXT3))
-                        .w_full(),
+                    wrap_text(
+                        &format!("wrap/{key}-out"),
+                        output,
+                        c(TEXT3),
+                        body(11.5, 400.0).mono(),
+                    )
+                    .mt(7.0),
                 );
             }
             let toggle = key.clone();
@@ -2561,35 +3435,10 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
         .child(row().gap(10.0).mt(14.0).child(submit).child(decline))
 }
 
-fn bot_tile(s: &State, bot: &Bot, idx: usize) -> El {
-    let selected = s.display_bot() == bot.id && matches!(s.sel, Sel::Session(_));
-    let id = bot.id.clone();
-    let mut tile = el()
-        .key(format!("tile/{}", bot.id))
-        .role("button")
-        .label(prettify(&bot.id))
-        .grow(1.0)
-        .h(72.0)
-        .center()
-        .radius(18.0)
-        .hover_fill(c("#161616"))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
-        .on_press(move |st: &mut State| open_bot(st, &id));
-    if selected {
-        tile = tile.child(
-            el().key("tile-sel-bg")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(18.0)
-                .fill(c(SURFACE2))
-                .border(1.0, c("#2f2f2f"))
-                .matched("tile-selection")
-                .matched_motion(motion::MORPH),
-        );
-    }
-    tile.child(avatar(bot, 44.0, idx, bot.status == "running"))
-}
-
+/// Uniform wot row (Sidebar winner): every wot is the same h44 row —
+/// its own 28px blob face, name + one-line preview truncating in-row,
+/// and a small dot that is this wot's own accent while running (data,
+/// not chrome). Selected = the same neutral raised fill for every wot.
 fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
     let selected = s.display_bot() == bot.id && matches!(s.sel, Sel::Session(_));
     let id = bot.id.clone();
@@ -2598,29 +3447,28 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         .role("button")
         .label(prettify(&bot.id))
         .w_full()
-        .h(58.0)
+        .h(44.0)
         .px(10.0)
-        .radius(12.0)
+        .radius(10.0)
         .center_y()
-        .hover_fill(c("#161616"))
-        .press_scale(0.99)
+        .hover_fill(c(SURFACE))
+        .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .transition(enter_snap())
         .enter_delay(idx as f32 * 0.04)
         .on_press(move |st: &mut State| open_bot(st, &id));
     if selected {
-        row_el = row_el.child(
-            el().key("row-sel-bg")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(12.0)
-                .fill(c("#1c1c1c"))
-                .matched("row-selection")
-                .matched_motion(motion::MORPH),
-        );
+        row_el = row_el.fill(c(SURFACE2));
     }
+    let dot_fill = match bot.status.as_str() {
+        "running" => c(ACCENTS[bot.accent % ACCENTS.len()].0),
+        "awaiting_approval" => c(AMBER),
+        "paused" => c(RED),
+        _ => c(BORDER3),
+    };
     row_el
-        .child(avatar(bot, 38.0, idx, bot.status == "running"))
+        .child(avatar(bot, 28.0, idx, bot.status == "running"))
         .child(
             col()
                 .grow(1.0)
@@ -2637,12 +3485,19 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
                 .child(
                     text(bot.preview.clone())
                         .key("bot-preview")
-                        .font(body(12.5, 400.0))
+                        .font(body(13.0, 400.0))
                         .color(c(TEXT3))
                         .truncate(),
                 ),
         )
-        .child(status_dot(&bot.status))
+        .child(
+            el().key("botrow-dot")
+                .size(8.0, 8.0)
+                .radius(4.0)
+                .fill(dot_fill)
+                .ml(8.0)
+                .shrink(),
+        )
 }
 
 fn mini_pill(key: &str, label: &str, accent: bool, on_press: impl Fn(&mut State) + 'static) -> El {
@@ -2667,81 +3522,174 @@ fn mini_pill(key: &str, label: &str, accent: bool, on_press: impl Fn(&mut State)
         )
 }
 
-fn nav_row(s: &State, key: &str, page: Page, label: &str) -> El {
-    let active = s.page == page;
+/// Sidebar section label (winner): small bold plain muted text, no
+/// uppercase tint, no dot bullet.
+fn section_label(key: &str, label: &str) -> El {
+    text(label.to_string())
+        .key(key.to_string())
+        .ml(10.0)
+        .mt(16.0)
+        .mb(6.0)
+        .font(body(13.0, 600.0))
+        .color(c(TEXT3))
+}
+
+/// Pinned Library icon row (Sidebar winner): five equal cells, each a
+/// drawn 16px icon centred over its 13px label; press navigates to the
+/// existing page. Active cell is the neutral raised state (icon + label
+/// brightest text) — no accent dot anywhere. The nav word is "MCP".
+fn library_icon_row(s: &State) -> El {
+    let items: [(&str, NavIcon, Page); 5] = [
+        ("Memory", NavIcon::Memory, Page::Memory),
+        ("Skills", NavIcon::Skills, Page::Skills),
+        ("MCP", NavIcon::Mcp, Page::Mcp),
+        ("Jobs", NavIcon::Jobs, Page::Jobs),
+        ("Secrets", NavIcon::Secrets, Page::Secrets),
+    ];
+    let mut r = row().key("library-icons").w_full().mt(2.0).px(2.0).gap(2.0);
+    for &(label, icon, page) in items.iter() {
+        let active = s.page == page;
+        let colour = if active { TEXT } else { TEXT3 };
+        r = r.child(
+            el().key(format!("library-cell-{label}"))
+                .role("button")
+                .label(label.to_string())
+                .grow(1.0)
+                .h(52.0)
+                .center()
+                .radius(8.0)
+                .hover_fill(c(SURFACE))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(move |st: &mut State| {
+                    st.page = page;
+                })
+                .child(
+                    col()
+                        .key(format!("library-cell-inner-{label}"))
+                        .child(
+                            row()
+                                .key(format!("library-cell-icon-{label}"))
+                                .center()
+                                .child(nav_icon(icon, &format!("library-icon-{label}"), colour)),
+                        )
+                        .child(
+                            row()
+                                .key(format!("library-cell-label-{label}"))
+                                .mt(2.0)
+                                .center()
+                                .child(
+                                    text(label.to_string())
+                                        .font(body(13.0, 500.0))
+                                        .color(c(colour)),
+                                ),
+                        ),
+                ),
+        );
+    }
+    r
+}
+
+/// Pinned Settings row (Sidebar winner): drawn gear + label + trailing
+/// chevron; active state is the neutral raised fill, never a coloured dot.
+fn settings_row(s: &State) -> El {
+    let active = s.page == Page::Settings;
     let mut r = el()
-        .key(format!("nav/{key}"))
+        .key("settings-row")
         .role("button")
-        .label(label.to_string())
+        .label("Settings".to_string())
         .w_full()
         .h(34.0)
         .px(10.0)
         .radius(10.0)
         .center_y()
-        .hover_fill(c("#161616"))
-        .press_scale(0.99)
+        .hover_fill(c(SURFACE))
+        .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
-        .transition(enter_snap())
         .on_press(move |st: &mut State| {
-            st.page = page;
+            st.page = Page::Settings;
         });
     if active {
-        r = r.child(
-            el().key("nav-sel-bg")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(10.0)
-                .fill(c("#1c1c1c"))
-                .matched("nav-selection")
-                .matched_motion(motion::MORPH),
-        );
+        r = r.fill(c(SURFACE2));
     }
-    r.child(
-        el().key("nav-dot")
-            .size(7.0, 7.0)
-            .radius(3.5)
-            .fill(if active {
-                c(ACCENTS[0].0)
-            } else {
-                c("#3a3a3a")
-            })
-            .motion(motion::SNAP),
-    )
-    .child(
-        text(label.to_string())
-            .ml(9.0)
-            .font(body(13.0, if active { 600.0 } else { 500.0 }))
-            .color(if active { c(TEXT) } else { c(TEXT2) }),
-    )
+    let colour = if active { TEXT } else { TEXT3 };
+    r.child(nav_icon(NavIcon::Settings, "settings-icon", colour))
+        .child(
+            text("Settings".to_string())
+                .ml(8.0)
+                .font(body(13.0, if active { 600.0 } else { 500.0 }))
+                .color(if active { c(TEXT) } else { c(TEXT2) })
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(nav_icon(NavIcon::Chevron, "settings-chevron", TEXT3))
 }
 
-fn nav_section(s: &State) -> El {
-    let label = |t: &str| {
-        text(t.to_string())
-            .font(body(11.0, 600.0))
-            .color(c(MUTED))
-            .ml(10.0)
-            .mb(4.0)
-    };
-    col()
-        .key("nav")
-        .w_full()
-        .mt(16.0)
-        .gap(2.0)
-        .child(label("Library"))
-        .child(nav_row(s, "memory", Page::Memory, "Memory"))
-        .child(nav_row(s, "skills", Page::Skills, "Skills"))
-        .child(nav_row(s, "mcp", Page::Mcp, "MCP Servers"))
-        .child(
-            text("Workspace".to_string())
-                .font(body(11.0, 600.0))
-                .color(c(MUTED))
-                .ml(10.0)
-                .mt(12.0)
-                .mb(4.0),
-        )
-        .child(nav_row(s, "jobs", Page::Jobs, "Jobs & Runs"))
-        .child(nav_row(s, "secrets", Page::Secrets, "Secrets"))
+/// Chat-header overflow menu (winner): one card of icon+label rows
+/// (Memory, Skills, MCP, Persona) separated by hairlines, POP-entering
+/// when the `…` button toggles it. Every press closes the menu and acts:
+/// pages navigate, Persona opens the existing wot-admin modal flow.
+fn overflow_menu(persona_bot: &str) -> El {
+    let items: [(&str, NavIcon, Option<Page>); 4] = [
+        ("Memory", NavIcon::Memory, Some(Page::Memory)),
+        ("Skills", NavIcon::Skills, Some(Page::Skills)),
+        ("MCP", NavIcon::Mcp, Some(Page::Mcp)),
+        ("Persona", NavIcon::Persona, None),
+    ];
+    let mut menu = col()
+        .key("header-menu")
+        .w(220.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(12.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .motion(motion::POP);
+    for (i, (label, icon, page)) in items.iter().enumerate() {
+        if i > 0 {
+            menu = menu.child(hairline_el(&format!("header-menu-div-{i}"), BORDER));
+        }
+        let page = *page;
+        let persona_bot = persona_bot.to_string();
+        menu = menu.child(
+            el().key(format!("header-menu-{label}"))
+                .role("button")
+                .label(label.to_string())
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .radius(8.0)
+                .center_y()
+                .hover_fill(c(BUBBLE_BOT))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(move |st: &mut State| {
+                    st.expanded.remove("header-menu-open");
+                    match page {
+                        Some(p) => st.page = p,
+                        None => wot_admin::open_edit(st, &persona_bot),
+                    }
+                })
+                .child(nav_icon(*icon, &format!("header-menu-icon-{label}"), TEXT3))
+                .child(
+                    text(label.to_string())
+                        .ml(8.0)
+                        .font(body(13.0, 500.0))
+                        .color(c(TEXT2))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
+    }
+    menu
 }
 
 fn page_view(s: &State) -> El {
@@ -2756,30 +3704,13 @@ fn page_view(s: &State) -> El {
     }
 }
 
-/// Root for `--scene variant-*` exploration scenes: the variant file owns
-/// the whole root element. Unset (every normal launch) `view` is unchanged.
-fn variant_root(s: &State) -> Option<El> {
-    match s.variant {
-        Some(Variant::Messages(which)) => Some(variant_messages::variant_messages(s, which)),
-        Some(Variant::Sidebar(which)) => Some(variant_sidebar::variant_sidebar(s, which)),
-        Some(Variant::Memory(which)) => Some(variant_memory::variant_memory(s, which)),
-        Some(Variant::Settings(which)) => Some(variant_settings::variant_settings(s, which)),
-        None => None,
-    }
-}
-
 fn view(s: &State, _cx: &mut Cx<State>) -> El {
-    if let Some(root) = variant_root(s) {
-        return root;
-    }
     let q = s.search.text.trim().to_lowercase();
     let visible: Vec<&Bot> = s
         .bots
         .iter()
         .filter(|b| q.is_empty() || b.id.contains(&q))
         .collect();
-    let tiles: Vec<&Bot> = visible.iter().take(3).cloned().collect();
-    let rows: Vec<&Bot> = visible.iter().skip(3).cloned().collect();
     let chats: Vec<&Session> = s
         .sessions
         .iter()
@@ -2787,43 +3718,74 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .filter(|x| q.is_empty() || x.title.as_deref().unwrap_or("").to_lowercase().contains(&q))
         .collect();
 
-    // ---- sidebar
+    // ---- sidebar: three hard zones (Sidebar winner). Fixed top, the
+    // sole scrolling middle (`min_h(0)`, no edge fade — a hard clip on a
+    // row boundary), and a pinned footer painted after the scroller with
+    // a solid fill so nothing bleeds behind its hairline.
     let mut side = col()
         .key("sidebar")
         .w(260.0)
         .h_full()
         .shrink()
         .fill(c(SIDEBAR_BG))
-        .pt(14.0)
+        .pt(12.0)
         .px(14.0)
-        .pb(10.0)
+        .pb(0.0)
         .gap(0.0);
     // Space for the native macOS traffic lights (full-size content chrome).
-    side = side.child(el().key("traffic-space").h(26.0).w_full());
-    let search_btn = icon_circle(
-        "search-btn",
-        "\u{2315}",
-        "Search bots and chats",
-        36.0,
-        |st: &mut State| {
-            st.search_open = !st.search_open;
-            if !st.search_open {
-                st.search.clear();
-            }
-        },
-    );
-    let new_btn = icon_circle("new-chat-btn", "+", "New chat", 36.0, |st: &mut State| {
-        new_chat(st)
-    });
+    side = side.child(el().key("traffic-space").h(20.0).w_full());
+    // Fixed top: the shell's one `+`, drawn inside the neutral
+    // raised-inverse "New chat" pill (TEXT fill, dark label), beside the
+    // search circle with its drawn magnifier.
     side = side.child(
         row()
             .key("sidebar-top")
             .w_full()
-            .justify_end()
             .gap(8.0)
             .center_y()
-            .child(search_btn)
-            .child(new_btn),
+            .child(
+                el().key("new-chat-btn")
+                    .role("button")
+                    .label("New chat".to_string())
+                    .grow(1.0)
+                    .h(36.0)
+                    .center()
+                    .radius(18.0)
+                    .fill(c(TEXT))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .on_press(|st: &mut State| new_chat(st))
+                    .child(nav_icon(NavIcon::Plus, "new-chat-plus", APP_BG))
+                    .child(
+                        text("New chat".to_string())
+                            .ml(8.0)
+                            .font(body(13.5, 600.0))
+                            .color(c(APP_BG)),
+                    ),
+            )
+            .child(
+                el().key("search-btn")
+                    .role("button")
+                    .label("Search bots and chats".to_string())
+                    .size(36.0, 36.0)
+                    .center()
+                    .radius(18.0)
+                    .fill(c(SURFACE2))
+                    .border(1.0, c(BORDER2))
+                    .hover_fill(c(BUBBLE_BOT))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .on_press(|st: &mut State| {
+                        st.search_open = !st.search_open;
+                        if !st.search_open {
+                            st.search.clear();
+                        }
+                    })
+                    .shrink()
+                    .child(nav_icon(NavIcon::Search, "search-icon", TEXT2)),
+            ),
     );
     if s.search_open {
         let field = text_input(&s.search, body(13.0, 400.0))
@@ -2833,75 +3795,78 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .color(c(TEXT))
             .align_y(Align::Center)
             .grow(1.0)
-            .h(34.0)
-            .px(10.0)
-            .radius(17.0)
-            .fill(c("#1a1a1a"))
+            .h(36.0)
+            .px(12.0)
+            .radius(18.0)
+            .fill(c(SURFACE2))
             .border(1.0, c(BORDER2))
             .motion(motion::SNAP)
             .on_edit(|st: &mut State| &mut st.search);
         side = side.child(
             row()
                 .key("search-row")
-                .mt(10.0)
-                .transition(
-                    Transition::offset(0.0, -4.0)
-                        .combined(Transition::opacity())
-                        .springs(motion::pair::SNAP),
-                )
+                .mt(8.0)
+                .transition(enter_snap())
+                .motion(motion::SNAP)
                 .enter_in_instant()
                 .child(field),
         );
     }
-    side = side.child(
+    // Scrolling middle: Wots + Chats only — the one grow child.
+    let mut middle = col().key("sidebar-scroll-inner").w_full().pb(16.0).gap(2.0);
+    middle = middle.child(
         row()
             .key("wots-head")
             .w_full()
-            .mt(10.0)
-            .h(26.0)
+            .mt(16.0)
+            .mb(6.0)
             .center_y()
             .child(
                 text("Wots".to_string())
-                    .font(body(11.0, 600.0))
-                    .color(c(MUTED))
-                    .ml(6.0),
+                    .key("wots-label")
+                    .font(body(13.0, 600.0))
+                    .color(c(TEXT3))
+                    .ml(10.0),
             )
             .child(el().key("wots-head-grow").grow(1.0))
-            .child(icon_circle(
-                "new-wot-btn",
-                "+",
-                "New wot",
-                24.0,
-                |st: &mut State| {
-                    wot_admin::open_new(st);
-                },
-            )),
+            .child(
+                el().key("new-wot-btn")
+                    .role("button")
+                    .label("New wot".to_string())
+                    .h(28.0)
+                    .px(8.0)
+                    .center()
+                    .radius(8.0)
+                    .hover_fill(c(SURFACE))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .on_press(|st: &mut State| wot_admin::open_new(st))
+                    .child(
+                        text("New wot".to_string())
+                            .font(body(13.0, 500.0))
+                            .color(c(TEXT2)),
+                    ),
+            ),
     );
-    if !tiles.is_empty() {
-        let mut trow = row().key("tiles").w_full().gap(8.0).mt(14.0);
-        for (i, b) in tiles.iter().enumerate() {
-            trow = trow.child(bot_tile(s, b, i));
-        }
-        side = side.child(trow);
+    let mut bot_list = col().key("bot-list").w_full().gap(2.0);
+    for (i, b) in visible.iter().enumerate() {
+        bot_list = bot_list.child(bot_row(s, b, i));
     }
-    let mut list = col().key("bot-list").w_full().mt(12.0).gap(2.0);
-    for (i, b) in rows.iter().enumerate() {
-        list = list.child(bot_row(s, b, i + 3));
-    }
-    side = side.child(list);
+    middle = middle.child(bot_list);
     if !chats.is_empty() {
-        let mut chats_col = col().key("chats").w_full().mt(14.0).gap(2.0).child(
-            text("Chats".to_string())
-                .font(body(11.0, 600.0))
-                .color(c(MUTED))
-                .ml(10.0)
-                .mb(4.0),
-        );
+        middle = middle.child(section_label("chats-label", "Chats"));
         for chat in &chats {
             let cid = chat.id.clone();
             let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
             let tag = format!("@{}", chat.bot);
-            let sid_del = cid.clone();
+            let selected = matches!(&s.sel, Sel::Session(id) if id == &chat.id);
+            // The dot is this chat's wot colour (its own context); with no
+            // such wot in the roster it stays neutral, never a global accent.
+            let dot_fill = s
+                .bot(&chat.bot)
+                .map(|b| c(ACCENTS[b.accent % ACCENTS.len()].0))
+                .unwrap_or(c(BORDER3));
             let mut r = el()
                 .key(format!("chat/{}", chat.id))
                 .role("button")
@@ -2911,53 +3876,133 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .px(10.0)
                 .radius(10.0)
                 .center_y()
-                .hover_fill(c("#161616"))
-                .press_scale(0.99)
+                .hover_fill(c(SURFACE))
+                .press_scale(0.97)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
                 .transition(enter_snap())
                 .on_press(move |st: &mut State| {
                     st.sel = Sel::Session(cid.clone());
                     st.page = Page::Chat;
                     st.selected_bot = st.session(&cid).map(|x| x.bot.clone()).unwrap_or_default();
-                })
-                .child(status_dot(&chat.status))
+                });
+            if selected {
+                // Delete sits out of flow at the row's right edge (24px slot
+                // at right:4 on the 232px row); the row's right padding
+                // grows so the tag pins before it and the title truncates last.
+                r = r.fill(c(SURFACE2)).pr(28.0);
+            }
+            let inner_gap = if selected { 4.0 } else { 8.0 };
+            r = r
+                .child(
+                    el().key("chat-dot")
+                        .size(8.0, 8.0)
+                        .radius(4.0)
+                        .fill(dot_fill)
+                        .shrink(),
+                )
                 .child(
                     text(title)
-                        .ml(8.0)
-                        .font(body(13.0, 500.0))
-                        .color(c(TEXT))
+                        .ml(inner_gap)
+                        .font(body(13.0, if selected { 600.0 } else { 500.0 }))
+                        .color(if selected { c(TEXT) } else { c(TEXT2) })
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
                         .truncate(),
                 )
-                .child(text(tag).font(body(11.5, 400.0)).color(c(MENTION)));
-            let del = el()
-                .key(format!("chat-del/{}", chat.id))
-                .role("button")
-                .label("Delete chat")
-                .size(22.0, 22.0)
-                .center()
-                .radius(11.0)
-                .ml(6.0)
-                .hover_fill(c("#3a2a2a"))
-                .press_scale(0.9)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .on_press(move |st: &mut State| delete_chat(st, &sid_del))
                 .child(
-                    text("\u{2715}".to_string())
-                        .font(body(10.0, 500.0))
-                        .color(c(TEXT3)),
+                    text(tag)
+                        .ml(inner_gap)
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3))
+                        .shrink(),
                 );
-            r = r.child(del);
-            chats_col = chats_col.child(r);
+            if selected {
+                let sid_del = chat.id.clone();
+                r = r.child(
+                    el().key(format!("chat-del/{}", chat.id))
+                        .role("button")
+                        .label("Delete chat".to_string())
+                        .absolute(204.0, 5.0)
+                        .size(24.0, 24.0)
+                        .center()
+                        .radius(12.0)
+                        .hover_fill(c(BUBBLE_BOT))
+                        .press_scale(0.97)
+                        .token_press_motion(motion::INSTANT, motion::SNAP)
+                        .motion(motion::SNAP)
+                        .on_press(move |st: &mut State| delete_chat(st, &sid_del))
+                        .shrink()
+                        .child(delete_icon(&format!("chat-del-icon/{}", chat.id), TEXT3)),
+                );
+            }
+            middle = middle.child(r);
         }
-        side = side.child(chats_col);
     }
-    side = side.child(nav_section(s));
-    side = side.child(el().key("side-grow").grow(1.0));
-    side = side.child(nav_row(s, "settings", Page::Settings, "Settings"));
-    // User row (identity from the environment; the demo seed keeps the screenshot's).
+    side = side.child(
+        col()
+            .key("sidebar-scroll")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .fill(c(SIDEBAR_BG))
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(middle),
+    );
+    // Pinned footer (solid fill, painted after the scroller): hairline,
+    // Library icon row, daemon banner while disconnected, Settings row,
+    // then the user/connection row. It can never scroll away.
+    let mut footer = col()
+        .key("sidebar-footer")
+        .w_full()
+        .fill(c(SIDEBAR_BG))
+        .shrink()
+        .pb(6.0)
+        .child(hairline_el("footer-hairline", BORDER2))
+        .child(library_icon_row(s));
+    if !s.connected {
+        // No manual reconnect path exists to wire a Retry press to: the
+        // io loop retries the socket on its own. Say so in words instead
+        // of faking a button.
+        footer = footer.child(
+            row()
+                .key("daemon-banner")
+                .w_full()
+                .mt(2.0)
+                .mb(2.0)
+                .px(10.0)
+                .py(6.0)
+                .radius(10.0)
+                .fill(c(SURFACE2))
+                .border(1.0, c(BORDER2))
+                .center_y()
+                .transition(enter_rise())
+                .motion(motion::SNAP)
+                .child(
+                    el().key("daemon-banner-dot")
+                        .size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(c(AMBER))
+                        .shrink(),
+                )
+                .child(
+                    text("Daemon not reachable — auto-retrying".to_string())
+                        .ml(6.0)
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT2))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
+    }
+    // User row (identity from the environment; the demo seed keeps the
+    // screenshot's), with the live connection status under the name.
     let user_name = if s.demo {
         "Armand Segall".to_string()
     } else {
@@ -2984,19 +4029,17 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let user_row = row()
         .key("user-row")
         .w_full()
-        .pt(10.0)
+        .mt(6.0)
+        .px(10.0)
         .center_y()
         .child(
             el().key("user-avatar")
                 .size(32.0, 32.0)
                 .radius(16.0)
-                .fill(c("#3a3a3c"))
+                .fill(c(SURFACE2))
                 .center()
-                .child(
-                    text(initial_str)
-                        .font(body(11.0, 700.0))
-                        .color(c("#d1d1d6")),
-                ),
+                .shrink()
+                .child(text(initial_str).font(body(13.0, 700.0)).color(c(TEXT2))),
         )
         .child(
             col()
@@ -3012,12 +4055,15 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 )
                 .child(
                     text(s.conn_label.clone())
-                        .font(body(11.0, 400.0))
-                        .color(c(MUTED))
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3))
                         .truncate(),
                 ),
         );
-    side = side.child(user_row);
+    footer = footer
+        .child(settings_row(s).mt(if s.connected { 8.0 } else { 2.0 }))
+        .child(user_row);
+    side = side.child(footer);
 
     // ---- main
     let bot_id = s.display_bot();
@@ -3027,103 +4073,79 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .unwrap_or_else(|| prettify(&bot_id));
     let accent_hex = bot
         .map(|b| ACCENTS[b.accent % ACCENTS.len()].0)
-        .unwrap_or(ACCENTS[0].0);
+        // No bot in context: neutral muted, never the global teal ACCENTS[0].
+        .unwrap_or(TEXT3);
     let ses = s.cur();
-    let pill_label = if s.page == Page::Chat {
-        bot_name.clone()
+
+    // Chat header (Sidebar/Messages winners): the wot's own 28px face,
+    // name, and status word at left; the single trailing `…` button at
+    // right opens the overflow menu (Memory / Skills / MCP / Persona).
+    // The old permanent header pills are gone. On other pages the header
+    // just carries the page title.
+    let header_left: El = if s.page == Page::Chat {
+        let status = ses
+            .map(|x| x.status.clone())
+            .filter(|x| !x.is_empty())
+            .unwrap_or_else(|| "idle".into());
+        let status_word = match status.chars().next() {
+            Some(f) => f.to_uppercase().collect::<String>() + status.get(1..).unwrap_or(""),
+            None => status.clone(),
+        };
+        let face = match bot {
+            Some(b) => avatar(b, 28.0, 0, status == "running"),
+            None => el()
+                .key("header-face-fallback")
+                .size(28.0, 28.0)
+                .radius(14.0)
+                .fill(c(SURFACE2))
+                .shrink(),
+        };
+        row()
+            .key("header-left")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(10.0)
+            .center_y()
+            .child(face)
+            .child(
+                col()
+                    .key("header-text")
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(
+                        text(bot_name.clone())
+                            .font(body(14.0, 600.0))
+                            .color(c(TEXT))
+                            .truncate(),
+                    )
+                    .child(
+                        text(format!("{status_word} · @{bot_id}"))
+                            .font(body(13.0, 400.0))
+                            .color(c(TEXT3))
+                            .truncate(),
+                    ),
+            )
     } else {
-        s.page.title().to_string()
+        row()
+            .key("header-left")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .center_y()
+            .child(
+                text(s.page.title().to_string())
+                    .font(body(14.0, 600.0))
+                    .color(c(TEXT)),
+            )
     };
 
-    let head_pill = row()
-        .key(format!("head-pill/{pill_label}"))
-        .h(32.0)
-        .px(14.0)
-        .gap(8.0)
-        .center()
-        .radius(16.0)
-        .fill(c("#1a1a1a"))
-        .border(1.0, c("#2c2c2c"))
-        .transition(
-            Transition::scale(0.94)
-                .combined(Transition::opacity())
-                .springs(motion::pair::MORPH),
-        )
-        .enter_in_instant()
-        .child(
-            el().key("head-dot")
-                .size(8.0, 8.0)
-                .radius(4.0)
-                .fill(c(accent_hex))
-                .shadow(0.0, 4.0, c(accent_hex)),
-        )
-        .child(
-            text(pill_label.clone())
-                .font(body(13.0, 600.0))
-                .color(c(TEXT)),
-        );
-
-    // Web-UI parity header buttons (only inside a wot conversation).
-    let mut left_head = row().key("head-left").grow(1.0).gap(8.0).center_y();
-    if s.page == Page::Chat {
-        if let Some(x) = ses {
-            let persona_bot = x.bot.clone();
-            left_head = left_head
-                .child(mini_pill(
-                    "header-memory",
-                    "Memory",
-                    false,
-                    |st: &mut State| {
-                        st.page = Page::Memory;
-                    },
-                ))
-                .child(mini_pill(
-                    "header-skills",
-                    "Skills",
-                    false,
-                    |st: &mut State| {
-                        st.page = Page::Skills;
-                    },
-                ))
-                .child(mini_pill("header-mcp", "MCP", false, |st: &mut State| {
-                    st.page = Page::Mcp;
-                }))
-                .child(mini_pill(
-                    "header-persona",
-                    "Persona",
-                    false,
-                    move |st: &mut State| {
-                        wot_admin::open_edit(st, &persona_bot);
-                    },
-                ));
-        }
-    }
-
     let mut right_head = row().key("head-right").gap(8.0).center_y();
+    let menu_open = s.expanded.contains("header-menu-open");
+    let mut menu_slot = el().key("header-menu-slot").w_full().h(0.0);
     if s.page == Page::Chat {
         if let Some(x) = ses {
-            if x.status == "running" {
-                let sid = x.id.clone();
-                right_head = right_head.child(pill_button(
-                    "stop-btn".into(),
-                    "Stop".into(),
-                    false,
-                    move |st: &mut State| {
-                        if st.demo {
-                            if let Some(ss) = st.session_mut(&sid) {
-                                ss.status = "idle".into();
-                                ss.streaming_turn = None;
-                            }
-                            st.demo_reply = None;
-                        } else {
-                            let _ = send_op(
-                                st,
-                                serde_json::json!({ "type": "cancel", "session": sid }),
-                            );
-                        }
-                    },
-                ));
-            }
             if x.status == "paused" {
                 let sid = x.id.clone();
                 right_head = right_head.child(pill_button(
@@ -3145,52 +4167,54 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     },
                 ));
             }
+            let menu_toggle = "header-menu-open".to_string();
+            right_head = right_head.child(
+                el().key("overflow-btn")
+                    .role("button")
+                    .label("More actions for this wot".to_string())
+                    .size(32.0, 32.0)
+                    .center()
+                    .radius(16.0)
+                    .fill(if menu_open { c(SURFACE2) } else { c(SURFACE) })
+                    .border(1.0, if menu_open { c(BORDER3) } else { c(BORDER2) })
+                    .hover_fill(c(SURFACE2))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .on_press(move |st: &mut State| {
+                        if !st.expanded.remove(&menu_toggle) {
+                            st.expanded.insert(menu_toggle.clone());
+                        }
+                    })
+                    .shrink()
+                    .child(nav_icon(
+                        NavIcon::Overflow,
+                        "overflow-icon",
+                        if menu_open { TEXT } else { TEXT2 },
+                    )),
+            );
+            if menu_open {
+                menu_slot = row()
+                    .key("header-menu-row")
+                    .w_full()
+                    .px(24.0)
+                    .pt(8.0)
+                    .justify_end()
+                    .child(overflow_menu(&x.bot));
+            }
         }
-    }
-    let share_target = ses
-        .and_then(|x| x.title.clone())
-        .unwrap_or_else(|| bot_name.clone());
-    if s.page == Page::Chat {
-        right_head = right_head.child(
-            el().key("share-btn")
-                .role("button")
-                .label("Share")
-                .h(32.0)
-                .px(16.0)
-                .center()
-                .radius(16.0)
-                .fill(c(SURFACE))
-                .border(1.0, c("#333333"))
-                .hover_fill(c("#222222"))
-                .press_scale(0.96)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .on_press(move |_st: &mut State, tx: &mut Tx| {
-                    tx.copy(share_target.clone());
-                })
-                .child(
-                    text("Share".to_string())
-                        .font(body(13.0, 500.0))
-                        .color(c(TEXT)),
-                ),
-        );
     }
 
     let header = row()
         .key("header")
         .w_full()
         .h(56.0)
-        .px(18.0)
+        .px(24.0)
+        .gap(10.0)
         .center_y()
         .window_drag()
-        .child(left_head)
-        .child(head_pill)
-        .child(
-            row()
-                .key("head-right-wrap")
-                .grow(1.0)
-                .justify_end()
-                .child(right_head),
-        );
+        .child(header_left)
+        .child(right_head);
 
     let mut main = col()
         .key("main")
@@ -3380,26 +4404,54 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 ),
             );
         }
-    } else {
-        // Draft landing: quiet empty state with a face.
-        stream_inner = stream_inner.child(el().key("draft-hero").h(40.0)).child(
-            row().key("draft-hero-row").w_full().center().child(
-                text(format!("Message {bot_name} to start a new chat"))
-                    .font(body(15.0, 500.0))
-                    .color(c(TEXT3)),
-            ),
-        );
     }
-    let stream = col()
-        .key("messages")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .scroll(ScrollSpec { stick_bottom: true })
-        .scroll_edge_fade(16.0)
-        .child(stream_inner);
+    // Empty transcript (draft or a session with nothing in it): the
+    // centred floating bot replaces the scroller, vertically centred
+    // between header and composer like the winner pane.
+    let show_empty = s.page == Page::Chat
+        && ses.is_none_or(|x| {
+            x.items.is_empty()
+                && x.approvals.is_empty()
+                && x.secrets.is_empty()
+                && x.status != "running"
+                && x.status != "paused"
+        });
+    let stream = if show_empty {
+        col()
+            .key("messages")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .px(24.0)
+            .child(el().key("empty-top-space").w_full().grow(1.0))
+            .child(empty_bot_view(s))
+            .child(el().key("empty-bottom-space").w_full().grow(1.0))
+    } else {
+        col()
+            .key("messages")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .scroll(ScrollSpec { stick_bottom: true })
+            .scroll_edge_fade(16.0)
+            .child(stream_inner)
+    };
     if s.page == Page::Chat {
-        main = main.child(header).child(stream);
+        main = main.child(header).child(menu_slot).child(stream);
+    } else if s.page == Page::Settings {
+        // Settings owns its shell (200px rail + internally scrolling pane +
+        // pinned footer save bar), so it gets the full remaining height
+        // under the header instead of the outer page scroll — inside
+        // `page-scroll` its `h_full` rail would be unbounded and the
+        // footer would scroll away. Other pages keep the scroll below.
+        let page_col = col()
+            .key("page-settings")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(page_view(s));
+        main = main.child(header).child(page_col);
     } else {
         let page_col = col()
             .key("page-scroll")
@@ -3467,91 +4519,104 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         );
     }
 
-    // ---- composer
+    // ---- composer: one pill, one trailing slot. The slot state is
+    // derived from the real draft/running state (Mic empty → Send typed
+    // → Stop running) and keyed by state so the swap morphs (M13). Send
+    // is the neutral raised-inverse pill with a dark drawn arrow
+    // (Messages A); Mic keeps its existing no-op stub behaviour.
     let has_text = !s.draft.text.trim().is_empty();
+    let running_now = ses.is_some_and(|x| x.status == "running");
+    let slot_kind = slot_state(has_text, running_now);
+    let (slot_key, slot_label, slot_glyph_kind) = match slot_kind {
+        SlotKind::Mic => ("composer-slot-mic", "Voice input (soon)", "mic"),
+        SlotKind::Send => ("composer-slot-send", "Send", "send"),
+        SlotKind::Stop => ("composer-slot-stop", "Stop", "stop"),
+    };
+    let slot_glyph_color = match slot_kind {
+        SlotKind::Send => c(APP_BG),
+        SlotKind::Stop => c(TEXT),
+        SlotKind::Mic => c(TEXT3),
+    };
+    let mut slot = el()
+        .key(slot_key.to_string())
+        .role("button")
+        .label(slot_label.to_string())
+        .size(36.0, 36.0)
+        .center()
+        .radius(18.0)
+        .shrink()
+        .press_scale(0.97)
+        .motion(motion::MORPH)
+        .transition(
+            Transition::scale(0.92)
+                .combined(Transition::opacity())
+                .springs(motion::pair::MORPH),
+        )
+        .token_press_motion(motion::INSTANT, motion::MORPH);
+    slot = match slot_kind {
+        SlotKind::Send => slot
+            .fill(c(TEXT))
+            .hover_fill(c(TEXT2))
+            .on_press(|st: &mut State, tx: &mut Tx| send_current(st, tx)),
+        SlotKind::Stop => {
+            let sid = ses.map(|x| x.id.clone()).unwrap_or_default();
+            slot.fill(c(SURFACE2))
+                .border(1.0, c(BORDER2))
+                .hover_fill(c(BUBBLE_BOT))
+                .on_press(move |st: &mut State| stop_turn(st, &sid))
+        }
+        SlotKind::Mic => slot
+            .fill(c(SURFACE2))
+            .border(1.0, c(BORDER2))
+            .hover_fill(c(BUBBLE_BOT)),
+    };
+    let slot = slot.child(slot_glyph(
+        &format!("{slot_key}-glyph"),
+        slot_glyph_kind,
+        slot_glyph_color,
+    ));
     let placeholder = format!("Message {bot_name}");
     let field = text_input(&s.draft, body(15.0, 400.0))
         .key("composer")
         .label(placeholder.clone())
-        .placeholder(placeholder, c("#737373"))
+        .placeholder(placeholder, c(MUTED))
         .color(c(TEXT))
         .align_y(Align::Center)
         .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .h(44.0)
-        .px(6.0)
+        .px(8.0)
         .on_edit(|st: &mut State| &mut st.draft)
         .on_submit(send_current);
-    let plus = icon_circle("composer-plus", "+", "New chat", 40.0, |st: &mut State| {
-        new_chat(st)
-    });
-    let send_side = if has_text {
-        el().key("composer-send")
-            .role("button")
-            .label("Send")
-            .size(44.0, 44.0)
-            .center()
-            .radius(22.0)
-            .fill(c("#f5f5f5"))
-            .press_scale(0.92)
-            .token_press_motion(motion::INSTANT, motion::POP)
-            .transition(
-                Transition::scale(0.8)
-                    .combined(Transition::opacity())
-                    .springs(motion::pair::POP),
-            )
-            .enter_in_instant()
-            .on_press(|st: &mut State, tx: &mut Tx| send_current(st, tx))
-            .child(
-                text("\u{2191}".to_string())
-                    .font(body(18.0, 700.0))
-                    .color(c("#111111")),
-            )
-    } else {
-        el().key("composer-mic")
-            .role("button")
-            .label("Voice input (soon)")
-            .size(44.0, 44.0)
-            .center()
-            .radius(22.0)
-            .fill(c("#f5f5f5"))
-            .press_scale(0.94)
-            .token_press_motion(motion::INSTANT, motion::SNAP)
-            .transition(
-                Transition::scale(0.8)
-                    .combined(Transition::opacity())
-                    .springs(motion::pair::POP),
-            )
-            .enter_in_instant()
-            .child(
-                text("\u{25CF}".to_string())
-                    .font(body(13.0, 700.0))
-                    .color(c("#111111")),
-            )
-    };
     let composer = row()
         .key("composer-bar")
         .w_full()
+        .max_w(720.0)
         .h(56.0)
-        .px(6.0)
+        .px(8.0)
         .gap(6.0)
         .center_y()
         .radius(28.0)
-        .fill(c("#1c1c1c"))
-        .border(1.0, if has_text { c("#3f3f46") } else { c(BORDER2) })
-        .motion(motion::SETTLE)
-        .shadow(0.0, if has_text { 12.0 } else { 0.0 }, c("#2dd4bf22"))
-        .child(plus)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER2))
         .child(field)
-        .child(send_side);
+        .child(slot);
     if s.page == Page::Chat {
         main = main.child(
             col()
                 .key("composer-zone")
                 .w_full()
                 .px(24.0)
-                .pb(20.0)
+                .pb(16.0)
                 .pt(8.0)
-                .child(composer),
+                .child(
+                    row()
+                        .key("composer-centre")
+                        .w_full()
+                        .center()
+                        .child(composer),
+                ),
         );
     }
 
@@ -3609,33 +4674,6 @@ fn main() {
             ("persona", |s: &mut State| {
                 wot_admin::open_edit(s, "launch-bot")
             }),
-            ("variant-messages-a", |s: &mut State| {
-                s.variant = Some(Variant::Messages(1))
-            }),
-            ("variant-messages-b", |s: &mut State| {
-                s.variant = Some(Variant::Messages(2))
-            }),
-            ("variant-messages-c", |s: &mut State| {
-                s.variant = Some(Variant::Messages(3))
-            }),
-            ("variant-sidebar-a", |s: &mut State| {
-                s.variant = Some(Variant::Sidebar(1))
-            }),
-            ("variant-sidebar-b", |s: &mut State| {
-                s.variant = Some(Variant::Sidebar(2))
-            }),
-            ("variant-memory-a", |s: &mut State| {
-                s.variant = Some(Variant::Memory(1))
-            }),
-            ("variant-memory-b", |s: &mut State| {
-                s.variant = Some(Variant::Memory(2))
-            }),
-            ("variant-settings-a", |s: &mut State| {
-                s.variant = Some(Variant::Settings(1))
-            }),
-            ("variant-settings-b", |s: &mut State| {
-                s.variant = Some(Variant::Settings(2))
-            }),
         ],
         setup: Some(setup),
         poll: Some(poll),
@@ -3669,7 +4707,7 @@ mod tests {
     fn switching_bots_selects_their_conversation() {
         let mut r = rt();
         r.frame(0.0);
-        let (x, y) = r.find("tile/data-bot").expect("data tile");
+        let (x, y) = r.find("botrow/data-bot").expect("data bot row");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
@@ -3704,6 +4742,18 @@ mod tests {
         let ses = r.state.cur().expect("session");
         assert!(matches!(ses.items.last(), Some(Item::Assistant { .. })));
         assert_eq!(ses.status, "idle");
+    }
+
+    #[test]
+    fn folds_models_reply_into_state() {
+        use serde_json::json;
+        let mut s = demo_state();
+        assert!(s.models.is_empty());
+        assert!(apply_message(
+            &mut s,
+            &json!({ "type": "models", "models": ["kimi-k3", { "id": "glm-5.4" }, { "name": "deepseek-v4.1-flash" }, 42, {}] }),
+        ));
+        assert_eq!(s.models, ["kimi-k3", "glm-5.4", "deepseek-v4.1-flash"]);
     }
 
     #[test]
@@ -3773,6 +4823,100 @@ mod tests {
             s.session("").is_none(),
             "no bogus empty-id session from the id string"
         );
+    }
+
+    #[test]
+    fn relay_prefix_parses_only_anchored_valid_names() {
+        assert_eq!(
+            parse_relay("From @bob: hello there"),
+            Some(("bob".into(), "hello there".into()))
+        );
+        assert_eq!(
+            parse_relay("From @data-bot_2: x"),
+            Some(("data-bot_2".into(), "x".into()))
+        );
+        // Not relays: no prefix, mid-text prefix, bad charset, no space
+        // after the colon, empty body, over-long name.
+        assert_eq!(parse_relay("hello"), None);
+        assert_eq!(parse_relay("hey, From @bob: hi"), None);
+        assert_eq!(parse_relay("From @Bob: hi"), None);
+        assert_eq!(parse_relay("From @bob:hi"), None);
+        assert_eq!(parse_relay("From @bob: "), None);
+        assert_eq!(parse_relay(&format!("From @{}: hi", "a".repeat(33))), None);
+        // A relay from the session's own bot stays a plain user item.
+        assert!(matches!(
+            user_item("bob", "k".into(), "t".into(), "From @bob: hi".into()),
+            Item::User { .. }
+        ));
+        assert!(matches!(
+            user_item("default", "k".into(), "t".into(), "From @bob: hi".into()),
+            Item::Relay { sender, text, .. } if sender == "bob" && text == "hi"
+        ));
+    }
+
+    #[test]
+    fn relay_fold_lands_as_relay_item_not_user_bubble() {
+        use serde_json::json;
+        let mut s = demo_state();
+        s.demo = false;
+        let inbox = s.inbox.clone();
+        {
+            let mut q = inbox.lock().unwrap();
+            q.push_back(json!({ "type": "delta", "seq": 6, "session": "demo-launch",
+                     "event": { "type": "user_message", "turn": "t9", "text": "From @data-bot: numbers are in" } }));
+        }
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, 2.0, &mut tx));
+        let ses = s.session("demo-launch").expect("session");
+        assert!(matches!(
+            ses.items.last(),
+            Some(Item::Relay { sender, text, .. }) if sender == "data-bot" && text == "numbers are in"
+        ));
+    }
+
+    #[test]
+    fn composer_slot_derives_from_draft_and_running() {
+        assert_eq!(slot_state(false, false), SlotKind::Mic);
+        assert_eq!(slot_state(true, false), SlotKind::Send);
+        assert_eq!(slot_state(false, true), SlotKind::Stop);
+        assert_eq!(slot_state(true, true), SlotKind::Stop);
+    }
+
+    #[test]
+    fn relay_clamp_budget_and_body() {
+        // 600px measure at ~8.8px/char (15px) ≈ 68 chars/line × 3 lines.
+        assert_eq!(relay_clamp_budget(600.0, 8.8), 204);
+        let short = "short relay";
+        assert_eq!(relay_body_shown(short, false), (short.to_string(), false));
+        let long = "word ".repeat(80); // 400 chars
+        let (shown, needs) = relay_body_shown(&long, false);
+        assert!(needs);
+        assert!(shown.ends_with('…'));
+        assert!(shown.chars().count() <= 205);
+        let (full, needs_full) = relay_body_shown(&long, true);
+        assert!(needs_full);
+        assert_eq!(full, long);
+        assert!(has_long_token(
+            "see abcdefghijklmnopqrstuvwxyz0123456789 now"
+        ));
+        assert!(!has_long_token("ordinary words only here"));
+    }
+
+    #[test]
+    fn draft_empty_state_shows_floating_bot() {
+        let mut r = rt();
+        r.frame(0.0);
+        // Drive through the real button: direct state pokes do not dirty
+        // the harness tree the way a press commit does.
+        let (x, y) = r.find("new-chat-btn").expect("new chat pill");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.find("empty-bot").is_some(),
+            "draft transcript centres the floating bot"
+        );
+        assert!(r.find("empty-face-float").is_some());
     }
 
     #[test]
