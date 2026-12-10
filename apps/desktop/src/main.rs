@@ -2793,6 +2793,13 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // seeds demo rows when offline).
     let bot_now = s.display_bot();
     if s.page != s.last_page || bot_now != s.last_page_bot {
+        // Display-bot change (sidebar/centre-pill/draft/session switches
+        // all funnel through `display_bot`): the rail drill belongs to the
+        // previous wot, so reset it before the refetch below. The empty
+        // initial `last_page_bot` is first-poll bookkeeping, not a switch.
+        if !s.last_page_bot.is_empty() && bot_now != s.last_page_bot {
+            jobs_page::reset_rail_selection(s);
+        }
         match s.page {
             Page::Memory => library::memory_on_open(s),
             Page::Skills => library::skills_on_open(s),
@@ -11942,6 +11949,138 @@ mod tests {
         assert!(r.find("jobs-rail-script-block").is_some(), "script shown");
         assert!(r.find("jobs-rail-output").is_some(), "output shown");
         assert!(r.find("jobs-rail-copy/r2").is_some(), "real Copy present");
+    }
+
+    #[test]
+    fn rail_l3_cancel_only_for_runs_with_a_session() {
+        // Preset before the first frame (like the demo scenes): external
+        // state mutation alone does not force a Runtime rebuild.
+        // Agent run r1 is running and has a transcript session: Cancel and
+        // Open transcript both offered.
+        let mut r = rt();
+        jobs_page::show_rail_scene(&mut r.state, 3, Some("j1"), Some("r1"));
+        r.frame(0.0);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("jobs-rail-cancel/r1").is_some(),
+            "running agent run offers Cancel"
+        );
+        assert!(r.find("jobs-rail-open-transcript").is_some());
+        // Script run r2 (no session), forced running: backend CancelRun
+        // always fails for script runs, so no Cancel anywhere — not in
+        // L3, and the L1 preview action is View run only.
+        let mut r = rt();
+        jobs_page::show_rail_scene(&mut r.state, 3, Some("j2"), Some("r2"));
+        if let Some(run) = r.state.jobs.runs.iter_mut().find(|x| x.id == "r2") {
+            run.status = "running".to_string();
+            run.finished_ms = None;
+        }
+        r.frame(0.0);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("jobs-rail-cancel/r2").is_none(),
+            "no Cancel for a running script run at L3"
+        );
+        assert!(r.find("jobs-rail-script-block").is_some(), "script shown");
+        assert!(r.find("jobs-rail-output").is_some(), "output shown");
+        // Same script run at L1: preview offers View run, never Cancel.
+        let mut r = rt();
+        jobs_page::show_rail_scene(&mut r.state, 1, None, None);
+        if let Some(run) = r.state.jobs.runs.iter_mut().find(|x| x.id == "r2") {
+            run.status = "running".to_string();
+            run.finished_ms = None;
+        }
+        if let Some(run) = r.state.jobs.runs.iter_mut().find(|x| x.id == "r1") {
+            run.status = "succeeded".to_string();
+        }
+        r.frame(0.0);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("jobs-rail-preview").is_some(), "preview card");
+        assert!(
+            r.find("jobs-rail-cancel/r2").is_none(),
+            "no Cancel for a script run at L1/preview"
+        );
+    }
+
+    #[test]
+    fn bot_switch_resets_rail_selection() {
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        jobs_page::show_rail_scene(&mut r.state, 3, Some("j1"), Some("r3"));
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.jobs.rail_level, 3);
+        assert_eq!(r.state.jobs.selected_job.as_deref(), Some("j1"));
+        // Real sidebar bot switch: poll sees the display-bot change and
+        // resets the drill before refetching for the new wot.
+        jobs_click(&mut r, "botrow/data-bot");
+        assert_eq!(r.state.draft_bot, "data-bot");
+        assert_eq!(r.state.jobs.selected_job, None, "job selection cleared");
+        assert_eq!(r.state.jobs.selected_run, None, "run selection cleared");
+        assert_eq!(r.state.jobs.rail_level, 1, "drill back at routines");
+        assert!(r.state.jobs.rail_open, "rail itself stays open");
+        assert!(
+            r.find("jobs-rail-l1").is_some(),
+            "rail renders the new wot's routines level"
+        );
+    }
+
+    #[test]
+    fn jobs_table_actions_stay_in_main_at_900px_with_rail_open() {
+        // Minimum window (900x600) with the docked rail open: sidebar 260 +
+        // main + divider + rail 300 leaves a ~338px main column. Every
+        // row's Actions (Run/Pause/Delete pills) must stay inside it —
+        // columns squeeze/truncate, Actions are never covered or hidden.
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut r = Runtime::new(demo_state(), view, (900.0, 600.0), env);
+        r.poll = Some(poll);
+        r.state.page = Page::Jobs;
+        jobs_page::show_rail_scene(&mut r.state, 1, None, None);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        let rail = jobs_rect_of(&r, "jobs-rail");
+        let sidebar = jobs_rect_of(&r, "sidebar");
+        let main_left = sidebar[0] + sidebar[2] + 1.0;
+        let main_right = rail[0] - 1.0;
+        assert!((rail[2] - 300.0).abs() < 1.0, "rail stays 300px: {rail:?}");
+        assert!(
+            (rail[0] + rail[2] - 900.0).abs() < 1.0,
+            "rail right edge on 900px window edge: {rail:?}"
+        );
+        for jid in ["j1", "j2", "j3", "j4"] {
+            for key in [
+                format!("jobs-row-actions/{jid}"),
+                format!("jobs-row-run/{jid}"),
+                format!("jobs-row-toggle/{jid}"),
+                format!("jobs-row-delete/{jid}"),
+            ] {
+                let a = jobs_rect_of(&r, &key);
+                assert!(
+                    a[0] >= main_left - 0.5 && a[0] + a[2] <= main_right + 0.5,
+                    "{key} inside main column {main_left}..{main_right}: {a:?}"
+                );
+            }
+            let table = jobs_rect_of(&r, "jobs-table");
+            assert!(
+                table[0] + table[2] <= main_right + 0.5,
+                "table inside main column {main_left}..{main_right}: {table:?}"
+            );
+        }
     }
 
     #[test]
