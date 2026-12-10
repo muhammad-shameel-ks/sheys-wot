@@ -31,7 +31,7 @@ use rune::tok::motion;
 use rune::{
     Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, Key, KeyEvent, LoopSpec, Mark, MarkRange,
     PillStyle, Pixels, ScrollFade, ScrollSpec, Sequence, Span, TextEdit, TextStyle, Transition, Tx,
-    Waker, col, color, el, row, text, text_input,
+    Waker, auto_grow, col, color, el, row, text, text_input,
 };
 
 mod jobs_page;
@@ -74,9 +74,30 @@ const GREEN_OK: &str = "#3ddc84";
 pub const SWITCH_ON_TRACK: &str = "#5a5a5a";
 pub const SWITCH_ON_TRACK_HOVER: &str = "#616161";
 
+/// Standard pill-button metrics (`pill_button`): the one height / padding /
+/// corner radius every pill-shaped button reads, including full-width
+/// variants (e.g. the routines rail's "+ New routine" footer).
+const PILL_BUTTON_HEIGHT: f32 = 36.0;
+const PILL_BUTTON_PADDING_X: f32 = 18.0;
+const PILL_BUTTON_RADIUS: f32 = 18.0;
+
 /// Relay body measure (Messages A token): the one width both the relay
 /// body's `max_w` and the 3-line clamp budget read.
 const RELAY_BODY_W: f32 = 600.0;
+
+/// Composer growth cap: the field auto-grows line by line (`auto_grow`)
+/// up to this many wrapped lines, then scrolls inside the bar with the
+/// caret kept in view. Six lines at the composer's 15px/1.5 type
+/// (22.5px line) is a 135px field / 147px bar — tall enough for a pasted
+/// paragraph, short enough (~18% of an 800px viewport) that the
+/// transcript stays readable; the kit's plain-composer example grows to
+/// 8 lines and its trailing-button one only 4.
+const COMPOSER_MAX_LINES: usize = 6;
+const COMPOSER_LINE_H: f32 = 22.5;
+/// Single-line bar height (unchanged rest size) and the grown cap:
+/// max lines of field plus the bar's 6px top/bottom padding.
+const COMPOSER_BAR_MIN_H: f32 = 56.0;
+const COMPOSER_BAR_MAX_H: f32 = COMPOSER_MAX_LINES as f32 * COMPOSER_LINE_H + 12.0;
 
 /// User bubble (Claude-style): radius and max width (~70% of the 720
 /// column).
@@ -264,6 +285,11 @@ struct Session {
     /// and the finished "Worked N s" meta (M-B1). Cleared when the run
     /// ends (completed / failed / stopped).
     run_started_t: Option<f64>,
+    /// Bumped on every live run → idle transition (turn completed /
+    /// failed, demo reply). Keys the face's one-shot settle burst, so
+    /// each finished run replays it once; 0 = never settled live
+    /// (snapshots land at rest with no burst).
+    settle_gen: u32,
     /// Assistant item key → message ts (ms since epoch): from the
     /// snapshot's `Message.ts_ms`, or stamped at the real live
     /// `turn_completed` arrival. Drives the action-row relative time;
@@ -300,6 +326,16 @@ enum Page {
     Jobs,
     Secrets,
     Settings,
+}
+
+/// `/models` picker step: pick a model first, then its thinking
+/// effort; picking an effort closes the picker (see
+/// `select_draft_model` / `select_draft_effort`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum ModelPickerStep {
+    #[default]
+    Models,
+    Thinking,
 }
 
 impl Page {
@@ -358,6 +394,23 @@ struct State {
     /// One-shot model chosen in the `/models` picker; attached as
     /// `TurnOptions.models` to the next send only, then cleared.
     draft_model: Option<String>,
+    /// `/models` panel search: the query edit (focused while the panel
+    /// is open so typing filters at once) and the keyboard highlight
+    /// (index into the filtered rows; `None` until arrows move, then
+    /// wrapping). Both reset on every panel close (`close_panels`).
+    model_query: TextEdit,
+    model_sel: Option<usize>,
+    /// Current `/models` picker step (Models list, then Thinking for
+    /// the picked model). Reused `model_sel` indexes the filtered
+    /// model rows in step 1 and the thinking options in step 2.
+    /// Reset to `Models` on every panel open/close
+    /// (`reset_model_search`).
+    model_step: ModelPickerStep,
+    /// One-shot thinking effort (wire string) chosen in the `/models`
+    /// panel; attached as `TurnOptions.effort` to the next send only,
+    /// then cleared. `None` = Auto, represented by absence on the wire
+    /// (the daemon maps Auto to the saved default effort).
+    draft_effort: Option<String>,
     /// `/undo` / Up-arrow recall walk: `Some(back)` = how many user
     /// messages back from the most recent (0 = last). Reset on send,
     /// session switch, and any typed text.
@@ -627,6 +680,22 @@ static BLINK_BEATS: [Beat; 5] = [
     Beat::new(3.9).scale(1.0),
 ];
 
+/// Command focus blink: the squinted eyes blink on a quicker ~1.5 s beat.
+static FOCUS_BLINK_BEATS: [Beat; 5] = [
+    Beat::new(0.0).scale(1.0),
+    Beat::new(1.2).scale(1.0),
+    Beat::new(1.3).scale(0.2).easing(Easing::EASE_OUT),
+    Beat::new(1.4).scale(1.0).easing(Easing::EASE_OUT),
+    Beat::new(1.5).scale(1.0),
+];
+
+fn focus_blink_anim(delay: f64) -> Sequence {
+    Sequence::new(&FOCUS_BLINK_BEATS)
+        .delay(delay)
+        .fps(30.0)
+        .repeating()
+}
+
 fn blink_anim(delay: f64) -> Sequence {
     // Uniform-scale squint: 1 -> 0.15 -> 1, repeating every ~3.9s, staggered per bot.
     // Paced at fps 30 (animation audit §6 P0-3) so the loop self-wakes on an
@@ -642,17 +711,26 @@ fn blink_anim(delay: f64) -> Sequence {
 /// The plain face: every chip, header and empty state uses this; only
 /// the sidebar row and the chat's latest face act out an `Expr`.
 fn avatar(bot: &Bot, size: f32, idx: usize, running: bool) -> El {
-    avatar_with(bot, size, idx, running, Expr::Idle)
+    avatar_with(bot, size, idx, running, Expr::Idle, 0)
 }
 
 /// `avatar` plus an expression: the eyes take the expression's pose
 /// (riding `.motion(SNAP)`, so a change of activity morphs) and a small
 /// drawn prop sits on the face's top-right corner (`avatar_prop`).
-fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr) -> El {
+/// Memory work adds a pulsing halo ring behind the face (`avatar_halo`);
+/// a focused command shortens the blink cadence. `settle` > 0 on an Idle
+/// face mounts the one-shot settle burst for that finished run
+/// (`avatar_settle`, keyed by the generation so each run replays once).
+fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, settle: u32) -> El {
     let (light, base) = ACCENTS[bot.accent % ACCENTS.len()];
     let breathe =
         LoopSpec::scale(3.2 + (idx % 3) as f64 * 0.4, idx as f64 * 0.37, 0.99, 1.015).fps(30.0);
-    let blink = blink_anim((idx as f64 * 0.53) % 2.4);
+    let blink_delay = (idx as f64 * 0.53) % 2.4;
+    let blink = if expr == Expr::Command {
+        focus_blink_anim(blink_delay % 1.2)
+    } else {
+        blink_anim(blink_delay)
+    };
     let grad = |e: El| e.gradient(c(light), c(base));
     let shape_el = match bot.shape {
         0 => grad(
@@ -743,16 +821,21 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr) -> E
         .key(format!("eyes/{}", bot.id))
         .absolute(0.0, 0.0)
         .size(size, size);
-    if matches!(expr, Expr::Reading | Expr::MemoryRecall) {
+    if expr == Expr::Reading {
         eyes = eyes.sequence(Sequence::new(&EYE_SCAN_BEATS).fps(30.0).repeating());
     }
     let eyes = eyes.child(eye(0, cx - spread)).child(eye(1, cx + spread));
     let mut face = el()
         .key(format!("avatar/{}/{}", bot.id, size as i32))
         .size(size, size)
-        .looping(breathe)
-        .child(shape_el)
-        .child(eyes);
+        .looping(breathe);
+    if let Some(halo) = avatar_halo(&bot.id, expr, size, light) {
+        face = face.child(halo);
+    }
+    let mut face = face.child(shape_el).child(eyes);
+    if expr == Expr::Idle && settle > 0 {
+        face = face.child(avatar_settle(&bot.id, settle, size, light));
+    }
     if let Some(prop) = avatar_prop(&bot.id, expr, size, light) {
         face = face.child(prop);
     }
@@ -766,20 +849,30 @@ const FACE_INK: &str = "#101014";
 
 /// What the face is acting out, derived ONLY from real state
 /// (`activity_expr` for the sidebar, `session_expr` for the chat).
-/// `Idle` is the plain face with no prop.
+/// `Idle` is the plain face with no prop. Kinds differ by eye pose, prop
+/// silhouette and motion pattern, never by colour (one wot accent).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Expr {
     Idle,
     /// Running, nothing streamed and no tool running yet.
     Thinking,
-    /// Assistant text is streaming (no tool running).
-    Writing,
+    /// Answering the user: assistant text is streaming (no tool running).
+    /// Speech bubble with typing dots — distinct from file Editing.
+    Replying,
     /// read / glob / grep / search-like tools.
     Reading,
     /// write / edit / patch.
     Editing,
-    /// bash, http, delegate, job, task, secret, `mcp__*` and unknown tools.
+    /// bash and unknown tools.
     Command,
+    /// `http`, web fetch/search (the open web).
+    Web,
+    /// `mcp__*` tools (a connected MCP server): the Library's plug.
+    Mcp,
+    /// `delegate`, `job`, `task` (sub-agents and background work).
+    Delegate,
+    /// `secret` (vault requests).
+    Secret,
     /// `memory` with action recall (or no readable action).
     MemoryRecall,
     /// `memory` with action remember / forget / share / block.
@@ -795,10 +888,14 @@ impl Expr {
         match self {
             Expr::Idle => "idle",
             Expr::Thinking => "thinking",
-            Expr::Writing => "writing",
+            Expr::Replying => "replying",
             Expr::Reading => "reading",
             Expr::Editing => "editing",
             Expr::Command => "command",
+            Expr::Web => "web",
+            Expr::Mcp => "mcp",
+            Expr::Delegate => "delegate",
+            Expr::Secret => "secret",
             Expr::MemoryRecall => "memory-recall",
             Expr::MemorySave => "memory-save",
             Expr::Skill => "skill",
@@ -820,20 +917,30 @@ fn memory_label_saves(label: &str) -> bool {
 
 /// Face expression for a running tool label (`"{tool} {args}"`).
 fn tool_expr(label: &str) -> Expr {
-    match tool_name_of(label) {
+    let name = tool_name_of(label);
+    match name {
         "read" | "glob" | "grep" | "search" | "find" | "search_files" | "find_files" | "list"
         | "ls" => Expr::Reading,
         "write" | "edit" | "patch" => Expr::Editing,
         "memory" if memory_label_saves(label) => Expr::MemorySave,
         "memory" => Expr::MemoryRecall,
         "skill" => Expr::Skill,
+        "http" | "fetch" | "web_fetch" | "web_search" | "webfetch" | "websearch" => Expr::Web,
+        _ if name.starts_with("mcp__") => Expr::Mcp,
+        "delegate" | "job" | "task" | "subagent" | "agent" => Expr::Delegate,
+        "secret" => Expr::Secret,
         _ => Expr::Command,
     }
 }
 
-/// The latest still-running tool row of a session, if any.
+/// The tool the session is executing right now: the OLDEST unfinished
+/// tool row of the latest run. The daemon logs every call of a step as
+/// `tool_call_started` before executing them in order, so the newest
+/// pending row is usually still queued; and a row left unfinished by an
+/// older stopped/failed run must never drive a later run's face or verb.
 fn running_tool_label(ses: &Session) -> Option<&str> {
-    ses.items.iter().rev().find_map(|it| match it {
+    let start = latest_run_start(&ses.items)?;
+    ses.items[start..].iter().find_map(|it| match it {
         Item::Tool {
             ok: None, label, ..
         } => Some(label.as_str()),
@@ -841,12 +948,33 @@ fn running_tool_label(ses: &Session) -> Option<&str> {
     })
 }
 
+/// Index of the tool the session is executing right now: the oldest
+/// unfinished tool of the latest run, and only while the session is
+/// actually running. An idle/stopped session executes nothing, so its
+/// leftover unfinished rows never animate.
+fn executing_tool_index(ses: &Session) -> Option<usize> {
+    if ses.status != "running" {
+        return None;
+    }
+    let start = latest_run_start(&ses.items)?;
+    (start..ses.items.len()).find(|&i| matches!(ses.items[i], Item::Tool { ok: None, .. }))
+}
+
+/// Whether tool row `idx` is still pending in a live run (executing or
+/// queued behind the executing call). Unfinished rows of an idle session
+/// or an older run are not pending: they render completed-style.
+fn tool_pending_live(ses: &Session, idx: usize) -> bool {
+    ses.status == "running"
+        && matches!(ses.items.get(idx), Some(Item::Tool { ok: None, .. }))
+        && latest_run_start(&ses.items).is_some_and(|r| idx >= r)
+}
+
 /// What a running session is doing: its running tool, else streaming
-/// text (Writing), else Thinking.
+/// text (Replying), else Thinking.
 fn running_session_expr(ses: &Session) -> Expr {
     match running_tool_label(ses) {
         Some(label) => tool_expr(label),
-        None if ses.streaming_turn.is_some() => Expr::Writing,
+        None if ses.streaming_turn.is_some() => Expr::Replying,
         None => Expr::Thinking,
     }
 }
@@ -891,6 +1019,12 @@ fn activity_expr(bot_status: &str, sessions: &[&Session]) -> Expr {
     }
 }
 
+/// Settle-burst generation for a wot's sidebar face: the newest live
+/// run → idle transition across its loaded sessions (0 = none).
+fn bot_settle_gen(sessions: &[&Session]) -> u32 {
+    sessions.iter().map(|x| x.settle_gen).max().unwrap_or(0)
+}
+
 /// Eye pose `(scale_x, scale_y, offset_x, offset_y)` for eye `i` (0 =
 /// left) at face scale `k` (size / 28). `Idle` keeps the legacy
 /// running/idle pose so plain faces are unchanged.
@@ -900,13 +1034,24 @@ fn eye_pose(expr: Expr, running: bool, i: usize, k: f32) -> (f32, f32, f32, f32)
         Expr::Idle => (1.0, 1.0, 0.0, 0.0),
         // Glance up-right, toward the thought cloud.
         Expr::Thinking => (1.0, 1.0, 1.6 * k, -2.2 * k),
+        // Open and attentive, facing the person it answers.
+        Expr::Replying => (1.12, 1.05, -0.6 * k, 0.4 * k),
         // Eyes down on the page.
-        Expr::Writing => (1.05, 0.8, 0.0, 2.0 * k),
         Expr::Editing => (1.05, 0.8, 1.0 * k, 2.0 * k),
-        // Up-right at the book / lens; the eye group scans side to side.
-        Expr::Reading | Expr::MemoryRecall => (1.05, 1.05, 1.4 * k, -1.4 * k),
-        // Focused squint.
+        // Up-right at the book; the eye group scans side to side.
+        Expr::Reading => (1.05, 1.05, 1.4 * k, -1.4 * k),
+        // Focused squint (with a quicker blink, `focus_blink_anim`).
         Expr::Command => (1.15, 0.55, 0.8 * k, 0.0),
+        // Wide, watching the globe.
+        Expr::Web => (1.12, 1.12, 2.0 * k, -0.8 * k),
+        // Down-right at the plug going in.
+        Expr::Mcp => (1.05, 0.95, 1.8 * k, 1.0 * k),
+        // A sideways look, handing work off.
+        Expr::Delegate => (1.0, 0.9, 2.2 * k, 0.4 * k),
+        // Guarded side glance.
+        Expr::Secret => (1.1, 0.7, -1.4 * k, 0.0),
+        // Looking up and inward, remembering.
+        Expr::MemoryRecall => (1.0, 1.05, 0.0, -2.0 * k),
         // Watching the memory drop into the tray.
         Expr::MemorySave => (1.0, 1.0, 1.2 * k, -1.6 * k),
         // Wide, delighted.
@@ -920,37 +1065,48 @@ fn eye_pose(expr: Expr, running: bool, i: usize, k: f32) -> (f32, f32, f32, f32)
 }
 
 // Prop loops. Every repeating sequence's FIRST beat is the calm pose:
-// Reduce Motion holds a repeating sequence at its first beat.
+// Reduce Motion holds a repeating sequence at its first beat. Travel is
+// 2–2.5 pt: smaller beats were below what reads on a 20–28 pt face.
 static EYE_SCAN_BEATS: [Beat; 4] = [
     Beat::new(0.0),
-    Beat::new(0.8).translate(-1.2, 0.0),
-    Beat::new(1.6).translate(1.2, 0.0),
-    Beat::new(2.4),
+    Beat::new(0.7).translate(-2.2, 0.0),
+    Beat::new(1.4).translate(2.2, 0.0),
+    Beat::new(2.1),
 ];
 static PROP_BOB_BEATS: [Beat; 3] = [
     Beat::new(0.0),
-    Beat::new(1.2).translate(0.0, -1.2),
-    Beat::new(2.4),
+    Beat::new(1.1).translate(0.0, -2.4).scale(1.08),
+    Beat::new(2.2),
 ];
 static PROP_TRAIL_BEATS: [Beat; 3] = [Beat::new(0.0), Beat::new(0.8).opacity(0.3), Beat::new(1.6)];
 static PROP_SCRIBBLE_BEATS: [Beat; 5] = [
     Beat::new(0.0),
-    Beat::new(0.2).translate(-1.4, 0.8),
-    Beat::new(0.4).translate(0.4, 0.4),
-    Beat::new(0.6).translate(-1.0, 1.2),
+    Beat::new(0.2).translate(-2.0, 1.1),
+    Beat::new(0.4).translate(0.6, 0.6),
+    Beat::new(0.6).translate(-1.4, 1.7),
     Beat::new(0.8),
 ];
-static PROP_SWEEP_BEATS: [Beat; 4] = [
+/// Page bounce for Editing: a quick hop, then a rest beat.
+static PROP_HOP_BEATS: [Beat; 4] = [
     Beat::new(0.0),
-    Beat::new(0.7).translate(-1.5, 1.0),
-    Beat::new(1.4).translate(1.0, -0.6),
-    Beat::new(2.2),
+    Beat::new(0.22)
+        .translate(0.0, -2.2)
+        .easing(Easing::EASE_OUT),
+    Beat::new(0.5),
+    Beat::new(1.3),
 ];
 static PROP_CURSOR_BEATS: [Beat; 4] = [
     Beat::new(0.0),
-    Beat::new(0.5),
-    Beat::new(0.55).opacity(0.0),
-    Beat::new(1.0).opacity(0.0),
+    Beat::new(0.4),
+    Beat::new(0.45).opacity(0.0),
+    Beat::new(0.8).opacity(0.0),
+];
+/// Terminal output line scrolling up and fading, then re-entering.
+static PROP_OUTPUT_BEATS: [Beat; 4] = [
+    Beat::new(0.0),
+    Beat::new(0.6).translate(0.0, -2.4).opacity(0.0),
+    Beat::new(0.62).translate(0.0, 1.6).opacity(0.0),
+    Beat::new(1.1),
 ];
 static PROP_DROP_BEATS: [Beat; 4] = [
     Beat::new(0.0),
@@ -961,29 +1117,120 @@ static PROP_DROP_BEATS: [Beat; 4] = [
 static PROP_TWINKLE_BEATS: [Beat; 4] = [
     Beat::new(0.0),
     Beat::new(0.5).scale(0.7),
-    Beat::new(0.9).scale(1.1),
+    Beat::new(0.9).scale(1.15),
     Beat::new(1.4),
 ];
-static PROP_PULSE_BEATS: [Beat; 3] = [Beat::new(0.0), Beat::new(0.6).scale(1.12), Beat::new(1.2)];
+static PROP_PULSE_BEATS: [Beat; 3] = [Beat::new(0.0), Beat::new(0.6).scale(1.15), Beat::new(1.2)];
+/// Typing dots in the reply bubble (staggered per dot).
+static PROP_TYPING_BEATS: [Beat; 4] = [
+    Beat::new(0.0).opacity(0.55),
+    Beat::new(0.25).translate(0.0, -1.6),
+    Beat::new(0.5).opacity(0.55),
+    Beat::new(1.1).opacity(0.55),
+];
+/// Outward ripple (memory halo, web signal): a faint ring at rest that
+/// swells and fades, then fades back in at rest size.
+static HALO_BEATS: [Beat; 4] = [
+    Beat::new(0.0).opacity(0.45).scale(0.94),
+    Beat::new(1.2)
+        .opacity(0.0)
+        .scale(1.22)
+        .easing(Easing::EASE_OUT),
+    Beat::new(1.22).opacity(0.0).scale(0.94),
+    Beat::new(1.8).opacity(0.45).scale(0.94),
+];
+static PROP_RIPPLE_BEATS: [Beat; 4] = [
+    Beat::new(0.0).opacity(0.6).scale(0.6),
+    Beat::new(1.0)
+        .opacity(0.0)
+        .scale(1.15)
+        .easing(Easing::EASE_OUT),
+    Beat::new(1.02).opacity(0.0).scale(0.6),
+    Beat::new(1.4).opacity(0.6).scale(0.6),
+];
+/// MCP plug pushing into its socket: a quick push up, a small settle,
+/// then rest (the calm first beat is the resting plug).
+static PROP_PLUG_BEATS: [Beat; 4] = [
+    Beat::new(0.0),
+    Beat::new(0.28)
+        .translate(0.0, -2.2)
+        .easing(Easing::EASE_OUT),
+    Beat::new(0.5).translate(0.0, -1.4),
+    Beat::new(1.4),
+];
+/// Contact flash at the prong tips while the plug is pushed in
+/// (invisible at rest, so Reduce Motion shows the plain plug).
+static PROP_SPARK_BEATS: [Beat; 4] = [
+    Beat::new(0.0).opacity(0.0),
+    Beat::new(0.3).opacity(0.9).scale(1.2),
+    Beat::new(0.6).opacity(0.0),
+    Beat::new(1.4).opacity(0.0),
+];
+/// Linked-node pulse for Delegate (staggered down the tree).
+static PROP_NODE_BEATS: [Beat; 4] = [
+    Beat::new(0.0),
+    Beat::new(0.3).scale(1.35),
+    Beat::new(0.6),
+    Beat::new(1.5),
+];
+/// Lock shimmer: a highlight sweeps across the body (opacity only at
+/// rest, so Reduce Motion shows the plain lock).
+static PROP_SHIMMER_BEATS: [Beat; 4] = [
+    Beat::new(0.0).opacity(0.0),
+    Beat::new(0.5).translate(3.0, 0.0).opacity(0.7),
+    Beat::new(1.0).translate(7.0, 0.0).opacity(0.0),
+    Beat::new(2.0).opacity(0.0),
+];
+/// One-shot settle burst when a run finishes: invisible at both ends,
+/// so neither a hold nor Reduce Motion ever leaves a ring behind.
+static SETTLE_BURST_BEATS: [Beat; 3] = [
+    Beat::new(0.0).opacity(0.0).scale(0.86),
+    Beat::new(0.08).opacity(0.9).scale(0.9),
+    Beat::new(0.55)
+        .opacity(0.0)
+        .scale(1.32)
+        .easing(Easing::EASE_OUT),
+];
 
 /// Demo scene `expressions` (proof frames): every sidebar wot runs a
 /// session doing one real kind of work, and the open Launch session
 /// runs too: `chat` is its running tool label, or `None` = Thinking
-/// (the `-writing` scene then sets a streaming turn).
+/// (the `-writing` scene then sets a streaming turn). `set` 1 swaps the
+/// sidebar to the second batch of kinds (web, delegate, secret…).
 fn expressions_scene(s: &mut State, chat: Option<&str>) {
-    let work: [(&str, &str); 5] = [
-        ("data-bot", "grep {\"pattern\":\"churn\"}"),
-        ("media-bot", "edit {\"path\":\"clips.md\"}"),
-        (
-            "design-bot",
-            "memory {\"action\":\"remember\",\"text\":\"hero\"}",
-        ),
-        ("copy-bot", "bash {\"command\":\"make emails\"}"),
-        (
-            "expense-bot",
-            "skill {\"action\":\"load\",\"name\":\"receipts\"}",
-        ),
-    ];
+    expressions_scene_set(s, chat, 0)
+}
+
+fn expressions_scene_set(s: &mut State, chat: Option<&str>, set: usize) {
+    let work: [(&str, &str); 5] = if set == 1 {
+        [
+            ("data-bot", "http {\"url\":\"https://api.example.dev\"}"),
+            ("media-bot", "delegate {\"task\":\"cut clips\"}"),
+            (
+                "design-bot",
+                "memory {\"action\":\"recall\",\"query\":\"hero\"}",
+            ),
+            (
+                "copy-bot",
+                "secret {\"action\":\"request\",\"name\":\"MAIL_KEY\"}",
+            ),
+            ("expense-bot", "write {\"path\":\"receipts.md\"}"),
+        ]
+    } else {
+        [
+            ("data-bot", "grep {\"pattern\":\"churn\"}"),
+            ("media-bot", "edit {\"path\":\"clips.md\"}"),
+            (
+                "design-bot",
+                "memory {\"action\":\"remember\",\"text\":\"hero\"}",
+            ),
+            ("copy-bot", "bash {\"command\":\"make emails\"}"),
+            (
+                "expense-bot",
+                "skill {\"action\":\"load\",\"name\":\"receipts\"}",
+            ),
+        ]
+    };
     for (i, (bot, label)) in work.iter().enumerate() {
         let mut ses = Session::default();
         ses.id = format!("demo-expr-{i}");
@@ -1019,8 +1266,55 @@ fn expressions_scene(s: &mut State, chat: Option<&str>) {
     }
 }
 
+/// Demo scene helper for the Memory M3 master-detail variant: open the
+/// Memory page on the demo seed, mark demo fact #14 pending-forgotten
+/// (demo-only), select `selected` (None = the first filtered fact), and
+/// stamp the page-transition bookkeeping so `poll` does not re-seed.
+fn memory_v3_scene(s: &mut State, selected: Option<i64>) {
+    s.page = Page::Memory;
+    library::memory_on_open(s);
+    library::demo_mark_pending_forget(s, 14);
+    s.library.memory.selected_fact = selected;
+    s.last_page = Page::Memory;
+    s.last_page_bot = s.display_bot();
+}
+
 fn prop_loop(beats: &'static [Beat]) -> Sequence {
     Sequence::new(beats).fps(30.0).repeating()
+}
+
+/// Ring just outside the face (`pad` = 12% of size), shared by the
+/// memory halo and the settle burst.
+fn face_ring(key: String, size: f32, light: &str) -> El {
+    let pad = size * 0.12;
+    let d = size + pad * 2.0;
+    el().key(key)
+        .absolute(-pad, -pad)
+        .size(d, d)
+        .radius(d / 2.0)
+        .border(1.5, c(light))
+}
+
+/// Memory work: a halo ring pulses outward behind the face (paint-safe
+/// scale + opacity, fps 30; Reduce Motion holds the faint rest ring).
+fn avatar_halo(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
+    if !matches!(expr, Expr::MemoryRecall | Expr::MemorySave) {
+        return None;
+    }
+    Some(
+        face_ring(format!("avatar-halo/{bot_id}"), size, light)
+            .sequence(prop_loop(&HALO_BEATS))
+            .transition(Transition::opacity().springs(motion::pair::POP)),
+    )
+}
+
+/// Run finished: one ring burst out of the settling face. Keyed by the
+/// settle generation (a new key replays a one-shot); invisible at both
+/// ends, so it leaves nothing behind and shows nothing under Reduce
+/// Motion.
+fn avatar_settle(bot_id: &str, generation: u32, size: f32, light: &str) -> El {
+    face_ring(format!("avatar-settle/{bot_id}/{generation}"), size, light)
+        .sequence(Sequence::new(&SETTLE_BURST_BEATS).fps(30.0))
 }
 
 /// The acting prop on the face's top-right corner, drawn from plain
@@ -1098,21 +1392,37 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                     .fill(paper)
                     .sequence(prop_loop(&PROP_TRAIL_BEATS).delay(0.4)),
             ),
-        Expr::Writing => group("write-wrap")
-            .child(
-                part("line", 0.0, 15.0, 8.0, 1.2)
-                    .radius(0.6 * u)
-                    .fill(paper)
-                    .opacity(0.7),
-            )
-            .child(pen(group("pen").sequence(prop_loop(&PROP_SCRIBBLE_BEATS)))),
+        Expr::Replying => {
+            // Speech bubble (tail toward the face) with three typing dots.
+            let mut bubble = part("bubble", 0.0, 2.0, 16.0, 10.5)
+                .radius(5.0 * u)
+                .fill(paper);
+            for (i, x) in [3.2f32, 6.9, 10.6].into_iter().enumerate() {
+                bubble = bubble.child(
+                    part(&format!("dot-{i}"), x, 4.1, 2.2, 2.2)
+                        .radius(1.1 * u)
+                        .fill(ink)
+                        .sequence(prop_loop(&PROP_TYPING_BEATS).delay(i as f64 * 0.15)),
+                );
+            }
+            group("reply-wrap")
+                .child(
+                    part("tail", 1.6, 10.2, 3.6, 3.6)
+                        .radius(0.6 * u)
+                        .fill(paper)
+                        .rotate(std::f32::consts::FRAC_PI_4),
+                )
+                .child(bubble)
+        }
         Expr::Editing => group("edit-wrap")
             .child(
                 part("page", 1.0, 2.0, 9.0, 12.0)
                     .radius(1.5 * u)
                     .fill(paper)
+                    .sequence(prop_loop(&PROP_HOP_BEATS))
                     .child(part("page-l1", 1.5, 3.0, 6.0, 1.0).fill(c(MUTED)))
-                    .child(part("page-l2", 1.5, 5.5, 4.5, 1.0).fill(c(MUTED))),
+                    .child(part("page-l2", 1.5, 5.5, 4.5, 1.0).fill(c(MUTED)))
+                    .child(part("page-l3", 1.5, 8.0, 5.5, 1.0).fill(c(MUTED))),
             )
             .child(pen(group("pen").sequence(prop_loop(&PROP_SCRIBBLE_BEATS)))),
         Expr::Reading => group("book")
@@ -1154,29 +1464,165 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                     .rotate(-0.6),
             )
             .child(
+                part("out", 8.5, 5.2, 5.0, 1.3)
+                    .radius(0.65 * u)
+                    .fill(paper)
+                    .opacity(0.6)
+                    .sequence(prop_loop(&PROP_OUTPUT_BEATS)),
+            )
+            .child(
                 part("cursor", 8.5, 9.5, 4.0, 1.5)
                     .radius(0.75 * u)
                     .fill(paper)
                     .sequence(prop_loop(&PROP_CURSOR_BEATS)),
             ),
-        Expr::MemoryRecall => group("lens")
-            .sequence(prop_loop(&PROP_SWEEP_BEATS))
+        Expr::Web => group("globe")
             .child(
-                part("glass", 3.0, 2.0, 8.0, 8.0)
-                    .radius(4.0 * u)
-                    .fill(accent)
-                    .opacity(0.35),
+                part("ripple", 0.0, 0.0, 16.0, 16.0)
+                    .radius(8.0 * u)
+                    .border(1.2 * u, accent)
+                    .sequence(prop_loop(&PROP_RIPPLE_BEATS)),
             )
             .child(
-                part("ring", 2.0, 1.0, 10.0, 10.0)
+                part("ring", 3.0, 3.0, 10.0, 10.0)
                     .radius(5.0 * u)
-                    .border(2.0 * u, paper),
+                    .border(1.6 * u, paper),
             )
             .child(
-                part("handle", 9.0, 10.5, 6.5, 2.4)
-                    .radius(1.2 * u)
+                part("meridian", 6.0, 3.0, 4.0, 10.0)
+                    .radius(2.0 * u)
+                    .border(1.2 * u, paper),
+            )
+            .child(
+                part("equator", 3.5, 7.4, 9.0, 1.2)
+                    .radius(0.6 * u)
+                    .fill(paper),
+            ),
+        Expr::Mcp => group("mcp-wrap")
+            .child(
+                part("spark", 5.6, 0.0, 4.8, 1.3)
+                    .radius(0.65 * u)
                     .fill(paper)
-                    .rotate(0.8),
+                    .sequence(prop_loop(&PROP_SPARK_BEATS)),
+            )
+            // The Library MCP icon's plug: two prongs, body, centred cable.
+            .child(
+                group("plug")
+                    .sequence(prop_loop(&PROP_PLUG_BEATS))
+                    .child(
+                        part("prong-a", 4.5, 2.0, 2.0, 4.0)
+                            .radius(1.0 * u)
+                            .fill(paper),
+                    )
+                    .child(
+                        part("prong-b", 9.5, 2.0, 2.0, 4.0)
+                            .radius(1.0 * u)
+                            .fill(paper),
+                    )
+                    .child(
+                        part("body", 2.5, 5.5, 11.0, 6.5)
+                            .radius(2.0 * u)
+                            .fill(accent),
+                    )
+                    .child(
+                        part("cable", 7.0, 11.5, 2.0, 4.5)
+                            .radius(1.0 * u)
+                            .fill(paper),
+                    ),
+            ),
+        Expr::Delegate => {
+            // Parent node linked to two child nodes; the pulse travels
+            // down the tree (staggered scale beats).
+            let node = |name: &str, x: f32, y: f32, d: f32, delay: f64| {
+                part(name, x, y, d, d)
+                    .radius(d / 2.0 * u)
+                    .fill(accent)
+                    .sequence(prop_loop(&PROP_NODE_BEATS).delay(delay))
+            };
+            // A trunk off the parent with two branches, kept clear of
+            // the face so accent nodes never sit on the accent blob.
+            group("nodes")
+                .child(
+                    part("trunk", 7.3, 4.0, 1.4, 9.8)
+                        .radius(0.7 * u)
+                        .fill(paper),
+                )
+                .child(
+                    part("branch-a", 7.3, 7.8, 5.0, 1.4)
+                        .radius(0.7 * u)
+                        .fill(paper),
+                )
+                .child(
+                    part("branch-b", 7.3, 12.4, 5.0, 1.4)
+                        .radius(0.7 * u)
+                        .fill(paper),
+                )
+                .child(node("parent", 5.0, 0.0, 6.0, 0.0))
+                .child(node("child-l", 11.0, 6.0, 5.0, 0.3))
+                .child(node("child-r", 11.0, 10.6, 5.0, 0.45))
+        }
+        Expr::Secret => group("lock")
+            .child(
+                part("shackle", 4.0, 0.5, 8.0, 10.0)
+                    .radius(4.0 * u)
+                    .border(1.8 * u, paper),
+            )
+            .child(
+                part("body", 1.5, 6.5, 13.0, 9.0)
+                    .radius(2.0 * u)
+                    .fill(accent)
+                    .child(
+                        part("shine", 1.0, 1.0, 2.0, 7.0)
+                            .radius(1.0 * u)
+                            .fill(paper)
+                            .sequence(prop_loop(&PROP_SHIMMER_BEATS)),
+                    )
+                    .child(
+                        part("keyhole", 5.4, 2.4, 2.2, 2.2)
+                            .radius(1.1 * u)
+                            .fill(ink),
+                    )
+                    .child(
+                        part("key-slot", 6.0, 4.0, 1.0, 2.6)
+                            .radius(0.5 * u)
+                            .fill(ink),
+                    ),
+            ),
+        Expr::MemoryRecall => group("sheets")
+            // The Library Memory icon: a diamond over two wider V sheets;
+            // the diamond pulses while the halo ripples around the face.
+            .child(
+                part("sheet-2a", 1.5, 11.5, 7.5, 1.6)
+                    .radius(0.8 * u)
+                    .fill(paper)
+                    .opacity(0.7)
+                    .rotate(0.5),
+            )
+            .child(
+                part("sheet-2b", 7.0, 11.5, 7.5, 1.6)
+                    .radius(0.8 * u)
+                    .fill(paper)
+                    .opacity(0.7)
+                    .rotate(-0.5),
+            )
+            .child(
+                part("sheet-1a", 1.5, 8.2, 7.5, 1.6)
+                    .radius(0.8 * u)
+                    .fill(paper)
+                    .rotate(0.5),
+            )
+            .child(
+                part("sheet-1b", 7.0, 8.2, 7.5, 1.6)
+                    .radius(0.8 * u)
+                    .fill(paper)
+                    .rotate(-0.5),
+            )
+            .child(
+                part("diamond", 4.75, 0.5, 6.5, 6.5)
+                    .radius(1.0 * u)
+                    .fill(accent)
+                    .rotate(std::f32::consts::FRAC_PI_4)
+                    .sequence(prop_loop(&PROP_PULSE_BEATS)),
             ),
         Expr::MemorySave => group("tray-wrap")
             .child(
@@ -1201,23 +1647,33 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                     .radius(1.0 * u)
                     .fill(paper),
             ),
-        Expr::Skill => group("sparkle")
-            .sequence(prop_loop(&PROP_TWINKLE_BEATS))
+        Expr::Skill => group("sparkle-wrap")
             .child(
-                part("ray-v", 6.75, 0.0, 2.5, 16.0)
-                    .radius(1.25 * u)
-                    .fill(accent),
+                group("sparkle")
+                    .sequence(prop_loop(&PROP_TWINKLE_BEATS))
+                    .child(
+                        part("ray-v", 6.75, 0.0, 2.5, 16.0)
+                            .radius(1.25 * u)
+                            .fill(accent),
+                    )
+                    .child(
+                        part("ray-h", 1.0, 6.75, 14.0, 2.5)
+                            .radius(1.25 * u)
+                            .fill(accent),
+                    )
+                    .child(
+                        part("core", 5.0, 5.0, 6.0, 6.0)
+                            .radius(1.0 * u)
+                            .fill(accent)
+                            .rotate(std::f32::consts::FRAC_PI_4),
+                    ),
             )
             .child(
-                part("ray-h", 1.0, 6.75, 14.0, 2.5)
-                    .radius(1.25 * u)
-                    .fill(accent),
-            )
-            .child(
-                part("core", 5.0, 5.0, 6.0, 6.0)
-                    .radius(1.0 * u)
-                    .fill(accent)
-                    .rotate(std::f32::consts::FRAC_PI_4),
+                part("spark", 12.0, 0.5, 3.5, 3.5)
+                    .radius(0.6 * u)
+                    .fill(paper)
+                    .rotate(std::f32::consts::FRAC_PI_4)
+                    .sequence(prop_loop(&PROP_TWINKLE_BEATS).delay(0.7)),
             ),
         Expr::NeedsApproval => group("ask").sequence(prop_loop(&PROP_PULSE_BEATS)).child(
             row()
@@ -1495,6 +1951,10 @@ fn demo_state() -> State {
         centre_query: TextEdit::new(""),
         centre_sel: None,
         draft_model: None,
+        model_query: TextEdit::new(""),
+        model_sel: None,
+        model_step: ModelPickerStep::Models,
+        draft_effort: None,
         recall_back: None,
         edit_draft: TextEdit::new(""),
         editing: None,
@@ -2528,6 +2988,9 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
             }
         }
         "turn_completed" => {
+            if ses.status == "running" {
+                ses.settle_gen += 1;
+            }
             ses.status = "idle".into();
             ses.streaming_turn = None;
             // Action-row time: the event's own ts when it carries one,
@@ -2555,6 +3018,9 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
             }
         }
         "turn_failed" => {
+            if ses.status == "running" {
+                ses.settle_gen += 1;
+            }
             ses.status = "idle".into();
             ses.streaming_turn = None;
             ses.run_started_t = None;
@@ -2814,6 +3280,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                     text,
                     worked_s: worked,
                 });
+                if ses.status == "running" {
+                    ses.settle_gen += 1;
+                }
                 ses.status = "idle".into();
                 ses.streaming_turn = None;
                 bump_session_activity(ses, now_ms());
@@ -2825,6 +3294,17 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if s.connected && t - s.last_list_t > 3.0 {
         list_all(s);
         s.last_list_t = t;
+    }
+    // Jobs freshness (~10s): there is no jobs/runs broadcast, so while the
+    // docked rail is open (Chat/Jobs) or the Jobs page is visible, re-list
+    // jobs/runs periodically — a run finishing behind the chat clears its
+    // pulse without a page revisit. Guarded offline: `refresh_now` no-ops
+    // when disconnected (demo seed stays local).
+    if s.connected
+        && t - s.jobs.last_refresh_t >= 10.0
+        && ((s.jobs.rail_open && matches!(s.page, Page::Chat | Page::Jobs)) || s.page == Page::Jobs)
+    {
+        jobs_page::refresh_now(s);
     }
     let mut drained: Vec<serde_json::Value> = Vec::new();
     if let Ok(mut q) = s.inbox.lock() {
@@ -2913,6 +3393,13 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // seeds demo rows when offline).
     let bot_now = s.display_bot();
     if s.page != s.last_page || bot_now != s.last_page_bot {
+        // Display-bot change (sidebar/centre-pill/draft/session switches
+        // all funnel through `display_bot`): the rail drill belongs to the
+        // previous wot, so reset it before the refetch below. The empty
+        // initial `last_page_bot` is first-poll bookkeeping, not a switch.
+        if !s.last_page_bot.is_empty() && bot_now != s.last_page_bot {
+            jobs_page::reset_rail_selection(s);
+        }
         match s.page {
             Page::Memory => library::memory_on_open(s),
             Page::Skills => library::skills_on_open(s),
@@ -2920,7 +3407,14 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             Page::Jobs => jobs_page::on_open(s),
             Page::Secrets => secrets_page::on_open(s),
             Page::Settings => settings_page::on_open(s),
-            Page::Chat => {}
+            // Bot switch on Chat: the docked rail is scoped to the current
+            // wot, so refetch its jobs/runs for the new wot (Jobs page gets
+            // the same via `on_open` above).
+            Page::Chat => {
+                if s.jobs.rail_open {
+                    jobs_page::refresh_now(s);
+                }
+            }
         }
         s.last_page = s.page;
         s.last_page_bot = bot_now;
@@ -2945,6 +3439,9 @@ fn open_bot(s: &mut State, bot_id: &str) {
     s.page = Page::Chat;
     close_centre_menu(s);
     close_panels(s);
+    // Session switch: a one-shot model/effort never carries over.
+    s.draft_model = None;
+    s.draft_effort = None;
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
@@ -2988,6 +3485,9 @@ fn new_chat(s: &mut State) {
     s.page = Page::Chat;
     close_centre_menu(s);
     close_panels(s);
+    // Session switch: a one-shot model/effort never carries over.
+    s.draft_model = None;
+    s.draft_effort = None;
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
@@ -3015,6 +3515,9 @@ fn open_session_by_id(s: &mut State, id: &str) {
     s.editing = None;
     close_centre_menu(s);
     close_panels(s);
+    // Session switch: a one-shot model/effort never carries over.
+    s.draft_model = None;
+    s.draft_effort = None;
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
@@ -3207,9 +3710,10 @@ fn send_current(s: &mut State, tx: &mut Tx) {
             }
         }
     }
-    // One-shot model is consumed by this send; panels/popup/recall
-    // state never survives a send.
+    // One-shot model + effort are consumed by this send;
+    // panels/popup/recall state never survives a send.
     s.draft_model = None;
+    s.draft_effort = None;
     close_panels(s);
     s.popup_sel = None;
     s.popup_dismissed = None;
@@ -3942,9 +4446,15 @@ fn toggle_reaction(set: &mut HashSet<String>, key: &str, like: bool) {
 /// thinking row). Working: the blob itself breathes (scale loop, fps 30)
 /// with widened eyes; finished: the plain face. The blob is the only
 /// living signal — no ornament orbit around it.
-fn latest_avatar_view(bot: Option<&Bot>, working: bool, expr: Expr, accent_hex: &str) -> El {
+fn latest_avatar_view(
+    bot: Option<&Bot>,
+    working: bool,
+    expr: Expr,
+    settle: u32,
+    accent_hex: &str,
+) -> El {
     let face = match bot {
-        Some(b) => avatar_with(b, 28.0, 0, working, expr),
+        Some(b) => avatar_with(b, 28.0, 0, working, expr, settle),
         None => el()
             .key("latest-face-fallback")
             .size(28.0, 28.0)
@@ -4178,29 +4688,23 @@ fn bot_activity(bot_status: &str, sessions: &[&Session]) -> Option<(BotActivity,
         if ses.status != "running" {
             continue;
         }
-        let running_tool = ses.items.iter().rev().find_map(|it| match it {
-            Item::Tool {
-                ok: None, label, ..
-            } => Some(label.clone()),
-            _ => None,
-        });
-        if let Some(label) = running_tool {
-            let kind = tool_activity_kind(&label);
+        if let Some(label) = running_tool_label(ses) {
+            let kind = tool_activity_kind(label);
             let verb = match kind {
                 BotActivity::Editing => "Editing file…".to_string(),
-                BotActivity::Memory if tool_name_of(&label) == "memory" => {
-                    if memory_label_saves(&label) {
+                BotActivity::Memory if tool_name_of(label) == "memory" => {
+                    if memory_label_saves(label) {
                         "Saving memory…".into()
                     } else {
                         "Recalling memory…".into()
                     }
                 }
                 BotActivity::Memory => "Using a skill…".into(),
-                _ => match tool_name_of(&label) {
+                _ => match tool_name_of(label) {
                     "glob" | "grep" | "search" | "find" | "search_files" | "find_files" => {
                         "Searching folders…".into()
                     }
-                    _ => format!("{}…", tool_step_phrase(&label)),
+                    _ => format!("{}…", tool_step_phrase(label)),
                 },
             };
             return Some((kind, Some(verb)));
@@ -4821,6 +5325,15 @@ fn wrap_text(
     out
 }
 
+/// Hover fill for `pill_button`: primary pills hover to white (their
+/// label stays near-black, so contrast holds), but a non-primary dark
+/// pill must never hover to white — its label is near-white TEXT and
+/// would vanish on a white fill (the "Dream now" bug). Non-primary
+/// hover is one surface step up (`SURFACE2`), keeping the TEXT label.
+fn pill_hover_fill(primary: bool) -> &'static str {
+    if primary { "#ffffff" } else { SURFACE2 }
+}
+
 fn pill_button(
     key: String,
     label: String,
@@ -4835,13 +5348,13 @@ fn pill_button(
     el().key(key)
         .role("button")
         .label(label.clone())
-        .h(36.0)
-        .px(18.0)
+        .h(PILL_BUTTON_HEIGHT)
+        .px(PILL_BUTTON_PADDING_X)
         .center()
-        .radius(18.0)
+        .radius(PILL_BUTTON_RADIUS)
         .fill(fill)
         .border(1.0, border)
-        .hover_fill(c("#ffffff"))
+        .hover_fill(c(pill_hover_fill(primary)))
         .press_scale(0.96)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
@@ -4863,6 +5376,8 @@ enum NavIcon {
     Plus,
     Overflow,
     Chevron,
+    /// Monitor/screen: the docked "{Bot}'s computer" rail toggle.
+    Monitor,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5207,6 +5722,71 @@ fn nav_icon(kind: NavIcon, key: &str, colour: &str) -> El {
                     colour,
                 ));
         }
+        // Monitor: screen outline (top/left/right/bottom bars), stand neck
+        // and base — the reference's "{Bot}'s computer" affordance.
+        NavIcon::Monitor => {
+            s = s
+                .child(ni_bar(
+                    &format!("{key}-top"),
+                    1.0,
+                    1.5,
+                    14.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-left"),
+                    1.0,
+                    1.5,
+                    2.0,
+                    10.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-right"),
+                    13.0,
+                    1.5,
+                    2.0,
+                    10.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-bottom"),
+                    1.0,
+                    9.5,
+                    14.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-neck"),
+                    7.0,
+                    11.5,
+                    2.0,
+                    2.0,
+                    0.5,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-base"),
+                    4.0,
+                    13.5,
+                    8.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ));
+        }
     }
     s
 }
@@ -5236,6 +5816,120 @@ fn delete_icon(key: &str, colour: &str) -> El {
             -std::f32::consts::FRAC_PI_4,
             colour,
         ))
+}
+
+/// Queued-row send-now glyph: drawn paper plane (send-icon outline:
+/// tip / tail / notch / leading edge plus the centre crease) in a
+/// 16px slot, five `ni_bar` strokes, no text glyph.
+fn queue_send_icon(key: &str, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(ni_bar(
+            &format!("{key}-top"),
+            0.9,
+            2.65,
+            14.2,
+            2.0,
+            1.0,
+            -0.337,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-lead"),
+            1.0,
+            6.35,
+            6.6,
+            2.0,
+            1.0,
+            0.422,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-tail",),
+            5.35,
+            10.7,
+            6.6,
+            2.0,
+            1.0,
+            1.149,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-edge"),
+            5.25,
+            7.0,
+            14.2,
+            2.0,
+            1.0,
+            -1.234,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-crease"),
+            5.75,
+            4.0,
+            10.5,
+            2.0,
+            1.0,
+            -0.785,
+            colour,
+        ))
+}
+
+/// Queued-row remove glyph: drawn × (two 11×2 bars at ±45°) in a
+/// 16px slot, the 16px-family scalemate of `delete_icon`.
+fn queue_remove_icon(key: &str, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(ni_bar(
+            &format!("{key}-a"),
+            2.5,
+            7.0,
+            11.0,
+            2.0,
+            1.0,
+            std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-b"),
+            2.5,
+            7.0,
+            11.0,
+            2.0,
+            1.0,
+            -std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+}
+
+/// One queued-row icon-only action (28px square, radius = half):
+/// no visible text — the accessible name (`.label`) and the hover
+/// tooltip (`.help`, Rune's `El::help` tooltip mechanism) carry the
+/// verb, hover lifts to SURFACE2, press scales 0.97 on SNAP.
+fn queue_icon_button(
+    key: String,
+    label: &'static str,
+    glyph: El,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_string())
+        .help(label)
+        .size(28.0, 28.0)
+        .center()
+        .radius(14.0)
+        .hover_fill(c(SURFACE2))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .preserve_focus_on_press(true)
+        .on_press(on_press)
+        .shrink()
+        .child(glyph)
 }
 
 /// Drawn composer-slot glyphs (Messages A): arrow-up bars and the stop
@@ -5456,10 +6150,13 @@ fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex:
             return el().key("tool-step-empty").size(16.0, 16.0).shrink();
         }
     };
-    let _ = ses;
     let phrase = tool_step_phrase(label);
     let expanded = s.expanded.contains(key);
-    let (glyph, fg, weight) = match *ok {
+    // A stale unfinished row (idle session, older run) is not running:
+    // it takes the completed-style glyph and says "Stopped".
+    let stale = ok.is_none() && !tool_pending_live(ses, idx);
+    let glyph_ok = if stale { Some(true) } else { *ok };
+    let (glyph, fg, weight) = match glyph_ok {
         None => (
             tool_asterisk(&format!("tool-glyph/{call}"), accent_hex),
             TEXT,
@@ -5509,6 +6206,7 @@ fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex:
     if expanded {
         let tool_name = tool_name_of(label);
         let status_line = match *ok {
+            None if stale => "Stopped",
             None => "Running",
             Some(true) => "Done",
             Some(false) => "Failed",
@@ -5616,15 +6314,18 @@ fn tool_group_view(s: &State, ses: &Session, start: usize, end: usize, accent_he
         let mut latest_running: Option<&str> = None;
         let mut last_label: Option<&str> = None;
         let mut last_ok: Option<Option<bool>> = None;
-        let mut any_running = false;
+        // Running (accent asterisk + shimmer) only while the session is
+        // executing a tool of THIS group; a stale unfinished row (idle
+        // session after a stop, or an older run) renders completed-style.
+        let executing = executing_tool_index(ses).filter(|i| (start..end).contains(i));
+        let any_running = executing.is_some();
+        if let Some(Item::Tool { label, .. }) = executing.map(|i| &ses.items[i]) {
+            latest_running = Some(label.as_str());
+        }
         for item in &ses.items[start..end] {
             if let Item::Tool { label, ok, .. } = item {
                 last_label = Some(label.as_str());
                 last_ok = Some(*ok);
-                if ok.is_none() {
-                    any_running = true;
-                    latest_running = Some(label.as_str());
-                }
             }
         }
         let intent = tool_intent_phrase(latest_running.or(last_label).unwrap_or(""));
@@ -6536,6 +7237,7 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         idx,
         bot.status == "running",
         activity_expr(&bot.status, &bot_sessions),
+        bot_settle_gen(&bot_sessions),
     ));
     let preview = match &activity {
         Some((_, Some(verb))) => text(verb.clone())
@@ -6934,6 +7636,9 @@ fn select_centre_bot(s: &mut State, bot_id: &str) {
     s.sel = Sel::Draft;
     s.editing = None;
     close_panels(s);
+    // Session switch: a one-shot model/effort never carries over.
+    s.draft_model = None;
+    s.draft_effort = None;
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
@@ -7178,7 +7883,20 @@ const SLASH_COMMANDS: &[SlashCommand] = &[
 const MODELS_PANEL_KEY: &str = "models-panel-open";
 const USAGE_PANEL_KEY: &str = "usage-panel-open";
 
+/// Reset the `/models` search state (query, highlight, field focus)
+/// and the picker step. Every panel close goes through
+/// `close_panels` (and every open through `open_panel`), so neither
+/// the query nor step 2 survives a close/reopen.
+fn reset_model_search(s: &mut State) {
+    s.model_query.clear();
+    s.model_query.focused = false;
+    s.model_sel = None;
+    s.model_step = ModelPickerStep::Models;
+}
+
 /// Open exactly one composer panel (models/usage), reset popup state.
+/// Opening `/models` focuses its search field (model-driven
+/// `TextEdit.focused`, the centre-menu path) so typing filters at once.
 fn open_panel(s: &mut State, key: &str) {
     s.expanded.remove(MODELS_PANEL_KEY);
     s.expanded.remove(USAGE_PANEL_KEY);
@@ -7186,6 +7904,8 @@ fn open_panel(s: &mut State, key: &str) {
     s.popup_sel = None;
     s.popup_dismissed = None;
     if key == MODELS_PANEL_KEY {
+        reset_model_search(s);
+        s.model_query.focused = true;
         request_models(s);
     }
     if key == USAGE_PANEL_KEY {
@@ -7196,6 +7916,7 @@ fn open_panel(s: &mut State, key: &str) {
 fn close_panels(s: &mut State) {
     s.expanded.remove(MODELS_PANEL_KEY);
     s.expanded.remove(USAGE_PANEL_KEY);
+    reset_model_search(s);
 }
 
 fn panel_is_open(s: &State) -> bool {
@@ -7237,20 +7958,121 @@ fn model_picker_options(s: &State) -> Vec<String> {
     out
 }
 
-/// Picker selection transition: set/clear the one-shot draft model
-/// and close the picker (the wire attach happens in `send_current`).
+/// Models matching the panel query, in picker order: case-insensitive
+/// substring of the id; an empty/whitespace query matches all (pure,
+/// unit-testable).
+fn filter_model_options(options: &[String], query: &str) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return options.to_vec();
+    }
+    options
+        .iter()
+        .filter(|m| m.to_lowercase().contains(&q))
+        .cloned()
+        .collect()
+}
+
+/// The filtered rows the `/models` panel renders (and its keyboard
+/// navigation indexes).
+fn filtered_model_options(s: &State) -> Vec<String> {
+    filter_model_options(&model_picker_options(s), &s.model_query.text)
+}
+
+/// The model the picker is showing/selecting: the one-shot draft
+/// model when picked, else the saved default.
+fn picker_chosen_model(s: &State) -> String {
+    s.draft_model
+        .clone()
+        .unwrap_or_else(|| effective_default_model(s))
+}
+
+/// Step-2 thinking options for `model` (Auto + its ladder from the
+/// settings-page helpers), excluding any stale unsupported entry.
+fn thinking_options_for(s: &State, model: &str) -> Vec<settings_page::EffortOption> {
+    settings_page::effort_options(model, &s.models, s.draft_effort.as_deref())
+        .into_iter()
+        .filter(|o| !o.unsupported)
+        .collect()
+}
+
+/// Step 1 → step 2 transition: set/clear the one-shot draft model
+/// (the wire attach happens in `send_current`) and advance the panel
+/// to that model's thinking options, replacing the model list. The
+/// model is provisional from here on: Back/Esc return to the list
+/// with it kept, × keeps it as-is (effort Auto unless one was
+/// already carried over), and picking a thinking option closes the
+/// panel (`select_draft_effort`). An effort the new model doesn't
+/// offer resets to Auto (the settings ladder rule), a supported one
+/// carries over. The search clears; the step-2 highlight starts on
+/// the active thinking option.
 fn select_draft_model(s: &mut State, model: Option<String>) {
+    let target = model.clone().unwrap_or_else(|| effective_default_model(s));
+    s.draft_effort =
+        settings_page::effort_after_model_change(&target, &s.models, s.draft_effort.take());
     s.draft_model = model;
+    s.model_step = ModelPickerStep::Thinking;
+    s.model_query.clear();
+    s.model_query.focused = false;
+    let options = thinking_options_for(s, &target);
+    s.model_sel = options.iter().position(|o| o.active);
+}
+
+/// Step 2 → step 1 transition (Back affordance / Esc): the model
+/// stays the draft model and is highlighted in the full list; the
+/// search field is empty again and regains focus.
+fn back_to_models(s: &mut State) {
+    s.model_step = ModelPickerStep::Models;
+    s.model_query.clear();
+    s.model_query.focused = true;
+    let target = picker_chosen_model(s);
+    let options = model_picker_options(s);
+    s.model_sel = options.iter().position(|m| m == &target);
+}
+
+/// Thinking-option selection transition (step 2): set the one-shot draft effort
+/// (wire string; `None` = Auto, which clears it — Auto is represented
+/// by absence in `TurnOptions`, never an `"auto"` wire value), close
+/// the panel and hand typing back to the composer.
+fn select_draft_effort(s: &mut State, effort: Option<String>) {
+    s.draft_effort = effort.filter(|w| w != "auto");
     close_panels(s);
+    s.draft.focused = true;
+}
+
+/// `/models` panel footer line: the current one-shot selection
+/// (chosen model + effort label, Auto when unset) and its scope.
+fn draft_selection_summary(s: &State) -> String {
+    let chosen = s
+        .draft_model
+        .clone()
+        .unwrap_or_else(|| effective_default_model(s));
+    match &s.draft_effort {
+        Some(w) => format!(
+            "{} \u{00b7} {} \u{00b7} Applies to your next message",
+            chosen,
+            settings_page::effort_wire_label(w)
+        ),
+        None => format!("{chosen} \u{00b7} Auto \u{00b7} Applies to your next message"),
+    }
 }
 
 /// `TurnOptions` for the next send: `{models:[chosen]}` when an
-/// explicit one-shot model is picked, else `{}` (saved default).
+/// explicit one-shot model is picked and/or `{effort:"<wire>"}` when
+/// a one-shot effort is picked, else `{}` (saved defaults). Auto is
+/// absence: no effort key is sent, matching the daemon's
+/// `EffortChoice::Auto -> None` (saved default effort) mapping.
 fn turn_options_json(s: &State) -> serde_json::Value {
-    match &s.draft_model {
-        Some(m) => serde_json::json!({ "models": [m] }),
-        None => serde_json::json!({}),
+    let mut obj = serde_json::Map::new();
+    if let Some(m) = &s.draft_model {
+        obj.insert("models".to_string(), serde_json::json!([m]));
     }
+    if let Some(w) = &s.draft_effort {
+        if w != "auto" {
+            obj.insert("effort".to_string(), serde_json::json!(w));
+        }
+    }
+    serde_json::Value::Object(obj)
 }
 
 /// The `back`-th most recent user message text (0 = last), for
@@ -8254,22 +9076,188 @@ fn panel_close_btn(key: &str, icon_key: &str, panel_key: &'static str) -> El {
         .preserve_focus_on_press(true)
         .on_press(move |st: &mut State| {
             st.expanded.remove(panel_key);
+            reset_model_search(st);
         })
         .shrink()
         .child(delete_icon(icon_key, TEXT3))
 }
 
-/// `/models` picker panel (w360 above the composer): header + ×,
-/// optional "Use default" row, model rows (selected = raised +
-/// check, settings default carries a Default badge), footer hint.
-/// Selection applies to the NEXT message only via
-/// `TurnOptions.models` (see `turn_options_json`).
+/// `/models` panel keys, on `on_key_preview` (the earliest kit
+/// hook, outermost capture) on the panel card, scoped by step:
+/// Down/Up move the highlight among the current step's rows
+/// (wrapping). Step 1 (Models): Enter picks the highlighted row
+/// (else the first filtered row) and advances to step 2, edit keys
+/// reset the highlight and type through to the search field, and
+/// Esc first clears the query (and highlight) and stays open, then
+/// closes the panel and returns focus to the composer. Step 2
+/// (Thinking): Enter picks the highlighted option (else the active
+/// one) and closes the panel (`select_draft_effort`), Esc is Back
+/// to step 1, and text keys are swallowed (there is no field).
+/// Returns true = consumed.
+fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.expanded.contains(MODELS_PANEL_KEY) {
+        return false;
+    }
+    let filtered = filtered_model_options(s);
+    let chosen = picker_chosen_model(s);
+    let thinking = thinking_options_for(s, &chosen);
+    let n = match s.model_step {
+        ModelPickerStep::Models => filtered.len(),
+        ModelPickerStep::Thinking => thinking.len(),
+    };
+    match &ev.key {
+        Key::Down => {
+            if n > 0 {
+                let next = match s.model_sel.filter(|i| *i < n) {
+                    None => 0,
+                    Some(i) => (i + 1) % n,
+                };
+                s.model_sel = Some(next);
+            }
+            true
+        }
+        Key::Up => {
+            if n > 0 {
+                let next = match s.model_sel.filter(|i| *i < n) {
+                    None => n - 1,
+                    Some(i) => (i + n - 1) % n,
+                };
+                s.model_sel = Some(next);
+            }
+            true
+        }
+        Key::Enter => match s.model_step {
+            ModelPickerStep::Models => {
+                if n == 0 {
+                    return true;
+                }
+                let i = s.model_sel.filter(|&i| i < n).unwrap_or(0);
+                let picked = filtered[i].clone();
+                select_draft_model(s, Some(picked));
+                // The search field unmounts in step 2; move kit focus
+                // to the step container (autofocus alone loses to the
+                // composer's focus fallback).
+                tx.focus("models-thinking-step", false);
+                true
+            }
+            ModelPickerStep::Thinking => {
+                if n == 0 {
+                    return true;
+                }
+                let i = s
+                    .model_sel
+                    .filter(|&i| i < n)
+                    .or_else(|| thinking.iter().position(|o| o.active))
+                    .unwrap_or(0);
+                let wire = if thinking[i].value == "auto" {
+                    None
+                } else {
+                    Some(thinking[i].value.clone())
+                };
+                select_draft_effort(s, wire);
+                true
+            }
+        },
+        Key::Escape => match s.model_step {
+            ModelPickerStep::Thinking => {
+                back_to_models(s);
+                tx.focus("model-search", false);
+                true
+            }
+            ModelPickerStep::Models => {
+                if !s.model_query.text.is_empty() {
+                    // Clear query+highlight+step, keep the field focused.
+                    s.model_query.clear();
+                    s.model_sel = None;
+                    s.model_query.focused = true;
+                    true
+                } else {
+                    close_panels(s);
+                    s.draft.focused = true;
+                    tx.focus("composer", false);
+                    true
+                }
+            }
+        },
+        Key::Text(_) | Key::Backspace | Key::Delete => match s.model_step {
+            ModelPickerStep::Models => {
+                s.model_sel = None;
+                false
+            }
+            ModelPickerStep::Thinking => true,
+        },
+        _ => false,
+    }
+}
+
+/// `/models` picker panel (w360 above the composer), two steps:
+/// step 1 (Models) is a focused search field (live substring filter)
+/// plus model rows (selected = raised + check, settings default
+/// carries a Default badge, keyboard highlight ringed; optional
+/// "Use default" row); picking a model advances to step 2. Step 2
+/// (Thinking) replaces the list with the chosen model's thinking
+/// options as chips (Auto + ladder, active/keyboard-highlight
+/// raised), its header showing the model name and a "← Models"
+/// Back affordance. Both steps end with the footer summary of the
+/// one-shot selection. Selection applies to the NEXT message only
+/// via `TurnOptions` (see `turn_options_json`); picking a model
+/// advances to step 2, picking a thinking option closes the panel.
 fn models_panel(s: &State) -> Option<El> {
     if !s.expanded.contains(MODELS_PANEL_KEY) {
         return None;
     }
     let eff = effective_default_model(s);
-    let chosen = s.draft_model.clone().unwrap_or_else(|| eff.clone());
+    let chosen = picker_chosen_model(s);
+    let mut header = row().key("models-header").w_full().px(8.0).center_y();
+    header = match s.model_step {
+        ModelPickerStep::Models => header.child(
+            text("Model".to_string())
+                .font(body(13.0, 600.0))
+                .color(c(TEXT))
+                .grow(1.0),
+        ),
+        ModelPickerStep::Thinking => header
+            .child(
+                el().key("model-back")
+                    .role("button")
+                    .label("Back to models".to_string())
+                    .h(28.0)
+                    .px(8.0)
+                    .center()
+                    .radius(8.0)
+                    .hover_fill(c(BUBBLE_BOT))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .preserve_focus_on_press(true)
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        back_to_models(st);
+                        tx.focus("model-search", false);
+                    })
+                    .shrink()
+                    .child(
+                        text("\u{2190} Models".to_string())
+                            .font(body(13.0, 600.0))
+                            .color(c(TEXT)),
+                    ),
+            )
+            .child(
+                text(chosen.clone())
+                    .key("model-thinking-model")
+                    .ml(4.0)
+                    .font(body(13.0, 600.0))
+                    .color(c(TEXT))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+    };
+    header = header.child(panel_close_btn(
+        "models-close",
+        "models-close-icon",
+        MODELS_PANEL_KEY,
+    ));
     let mut card = col()
         .key("models-panel")
         .w(360.0)
@@ -8280,29 +9268,95 @@ fn models_panel(s: &State) -> Option<El> {
         .border(1.0, c(BORDER2))
         .transition(enter_snap())
         .motion(motion::POP)
-        .child(
-            row()
-                .key("models-header")
-                .w_full()
-                .px(8.0)
-                .center_y()
-                .child(
-                    text("Model".to_string())
-                        .font(body(13.0, 600.0))
-                        .color(c(TEXT))
-                        .grow(1.0),
-                )
-                .child(panel_close_btn(
-                    "models-close",
-                    "models-close-icon",
-                    MODELS_PANEL_KEY,
-                )),
-        );
-    if s.draft_model.is_some() && chosen != eff {
+        .on_key_preview(models_preview_key)
+        .child(header);
+    if s.model_step == ModelPickerStep::Models {
+        // Search field at the top of the panel (focused on open, like the
+        // centre-bot menu search): typing live-filters the rows below.
+        // Its focus ring mirrors that pill: 1.5px brightest while
+        // focused, 1px hairline otherwise.
+        let (search_bw, search_bc) = if s.model_query.focused {
+            (1.5, TEXT)
+        } else {
+            (1.0, BORDER2)
+        };
         card = card.child(
-            el().key("model-use-default")
+            text_input(&s.model_query, body(13.0, 400.0))
+                .key("model-search")
+                .label("Search models")
+                .placeholder("Search models\u{2026}", c(TEXT3))
+                .color(c(TEXT))
+                .align_y(Align::Center)
+                .w_full()
+                .h(36.0)
+                .px(10.0)
+                .mb(6.0)
+                .radius(8.0)
+                .fill(c(SURFACE2))
+                .border(search_bw, c(search_bc))
+                .motion(motion::SNAP)
+                .autofocus()
+                .on_edit(|st: &mut State| &mut st.model_query),
+        );
+        let filtered = filtered_model_options(s);
+        let kb_sel = s.model_sel.filter(|i| *i < filtered.len());
+        if s.draft_model.is_some() && chosen != eff {
+            card = card.child(
+                el().key("model-use-default")
+                    .role("button")
+                    .label("Use default".to_string())
+                    .w_full()
+                    .h(36.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(8.0)
+                    .hover_fill(c(BUBBLE_BOT))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .preserve_focus_on_press(true)
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        select_draft_model(st, None);
+                        tx.focus("models-thinking-step", false);
+                    })
+                    .child(
+                        text("Use default".to_string())
+                            .font(body(13.0, 600.0))
+                            .color(c(TEXT))
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        text(eff.clone())
+                            .font(body(13.0, 400.0))
+                            .color(c(TEXT3))
+                            .shrink(),
+                    ),
+            );
+        }
+        if filtered.is_empty() {
+            card = card.child(
+                text(format!("No models match \"{}\"", s.model_query.text))
+                    .key("model-empty")
+                    .h(36.0)
+                    .px(8.0)
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        }
+        for (pos, m) in filtered.iter().enumerate() {
+            let selected = *m == chosen;
+            let kb_highlighted = kb_sel == Some(pos);
+            let mc = m.clone();
+            let mut r = el()
+                .key(format!("model-item/{m}"))
                 .role("button")
-                .label("Use default".to_string())
+                .label(m.clone())
                 .w_full()
                 .h(36.0)
                 .px(8.0)
@@ -8313,85 +9367,134 @@ fn models_panel(s: &State) -> Option<El> {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .preserve_focus_on_press(true)
-                .on_press(|st: &mut State| select_draft_model(st, None))
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    select_draft_model(st, Some(mc.clone()));
+                    tx.focus("models-thinking-step", false);
+                })
                 .child(
-                    text("Use default".to_string())
+                    text(m.clone())
                         .font(body(13.0, 600.0))
                         .color(c(TEXT))
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
                         .truncate(),
-                )
-                .child(
-                    text(eff.clone())
-                        .font(body(13.0, 400.0))
-                        .color(c(TEXT3))
+                );
+            if *m == eff {
+                r = r.child(
+                    el().key(format!("model-default-badge/{m}"))
+                        .h(20.0)
+                        .px(6.0)
+                        .center()
+                        .radius(10.0)
+                        .fill(c(SURFACE2))
+                        .border(1.0, c(BORDER2))
+                        .shrink()
+                        .child(
+                            text("Default".to_string())
+                                .font(body(13.0, 400.0))
+                                .color(c(TEXT2)),
+                        ),
+                );
+            }
+            // The chosen model stays raised SURFACE2 (its check below);
+            // the keyboard-highlighted row gets the hover-step fill and a
+            // BORDER3 ring, so the two never fight (centre-menu rows).
+            if selected {
+                r = r.fill(c(SURFACE2));
+            } else if kb_highlighted {
+                r = r.fill(c(BUBBLE_BOT));
+            }
+            if kb_highlighted {
+                r = r.border(1.0, c(BORDER3));
+            }
+            if selected {
+                r = r.child(
+                    text("\u{2713}".to_string())
+                        .ml(8.0)
+                        .font(body(13.0, 700.0))
+                        .color(c(TEXT))
                         .shrink(),
-                ),
-        );
-    }
-    for m in model_picker_options(s) {
-        let selected = m == chosen;
-        let mc = m.clone();
-        let mut r = el()
-            .key(format!("model-item/{m}"))
-            .role("button")
-            .label(m.clone())
+                );
+            }
+            card = card.child(r);
+        }
+    } else {
+        // Step 2: the chosen model's thinking options replace the
+        // model list — Auto plus its ladder from the daemon metadata
+        // (settings fallback until it arrives), as neutral chips:
+        // active or keyboard-highlighted = raised step, never a wot
+        // colour. A stale unsupported stored effort offers no chip
+        // (switching models already resets it to Auto). The step
+        // container is focusable + autofocused on mount so panel
+        // keys keep working after the search field unmounts (the
+        // card's preview handler receives them as an ancestor).
+        let thinking = thinking_options_for(s, &chosen);
+        let kb_sel = s.model_sel.filter(|i| *i < thinking.len());
+        let mut step_col = col()
+            .key("models-thinking-step")
             .w_full()
-            .h(36.0)
-            .px(8.0)
-            .center_y()
-            .radius(8.0)
-            .hover_fill(c(BUBBLE_BOT))
-            .press_scale(0.97)
-            .token_press_motion(motion::INSTANT, motion::SNAP)
-            .motion(motion::SNAP)
-            .preserve_focus_on_press(true)
-            .on_press(move |st: &mut State| select_draft_model(st, Some(mc.clone())))
+            .focusable(true)
+            .autofocus()
             .child(
-                text(m.clone())
-                    .font(body(13.0, 600.0))
-                    .color(c(TEXT))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
+                text("Thinking".to_string())
+                    .key("model-effort-title")
+                    .ml(8.0)
+                    .mt(8.0)
+                    .mb(4.0)
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3)),
             );
-        if m == eff {
-            r = r.child(
-                el().key(format!("model-default-badge/{m}"))
-                    .h(20.0)
-                    .px(6.0)
+        let mut effort_row = row()
+            .key("model-effort-row")
+            .w_full()
+            .px(8.0)
+            .gap(4.0)
+            .flex_wrap();
+        for (pos, opt) in thinking.into_iter().enumerate() {
+            let wire = if opt.value == "auto" {
+                None
+            } else {
+                Some(opt.value.clone())
+            };
+            let raised = opt.active || kb_sel == Some(pos);
+            effort_row = effort_row.child(
+                el().key(format!("model-effort/{}", opt.value))
+                    .role("button")
+                    .label(opt.label.clone())
+                    .h(28.0)
+                    .px(10.0)
                     .center()
-                    .radius(10.0)
-                    .fill(c(SURFACE2))
-                    .border(1.0, c(BORDER2))
+                    .radius(14.0)
+                    .fill(c(if raised { BUBBLE_BOT } else { SURFACE2 }))
+                    .border(1.0, c(if raised { BORDER3 } else { BORDER2 }))
+                    .hover_fill(c(BUBBLE_BOT))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .preserve_focus_on_press(true)
+                    .on_press(move |st: &mut State| select_draft_effort(st, wire.clone()))
                     .shrink()
                     .child(
-                        text("Default".to_string())
-                            .font(body(13.0, 400.0))
-                            .color(c(TEXT2)),
+                        text(opt.label.clone())
+                            .font(body(13.0, if raised { 600.0 } else { 400.0 }))
+                            .color(c(if raised { TEXT } else { TEXT2 })),
                     ),
             );
         }
-        if selected {
-            r = r.fill(c(SURFACE2)).child(
-                text("\u{2713}".to_string())
-                    .ml(8.0)
-                    .font(body(13.0, 700.0))
-                    .color(c(TEXT))
-                    .shrink(),
-            );
-        }
-        card = card.child(r);
+        step_col = step_col.child(effort_row);
+        card = card.child(step_col);
     }
     card = card.child(
-        text("Applies to your next message".to_string())
+        text(draft_selection_summary(s))
+            .key("models-selection-summary")
             .ml(8.0)
-            .mt(4.0)
+            .mt(8.0)
             .font(body(13.0, 400.0))
-            .color(c(TEXT3)),
+            .color(c(TEXT3))
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
     );
     Some(row().key("models-panel-row").w_full().center().child(card))
 }
@@ -9667,6 +10770,38 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let mut right_head = row().key("head-right").gap(8.0).center_y();
     let menu_open = s.expanded.contains("header-menu-open");
     let mut menu_slot = el().key("header-menu-slot").w_full().h(0.0);
+    // Docked routines rail toggle: the monitor icon at the chat header's
+    // right (reference "{Bot}'s computer"), also present on the Jobs page.
+    // Same 32px slot/size in both states, left of the overflow button
+    // (which stays pinned at the right edge), so opening never shifts it.
+    if matches!(s.page, Page::Chat | Page::Jobs) {
+        let rail_open = s.jobs.rail_open;
+        right_head = right_head.child(
+            el().key("jobs-rail-toggle")
+                .role("button")
+                .label(if rail_open {
+                    "Close routines".to_string()
+                } else {
+                    "Routines".to_string()
+                })
+                .size(32.0, 32.0)
+                .center()
+                .radius(16.0)
+                .fill(if rail_open { c(SURFACE2) } else { c(SURFACE) })
+                .border(1.0, if rail_open { c(BORDER3) } else { c(BORDER2) })
+                .hover_fill(c(SURFACE2))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(|st: &mut State| jobs_page::toggle_rail(st))
+                .shrink()
+                .child(nav_icon(
+                    NavIcon::Monitor,
+                    "jobs-rail-toggle-icon",
+                    if rail_open { TEXT } else { TEXT2 },
+                )),
+        );
+    }
     if s.page == Page::Chat {
         if let Some(x) = ses {
             if x.status == "paused" {
@@ -9791,8 +10926,13 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         let mut idx = 0usize;
         while idx < x.items.len() {
             if Some(idx) == run_start {
-                stream_inner = stream_inner
-                    .child(latest_avatar_view(chat_bot, working, face_expr, accent_hex));
+                stream_inner = stream_inner.child(latest_avatar_view(
+                    chat_bot,
+                    working,
+                    face_expr,
+                    x.settle_gen,
+                    accent_hex,
+                ));
             }
             if let Some(&(start, end)) = range_by_start.get(&idx) {
                 stream_inner = stream_inner.child(tool_group_view(s, x, start, end, accent_hex));
@@ -9829,12 +10969,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             let _ = i;
         }
         if x.status == "running" {
-            let running_tool = x.items.iter().rev().find_map(|it| match it {
-                Item::Tool {
-                    ok: None, label, ..
-                } => Some(label.clone()),
-                _ => None,
-            });
+            let running_tool = running_tool_label(x);
             let verb: String = if ses.map(|y| y.streaming_turn.is_some()).unwrap_or(false) {
                 "Writing".into()
             } else if let Some(label) = running_tool {
@@ -9849,8 +10984,13 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             };
             let verb = thinking_label(&verb, x.run_started_t, s.clock_t);
             if run_start.is_none() {
-                stream_inner = stream_inner
-                    .child(latest_avatar_view(chat_bot, working, face_expr, accent_hex));
+                stream_inner = stream_inner.child(latest_avatar_view(
+                    chat_bot,
+                    working,
+                    face_expr,
+                    x.settle_gen,
+                    accent_hex,
+                ));
             }
             stream_inner = stream_inner.child(thinking_row(&verb));
         }
@@ -10113,31 +11253,88 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     if s.page == Page::Chat {
         if let Some(x) = ses {
             if !x.queue.is_empty() {
+                // Composer-anchored queue rows: one compact 36px row per
+                // queued message in the same centred 720px column as the
+                // composer bar below (same px24 gutter, same SURFACE /
+                // BORDER2 pill tokens), stacked at a 6px gap in the
+                // bottom-anchored slot above the bar — the stream above
+                // absorbs the height, so the bar's own rect never moves
+                // when the queue mounts/unmounts. Row anatomy: drawn
+                // clock glyph (the Jobs nav icon) + one-line ellipsised
+                // muted text + two icon-only 28px actions (paper-plane
+                // send-now, × remove; `.label` + `.help` tooltips carry
+                // the verbs — no pill text).
                 let mut qcol = col().key("queue").w_full().px(24.0).gap(6.0).pb(6.0);
                 for (i, q) in x.queue.iter().enumerate() {
                     let (qid, sid) = (q.id.clone(), x.id.clone());
                     let (qid2, sid2) = (q.id.clone(), x.id.clone());
                     qcol = qcol.child(
-                    row().key(format!("queue/{}", q.id)).w_full().gap(8.0).center_y()
-                        .transition(enter_snap())
-                        .enter_delay(i as f32 * 0.05)
-                        .enter_in_instant()
-                        .child(text(q.text.clone()).font(body(13.0, 400.0)).color(c(TEXT3)).grow(1.0).shrink().min_w(0.0).truncate())
-                        .child(pill_button(format!("queue-now/{}", q.id), "Send now".into(), false, move |st: &mut State| {
-                            if !st.demo {
-                                let _ = send_op(st, serde_json::json!({ "type": "send_queued_now", "session": sid, "id": qid }));
-                            }
-                        }))
-                        .child(pill_button(format!("queue-del/{}", q.id), "Remove".into(), false, move |st: &mut State| {
-                            if st.demo {
-                                if let Some(ss) = st.session_mut(&sid2) {
-                                    ss.queue.retain(|y| y.id != qid2);
-                                }
-                            } else {
-                                let _ = send_op(st, serde_json::json!({ "type": "remove_queued", "session": sid2, "id": qid2 }));
-                            }
-                        })),
-                );
+                        row()
+                            .key(format!("queue-centre/{}", q.id))
+                            .w_full()
+                            .center()
+                            .child(
+                                row()
+                                    .key(format!("queue/{}", q.id))
+                                    .w_full()
+                                    .max_w(720.0)
+                                    .h(36.0)
+                                    .px(8.0)
+                                    .gap(8.0)
+                                    .center_y()
+                                    .radius(18.0)
+                                    .fill(c(SURFACE))
+                                    .border(1.0, c(BORDER2))
+                                    .transition(enter_snap())
+                                    .enter_delay(i as f32 * 0.05)
+                                    .enter_in_instant()
+                                    .child(nav_icon(
+                                        NavIcon::Jobs,
+                                        &format!("queue-clock/{}", q.id),
+                                        TEXT3,
+                                    ))
+                                    .child(
+                                        text(q.text.clone())
+                                            .key(format!("queue-text/{}", q.id))
+                                            .font(body(13.0, 400.0))
+                                            .color(c(TEXT3))
+                                            .grow(1.0)
+                                            .shrink()
+                                            .min_w(0.0)
+                                            .truncate(),
+                                    )
+                                    .child(queue_icon_button(
+                                        format!("queue-now/{}", q.id),
+                                        "Send now",
+                                        queue_send_icon(
+                                            &format!("queue-send-icon/{}", q.id),
+                                            TEXT2,
+                                        ),
+                                        move |st: &mut State| {
+                                            if !st.demo {
+                                                let _ = send_op(st, serde_json::json!({ "type": "send_queued_now", "session": sid, "id": qid }));
+                                            }
+                                        },
+                                    ))
+                                    .child(queue_icon_button(
+                                        format!("queue-del/{}", q.id),
+                                        "Remove",
+                                        queue_remove_icon(
+                                            &format!("queue-remove-icon/{}", q.id),
+                                            TEXT2,
+                                        ),
+                                        move |st: &mut State| {
+                                            if st.demo {
+                                                if let Some(ss) = st.session_mut(&sid2) {
+                                                    ss.queue.retain(|y| y.id != qid2);
+                                                }
+                                            } else {
+                                                let _ = send_op(st, serde_json::json!({ "type": "remove_queued", "session": sid2, "id": qid2 }));
+                                            }
+                                        },
+                                    )),
+                            ),
+                    );
                 }
                 main = main.child(qcol);
             }
@@ -10248,10 +11445,19 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .placeholder(placeholder, c(MUTED))
         .color(c(TEXT))
         .align_y(Align::Center)
-        .grow(1.0)
+        .w_full()
         .shrink()
         .min_w(0.0)
-        .h(44.0)
+        // `text_input` wraps only at spaces by default (its
+        // `wrap_anywhere` is set for secure fields only), so a long
+        // unbroken word's min-content is the whole word: the glyphs
+        // paint past the field, over the Send slot and out of the
+        // window. `El::wrap_anywhere` breaks inside a word only when
+        // the word alone would overflow the line and lowers the
+        // min-content width (rune `el/text/wrap.rs`); with the
+        // shrink/min_w(0) above the row can then keep the field
+        // inside the bar. Spaced text wraps exactly as before.
+        .wrap_anywhere()
         .px(8.0)
         .pill_style(|_id| {
             PillStyle::new()
@@ -10276,6 +11482,17 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .on_key_preview(composer_preview_key)
         .on_input_key(composer_on_key)
         .on_submit(send_current);
+    // Growth: the kit `auto_grow` viewport fits the field to its wrapped
+    // lines (1..`COMPOSER_MAX_LINES`), then scrolls inside with the caret
+    // kept in view, so the bar grows in height instead of the text
+    // overflowing horizontally or painting over the Send slot. The
+    // viewport takes the row's flexible width; the field keeps its key
+    // and handlers (attached above, per `auto_grow`'s contract).
+    let field = auto_grow(field, 1, COMPOSER_MAX_LINES)
+        .key("composer-scroll")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
     // Focus expansion: unfocused the bar rests at 0.98 paint scale
     // (layout box unchanged; kit scale pivots about the centre) and
     // expands to 1.0 on field focus while a pinned TEXT ring fades
@@ -10300,7 +11517,12 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .key("composer-bar")
         .w_full()
         .max_w(720.0)
-        .h(56.0)
+        // Height follows the auto-grown field (plus this 6px vertical
+        // padding): 56px at one line, capped at `COMPOSER_BAR_MAX_H`
+        // once the field scrolls internally.
+        .min_h(COMPOSER_BAR_MIN_H)
+        .max_h(COMPOSER_BAR_MAX_H)
+        .py(6.0)
         .px(8.0)
         .gap(6.0)
         .center_y()
@@ -10320,11 +11542,23 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             &COMPOSER_REST_BEATS
         }));
     }
-    if let Some(m) = &s.draft_model {
+    // Visible whenever a one-shot model OR effort is armed (effort
+    // alone rides the saved default model), showing `model` plus
+    // `\u{00b7} <effort label>` when an effort is armed; pressing it
+    // reopens the picker on the same selection.
+    let label_model = s
+        .draft_model
+        .clone()
+        .or_else(|| s.draft_effort.as_ref().map(|_| effective_default_model(s)));
+    if let Some(m) = &label_model {
+        let label_text = match &s.draft_effort {
+            Some(w) => format!("{m} \u{00b7} {}", settings_page::effort_wire_label(w)),
+            None => m.clone(),
+        };
         composer = composer.child(
             el().key("composer-model-label")
                 .role("button")
-                .label(m.clone())
+                .label(label_text.clone())
                 .h(28.0)
                 .px(8.0)
                 .center()
@@ -10337,7 +11571,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .on_press(|st: &mut State| open_panel(st, MODELS_PANEL_KEY))
                 .shrink()
                 .child(
-                    text(m.clone())
+                    text(label_text)
                         .font(body(13.0, 400.0))
                         .color(c(TEXT3))
                         .shrink()
@@ -10384,7 +11618,12 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         main = main.child(zone);
     }
 
-    // Root: sidebar | divider | main (+ wot-admin modal overlay when open).
+    // Root: sidebar | divider | main | divider | docked rail (when open).
+    // The rail is an in-flow third column (300px), never an overlay: Chat
+    // transcript/composer narrow into the middle column and stay usable,
+    // the centre pill re-centres within that column, and the Jobs table
+    // squeezes beside it — its Actions are narrowed to, never covered.
+    // Closed, the row is exactly sidebar | divider | main as before.
     let mut root = row()
         .key("root")
         .w_full()
@@ -10393,6 +11632,17 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .child(side)
         .child(el().key("divider").w(1.0).h_full().fill(c(BORDER)))
         .child(main);
+    if s.jobs.rail_open && matches!(s.page, Page::Chat | Page::Jobs) {
+        root = root
+            .child(
+                el().key("jobs-rail-divider")
+                    .w(1.0)
+                    .h_full()
+                    .fill(c(BORDER))
+                    .shrink(),
+            )
+            .child(jobs_page::rail_panel(s));
+    }
     if s.wot_admin.open {
         root = root.child(
             el().key("modal-overlay")
@@ -10437,6 +11687,55 @@ fn main() {
                     Some("memory {\"action\":\"recall\",\"query\":\"launch\"}"),
                 )
             }),
+            // Per-activity blob proofs (docs/built-anim/blob-*.png): the
+            // chat's latest face runs one tool kind; the sidebar shows the
+            // other kinds side by side (set 0 or set 1).
+            ("blob-thinking", |s: &mut State| {
+                expressions_scene_set(s, None, 1)
+            }),
+            ("blob-replying", |s: &mut State| {
+                expressions_scene_set(s, None, 1);
+                if let Some(x) = s.cur_mut() {
+                    x.streaming_turn = Some("t5".into());
+                }
+            }),
+            ("blob-bash", |s: &mut State| {
+                expressions_scene_set(s, Some("bash {\"command\":\"make test\"}"), 1)
+            }),
+            ("blob-memory", |s: &mut State| {
+                expressions_scene_set(
+                    s,
+                    Some("memory {\"action\":\"recall\",\"query\":\"launch\"}"),
+                    0,
+                )
+            }),
+            ("blob-edit", |s: &mut State| {
+                expressions_scene_set(s, Some("edit {\"path\":\"launch.md\"}"), 1)
+            }),
+            ("blob-read", |s: &mut State| {
+                expressions_scene_set(s, Some("grep {\"pattern\":\"launch\"}"), 1)
+            }),
+            ("blob-skill", |s: &mut State| {
+                expressions_scene_set(s, Some("skill {\"action\":\"load\"}"), 1)
+            }),
+            ("blob-http", |s: &mut State| {
+                expressions_scene_set(s, Some("http {\"url\":\"https://x.dev\"}"), 0)
+            }),
+            ("blob-mcp", |s: &mut State| {
+                expressions_scene_set(s, Some("mcp__github__list_issues {}"), 0)
+            }),
+            ("blob-delegate", |s: &mut State| {
+                expressions_scene_set(s, Some("delegate {\"task\":\"draft\"}"), 0)
+            }),
+            ("blob-secret", |s: &mut State| {
+                expressions_scene_set(s, Some("secret {\"name\":\"MAIL_KEY\"}"), 0)
+            }),
+            ("blob-idle", |s: &mut State| {
+                if let Some(x) = s.cur_mut() {
+                    x.approvals.clear();
+                    x.status = "idle".into();
+                }
+            }),
             // Long transcript stuck to the bottom: proves the top fade
             // under the header/pill (docs/built8/top-fade.png).
             ("long", |s: &mut State| {
@@ -10474,11 +11773,64 @@ fn main() {
                     x.paused_reason = Some("stuck detector: 4 identical tool calls".into());
                 }
             }),
+            // Queued messages mid-turn (docs/built-queue/queue.png): two
+            // compact icon rows above the composer, the second long
+            // enough to ellipsise inside its row.
+            ("queue-ui", |s: &mut State| {
+                s.sel = Sel::Session("demo-launch".into());
+                if let Some(x) = s.cur_mut() {
+                    x.approvals.clear();
+                    x.status = "running".into();
+                    x.queue = vec![
+                        QueuedMsg {
+                            id: "q1".into(),
+                            text: "thank you".into(),
+                        },
+                        QueuedMsg {
+                            id: "q2".into(),
+                            text: "also ping @Social Bot when the replies slow down, \
+                                   and add the exact counts from the thread to the \
+                                   launch note so the morning summary has the real \
+                                   numbers in it"
+                                .into(),
+                        },
+                    ];
+                }
+            }),
             ("settings", |s: &mut State| s.page = Page::Settings),
             ("memory", |s: &mut State| s.page = Page::Memory),
+            // Memory variant M3 (master-detail) proof frames
+            // (docs/built-memory/m3-*.png): main = first fact selected,
+            // selected = Preference fact #11 selected with detail actions.
+            ("memory-v3-main", |s: &mut State| memory_v3_scene(s, None)),
+            ("memory-v3-selected", |s: &mut State| {
+                memory_v3_scene(s, Some(11))
+            }),
             ("skills", |s: &mut State| s.page = Page::Skills),
             ("mcp", |s: &mut State| s.page = Page::Mcp),
             ("jobs", |s: &mut State| s.page = Page::Jobs),
+            // Jobs winner (docked rail): rail preset open at each drill
+            // level over the demo Chat column / Jobs table.
+            ("jobs-win-chat", |s: &mut State| {
+                s.page = Page::Chat;
+                jobs_page::show_rail_scene(s, 1, None, None);
+            }),
+            ("jobs-win-runs", |s: &mut State| {
+                s.page = Page::Chat;
+                jobs_page::show_rail_scene(s, 2, Some("j1"), None);
+            }),
+            ("jobs-win-agent", |s: &mut State| {
+                s.page = Page::Chat;
+                jobs_page::show_rail_scene(s, 3, Some("j1"), Some("r3"));
+            }),
+            ("jobs-win-script", |s: &mut State| {
+                s.page = Page::Chat;
+                jobs_page::show_rail_scene(s, 3, Some("j2"), Some("r2"));
+            }),
+            ("jobs-win-jobs", |s: &mut State| {
+                s.page = Page::Jobs;
+                jobs_page::show_rail_scene(s, 1, None, None);
+            }),
             ("secrets", |s: &mut State| s.page = Page::Secrets),
             ("persona", |s: &mut State| {
                 wot_admin::open_edit(s, "launch-bot")
@@ -10557,6 +11909,17 @@ mod tests {
         let ses = r.state.cur().expect("session");
         assert!(matches!(ses.items.last(), Some(Item::Assistant { .. })));
         assert_eq!(ses.status, "idle");
+    }
+
+    #[test]
+    fn pill_non_primary_hover_is_not_white() {
+        // Regression ("Dream now" bug): a dark non-primary pill hovered
+        // to #ffffff while its near-white TEXT label stayed — invisible.
+        // Primary keeps the white hover (near-black label); non-primary
+        // hovers one surface step up on SURFACE2 with the TEXT label.
+        assert_eq!(pill_hover_fill(true), "#ffffff");
+        assert_eq!(pill_hover_fill(false), SURFACE2);
+        assert_ne!(pill_hover_fill(false), "#ffffff");
     }
 
     #[test]
@@ -11516,7 +12879,9 @@ mod tests {
         {
             let ses = st.session_mut("demo-launch").expect("demo session");
             ses.approvals.clear();
-            ses.status = "idle".into();
+            // A running tool only animates in a running session (the
+            // executing-tool rule), so the fixture really runs.
+            ses.status = "running".into();
             ses.streaming_turn = None;
             ses.items = vec![
                 Item::User {
@@ -11629,7 +12994,9 @@ mod tests {
             {
                 let ses = st.session_mut("demo-launch").expect("demo session");
                 ses.approvals.clear();
-                ses.status = "idle".into();
+                // A running tool only animates in a running session (the
+                // executing-tool rule), so the fixture really runs.
+                ses.status = "running".into();
                 ses.streaming_turn = None;
                 ses.items = items;
             }
@@ -12364,6 +13731,379 @@ mod tests {
             menu[0] + menu[2] <= overflow[0] || menu[1] >= overflow[1] + overflow[3],
             "menu does not cover overflow button: menu {menu:?} overflow {overflow:?}"
         );
+    }
+
+    fn jobs_rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.rect)
+            .unwrap_or_else(|| panic!("element {key} present"))
+    }
+
+    fn jobs_centre_x(rect: [f32; 4]) -> f32 {
+        rect[0] + rect[2] / 2.0
+    }
+
+    fn jobs_click(r: &mut Runtime<State>, key: &str) {
+        let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        // Let the docked column's relayout settle (the flex allocation
+        // lands at once, content re-measures over the next frames).
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn docked_rail_narrows_chat_column_and_close_restores_layout() {
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("jobs-rail").is_none(), "rail closed at start");
+        assert!(!r.state.jobs.rail_open, "rail state closed by default");
+        let sidebar_closed = jobs_rect_of(&r, "sidebar");
+        // Main-pane column bounds are derived from the allocated row
+        // (sidebar + 1px divider .. window/rail edge): the kit reports a
+        // grow child's rect at its measured content width, not its flex
+        // allocation, so allocation is what the sibling rects prove.
+        let main_left = sidebar_closed[0] + sidebar_closed[2] + 1.0;
+        let main_closed_centre = (main_left + 1280.0) / 2.0;
+        let composer_closed = jobs_rect_of(&r, "composer-bar");
+        // Closed: the composer centres on the (full) main pane.
+        assert!(
+            (jobs_centre_x(composer_closed) - main_closed_centre).abs() < 2.0,
+            "closed composer centred in main: composer {composer_closed:?} centre {main_closed_centre}"
+        );
+        // Open via the real chat-header monitor toggle.
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert!(r.state.jobs.rail_open, "toggle opens the rail");
+        let rail = jobs_rect_of(&r, "jobs-rail");
+        // Allocated main column: sidebar+divider .. rail-divider.
+        let main_open_right = rail[0] - 1.0;
+        let main_open_centre = (main_left + main_open_right) / 2.0;
+        let sidebar_open = jobs_rect_of(&r, "sidebar");
+        let composer_open = jobs_rect_of(&r, "composer-bar");
+        let pill_open = jobs_rect_of(&r, "centre-bot-pill");
+        let stream_open = jobs_rect_of(&r, "stream-wrap");
+        // Docked third column: 300px, right edge on the window edge, a 1px
+        // divider between main and rail; sidebar untouched.
+        assert!((rail[2] - 300.0).abs() < 1.0, "rail width 300: {rail:?}");
+        assert!(
+            (rail[0] + rail[2] - 1280.0).abs() < 1.0,
+            "rail right edge on window edge: {rail:?}"
+        );
+        assert!(
+            (rail[0] - main_open_right - 1.0).abs() < 1.5,
+            "divider between main and rail: main right {main_open_right} rail {rail:?}"
+        );
+        assert_eq!(sidebar_open, sidebar_closed, "sidebar unmoved");
+        // Chat column narrowed into the middle: composer and transcript
+        // sit wholly inside the (smaller) main pane and re-centre on it.
+        assert!(
+            composer_open[0] >= main_left - 0.5
+                && composer_open[0] + composer_open[2] <= main_open_right + 0.5,
+            "composer inside chat column: composer {composer_open:?} column {main_left}..{main_open_right}"
+        );
+        assert!(
+            (jobs_centre_x(composer_open) - main_open_centre).abs() < 2.0,
+            "open composer centred in narrowed main: composer {composer_open:?} centre {main_open_centre}"
+        );
+        assert!(
+            (jobs_centre_x(pill_open) - main_open_centre).abs() < 2.0,
+            "centre pill centred in narrowed main: pill {pill_open:?} centre {main_open_centre}"
+        );
+        assert!(
+            stream_open[0] >= main_left - 0.5
+                && stream_open[0] + stream_open[2] <= main_open_right + 0.5,
+            "transcript inside chat column: stream {stream_open:?} column {main_left}..{main_open_right}"
+        );
+        // The column really narrowed (composer centre moved left ~150px).
+        assert!(
+            jobs_centre_x(composer_closed) - jobs_centre_x(composer_open) > 100.0,
+            "composer shifted left into middle column"
+        );
+        // L1 reference anatomy is mounted.
+        assert!(r.find("jobs-rail-preview").is_some(), "preview card");
+        assert!(r.find("jobs-rail-job/j1").is_some(), "routines rows");
+        assert!(r.find("jobs-rail-new").is_some(), "+ New routine footer");
+        // Footer pill carries the standard pill-button height token (the
+        // same metrics `pill_button` reads), not a one-off size.
+        let new_btn = jobs_rect_of(&r, "jobs-rail-new");
+        assert!(
+            (new_btn[3] - PILL_BUTTON_HEIGHT).abs() < 1.0,
+            "+ New routine height is the standard pill height: {new_btn:?}"
+        );
+        // X in the rail header closes it and layout returns to today's main.
+        jobs_click(&mut r, "jobs-rail-close");
+        assert!(!r.state.jobs.rail_open, "X closes the rail");
+        r.frame(1.0 / 60.0);
+        assert!(r.find("jobs-rail").is_none(), "rail unmounted when closed");
+        let composer_back = jobs_rect_of(&r, "composer-bar");
+        assert!(
+            (composer_back[0] - composer_closed[0]).abs() < 2.0
+                && (composer_back[2] - composer_closed[2]).abs() < 2.0,
+            "composer restored to closed layout: {composer_back:?} vs {composer_closed:?}"
+        );
+        assert!(
+            (jobs_centre_x(composer_back) - main_closed_centre).abs() < 2.0,
+            "composer centre = main-pane centre when closed"
+        );
+    }
+
+    #[test]
+    fn docked_rail_on_jobs_page_keeps_table_actions_visible() {
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        r.state.page = Page::Jobs;
+        jobs_page::show_rail_scene(&mut r.state, 1, None, None);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.state.jobs.rail_open && r.state.page == Page::Jobs);
+        let rail = jobs_rect_of(&r, "jobs-rail");
+        let sidebar = jobs_rect_of(&r, "sidebar");
+        // Allocated main column (see the Chat docked test): sidebar+divider
+        // .. rail-divider. The table squeezes inside it; Actions are
+        // narrowed to, never covered by the rail.
+        let main_left = sidebar[0] + sidebar[2] + 1.0;
+        let main_right = rail[0] - 1.0;
+        let table = jobs_rect_of(&r, "jobs-table");
+        let actions = jobs_rect_of(&r, "jobs-row-actions/j1");
+        let actions2 = jobs_rect_of(&r, "jobs-row-actions/j2");
+        assert!((rail[2] - 300.0).abs() < 1.0, "rail width 300: {rail:?}");
+        assert!(
+            (rail[0] - main_right - 1.0).abs() < 1.5,
+            "rail docked after main, not over it: main right {main_right} rail {rail:?}"
+        );
+        for (label, a) in [("j1", actions), ("j2", actions2)] {
+            assert!(
+                a[0] + a[2] <= main_right + 0.5,
+                "{label} Actions inside main pane: {a:?} main right {main_right}"
+            );
+            assert!(
+                a[0] + a[2] < rail[0] - 0.5,
+                "{label} Actions not covered by rail: {a:?} rail {rail:?}"
+            );
+            assert!(
+                a[0] >= main_left - 0.5,
+                "{label} Actions start inside main pane: {a:?}"
+            );
+        }
+        assert!(
+            table[0] + table[2] <= main_right + 0.5,
+            "table inside main pane: {table:?} main right {main_right}"
+        );
+    }
+
+    #[test]
+    fn rail_gear_opens_jobs_then_closes_rail_and_monitor_reopens() {
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.page, Page::Chat, "starts on Chat");
+        // Open the rail from Chat via the header monitor toggle.
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert!(r.state.jobs.rail_open, "monitor opens the rail");
+        assert!(r.find("jobs-rail-gear").is_some(), "gear in rail header");
+        // First gear press (not on Jobs): navigate to Jobs, rail stays open.
+        jobs_click(&mut r, "jobs-rail-gear");
+        assert_eq!(r.state.page, Page::Jobs, "gear navigates to Jobs");
+        assert!(r.state.jobs.rail_open, "rail stays open beside Jobs");
+        let rail = jobs_rect_of(&r, "jobs-rail");
+        assert!((rail[2] - 300.0).abs() < 1.0, "rail rect present: {rail:?}");
+        let table_open = jobs_rect_of(&r, "jobs-table");
+        // Second gear press (already on Jobs): close the rail, stay on Jobs.
+        jobs_click(&mut r, "jobs-rail-gear");
+        assert_eq!(r.state.page, Page::Jobs, "still on Jobs after close");
+        assert!(!r.state.jobs.rail_open, "second gear press closes the rail");
+        assert!(r.find("jobs-rail").is_none(), "rail unmounted when closed");
+        let table_closed = jobs_rect_of(&r, "jobs-table");
+        assert!(
+            table_closed[2] > table_open[2] + 200.0,
+            "main column back to full width: open {table_open:?} closed {table_closed:?}"
+        );
+        // Monitor toggle (Jobs header) reopens the rail.
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert_eq!(r.state.page, Page::Jobs, "monitor keeps Jobs page");
+        assert!(r.state.jobs.rail_open, "monitor reopens the rail");
+        assert!(r.find("jobs-rail").is_some(), "rail remounted");
+    }
+
+    #[test]
+    fn rail_row_clicks_drill_l1_l2_l3_and_back() {
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert_eq!(r.state.jobs.rail_level, 1);
+        assert!(r.find("jobs-rail-preview").is_some(), "preview card at L1");
+        assert!(r.find("jobs-rail-running/r1").is_some(), "running pinned");
+        // L1 -> L2 (agent job) -> L3 (agent run: report + Open transcript).
+        jobs_click(&mut r, "jobs-rail-job/j1");
+        assert_eq!(r.state.jobs.rail_level, 2, "job row drills to runs");
+        assert!(r.find("jobs-rail-run/r3").is_some(), "runs listed");
+        jobs_click(&mut r, "jobs-rail-run/r3");
+        assert_eq!(r.state.jobs.rail_level, 3, "run row drills to detail");
+        assert!(
+            r.find("jobs-rail-open-transcript").is_some(),
+            "agent L3 has Open transcript"
+        );
+        assert!(r.find("jobs-rail-report").is_some(), "agent report shown");
+        // Back out to L1, then the script path L1 -> L2 -> L3.
+        jobs_click(&mut r, "jobs-rail-back-runs");
+        assert_eq!(r.state.jobs.rail_level, 2);
+        jobs_click(&mut r, "jobs-rail-back-routines");
+        assert_eq!(r.state.jobs.rail_level, 1);
+        jobs_click(&mut r, "jobs-rail-job/j2");
+        assert_eq!(r.state.jobs.rail_level, 2);
+        jobs_click(&mut r, "jobs-rail-run/r2");
+        assert_eq!(r.state.jobs.rail_level, 3);
+        assert!(r.find("jobs-rail-script-block").is_some(), "script shown");
+        assert!(r.find("jobs-rail-output").is_some(), "output shown");
+        assert!(r.find("jobs-rail-copy/r2").is_some(), "real Copy present");
+    }
+
+    #[test]
+    fn rail_l3_cancel_only_for_runs_with_a_session() {
+        // Preset before the first frame (like the demo scenes): external
+        // state mutation alone does not force a Runtime rebuild.
+        // Agent run r1 is running and has a transcript session: Cancel and
+        // Open transcript both offered.
+        let mut r = rt();
+        jobs_page::show_rail_scene(&mut r.state, 3, Some("j1"), Some("r1"));
+        r.frame(0.0);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("jobs-rail-cancel/r1").is_some(),
+            "running agent run offers Cancel"
+        );
+        assert!(r.find("jobs-rail-open-transcript").is_some());
+        // Script run r2 (no session), forced running: backend CancelRun
+        // always fails for script runs, so no Cancel anywhere — not in
+        // L3, and the L1 preview action is View run only.
+        let mut r = rt();
+        jobs_page::show_rail_scene(&mut r.state, 3, Some("j2"), Some("r2"));
+        if let Some(run) = r.state.jobs.runs.iter_mut().find(|x| x.id == "r2") {
+            run.status = "running".to_string();
+            run.finished_ms = None;
+        }
+        r.frame(0.0);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("jobs-rail-cancel/r2").is_none(),
+            "no Cancel for a running script run at L3"
+        );
+        assert!(r.find("jobs-rail-script-block").is_some(), "script shown");
+        assert!(r.find("jobs-rail-output").is_some(), "output shown");
+        // Same script run at L1: preview offers View run, never Cancel.
+        let mut r = rt();
+        jobs_page::show_rail_scene(&mut r.state, 1, None, None);
+        if let Some(run) = r.state.jobs.runs.iter_mut().find(|x| x.id == "r2") {
+            run.status = "running".to_string();
+            run.finished_ms = None;
+        }
+        if let Some(run) = r.state.jobs.runs.iter_mut().find(|x| x.id == "r1") {
+            run.status = "succeeded".to_string();
+        }
+        r.frame(0.0);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("jobs-rail-preview").is_some(), "preview card");
+        assert!(
+            r.find("jobs-rail-cancel/r2").is_none(),
+            "no Cancel for a script run at L1/preview"
+        );
+    }
+
+    #[test]
+    fn bot_switch_resets_rail_selection() {
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        jobs_page::show_rail_scene(&mut r.state, 3, Some("j1"), Some("r3"));
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.jobs.rail_level, 3);
+        assert_eq!(r.state.jobs.selected_job.as_deref(), Some("j1"));
+        // Real sidebar bot switch: poll sees the display-bot change and
+        // resets the drill before refetching for the new wot.
+        jobs_click(&mut r, "botrow/data-bot");
+        assert_eq!(r.state.draft_bot, "data-bot");
+        assert_eq!(r.state.jobs.selected_job, None, "job selection cleared");
+        assert_eq!(r.state.jobs.selected_run, None, "run selection cleared");
+        assert_eq!(r.state.jobs.rail_level, 1, "drill back at routines");
+        assert!(r.state.jobs.rail_open, "rail itself stays open");
+        assert!(
+            r.find("jobs-rail-l1").is_some(),
+            "rail renders the new wot's routines level"
+        );
+    }
+
+    #[test]
+    fn jobs_table_actions_stay_in_main_at_900px_with_rail_open() {
+        // Minimum window (900x600) with the docked rail open: sidebar 260 +
+        // main + divider + rail 300 leaves a ~338px main column. Every
+        // row's Actions (Run/Pause/Delete pills) must stay inside it —
+        // columns squeeze/truncate, Actions are never covered or hidden.
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut r = Runtime::new(demo_state(), view, (900.0, 600.0), env);
+        r.poll = Some(poll);
+        r.state.page = Page::Jobs;
+        jobs_page::show_rail_scene(&mut r.state, 1, None, None);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        let rail = jobs_rect_of(&r, "jobs-rail");
+        let sidebar = jobs_rect_of(&r, "sidebar");
+        let main_left = sidebar[0] + sidebar[2] + 1.0;
+        let main_right = rail[0] - 1.0;
+        assert!((rail[2] - 300.0).abs() < 1.0, "rail stays 300px: {rail:?}");
+        assert!(
+            (rail[0] + rail[2] - 900.0).abs() < 1.0,
+            "rail right edge on 900px window edge: {rail:?}"
+        );
+        for jid in ["j1", "j2", "j3", "j4"] {
+            for key in [
+                format!("jobs-row-actions/{jid}"),
+                format!("jobs-row-run/{jid}"),
+                format!("jobs-row-toggle/{jid}"),
+                format!("jobs-row-delete/{jid}"),
+            ] {
+                let a = jobs_rect_of(&r, &key);
+                assert!(
+                    a[0] >= main_left - 0.5 && a[0] + a[2] <= main_right + 0.5,
+                    "{key} inside main column {main_left}..{main_right}: {a:?}"
+                );
+            }
+            let table = jobs_rect_of(&r, "jobs-table");
+            assert!(
+                table[0] + table[2] <= main_right + 0.5,
+                "table inside main column {main_left}..{main_right}: {table:?}"
+            );
+        }
     }
 
     #[test]
@@ -13586,20 +15326,202 @@ mod tests {
         );
         assert_eq!(s.draft_model, None);
         s.expanded.insert(MODELS_PANEL_KEY.to_string());
+        s.model_query.replace_text("deep");
         select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
         assert_eq!(s.draft_model.as_deref(), Some("deepseek-v4.1-flash"));
         assert!(
-            !s.expanded.contains(MODELS_PANEL_KEY),
-            "select closes picker"
+            s.expanded.contains(MODELS_PANEL_KEY),
+            "select keeps the picker open for the thinking step"
         );
+        assert_eq!(
+            s.model_step,
+            ModelPickerStep::Thinking,
+            "picking a model advances to its thinking options"
+        );
+        assert!(s.model_query.text.is_empty(), "search cleared on pick");
+        assert_eq!(
+            s.model_sel,
+            Some(0),
+            "step-2 highlight starts on the active option (Auto)"
+        );
+        // Back returns to the model list with the model kept + highlighted.
+        back_to_models(&mut s);
+        assert_eq!(s.model_step, ModelPickerStep::Models);
+        assert_eq!(
+            s.draft_model.as_deref(),
+            Some("deepseek-v4.1-flash"),
+            "Back keeps the provisional model"
+        );
+        assert_eq!(s.model_sel, Some(1), "Back highlights the picked row");
+        select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
+        assert_eq!(s.model_step, ModelPickerStep::Thinking);
         assert_eq!(
             turn_options_json(&s),
             serde_json::json!({ "models": ["deepseek-v4.1-flash"] }),
             "one-shot model rides TurnOptions"
         );
+        // Thinking option: rides alongside the model; Auto clears it
+        // back to absence (no `effort` key).
+        select_draft_effort(&mut s, Some("high".to_string()));
+        assert_eq!(s.draft_effort.as_deref(), Some("high"));
+        assert!(
+            !s.expanded.contains(MODELS_PANEL_KEY),
+            "thinking pick closes the panel"
+        );
+        assert_eq!(
+            s.model_step,
+            ModelPickerStep::Models,
+            "close resets the picker to step 1"
+        );
+        assert_eq!(
+            turn_options_json(&s),
+            serde_json::json!({ "models": ["deepseek-v4.1-flash"], "effort": "high" }),
+            "one-shot effort rides TurnOptions"
+        );
+        s.expanded.insert(MODELS_PANEL_KEY.to_string());
+        assert_eq!(
+            s.model_step,
+            ModelPickerStep::Models,
+            "reopen starts at step 1"
+        );
+        select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
+        assert_eq!(s.model_step, ModelPickerStep::Thinking);
+        select_draft_effort(&mut s, None);
+        assert_eq!(s.draft_effort, None, "Auto option clears the effort");
+        assert_eq!(
+            turn_options_json(&s),
+            serde_json::json!({ "models": ["deepseek-v4.1-flash"] }),
+            "Auto sends no effort key"
+        );
+        // Effort alone (saved default model) still rides the wire.
         select_draft_model(&mut s, None);
         assert_eq!(s.draft_model, None);
+        select_draft_effort(&mut s, Some("none".to_string()));
+        assert_eq!(
+            turn_options_json(&s),
+            serde_json::json!({ "effort": "none" }),
+            "explicit Off is a real wire value, unlike Auto"
+        );
+        select_draft_effort(&mut s, None);
         assert_eq!(turn_options_json(&s), serde_json::json!({}));
+    }
+
+    #[test]
+    fn filter_model_options_is_case_insensitive_substring() {
+        let options: Vec<String> = [
+            "kimi-k3",
+            "deepseek-v4.1-flash",
+            "deepseek-v4-pro",
+            "glm-5.4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(filter_model_options(&options, ""), options, "empty = all");
+        assert_eq!(
+            filter_model_options(&options, "  "),
+            options,
+            "whitespace-only = all"
+        );
+        assert_eq!(
+            filter_model_options(&options, "deep"),
+            vec![
+                "deepseek-v4.1-flash".to_string(),
+                "deepseek-v4-pro".to_string()
+            ],
+            "substring keeps picker order"
+        );
+        assert_eq!(
+            filter_model_options(&options, "DEEP"),
+            filter_model_options(&options, "deep"),
+            "case-insensitive"
+        );
+        assert_eq!(
+            filter_model_options(&options, "seek-v4-p"),
+            vec!["deepseek-v4-pro".to_string()],
+            "mid-id substring"
+        );
+        assert_eq!(
+            filter_model_options(&options, "zzz"),
+            Vec::<String>::new(),
+            "no match = empty"
+        );
+    }
+
+    #[test]
+    fn model_switch_resets_unsupported_effort_and_keeps_supported() {
+        let mut s = demo_state();
+        s.expanded.insert(MODELS_PANEL_KEY.to_string());
+        // No daemon metadata yet: the fallback ladders apply (flash =
+        // low/high/max, everything else the broad generic ladder).
+        s.draft_effort = Some("medium".to_string());
+        select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
+        assert_eq!(s.draft_effort, None, "unsupported effort resets to Auto");
+        assert_eq!(
+            s.model_step,
+            ModelPickerStep::Thinking,
+            "model pick advances to step 2"
+        );
+        s.draft_effort = Some("high".to_string());
+        select_draft_model(&mut s, Some("kimi-k3".to_string()));
+        assert_eq!(
+            s.draft_effort.as_deref(),
+            Some("high"),
+            "supported effort carries over"
+        );
+        // Switching to the saved default applies the same rule.
+        s.draft_effort = Some("xhigh".to_string());
+        select_draft_model(&mut s, None);
+        assert_eq!(s.draft_model, None);
+        assert_eq!(
+            s.draft_effort.as_deref(),
+            Some("xhigh"),
+            "generic ladder of the default supports xhigh"
+        );
+    }
+
+    #[test]
+    fn send_clears_one_shot_model_and_effort() {
+        let mut s = demo_state();
+        s.draft = TextEdit::new("hello there");
+        s.draft_model = Some("deepseek-v4.1-flash".to_string());
+        s.draft_effort = Some("high".to_string());
+        let mut tx = Tx::default();
+        send_current(&mut s, &mut tx);
+        assert_eq!(s.draft_model, None, "model consumed by the send");
+        assert_eq!(s.draft_effort, None, "effort consumed by the send");
+    }
+
+    #[test]
+    fn session_switches_clear_one_shot_model_and_effort() {
+        fn dirty(s: &mut State) {
+            s.draft_model = Some("deepseek-v4.1-flash".to_string());
+            s.draft_effort = Some("high".to_string());
+            s.model_query.replace_text("deep");
+            s.model_sel = Some(0);
+            s.model_step = ModelPickerStep::Thinking;
+        }
+        fn assert_cleared(s: &State, what: &str) {
+            assert_eq!(s.draft_model, None, "{what}: model cleared");
+            assert_eq!(s.draft_effort, None, "{what}: effort cleared");
+            assert!(s.model_query.text.is_empty(), "{what}: query cleared");
+            assert_eq!(s.model_sel, None, "{what}: highlight cleared");
+            assert_eq!(
+                s.model_step,
+                ModelPickerStep::Models,
+                "{what}: step reset to 1"
+            );
+        }
+        let mut s = demo_state();
+        dirty(&mut s);
+        new_chat(&mut s);
+        assert_cleared(&s, "new_chat");
+        dirty(&mut s);
+        open_bot(&mut s, "data-bot");
+        assert_cleared(&s, "open_bot");
+        dirty(&mut s);
+        open_session_by_id(&mut s, "demo-launch");
+        assert_cleared(&s, "open_session_by_id");
     }
 
     #[test]
@@ -13624,9 +15546,13 @@ mod tests {
 
     #[test]
     fn popup_and_panel_taps_keep_composer_focus() {
-        // A tap on a popup/panel row must not blur the composer: keys
-        // typed afterwards (scripted or real) go to the text field, so
-        // the next `/…`/`@…` popup can open without re-clicking it.
+        // Opening the `/models` panel moves typing to its focused
+        // search field; picking a model advances to step 2 (its
+        // thinking options replace the model list), and picking an
+        // option closes the panel and hands focus back to the
+        // composer — so keys typed afterwards (scripted or real)
+        // reach the text field and the next `/…`/`@…` popup can open
+        // without re-clicking it.
         let mut r = rt();
         r.frame(0.0);
         r.update(|s, _| {
@@ -13648,7 +15574,13 @@ mod tests {
         r.frame(1.0 / 60.0);
         r.frame(1.0 / 60.0);
         assert!(r.state.expanded.contains(MODELS_PANEL_KEY), "panel open");
-        assert!(r.state.draft.focused, "slash-row tap keeps composer focus");
+        assert!(
+            r.state.model_query.focused,
+            "panel opens with its search field focused"
+        );
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
         let (x, y) = r.find("model-item/kimi-k3").expect("kimi-k3 row");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
@@ -13656,10 +15588,41 @@ mod tests {
         r.frame(1.0 / 60.0);
         assert_eq!(r.state.draft_model.as_deref(), Some("kimi-k3"));
         assert!(
-            !r.state.expanded.contains(MODELS_PANEL_KEY),
-            "selecting a model closes the panel"
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "selecting a model keeps the panel open for thinking"
         );
-        assert!(r.state.draft.focused, "model-row tap keeps composer focus");
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Thinking,
+            "model tap advances to step 2"
+        );
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("model-item/deepseek-v4.1-flash").is_none(),
+            "step 2 replaces the model list"
+        );
+        assert!(r.find("model-back").is_some(), "step 2 shows Back");
+        let (x, y) = r.find("model-effort/high").expect("high effort chip");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.draft_effort.as_deref(), Some("high"));
+        assert!(
+            !r.state.expanded.contains(MODELS_PANEL_KEY),
+            "picking a thinking option closes the panel"
+        );
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Models,
+            "close resets the picker to step 1"
+        );
+        assert!(
+            r.state.draft.focused,
+            "option tap returns focus to the composer"
+        );
         for ch in ["/", "u", "s", "a", "g", "e"] {
             r.key(rune::KeyEvent {
                 key: Key::Text(ch.into()),
@@ -13669,6 +15632,371 @@ mod tests {
         }
         assert_eq!(r.state.draft.text, "/usage", "keys reach the composer");
         assert!(popup_open(&r.state).is_some(), "next slash popup opens");
+    }
+
+    #[test]
+    fn models_panel_search_filters_arrows_wrap_and_enter_picks() {
+        fn entry(id: &str, efforts: &[&str], reasoning: bool) -> ModelEntry {
+            ModelEntry {
+                id: id.to_string(),
+                efforts: efforts.iter().map(|s| s.to_string()).collect(),
+                reasoning,
+                context: Some(1_000_000),
+                has_metadata: true,
+            }
+        }
+        fn settle(r: &mut Runtime<State>) {
+            for _ in 0..30 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.models = vec![
+                entry("deepseek-v4.1-flash", &["low", "high", "max"], true),
+                entry("deepseek-v4-pro", &["high", "max"], true),
+                entry("kimi-k3", &[], false),
+            ];
+            open_panel(s, MODELS_PANEL_KEY);
+        });
+        settle(&mut r);
+        assert!(r.find("model-search").is_some(), "search field mounted");
+        assert!(
+            r.state.model_query.focused,
+            "search focused the moment the panel opens"
+        );
+        // No match: honest empty line, Enter is a no-op.
+        composer_type(&mut r, "zzz");
+        assert_eq!(r.state.model_query.text, "zzz");
+        assert!(r.find("model-empty").is_some(), "no-match line shown");
+        assert!(r.find("model-item/kimi-k3").is_none(), "no rows remain");
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(
+            r.state.draft_model, None,
+            "Enter with no matches picks nothing"
+        );
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "panel stays open"
+        );
+        for _ in 0..3 {
+            composer_key(&mut r, Key::Backspace);
+        }
+        assert!(r.state.model_query.text.is_empty(), "query backspaced away");
+        // Live filter: only matching rows render.
+        composer_type(&mut r, "deep");
+        assert_eq!(r.state.model_query.text, "deep");
+        assert!(
+            r.find("model-item/deepseek-v4.1-flash").is_some(),
+            "matching row stays"
+        );
+        assert!(
+            r.find("model-item/deepseek-v4-pro").is_some(),
+            "matching row stays"
+        );
+        assert!(
+            r.find("model-item/kimi-k3").is_none(),
+            "non-matching row filtered out"
+        );
+        assert_eq!(r.state.model_sel, None, "typing resets the highlight");
+        // Arrows wrap among the filtered rows; Enter picks the
+        // highlighted model and advances to its thinking step.
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.model_sel, Some(0), "first Down highlights row 0");
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.model_sel, Some(1), "second Down highlights row 1");
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.model_sel, Some(0), "Down wraps to the first row");
+        composer_key(&mut r, Key::Up);
+        assert_eq!(r.state.model_sel, Some(1), "Up wraps to the last row");
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(
+            r.state.draft_model.as_deref(),
+            Some("deepseek-v4-pro"),
+            "Enter picks the highlighted model"
+        );
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "panel stays open for thinking"
+        );
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Thinking,
+            "Enter on a model advances to step 2"
+        );
+        assert!(r.state.model_query.text.is_empty(), "query cleared on pick");
+        settle(&mut r);
+        assert!(
+            r.find("model-item/kimi-k3").is_none(),
+            "step 2 replaces the model list"
+        );
+        assert!(
+            r.find("model-effort/max").is_some(),
+            "picked model's thinking options shown"
+        );
+        assert!(r.find("model-back").is_some(), "step 2 shows Back");
+        assert_eq!(
+            draft_selection_summary(&r.state),
+            "deepseek-v4-pro \u{00b7} Auto \u{00b7} Applies to your next message",
+            "footer summary shows the one-shot selection"
+        );
+        // Thinking option for the picked model: sets the one-shot
+        // effort, closes the panel, refocuses the composer.
+        settle(&mut r);
+        let (x, y) = r.find("model-effort/max").expect("max effort chip");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.draft_effort.as_deref(), Some("max"));
+        assert!(
+            !r.state.expanded.contains(MODELS_PANEL_KEY),
+            "thinking pick closes the panel"
+        );
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Models,
+            "close resets the picker to step 1"
+        );
+        assert!(r.state.draft.focused, "composer regains focus");
+        assert_eq!(
+            turn_options_json(&r.state),
+            serde_json::json!({ "models": ["deepseek-v4-pro"], "effort": "max" }),
+            "model + effort ride the next send"
+        );
+        // Reopen via the composer label: always step 1 (the model
+        // list), never straight back to step 2. Picking the model
+        // again advances; Auto then clears the effort to absence.
+        settle(&mut r);
+        let (x, y) = r.find("composer-model-label").expect("model label");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        settle(&mut r);
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "label reopens the panel"
+        );
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Models,
+            "reopen starts at step 1"
+        );
+        let (x, y) = r
+            .find("model-item/deepseek-v4-pro")
+            .expect("deepseek-v4-pro row");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Thinking,
+            "model tap advances to step 2"
+        );
+        settle(&mut r);
+        let (x, y) = r.find("model-effort/auto").expect("auto effort chip");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.draft_effort, None, "Auto option clears the effort");
+        assert_eq!(
+            turn_options_json(&r.state),
+            serde_json::json!({ "models": ["deepseek-v4-pro"] }),
+            "no effort key after Auto"
+        );
+    }
+
+    #[test]
+    fn models_panel_escape_clears_query_then_closes() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| open_panel(s, MODELS_PANEL_KEY));
+        composer_type(&mut r, "dat");
+        assert_eq!(r.state.model_query.text, "dat");
+        composer_key(&mut r, Key::Escape);
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "first Esc only clears the query"
+        );
+        assert!(r.state.model_query.text.is_empty(), "query cleared");
+        assert!(r.state.model_query.focused, "search keeps focus");
+        composer_key(&mut r, Key::Escape);
+        assert!(
+            !r.state.expanded.contains(MODELS_PANEL_KEY),
+            "second Esc closes the panel"
+        );
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Models,
+            "close resets the picker to step 1"
+        );
+        assert!(r.state.draft.focused, "composer regains focus");
+    }
+
+    #[test]
+    fn models_panel_two_step_back_escape_and_enter_effort() {
+        fn entry(id: &str, efforts: &[&str], reasoning: bool) -> ModelEntry {
+            ModelEntry {
+                id: id.to_string(),
+                efforts: efforts.iter().map(|s| s.to_string()).collect(),
+                reasoning,
+                context: Some(1_000_000),
+                has_metadata: true,
+            }
+        }
+        fn settle(r: &mut Runtime<State>) {
+            for _ in 0..30 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} present"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+            r.frame(1.0 / 60.0);
+        }
+        // Picker order: effective default (kimi-k3) first, then the
+        // daemon list deduped: [kimi-k3, deepseek-v4.1-flash,
+        // deepseek-v4-pro]; flash thinking = [Auto, Low, High, Max].
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.models = vec![
+                entry("deepseek-v4.1-flash", &["low", "high", "max"], true),
+                entry("deepseek-v4-pro", &["high", "max"], true),
+                entry("kimi-k3", &[], false),
+            ];
+            open_panel(s, MODELS_PANEL_KEY);
+        });
+        settle(&mut r);
+        assert_eq!(r.state.model_step, ModelPickerStep::Models);
+        // Step 1: Enter on the first filtered model advances to step 2.
+        composer_type(&mut r, "deep");
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(
+            r.state.draft_model.as_deref(),
+            Some("deepseek-v4.1-flash"),
+            "Enter picks the first filtered model"
+        );
+        assert_eq!(r.state.model_step, ModelPickerStep::Thinking);
+        assert!(r.state.model_query.text.is_empty(), "query cleared");
+        settle(&mut r);
+        assert!(r.find("model-back").is_some(), "step 2 shows Back");
+        assert!(
+            r.find("model-thinking-model").is_some(),
+            "step 2 header shows the model"
+        );
+        assert!(
+            r.find("model-item/kimi-k3").is_none(),
+            "model list replaced by thinking options"
+        );
+        assert!(r.find("model-effort/auto").is_some(), "Auto option shown");
+        assert_eq!(
+            r.state.model_sel,
+            Some(0),
+            "highlight starts on the active option (Auto)"
+        );
+        // Arrows wrap among the thinking options in step 2.
+        composer_key(&mut r, Key::Down);
+        composer_key(&mut r, Key::Down);
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.model_sel, Some(3), "Down reaches Max");
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.model_sel, Some(0), "Down wraps to Auto");
+        composer_key(&mut r, Key::Up);
+        assert_eq!(r.state.model_sel, Some(3), "Up wraps to Max");
+        // Esc on step 2 is Back: step 1, model kept + highlighted,
+        // search focused again.
+        composer_key(&mut r, Key::Escape);
+        assert_eq!(r.state.model_step, ModelPickerStep::Models, "Esc = Back");
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "panel stays open on Back"
+        );
+        assert_eq!(
+            r.state.draft_model.as_deref(),
+            Some("deepseek-v4.1-flash"),
+            "Back keeps the provisional model"
+        );
+        assert_eq!(r.state.model_sel, Some(1), "picked row highlighted");
+        assert!(r.state.model_query.focused, "search regains focus");
+        settle(&mut r);
+        assert!(
+            r.find("model-item/kimi-k3").is_some(),
+            "model list back on step 1"
+        );
+        assert!(
+            r.find("model-effort/max").is_none(),
+            "thinking options gone on step 1"
+        );
+        // Enter on the highlighted model re-advances; the Back
+        // button then returns the same way Esc did.
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(r.state.model_step, ModelPickerStep::Thinking);
+        settle(&mut r);
+        tap(&mut r, "model-back");
+        assert_eq!(r.state.model_step, ModelPickerStep::Models, "Back button");
+        assert_eq!(r.state.model_sel, Some(1), "picked row highlighted");
+        // Re-advance and click Auto: closes, effort absent, composer focused.
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(r.state.model_step, ModelPickerStep::Thinking);
+        settle(&mut r);
+        tap(&mut r, "model-effort/auto");
+        assert_eq!(r.state.draft_effort, None, "Auto clears the effort");
+        assert_eq!(
+            r.state.draft_model.as_deref(),
+            Some("deepseek-v4.1-flash"),
+            "model kept after Auto"
+        );
+        assert!(
+            !r.state.expanded.contains(MODELS_PANEL_KEY),
+            "thinking pick closes the panel"
+        );
+        assert_eq!(r.state.model_step, ModelPickerStep::Models);
+        assert!(r.state.draft.focused, "composer regains focus");
+        assert_eq!(
+            turn_options_json(&r.state),
+            serde_json::json!({ "models": ["deepseek-v4.1-flash"] }),
+            "Auto sends no effort key"
+        );
+        // Reopen (step 1), tap the model (step 2), arrows + Enter on
+        // Max: closes with model + effort on the wire.
+        settle(&mut r);
+        tap(&mut r, "composer-model-label");
+        settle(&mut r);
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "label reopens the panel"
+        );
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Models,
+            "reopen starts at step 1"
+        );
+        tap(&mut r, "model-item/deepseek-v4.1-flash");
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Thinking,
+            "model tap advances to step 2"
+        );
+        settle(&mut r);
+        composer_key(&mut r, Key::Up);
+        assert_eq!(r.state.model_sel, Some(3), "Up from Auto wraps to Max");
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(r.state.draft_effort.as_deref(), Some("max"));
+        assert!(
+            !r.state.expanded.contains(MODELS_PANEL_KEY),
+            "Enter pick closes the panel"
+        );
+        assert!(r.state.draft.focused, "composer regains focus");
+        assert_eq!(
+            turn_options_json(&r.state),
+            serde_json::json!({ "models": ["deepseek-v4.1-flash"], "effort": "max" }),
+            "model + effort ride the next send"
+        );
     }
 
     /// Focus the composer the way the pointer does, then drive keys
@@ -14017,7 +16345,9 @@ mod tests {
 
         // Hit-through with the ring fully visible: it covers the
         // whole bar, so a press on the model label (under the ring's
-        // rect) must still reach the button — and keep field focus.
+        // rect) must still reach the button. Opening the panel takes
+        // typing to its search field by design, so the composer
+        // field itself blurs.
         r.update(|s, _| s.draft_model = Some("kimi-k3".to_string()));
         r.frame(1.0 / 60.0);
         let (x, y) = r.find("composer-model-label").expect("model label");
@@ -14029,8 +16359,8 @@ mod tests {
             "model-label press reaches through the visible ring"
         );
         assert!(
-            r.state.draft.focused,
-            "model-label press keeps field focus (ring/scale stay up)"
+            r.state.model_query.focused,
+            "opened panel focuses its search field"
         );
 
         // Blur from the transcript: bar and ring rest again, both
@@ -14089,6 +16419,176 @@ mod tests {
             (rm_focus_scale - 1.0).abs() < 0.005,
             "Reduce Motion focused scale stays 1.0: {rm_focus_scale}"
         );
+    }
+
+    /// Rect + caret of a mounted element by key (rect is `[x, y, w, h]`).
+    fn composer_elem(r: &Runtime<State>, key: &str) -> ([f32; 4], Option<[f32; 4]>) {
+        let e = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("element {key} present"));
+        (e.rect, e.caret)
+    }
+
+    /// The auto-grow viewport inside the bar, slot disjoint from the
+    /// field, and the caret — the text's right edge when parked at the
+    /// end, as after typing — inside the bar and left of the slot.
+    /// The field's own rect is its full content height, which legitimately
+    /// extends past the viewport once the text scrolls inside the cap,
+    /// so containment is asserted on the viewport (the shown text
+    /// window), not on the unscrolled content rect.
+    fn assert_composer_text_inside_bar(r: &Runtime<State>) {
+        let (bar, _) = composer_elem(r, "composer-bar");
+        let (viewport, _) = composer_elem(r, "composer-scroll");
+        let (field, caret) = composer_elem(r, "composer");
+        let els = r.elements();
+        let slot = ["composer-slot-send", "composer-slot-stop"]
+            .iter()
+            .find_map(|k| {
+                els.iter()
+                    .find(|e| e.key.as_deref() == Some(*k) && !e.exiting)
+                    .map(|e| e.rect)
+            })
+            .expect("composer slot present");
+        assert!(
+            viewport[0] >= bar[0] - 0.5
+                && viewport[1] >= bar[1] - 0.5
+                && viewport[0] + viewport[2] <= bar[0] + bar[2] + 0.5
+                && viewport[1] + viewport[3] <= bar[1] + bar[3] + 0.5,
+            "viewport {viewport:?} inside bar {bar:?}"
+        );
+        assert!(
+            field[0] >= bar[0] - 0.5
+                && field[0] + field[2] <= bar[0] + bar[2] + 0.5
+                && field[0] + field[2] <= slot[0] + 0.5,
+            "field {field:?} horizontally inside bar {bar:?}, disjoint from slot {slot:?}"
+        );
+        let caret = caret.expect("focused composer caret");
+        assert!(
+            caret[0] >= bar[0] - 0.5
+                && caret[1] >= bar[1] - 0.5
+                && caret[0] + caret[2] <= bar[0] + bar[2] + 0.5
+                && caret[1] + caret[3] <= bar[1] + bar[3] + 0.5,
+            "caret {caret:?} inside bar {bar:?}"
+        );
+        assert!(
+            caret[0] < slot[0],
+            "caret {caret:?} left of send slot {slot:?}"
+        );
+    }
+
+    /// Let the auto-grow height spring and the caret reveal settle.
+    fn settle_composer(r: &mut Runtime<State>) {
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn composer_long_unbroken_word_stays_inside_bar() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        composer_type(&mut r, &"adfa".repeat(75));
+        // Let the height spring settle (typing retargets it per key).
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.draft.text.len(), 300);
+        assert!(r.state.draft.focused, "composer still focused");
+        // The bar grew past its single-line height for the wrapped word,
+        // without exceeding the cap.
+        let (bar, _) = composer_elem(&r, "composer-bar");
+        assert!(
+            bar[3] > COMPOSER_BAR_MIN_H && bar[3] <= COMPOSER_BAR_MAX_H + 0.5,
+            "bar grew beyond single-line height, within cap: {bar:?}"
+        );
+        assert_composer_text_inside_bar(&r);
+    }
+
+    #[test]
+    fn composer_long_spaced_text_still_wraps_inside_bar() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        composer_type(&mut r, &"word ".repeat(80));
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.draft.text.len(), 400);
+        let (bar, _) = composer_elem(&r, "composer-bar");
+        assert!(
+            bar[3] > COMPOSER_BAR_MIN_H && bar[3] <= COMPOSER_BAR_MAX_H + 0.5,
+            "spaced text grows the bar line by line, within cap: {bar:?}"
+        );
+        assert_composer_text_inside_bar(&r);
+    }
+
+    #[test]
+    fn composer_very_long_text_caps_bar_and_scrolls_with_caret_visible() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        composer_type(&mut r, &"word ".repeat(400));
+        settle_composer(&mut r);
+        assert_eq!(r.state.draft.text.len(), 2000);
+        assert_eq!(
+            r.state.draft.focus,
+            r.state.draft.text.len(),
+            "caret parked at the end after typing"
+        );
+        // Height stops exactly at the cap: max lines of field + padding.
+        let (bar, _) = composer_elem(&r, "composer-bar");
+        assert!(
+            (bar[3] - COMPOSER_BAR_MAX_H).abs() < 1.5,
+            "bar height at the exact cap {COMPOSER_BAR_MAX_H}: {bar:?}"
+        );
+        let (viewport, _) = composer_elem(&r, "composer-scroll");
+        assert!(
+            (viewport[3] - COMPOSER_MAX_LINES as f32 * COMPOSER_LINE_H).abs() < 1.5,
+            "field viewport capped at {COMPOSER_MAX_LINES} lines: {viewport:?}"
+        );
+        // The text scrolls inside the capped field, pinned near the
+        // bottom so the end caret stays visible.
+        let (off, max) = scroll_y(&r, "composer-scroll");
+        assert!(
+            max > 0.0
+                && off > 0.0
+                && off <= max + 0.5
+                && (max - off) < f64::from(COMPOSER_LINE_H) + 1.0,
+            "field scrolled to the caret at the end: off={off} max={max}"
+        );
+        let (_, caret) = composer_elem(&r, "composer");
+        let caret = caret.expect("focused composer caret");
+        assert!(
+            caret[1] >= viewport[1] - 0.5 && caret[1] + caret[3] <= viewport[1] + viewport[3] + 1.5,
+            "caret {caret:?} visible inside the capped viewport {viewport:?}"
+        );
+        assert_composer_text_inside_bar(&r);
+    }
+
+    #[test]
+    fn composer_long_word_stays_inside_bar_at_narrow_width() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut r = Runtime::new(demo_state(), view, (640.0, 800.0), env);
+        r.poll = Some(poll);
+        focus_composer_via_pointer(&mut r);
+        composer_type(&mut r, &"adfa".repeat(75));
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.draft.text.len(), 300);
+        let (bar, _) = composer_elem(&r, "composer-bar");
+        assert!(
+            bar[2] < 720.0 && bar[0] + bar[2] <= 640.0 + 0.5,
+            "bar shrinks with the pane: {bar:?}"
+        );
+        assert!(
+            (bar[3] - COMPOSER_BAR_MAX_H).abs() < 1.5,
+            "narrow pane caps the bar at the exact max height: {bar:?}"
+        );
+        assert_composer_text_inside_bar(&r);
     }
 
     #[test]
@@ -15225,12 +17725,21 @@ mod tests {
             bot_activity("running", &[&ses]),
             Some((BotActivity::Tool, Some("Searching folders…".into())))
         );
+        // Calls of one step run in order: the oldest pending one is the
+        // one executing, so the face/verb moves on as each finishes.
         ses.items
             .push(t_tool("tool/2", "edit {\"path\":\"a.rs\"}", None));
         assert_eq!(
             bot_activity("running", &[&ses]).map(|a| a.0),
+            Some(BotActivity::Tool),
+            "grep still executing, edit queued"
+        );
+        ses.items[0] = t_tool("tool/1", "grep {\"pattern\":\"x\"}", Some(true));
+        assert_eq!(
+            bot_activity("running", &[&ses]).map(|a| a.0),
             Some(BotActivity::Editing)
         );
+        ses.items[1] = t_tool("tool/2", "edit {\"path\":\"a.rs\"}", Some(true));
         ses.items.push(t_tool("tool/3", "memory {}", None));
         assert_eq!(
             bot_activity("running", &[&ses]),
@@ -15263,9 +17772,12 @@ mod tests {
             ("write {\"path\":\"a.rs\"}", Expr::Editing),
             ("edit {\"path\":\"a.rs\"}", Expr::Editing),
             ("bash {\"command\":\"ls\"}", Expr::Command),
-            ("http {\"url\":\"https://x.dev\"}", Expr::Command),
-            ("delegate {\"task\":\"x\"}", Expr::Command),
-            ("mcp__gh__issues {}", Expr::Command),
+            ("frobnicate {}", Expr::Command),
+            ("http {\"url\":\"https://x.dev\"}", Expr::Web),
+            ("mcp__gh__issues {}", Expr::Mcp),
+            ("delegate {\"task\":\"x\"}", Expr::Delegate),
+            ("job {\"action\":\"list\"}", Expr::Delegate),
+            ("secret {\"action\":\"request\"}", Expr::Secret),
             (
                 "memory {\"action\":\"recall\",\"query\":\"x\"}",
                 Expr::MemoryRecall,
@@ -15297,8 +17809,8 @@ mod tests {
         ses.status = "running".into();
         assert_eq!(activity_expr("running", &[&ses]), Expr::Thinking);
         ses.streaming_turn = Some("t".into());
-        assert_eq!(session_expr(&ses), Expr::Writing);
-        assert_eq!(activity_expr("running", &[&ses]), Expr::Writing);
+        assert_eq!(session_expr(&ses), Expr::Replying);
+        assert_eq!(activity_expr("running", &[&ses]), Expr::Replying);
         ses.items.push(t_tool(
             "tool/1",
             "memory {\"action\":\"remember\",\"text\":\"x\"}",
@@ -15375,7 +17887,7 @@ mod tests {
         assert!(
             launch
                 .iter()
-                .any(|p| p.contains("latest-face") && p.ends_with("/writing")),
+                .any(|p| p.contains("latest-face") && p.ends_with("/replying")),
             "{launch:?}"
         );
         // Idle wots and plain call sites (chips, headers) carry no prop.
@@ -15526,5 +18038,581 @@ mod tests {
             .expect("static row dot");
         assert!(dot.loop_phase.is_none(), "row dot must not loop");
         assert!(r.find("thinking").is_some(), "thinking verb row stays");
+    }
+    /// The face follows the tool EXECUTING now: the oldest pending row
+    /// of the latest run (a step logs all its calls before running them),
+    /// never a row an older stopped run left unfinished.
+    #[test]
+    fn face_follows_executing_tool_not_queued_or_stale() {
+        let user = |k: &str| Item::User {
+            key: k.into(),
+            turn: k.into(),
+            text: "go".into(),
+            reactions: Vec::new(),
+        };
+        let mut ses = Session::default();
+        ses.bot = "b".into();
+        ses.status = "running".into();
+        ses.items = vec![
+            user("msg/u1"),
+            t_tool("tool/a", "bash {\"command\":\"make\"}", None),
+            t_tool("tool/b", "memory {\"action\":\"recall\"}", None),
+        ];
+        assert_eq!(
+            session_expr(&ses),
+            Expr::Command,
+            "executing bash, memory queued"
+        );
+        // Stale: an older run's edit never finished; the new run thinks.
+        ses.items = vec![
+            user("msg/u1"),
+            t_tool("tool/old", "edit {\"path\":\"a.rs\"}", None),
+            user("msg/u2"),
+        ];
+        assert_eq!(session_expr(&ses), Expr::Thinking);
+        assert_eq!(
+            bot_activity("running", &[&ses]),
+            Some((BotActivity::Thinking, Some("Thinking…".into())))
+        );
+        ses.items
+            .push(t_tool("tool/c", "read {\"path\":\"a.rs\"}", None));
+        assert_eq!(session_expr(&ses), Expr::Reading);
+    }
+
+    /// Element `key` inside the chat's latest face: `(rect, opacity, scale)`.
+    fn latest_face_el(r: &Runtime<State>, key: &str) -> Option<([f32; 4], f32, f32)> {
+        r.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.path.contains("latest-face") && e.key.as_deref() == Some(key))
+            .map(|e| (e.rect, e.opacity, e.scale))
+    }
+
+    fn chat_running(label: Option<&str>, reduced: bool) -> Runtime<State> {
+        let mut r = rt();
+        r.set_system_reduced_motion(reduced);
+        expressions_scene(&mut r.state, label);
+        r.frame(0.0);
+        r.frame(1.0 / 30.0);
+        r
+    }
+
+    /// Per-kind proof on the chat's latest face: each running tool kind
+    /// mounts its own prop, and that prop's signature part really moves
+    /// (two samples differ) — bash's output line scrolls, memory's halo
+    /// swells, edit's page hops, read's eyes sweep, reply dots type.
+    #[test]
+    fn chat_face_differs_and_moves_per_running_tool_kind() {
+        let cases: [(Option<&str>, &str, &str); 10] = [
+            (
+                Some("mcp__github__list_issues {}"),
+                "mcp",
+                "avatar-prop/launch-bot/mcp/plug",
+            ),
+            (
+                Some("bash {\"command\":\"make\"}"),
+                "command",
+                "avatar-prop/launch-bot/command/out",
+            ),
+            (
+                Some("memory {\"action\":\"recall\",\"query\":\"x\"}"),
+                "memory-recall",
+                "avatar-halo/launch-bot",
+            ),
+            (
+                Some("edit {\"path\":\"a.rs\"}"),
+                "editing",
+                "avatar-prop/launch-bot/editing/page",
+            ),
+            (
+                Some("grep {\"pattern\":\"x\"}"),
+                "reading",
+                "eyes/launch-bot",
+            ),
+            (
+                Some("http {\"url\":\"https://x.dev\"}"),
+                "web",
+                "avatar-prop/launch-bot/web/ripple",
+            ),
+            (
+                Some("delegate {\"task\":\"x\"}"),
+                "delegate",
+                "avatar-prop/launch-bot/delegate/parent",
+            ),
+            (
+                Some("secret {\"name\":\"K\"}"),
+                "secret",
+                "avatar-prop/launch-bot/secret/shine",
+            ),
+            (
+                Some("skill {\"action\":\"load\"}"),
+                "skill",
+                "avatar-prop/launch-bot/skill/sparkle",
+            ),
+            (None, "thinking", "avatar-prop/launch-bot/thinking/cloud"),
+        ];
+        let mut slugs = HashSet::new();
+        for (label, slug, mover) in cases {
+            let mut r = chat_running(label, false);
+            let props = prop_paths(&r, "launch-bot");
+            assert!(
+                props
+                    .iter()
+                    .any(|p| p.contains("latest-face") && p.ends_with(&format!("/{slug}"))),
+                "{slug}: {props:?}"
+            );
+            assert!(slugs.insert(slug), "kinds share a prop");
+            let a = latest_face_el(&r, mover).unwrap_or_else(|| panic!("{mover} mounted"));
+            let mut moved = false;
+            for _ in 0..12 {
+                r.frame(1.0 / 30.0);
+                let b = latest_face_el(&r, mover).unwrap();
+                moved |= (a.0[0] - b.0[0]).abs() > 0.3
+                    || (a.0[1] - b.0[1]).abs() > 0.3
+                    || (a.1 - b.1).abs() > 0.05
+                    || (a.2 - b.2).abs() > 0.02;
+            }
+            assert!(moved, "{slug}: {mover} did not animate: {a:?}");
+        }
+        // Responding to the user vs editing a file: different props.
+        let mut r = chat_running(None, false);
+        r.update(|st, _| {
+            if let Some(x) = st.cur_mut() {
+                x.streaming_turn = Some("t9".into());
+            }
+        });
+        r.frame(1.0 / 30.0);
+        r.frame(0.5);
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/replying/dot-0").is_some());
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/editing/page").is_none());
+        // Memory gets the halo; bash and edit never do.
+        for label in ["bash {}", "edit {\"path\":\"a\"}"] {
+            let r = chat_running(Some(label), false);
+            assert!(
+                latest_face_el(&r, "avatar-halo/launch-bot").is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    /// Reduce Motion: the prop and halo hold their calm first beat (two
+    /// samples identical), and a finished run shows no settle burst.
+    #[test]
+    fn reduce_motion_holds_blob_props_static() {
+        for (label, mover) in [
+            ("bash {}", "avatar-prop/launch-bot/command/out"),
+            ("memory {\"action\":\"recall\"}", "avatar-halo/launch-bot"),
+            (
+                "edit {\"path\":\"a\"}",
+                "avatar-prop/launch-bot/editing/page",
+            ),
+        ] {
+            let mut r = chat_running(Some(label), true);
+            let a = latest_face_el(&r, mover).expect("prop mounted under RM");
+            for _ in 0..10 {
+                r.frame(1.0 / 30.0);
+                let b = latest_face_el(&r, mover).unwrap();
+                assert!(
+                    (a.0[0] - b.0[0]).abs() < 0.01
+                        && (a.0[1] - b.0[1]).abs() < 0.01
+                        && (a.1 - b.1).abs() < 0.01
+                        && (a.2 - b.2).abs() < 0.01,
+                    "{mover} moved under Reduce Motion: {a:?} -> {b:?}"
+                );
+            }
+        }
+        let mut r = chat_running(Some("bash {}"), true);
+        finish_live_run(&mut r);
+        for _ in 0..6 {
+            r.frame(1.0 / 30.0);
+            let burst = latest_face_el(&r, "avatar-settle/launch-bot/1");
+            assert!(
+                burst.is_none_or(|b| b.1 < 0.01),
+                "RM burst visible: {burst:?}"
+            );
+        }
+    }
+
+    /// Fold a live `turn_completed` for the open session.
+    fn finish_live_run(r: &mut Runtime<State>) {
+        let sid = r.state.cur().unwrap().id.clone();
+        r.state.inbox.lock().unwrap().push_back(serde_json::json!({
+            "type": "delta", "seq": 9000, "session": sid,
+            "event": {"type": "turn_completed", "turn": "t9"}}));
+        r.frame(1.0 / 30.0);
+    }
+
+    /// A finished run settles the face back to neutral (no prop, no
+    /// halo) with one ring burst that fades to nothing; a snapshot-built
+    /// idle session never bursts.
+    #[test]
+    fn idle_settles_neutral_with_one_shot_burst() {
+        let mut r = chat_running(Some("memory {\"action\":\"recall\"}"), false);
+        assert!(latest_face_el(&r, "avatar-halo/launch-bot").is_some());
+        finish_live_run(&mut r);
+        assert_eq!(r.state.cur().unwrap().settle_gen, 1);
+        assert_eq!(session_expr(r.state.cur().unwrap()), Expr::Idle);
+        let mut peak = 0.0f32;
+        for _ in 0..6 {
+            r.frame(1.0 / 30.0);
+            if let Some(b) = latest_face_el(&r, "avatar-settle/launch-bot/1") {
+                peak = peak.max(b.1);
+            }
+        }
+        assert!(peak > 0.3, "settle burst visible mid-flight: {peak}");
+        for _ in 0..30 {
+            r.frame(1.0 / 30.0);
+        }
+        let end = latest_face_el(&r, "avatar-settle/launch-bot/1").map_or(0.0, |b| b.1);
+        assert!(end < 0.01, "burst leaves nothing behind: {end}");
+        assert!(
+            prop_paths(&r, "launch-bot")
+                .iter()
+                .all(|p| !p.contains("latest-face")),
+            "idle face carries no prop"
+        );
+        assert!(latest_face_el(&r, "avatar-halo/launch-bot").is_none());
+        // Sidebar row of the same wot settles too (same generation).
+        assert!(r.elements().iter().any(|e| {
+            e.path.contains("botrow%2Flaunch-bot")
+                && e.key.as_deref() == Some("avatar-settle/launch-bot/1")
+        }));
+        // Snapshot-built idle sessions land at rest: no burst.
+        let r = rt();
+        assert!(!r.elements().iter().any(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("avatar-settle/"))
+        }));
+    }
+    /// Group status follows the executing-tool rule: running (asterisk +
+    /// shimmer, intent from the executing call) only while the session
+    /// runs a tool of that group; an idle session's leftover unfinished
+    /// row (after a stop) is completed-style, static, "Stopped".
+    #[test]
+    fn group_shimmer_only_while_session_executes_its_tool() {
+        let items = vec![
+            Item::User {
+                key: "msg/u1".into(),
+                turn: "u1".into(),
+                text: "go".into(),
+                reactions: Vec::new(),
+            },
+            t_tool("tool/c1", "bash {\"command\":\"date\"}", Some(true)),
+            t_tool("tool/c2", "read {\"path\":\"/r/a.rs\"}", None),
+            t_tool("tool/c3", "edit {\"path\":\"/r/b.rs\"}", None),
+        ];
+        let mk = |status: &str| {
+            let mut st = demo_state();
+            {
+                let ses = st.session_mut("demo-launch").expect("demo session");
+                ses.approvals.clear();
+                ses.status = status.into();
+                ses.items = items.clone();
+            }
+            let mut r = Runtime::new(
+                st,
+                view,
+                (1280.0, 800.0),
+                Env {
+                    system_dark: true,
+                    scale: 2.0,
+                },
+            );
+            r.poll = Some(poll);
+            r.frame(0.0);
+            r
+        };
+        let intent = |r: &Runtime<State>| {
+            r.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-intent/tool/c1"))
+                .expect("intent")
+        };
+        let spin = |r: &Runtime<State>| {
+            r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("tool-group-glyph/tool/c1-spin"))
+        };
+        // Running: c2 executes (c3 is queued behind it).
+        let r = mk("running");
+        let i = intent(&r);
+        assert_eq!(i.text.as_deref(), Some("Reading a.rs"));
+        assert!(i.loop_phase.is_some(), "executing group shimmers");
+        assert!(spin(&r), "running asterisk");
+        // Idle after a stop: same rows, nothing animates.
+        let mut r = mk("idle");
+        let i = intent(&r);
+        assert!(i.loop_phase.is_none(), "stale row must not shimmer");
+        assert!(!spin(&r), "stale row shows the completed-style glyph");
+        r.update(|st, _| {
+            st.expanded.insert("tool-group/tool/c1".into());
+            st.expanded.insert("tool/c2".into());
+        });
+        r.frame(0.5);
+        assert!(
+            !r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("tool-glyph/c2-spin")),
+            "stale step row is static"
+        );
+        assert!(
+            r.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Stopped"))),
+            "stale step says Stopped, never Done"
+        );
+    }
+
+    /// Seed two queued messages on the running demo session (short +
+    /// long-enough-to-ellipsise), settled past the row enter tweens.
+    fn seed_two_queued(r: &mut Runtime<State>) {
+        r.update(|s, _| {
+            if let Some(x) = s.cur_mut() {
+                x.status = "running".into();
+                x.queue = vec![
+                    QueuedMsg {
+                        id: "q1".into(),
+                        text: "thank you".into(),
+                    },
+                    QueuedMsg {
+                        id: "q2".into(),
+                        text: "also ping @Social Bot when the replies slow down, \
+                               and add the exact counts from the thread to the launch \
+                               note so the morning summary has the real numbers in it"
+                            .into(),
+                    },
+                ];
+            }
+        });
+        settle_frames(r, 60);
+    }
+
+    /// Owned snapshot of one keyed element (rect, role, label, help
+    /// tooltip, text, text-cut flag, radius) for queue-row asserts.
+    struct ElInfo {
+        rect: [f32; 4],
+        role: String,
+        label: Option<String>,
+        help: Option<String>,
+        text: Option<String>,
+        text_cut: bool,
+        radius: f32,
+    }
+
+    fn elinfo(r: &Runtime<State>, key: &str) -> ElInfo {
+        let e = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("element {key} present"));
+        ElInfo {
+            rect: e.rect,
+            role: e.role.to_string(),
+            label: e.label.clone(),
+            help: e.help.clone(),
+            text: e.text.clone(),
+            text_cut: e.text_cut,
+            radius: e.radius,
+        }
+    }
+
+    #[test]
+    fn queued_rows_are_compact_icon_rows_aligned_with_composer() {
+        let mut r = rt();
+        r.frame(0.0);
+        // Focus the field so the bar paints at scale 1.0 (its unfocused
+        // rest pose is a 0.98 paint scale over the same layout box):
+        // presented rects then compare layout column edges directly.
+        r.update(|s, _| s.draft.focused = true);
+        settle_frames(&mut r, 90);
+        let bar_before = elinfo(&r, "composer-bar").rect;
+
+        seed_two_queued(&mut r);
+
+        // Anchoring: the composer bar's rect is identical with the
+        // queue mounted — the stream above absorbs the row heights.
+        let bar_after = elinfo(&r, "composer-bar").rect;
+        for i in 0..4 {
+            assert!(
+                (bar_after[i] - bar_before[i]).abs() < 0.5,
+                "composer-bar rect[{i}] moved with queue present: {bar_before:?} -> {bar_after:?}"
+            );
+        }
+
+        let row1 = elinfo(&r, "queue/q1").rect;
+        let row2 = elinfo(&r, "queue/q2").rect;
+        for (row, id) in [(row1, "q1"), (row2, "q2")] {
+            assert!(
+                (row[3] - 36.0).abs() < 1.0,
+                "queue/{id} row height ~36px: {row:?}"
+            );
+            // Same centred column as the composer bar: edges align.
+            assert!(
+                (row[0] - bar_after[0]).abs() < 1.0 && (row[2] - bar_after[2]).abs() < 1.0,
+                "queue/{id} row width/left matches composer bar: {row:?} vs {bar_after:?}"
+            );
+            assert!(
+                row[1] + row[3] <= bar_after[1] + 0.5,
+                "queue/{id} row sits above the composer bar: {row:?} vs {bar_after:?}"
+            );
+        }
+        // Stacked compactly at the 6px column gap, directly above the bar.
+        assert!(
+            (row2[1] - (row1[1] + row1[3]) - 6.0).abs() < 1.0,
+            "queued rows stack at a 6px gap: {row1:?} -> {row2:?}"
+        );
+
+        // Anatomy per row: drawn clock glyph + ellipsised text + exactly
+        // two icon-only buttons whose label AND help tooltip are the
+        // verbs (no visible pill text anywhere).
+        assert!(
+            r.elements()
+                .iter()
+                .all(|e| e.text.as_deref() != Some("Send now")
+                    && e.text.as_deref() != Some("Remove")),
+            "no visible Send now / Remove pill labels"
+        );
+        for id in ["q1", "q2"] {
+            let clock = elinfo(&r, &format!("queue-clock/{id}")).rect;
+            assert!(
+                (clock[2] - 16.0).abs() < 1.0 && (clock[3] - 16.0).abs() < 1.0,
+                "queue-clock/{id} is a 16px drawn glyph: {clock:?}"
+            );
+            let now = elinfo(&r, &format!("queue-now/{id}"));
+            assert_eq!(now.role, "button", "queue-now/{id} role");
+            assert_eq!(
+                now.label.as_deref(),
+                Some("Send now"),
+                "queue-now/{id} label"
+            );
+            assert_eq!(
+                now.help.as_deref(),
+                Some("Send now"),
+                "queue-now/{id} tooltip"
+            );
+            assert!(
+                (now.rect[2] - 28.0).abs() < 1.0
+                    && (now.rect[3] - 28.0).abs() < 1.0
+                    && (now.radius - 14.0).abs() < 0.5,
+                "queue-now/{id} is a 28px round icon button: {:?} r{}",
+                now.rect,
+                now.radius
+            );
+            let del = elinfo(&r, &format!("queue-del/{id}"));
+            assert_eq!(del.role, "button", "queue-del/{id} role");
+            assert_eq!(del.label.as_deref(), Some("Remove"), "queue-del/{id} label");
+            assert_eq!(
+                del.help.as_deref(),
+                Some("Remove"),
+                "queue-del/{id} tooltip"
+            );
+            assert!(
+                (del.rect[2] - 28.0).abs() < 1.0
+                    && (del.rect[3] - 28.0).abs() < 1.0
+                    && (del.radius - 14.0).abs() < 0.5,
+                "queue-del/{id} is a 28px round icon button: {:?} r{}",
+                del.rect,
+                del.radius
+            );
+            // Buttons at the row's right end, send-now left of remove.
+            let row = elinfo(&r, &format!("queue/{id}")).rect;
+            assert!(
+                now.rect[0] < del.rect[0] && del.rect[0] + del.rect[2] <= row[0] + row[2] + 0.5,
+                "queue/{id} icons pinned right in send/remove order"
+            );
+            assert!(
+                has_key(&r, &format!("queue-send-icon/{id}")),
+                "send glyph {id}"
+            );
+            assert!(
+                has_key(&r, &format!("queue-remove-icon/{id}")),
+                "remove glyph {id}"
+            );
+        }
+
+        // Text: short message whole on one line; long message cut to
+        // the row width (one line, ending before the send icon).
+        let t1 = elinfo(&r, "queue-text/q1");
+        assert_eq!(
+            t1.text.as_deref(),
+            Some("thank you"),
+            "short queued text whole"
+        );
+        assert!(!t1.text_cut, "short queued text not cut");
+        let t2 = elinfo(&r, "queue-text/q2");
+        assert!(t2.text_cut, "long queued text truncated to row width");
+        assert!(t2.rect[3] < 24.0, "queued text is one line: {:?}", t2.rect);
+        let now2 = elinfo(&r, "queue-now/q2").rect;
+        assert!(
+            t2.rect[0] + t2.rect[2] <= now2[0] + 0.5,
+            "truncated text ends before the send icon: {:?} vs {now2:?}",
+            t2.rect
+        );
+    }
+
+    #[test]
+    fn queue_remove_icon_drops_that_message() {
+        let mut r = rt();
+        r.frame(0.0);
+        seed_two_queued(&mut r);
+        let (x, y) = r.find("queue-del/q1").expect("remove icon q1");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        settle_frames(&mut r, 30);
+        let ids: Vec<&str> = r
+            .state
+            .cur()
+            .map(|x| x.queue.iter().map(|q| q.id.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(ids, ["q2"], "remove icon drops only its own queued message");
+        assert!(!has_key(&r, "queue/q1"), "removed row unmounted");
+        assert!(has_key(&r, "queue/q2"), "other queued row stays");
+    }
+
+    #[test]
+    fn queue_send_now_icon_sends_send_queued_now_op() {
+        use std::io::Read;
+        let mut r = rt();
+        r.frame(0.0);
+        seed_two_queued(&mut r);
+        // Live path: capture the op the handler writes to the daemon
+        // socket (existing send_op pattern), by id.
+        let (writer, mut reader) = UnixStream::pair().expect("socket pair");
+        reader
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("read timeout");
+        {
+            let mut w = r.state.writer.lock().unwrap();
+            *w = Some(writer);
+        }
+        r.state.demo = false;
+        let (x, y) = r.find("queue-now/q1").expect("send-now icon q1");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        let mut buf = String::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    if buf.contains("send_queued_now") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let op_line = buf
+            .lines()
+            .find(|l| l.contains("send_queued_now"))
+            .unwrap_or_else(|| panic!("send_queued_now op written, got: {buf:?}"));
+        let line: serde_json::Value = serde_json::from_str(op_line).expect("op line is JSON");
+        let op = &line["op"];
+        assert_eq!(op["type"], "send_queued_now", "send-now icon op type");
+        assert_eq!(op["session"], "demo-launch", "send-now icon op session");
+        assert_eq!(op["id"], "q1", "send-now icon op carries its row id");
     }
 }
