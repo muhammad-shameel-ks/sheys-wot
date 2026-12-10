@@ -316,6 +316,16 @@ enum Page {
     Settings,
 }
 
+/// `/models` picker step: pick a model first, then its thinking
+/// effort; picking an effort closes the picker (see
+/// `select_draft_model` / `select_draft_effort`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum ModelPickerStep {
+    #[default]
+    Models,
+    Thinking,
+}
+
 impl Page {
     fn title(self) -> &'static str {
         match self {
@@ -367,6 +377,12 @@ struct State {
     /// wrapping). Both reset on every panel close (`close_panels`).
     model_query: TextEdit,
     model_sel: Option<usize>,
+    /// Current `/models` picker step (Models list, then Thinking for
+    /// the picked model). Reused `model_sel` indexes the filtered
+    /// model rows in step 1 and the thinking options in step 2.
+    /// Reset to `Models` on every panel open/close
+    /// (`reset_model_search`).
+    model_step: ModelPickerStep,
     /// One-shot thinking effort (wire string) chosen in the `/models`
     /// panel; attached as `TurnOptions.effort` to the next send only,
     /// then cleared. `None` = Auto, represented by absence on the wire
@@ -1895,6 +1911,7 @@ fn demo_state() -> State {
         draft_model: None,
         model_query: TextEdit::new(""),
         model_sel: None,
+        model_step: ModelPickerStep::Models,
         draft_effort: None,
         recall_back: None,
         edit_draft: TextEdit::new(""),
@@ -7706,13 +7723,15 @@ const SLASH_COMMANDS: &[SlashCommand] = &[
 const MODELS_PANEL_KEY: &str = "models-panel-open";
 const USAGE_PANEL_KEY: &str = "usage-panel-open";
 
-/// Reset the `/models` search state (query, highlight, field focus).
-/// Every panel close goes through `close_panels`, so the query never
-/// survives a close.
+/// Reset the `/models` search state (query, highlight, field focus)
+/// and the picker step. Every panel close goes through
+/// `close_panels` (and every open through `open_panel`), so neither
+/// the query nor step 2 survives a close/reopen.
 fn reset_model_search(s: &mut State) {
     s.model_query.clear();
     s.model_query.focused = false;
     s.model_sel = None;
+    s.model_step = ModelPickerStep::Models;
 }
 
 /// Open exactly one composer panel (models/usage), reset popup state.
@@ -7797,26 +7816,58 @@ fn filtered_model_options(s: &State) -> Vec<String> {
     filter_model_options(&model_picker_options(s), &s.model_query.text)
 }
 
-/// Picker selection transition: set/clear the one-shot draft model
-/// (the wire attach happens in `send_current`). The panel STAYS open
-/// so the thinking (effort) chips for the newly chosen model can be
-/// picked next; an effort the new model doesn't offer resets to Auto
-/// (the settings ladder rule), a supported one carries over. The
-/// search clears and highlights the picked row in the full list, with
-/// the search field keeping focus. Picking an effort chip (or ×/Esc)
-/// is what closes the panel.
+/// The model the picker is showing/selecting: the one-shot draft
+/// model when picked, else the saved default.
+fn picker_chosen_model(s: &State) -> String {
+    s.draft_model
+        .clone()
+        .unwrap_or_else(|| effective_default_model(s))
+}
+
+/// Step-2 thinking options for `model` (Auto + its ladder from the
+/// settings-page helpers), excluding any stale unsupported entry.
+fn thinking_options_for(s: &State, model: &str) -> Vec<settings_page::EffortOption> {
+    settings_page::effort_options(model, &s.models, s.draft_effort.as_deref())
+        .into_iter()
+        .filter(|o| !o.unsupported)
+        .collect()
+}
+
+/// Step 1 → step 2 transition: set/clear the one-shot draft model
+/// (the wire attach happens in `send_current`) and advance the panel
+/// to that model's thinking options, replacing the model list. The
+/// model is provisional from here on: Back/Esc return to the list
+/// with it kept, × keeps it as-is (effort Auto unless one was
+/// already carried over), and picking a thinking option closes the
+/// panel (`select_draft_effort`). An effort the new model doesn't
+/// offer resets to Auto (the settings ladder rule), a supported one
+/// carries over. The search clears; the step-2 highlight starts on
+/// the active thinking option.
 fn select_draft_model(s: &mut State, model: Option<String>) {
     let target = model.clone().unwrap_or_else(|| effective_default_model(s));
     s.draft_effort =
         settings_page::effort_after_model_change(&target, &s.models, s.draft_effort.take());
     s.draft_model = model;
+    s.model_step = ModelPickerStep::Thinking;
     s.model_query.clear();
-    s.model_query.focused = s.expanded.contains(MODELS_PANEL_KEY);
+    s.model_query.focused = false;
+    let options = thinking_options_for(s, &target);
+    s.model_sel = options.iter().position(|o| o.active);
+}
+
+/// Step 2 → step 1 transition (Back affordance / Esc): the model
+/// stays the draft model and is highlighted in the full list; the
+/// search field is empty again and regains focus.
+fn back_to_models(s: &mut State) {
+    s.model_step = ModelPickerStep::Models;
+    s.model_query.clear();
+    s.model_query.focused = true;
+    let target = picker_chosen_model(s);
     let options = model_picker_options(s);
     s.model_sel = options.iter().position(|m| m == &target);
 }
 
-/// Effort-chip selection transition: set the one-shot draft effort
+/// Thinking-option selection transition (step 2): set the one-shot draft effort
 /// (wire string; `None` = Auto, which clears it — Auto is represented
 /// by absence in `TurnOptions`, never an `"auto"` wire value), close
 /// the panel and hand typing back to the composer.
@@ -8635,20 +8686,29 @@ fn panel_close_btn(key: &str, icon_key: &str, panel_key: &'static str) -> El {
         .child(delete_icon(icon_key, TEXT3))
 }
 
-/// `/models` search-field keys, on `on_key_preview` (the earliest kit
-/// hook, the composer-popup pattern) scoped to this field: Down/Up
-/// move the highlight among the FILTERED rows (wrapping), Enter
-/// picks the highlighted row (else the first filtered row) and keeps
-/// the panel open on the effort chips, edit keys reset the highlight
-/// and type through. Esc choice: the first Esc clears the query (and
-/// the highlight) and stays open; a second Esc closes the panel and
-/// returns focus to the composer. Returns true = consumed.
-fn models_search_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+/// `/models` panel keys, on `on_key_preview` (the earliest kit
+/// hook, outermost capture) on the panel card, scoped by step:
+/// Down/Up move the highlight among the current step's rows
+/// (wrapping). Step 1 (Models): Enter picks the highlighted row
+/// (else the first filtered row) and advances to step 2, edit keys
+/// reset the highlight and type through to the search field, and
+/// Esc first clears the query (and highlight) and stays open, then
+/// closes the panel and returns focus to the composer. Step 2
+/// (Thinking): Enter picks the highlighted option (else the active
+/// one) and closes the panel (`select_draft_effort`), Esc is Back
+/// to step 1, and text keys are swallowed (there is no field).
+/// Returns true = consumed.
+fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.expanded.contains(MODELS_PANEL_KEY) {
         return false;
     }
     let filtered = filtered_model_options(s);
-    let n = filtered.len();
+    let chosen = picker_chosen_model(s);
+    let thinking = thinking_options_for(s, &chosen);
+    let n = match s.model_step {
+        ModelPickerStep::Models => filtered.len(),
+        ModelPickerStep::Thinking => thinking.len(),
+    };
     match &ev.key {
         Key::Down => {
             if n > 0 {
@@ -8670,51 +8730,138 @@ fn models_search_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool 
             }
             true
         }
-        Key::Enter => {
-            if n == 0 {
-                return true;
-            }
-            let i = s.model_sel.filter(|&i| i < n).unwrap_or(0);
-            let picked = filtered[i].clone();
-            select_draft_model(s, Some(picked));
-            true
-        }
-        Key::Escape => {
-            if !s.model_query.text.is_empty() {
-                let focused = s.model_query.focused;
-                reset_model_search(s);
-                s.model_query.focused = focused;
-                true
-            } else {
-                close_panels(s);
-                s.draft.focused = true;
-                tx.focus("composer", false);
+        Key::Enter => match s.model_step {
+            ModelPickerStep::Models => {
+                if n == 0 {
+                    return true;
+                }
+                let i = s.model_sel.filter(|&i| i < n).unwrap_or(0);
+                let picked = filtered[i].clone();
+                select_draft_model(s, Some(picked));
+                // The search field unmounts in step 2; move kit focus
+                // to the step container (autofocus alone loses to the
+                // composer's focus fallback).
+                tx.focus("models-thinking-step", false);
                 true
             }
-        }
-        Key::Text(_) | Key::Backspace | Key::Delete => {
-            s.model_sel = None;
-            false
-        }
+            ModelPickerStep::Thinking => {
+                if n == 0 {
+                    return true;
+                }
+                let i = s
+                    .model_sel
+                    .filter(|&i| i < n)
+                    .or_else(|| thinking.iter().position(|o| o.active))
+                    .unwrap_or(0);
+                let wire = if thinking[i].value == "auto" {
+                    None
+                } else {
+                    Some(thinking[i].value.clone())
+                };
+                select_draft_effort(s, wire);
+                true
+            }
+        },
+        Key::Escape => match s.model_step {
+            ModelPickerStep::Thinking => {
+                back_to_models(s);
+                tx.focus("model-search", false);
+                true
+            }
+            ModelPickerStep::Models => {
+                if !s.model_query.text.is_empty() {
+                    // Clear query+highlight+step, keep the field focused.
+                    s.model_query.clear();
+                    s.model_sel = None;
+                    s.model_query.focused = true;
+                    true
+                } else {
+                    close_panels(s);
+                    s.draft.focused = true;
+                    tx.focus("composer", false);
+                    true
+                }
+            }
+        },
+        Key::Text(_) | Key::Backspace | Key::Delete => match s.model_step {
+            ModelPickerStep::Models => {
+                s.model_sel = None;
+                false
+            }
+            ModelPickerStep::Thinking => true,
+        },
         _ => false,
     }
 }
 
-/// `/models` picker panel (w360 above the composer): header + ×,
-/// focused search field (live substring filter over the model ids),
-/// optional "Use default" row, model rows (selected = raised +
-/// check, settings default carries a Default badge, keyboard
-/// highlight ringed), the chosen model's Thinking (effort) chips,
-/// and a footer summary of the one-shot selection. Selection applies
-/// to the NEXT message only via `TurnOptions` (see
-/// `turn_options_json`); picking a model keeps the panel open for
-/// the effort chips, picking a chip closes it.
+/// `/models` picker panel (w360 above the composer), two steps:
+/// step 1 (Models) is a focused search field (live substring filter)
+/// plus model rows (selected = raised + check, settings default
+/// carries a Default badge, keyboard highlight ringed; optional
+/// "Use default" row); picking a model advances to step 2. Step 2
+/// (Thinking) replaces the list with the chosen model's thinking
+/// options as chips (Auto + ladder, active/keyboard-highlight
+/// raised), its header showing the model name and a "← Models"
+/// Back affordance. Both steps end with the footer summary of the
+/// one-shot selection. Selection applies to the NEXT message only
+/// via `TurnOptions` (see `turn_options_json`); picking a model
+/// advances to step 2, picking a thinking option closes the panel.
 fn models_panel(s: &State) -> Option<El> {
     if !s.expanded.contains(MODELS_PANEL_KEY) {
         return None;
     }
     let eff = effective_default_model(s);
-    let chosen = s.draft_model.clone().unwrap_or_else(|| eff.clone());
+    let chosen = picker_chosen_model(s);
+    let mut header = row().key("models-header").w_full().px(8.0).center_y();
+    header = match s.model_step {
+        ModelPickerStep::Models => header.child(
+            text("Model".to_string())
+                .font(body(13.0, 600.0))
+                .color(c(TEXT))
+                .grow(1.0),
+        ),
+        ModelPickerStep::Thinking => header
+            .child(
+                el().key("model-back")
+                    .role("button")
+                    .label("Back to models".to_string())
+                    .h(28.0)
+                    .px(8.0)
+                    .center()
+                    .radius(8.0)
+                    .hover_fill(c(BUBBLE_BOT))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .preserve_focus_on_press(true)
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        back_to_models(st);
+                        tx.focus("model-search", false);
+                    })
+                    .shrink()
+                    .child(
+                        text("\u{2190} Models".to_string())
+                            .font(body(13.0, 600.0))
+                            .color(c(TEXT)),
+                    ),
+            )
+            .child(
+                text(chosen.clone())
+                    .key("model-thinking-model")
+                    .ml(4.0)
+                    .font(body(13.0, 600.0))
+                    .color(c(TEXT))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+    };
+    header = header.child(panel_close_btn(
+        "models-close",
+        "models-close-icon",
+        MODELS_PANEL_KEY,
+    ));
     let mut card = col()
         .key("models-panel")
         .w(360.0)
@@ -8725,59 +8872,95 @@ fn models_panel(s: &State) -> Option<El> {
         .border(1.0, c(BORDER2))
         .transition(enter_snap())
         .motion(motion::POP)
-        .child(
-            row()
-                .key("models-header")
-                .w_full()
-                .px(8.0)
-                .center_y()
-                .child(
-                    text("Model".to_string())
-                        .font(body(13.0, 600.0))
-                        .color(c(TEXT))
-                        .grow(1.0),
-                )
-                .child(panel_close_btn(
-                    "models-close",
-                    "models-close-icon",
-                    MODELS_PANEL_KEY,
-                )),
-        );
-    // Search field at the top of the panel (focused on open, like the
-    // centre-bot menu search): typing live-filters the rows below.
-    // Its focus ring mirrors that pill: 1.5px brightest while
-    // focused, 1px hairline otherwise.
-    let (search_bw, search_bc) = if s.model_query.focused {
-        (1.5, TEXT)
-    } else {
-        (1.0, BORDER2)
-    };
-    card = card.child(
-        text_input(&s.model_query, body(13.0, 400.0))
-            .key("model-search")
-            .label("Search models")
-            .placeholder("Search models\u{2026}", c(TEXT3))
-            .color(c(TEXT))
-            .align_y(Align::Center)
-            .w_full()
-            .h(36.0)
-            .px(10.0)
-            .mb(6.0)
-            .radius(8.0)
-            .fill(c(SURFACE2))
-            .border(search_bw, c(search_bc))
-            .motion(motion::SNAP)
-            .autofocus()
-            .on_edit(|st: &mut State| &mut st.model_query)
-            .on_key_preview(models_search_preview_key),
-    );
-    let filtered = filtered_model_options(s);
-    let kb_sel = s.model_sel.filter(|i| *i < filtered.len());
-    if s.draft_model.is_some() && chosen != eff {
+        .on_key_preview(models_preview_key)
+        .child(header);
+    if s.model_step == ModelPickerStep::Models {
+        // Search field at the top of the panel (focused on open, like the
+        // centre-bot menu search): typing live-filters the rows below.
+        // Its focus ring mirrors that pill: 1.5px brightest while
+        // focused, 1px hairline otherwise.
+        let (search_bw, search_bc) = if s.model_query.focused {
+            (1.5, TEXT)
+        } else {
+            (1.0, BORDER2)
+        };
         card = card.child(
-            el().key("model-use-default")
+            text_input(&s.model_query, body(13.0, 400.0))
+                .key("model-search")
+                .label("Search models")
+                .placeholder("Search models\u{2026}", c(TEXT3))
+                .color(c(TEXT))
+                .align_y(Align::Center)
+                .w_full()
+                .h(36.0)
+                .px(10.0)
+                .mb(6.0)
+                .radius(8.0)
+                .fill(c(SURFACE2))
+                .border(search_bw, c(search_bc))
+                .motion(motion::SNAP)
+                .autofocus()
+                .on_edit(|st: &mut State| &mut st.model_query),
+        );
+        let filtered = filtered_model_options(s);
+        let kb_sel = s.model_sel.filter(|i| *i < filtered.len());
+        if s.draft_model.is_some() && chosen != eff {
+            card = card.child(
+                el().key("model-use-default")
+                    .role("button")
+                    .label("Use default".to_string())
+                    .w_full()
+                    .h(36.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(8.0)
+                    .hover_fill(c(BUBBLE_BOT))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .preserve_focus_on_press(true)
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        select_draft_model(st, None);
+                        tx.focus("models-thinking-step", false);
+                    })
+                    .child(
+                        text("Use default".to_string())
+                            .font(body(13.0, 600.0))
+                            .color(c(TEXT))
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        text(eff.clone())
+                            .font(body(13.0, 400.0))
+                            .color(c(TEXT3))
+                            .shrink(),
+                    ),
+            );
+        }
+        if filtered.is_empty() {
+            card = card.child(
+                text(format!("No models match \"{}\"", s.model_query.text))
+                    .key("model-empty")
+                    .h(36.0)
+                    .px(8.0)
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        }
+        for (pos, m) in filtered.iter().enumerate() {
+            let selected = *m == chosen;
+            let kb_highlighted = kb_sel == Some(pos);
+            let mc = m.clone();
+            let mut r = el()
+                .key(format!("model-item/{m}"))
                 .role("button")
-                .label("Use default".to_string())
+                .label(m.clone())
                 .w_full()
                 .h(36.0)
                 .px(8.0)
@@ -8788,159 +8971,124 @@ fn models_panel(s: &State) -> Option<El> {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .preserve_focus_on_press(true)
-                .on_press(|st: &mut State| select_draft_model(st, None))
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    select_draft_model(st, Some(mc.clone()));
+                    tx.focus("models-thinking-step", false);
+                })
                 .child(
-                    text("Use default".to_string())
+                    text(m.clone())
                         .font(body(13.0, 600.0))
                         .color(c(TEXT))
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
                         .truncate(),
-                )
-                .child(
-                    text(eff.clone())
-                        .font(body(13.0, 400.0))
-                        .color(c(TEXT3))
+                );
+            if *m == eff {
+                r = r.child(
+                    el().key(format!("model-default-badge/{m}"))
+                        .h(20.0)
+                        .px(6.0)
+                        .center()
+                        .radius(10.0)
+                        .fill(c(SURFACE2))
+                        .border(1.0, c(BORDER2))
+                        .shrink()
+                        .child(
+                            text("Default".to_string())
+                                .font(body(13.0, 400.0))
+                                .color(c(TEXT2)),
+                        ),
+                );
+            }
+            // The chosen model stays raised SURFACE2 (its check below);
+            // the keyboard-highlighted row gets the hover-step fill and a
+            // BORDER3 ring, so the two never fight (centre-menu rows).
+            if selected {
+                r = r.fill(c(SURFACE2));
+            } else if kb_highlighted {
+                r = r.fill(c(BUBBLE_BOT));
+            }
+            if kb_highlighted {
+                r = r.border(1.0, c(BORDER3));
+            }
+            if selected {
+                r = r.child(
+                    text("\u{2713}".to_string())
+                        .ml(8.0)
+                        .font(body(13.0, 700.0))
+                        .color(c(TEXT))
                         .shrink(),
-                ),
-        );
-    }
-    if filtered.is_empty() {
-        card = card.child(
-            text(format!("No models match \"{}\"", s.model_query.text))
-                .key("model-empty")
-                .h(36.0)
-                .px(8.0)
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        );
-    }
-    for (pos, m) in filtered.iter().enumerate() {
-        let selected = *m == chosen;
-        let kb_highlighted = kb_sel == Some(pos);
-        let mc = m.clone();
-        let mut r = el()
-            .key(format!("model-item/{m}"))
-            .role("button")
-            .label(m.clone())
+                );
+            }
+            card = card.child(r);
+        }
+    } else {
+        // Step 2: the chosen model's thinking options replace the
+        // model list — Auto plus its ladder from the daemon metadata
+        // (settings fallback until it arrives), as neutral chips:
+        // active or keyboard-highlighted = raised step, never a wot
+        // colour. A stale unsupported stored effort offers no chip
+        // (switching models already resets it to Auto). The step
+        // container is focusable + autofocused on mount so panel
+        // keys keep working after the search field unmounts (the
+        // card's preview handler receives them as an ancestor).
+        let thinking = thinking_options_for(s, &chosen);
+        let kb_sel = s.model_sel.filter(|i| *i < thinking.len());
+        let mut step_col = col()
+            .key("models-thinking-step")
             .w_full()
-            .h(36.0)
-            .px(8.0)
-            .center_y()
-            .radius(8.0)
-            .hover_fill(c(BUBBLE_BOT))
-            .press_scale(0.97)
-            .token_press_motion(motion::INSTANT, motion::SNAP)
-            .motion(motion::SNAP)
-            .preserve_focus_on_press(true)
-            .on_press(move |st: &mut State| select_draft_model(st, Some(mc.clone())))
+            .focusable(true)
+            .autofocus()
             .child(
-                text(m.clone())
-                    .font(body(13.0, 600.0))
-                    .color(c(TEXT))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
+                text("Thinking".to_string())
+                    .key("model-effort-title")
+                    .ml(8.0)
+                    .mt(8.0)
+                    .mb(4.0)
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3)),
             );
-        if *m == eff {
-            r = r.child(
-                el().key(format!("model-default-badge/{m}"))
-                    .h(20.0)
-                    .px(6.0)
+        let mut effort_row = row()
+            .key("model-effort-row")
+            .w_full()
+            .px(8.0)
+            .gap(4.0)
+            .flex_wrap();
+        for (pos, opt) in thinking.into_iter().enumerate() {
+            let wire = if opt.value == "auto" {
+                None
+            } else {
+                Some(opt.value.clone())
+            };
+            let raised = opt.active || kb_sel == Some(pos);
+            effort_row = effort_row.child(
+                el().key(format!("model-effort/{}", opt.value))
+                    .role("button")
+                    .label(opt.label.clone())
+                    .h(28.0)
+                    .px(10.0)
                     .center()
-                    .radius(10.0)
-                    .fill(c(SURFACE2))
-                    .border(1.0, c(BORDER2))
+                    .radius(14.0)
+                    .fill(c(if raised { BUBBLE_BOT } else { SURFACE2 }))
+                    .border(1.0, c(if raised { BORDER3 } else { BORDER2 }))
+                    .hover_fill(c(BUBBLE_BOT))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .preserve_focus_on_press(true)
+                    .on_press(move |st: &mut State| select_draft_effort(st, wire.clone()))
                     .shrink()
                     .child(
-                        text("Default".to_string())
-                            .font(body(13.0, 400.0))
-                            .color(c(TEXT2)),
+                        text(opt.label.clone())
+                            .font(body(13.0, if raised { 600.0 } else { 400.0 }))
+                            .color(c(if raised { TEXT } else { TEXT2 })),
                     ),
             );
         }
-        // The chosen model stays raised SURFACE2 (its check below);
-        // the keyboard-highlighted row gets the hover-step fill and a
-        // BORDER3 ring, so the two never fight (centre-menu rows).
-        if selected {
-            r = r.fill(c(SURFACE2));
-        } else if kb_highlighted {
-            r = r.fill(c(BUBBLE_BOT));
-        }
-        if kb_highlighted {
-            r = r.border(1.0, c(BORDER3));
-        }
-        if selected {
-            r = r.child(
-                text("\u{2713}".to_string())
-                    .ml(8.0)
-                    .font(body(13.0, 700.0))
-                    .color(c(TEXT))
-                    .shrink(),
-            );
-        }
-        card = card.child(r);
+        step_col = step_col.child(effort_row);
+        card = card.child(step_col);
     }
-    // Thinking (effort) for the chosen model: Auto plus its ladder
-    // from the daemon metadata (settings fallback until it arrives),
-    // as neutral chips — active = raised step, never a wot colour.
-    // A stale unsupported stored effort offers no chip (switching
-    // models already resets it to Auto).
-    card = card.child(
-        text("Thinking".to_string())
-            .key("model-effort-title")
-            .ml(8.0)
-            .mt(8.0)
-            .mb(4.0)
-            .font(body(13.0, 400.0))
-            .color(c(TEXT3)),
-    );
-    let mut effort_row = row()
-        .key("model-effort-row")
-        .w_full()
-        .px(8.0)
-        .gap(4.0)
-        .flex_wrap();
-    for opt in settings_page::effort_options(&chosen, &s.models, s.draft_effort.as_deref())
-        .into_iter()
-        .filter(|o| !o.unsupported)
-    {
-        let wire = if opt.value == "auto" {
-            None
-        } else {
-            Some(opt.value.clone())
-        };
-        let active = opt.active;
-        effort_row = effort_row.child(
-            el().key(format!("model-effort/{}", opt.value))
-                .role("button")
-                .label(opt.label.clone())
-                .h(28.0)
-                .px(10.0)
-                .center()
-                .radius(14.0)
-                .fill(c(if active { BUBBLE_BOT } else { SURFACE2 }))
-                .border(1.0, c(if active { BORDER3 } else { BORDER2 }))
-                .hover_fill(c(BUBBLE_BOT))
-                .press_scale(0.97)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .preserve_focus_on_press(true)
-                .on_press(move |st: &mut State| select_draft_effort(st, wire.clone()))
-                .shrink()
-                .child(
-                    text(opt.label.clone())
-                        .font(body(13.0, if active { 600.0 } else { 400.0 }))
-                        .color(c(if active { TEXT } else { TEXT2 })),
-                ),
-        );
-    }
-    card = card.child(effort_row);
     card = card.child(
         text(draft_selection_summary(s))
             .key("models-selection-summary")
@@ -10584,17 +10732,22 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         }));
     }
     // Visible whenever a one-shot model OR effort is armed (effort
-    // alone rides the saved default model); pressing it reopens the
-    // picker on the same selection.
+    // alone rides the saved default model), showing `model` plus
+    // `\u{00b7} <effort label>` when an effort is armed; pressing it
+    // reopens the picker on the same selection.
     let label_model = s
         .draft_model
         .clone()
         .or_else(|| s.draft_effort.as_ref().map(|_| effective_default_model(s)));
     if let Some(m) = &label_model {
+        let label_text = match &s.draft_effort {
+            Some(w) => format!("{m} \u{00b7} {}", settings_page::effort_wire_label(w)),
+            None => m.clone(),
+        };
         composer = composer.child(
             el().key("composer-model-label")
                 .role("button")
-                .label(m.clone())
+                .label(label_text.clone())
                 .h(28.0)
                 .px(8.0)
                 .center()
@@ -10607,7 +10760,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .on_press(|st: &mut State| open_panel(st, MODELS_PANEL_KEY))
                 .shrink()
                 .child(
-                    text(m.clone())
+                    text(label_text)
                         .font(body(13.0, 400.0))
                         .color(c(TEXT3))
                         .shrink()
@@ -14105,22 +14258,47 @@ mod tests {
         assert_eq!(s.draft_model.as_deref(), Some("deepseek-v4.1-flash"));
         assert!(
             s.expanded.contains(MODELS_PANEL_KEY),
-            "select keeps the picker open for the thinking chips"
+            "select keeps the picker open for the thinking step"
+        );
+        assert_eq!(
+            s.model_step,
+            ModelPickerStep::Thinking,
+            "picking a model advances to its thinking options"
         );
         assert!(s.model_query.text.is_empty(), "search cleared on pick");
-        assert_eq!(s.model_sel, Some(1), "highlight lands on the picked row");
+        assert_eq!(
+            s.model_sel,
+            Some(0),
+            "step-2 highlight starts on the active option (Auto)"
+        );
+        // Back returns to the model list with the model kept + highlighted.
+        back_to_models(&mut s);
+        assert_eq!(s.model_step, ModelPickerStep::Models);
+        assert_eq!(
+            s.draft_model.as_deref(),
+            Some("deepseek-v4.1-flash"),
+            "Back keeps the provisional model"
+        );
+        assert_eq!(s.model_sel, Some(1), "Back highlights the picked row");
+        select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
+        assert_eq!(s.model_step, ModelPickerStep::Thinking);
         assert_eq!(
             turn_options_json(&s),
             serde_json::json!({ "models": ["deepseek-v4.1-flash"] }),
             "one-shot model rides TurnOptions"
         );
-        // Effort chip: rides alongside the model; Auto clears it back
-        // to absence (no `effort` key).
+        // Thinking option: rides alongside the model; Auto clears it
+        // back to absence (no `effort` key).
         select_draft_effort(&mut s, Some("high".to_string()));
         assert_eq!(s.draft_effort.as_deref(), Some("high"));
         assert!(
             !s.expanded.contains(MODELS_PANEL_KEY),
-            "chip closes the panel"
+            "thinking pick closes the panel"
+        );
+        assert_eq!(
+            s.model_step,
+            ModelPickerStep::Models,
+            "close resets the picker to step 1"
         );
         assert_eq!(
             turn_options_json(&s),
@@ -14128,8 +14306,15 @@ mod tests {
             "one-shot effort rides TurnOptions"
         );
         s.expanded.insert(MODELS_PANEL_KEY.to_string());
+        assert_eq!(
+            s.model_step,
+            ModelPickerStep::Models,
+            "reopen starts at step 1"
+        );
+        select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
+        assert_eq!(s.model_step, ModelPickerStep::Thinking);
         select_draft_effort(&mut s, None);
-        assert_eq!(s.draft_effort, None, "Auto chip clears the effort");
+        assert_eq!(s.draft_effort, None, "Auto option clears the effort");
         assert_eq!(
             turn_options_json(&s),
             serde_json::json!({ "models": ["deepseek-v4.1-flash"] }),
@@ -14199,6 +14384,11 @@ mod tests {
         s.draft_effort = Some("medium".to_string());
         select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
         assert_eq!(s.draft_effort, None, "unsupported effort resets to Auto");
+        assert_eq!(
+            s.model_step,
+            ModelPickerStep::Thinking,
+            "model pick advances to step 2"
+        );
         s.draft_effort = Some("high".to_string());
         select_draft_model(&mut s, Some("kimi-k3".to_string()));
         assert_eq!(
@@ -14236,12 +14426,18 @@ mod tests {
             s.draft_effort = Some("high".to_string());
             s.model_query.replace_text("deep");
             s.model_sel = Some(0);
+            s.model_step = ModelPickerStep::Thinking;
         }
         fn assert_cleared(s: &State, what: &str) {
             assert_eq!(s.draft_model, None, "{what}: model cleared");
             assert_eq!(s.draft_effort, None, "{what}: effort cleared");
             assert!(s.model_query.text.is_empty(), "{what}: query cleared");
             assert_eq!(s.model_sel, None, "{what}: highlight cleared");
+            assert_eq!(
+                s.model_step,
+                ModelPickerStep::Models,
+                "{what}: step reset to 1"
+            );
         }
         let mut s = demo_state();
         dirty(&mut s);
@@ -14278,11 +14474,12 @@ mod tests {
     #[test]
     fn popup_and_panel_taps_keep_composer_focus() {
         // Opening the `/models` panel moves typing to its focused
-        // search field; picking a model keeps the panel open on the
-        // thinking chips, and picking a chip closes the panel and
-        // hands focus back to the composer — so keys typed afterwards
-        // (scripted or real) reach the text field and the next
-        // `/…`/`@…` popup can open without re-clicking it.
+        // search field; picking a model advances to step 2 (its
+        // thinking options replace the model list), and picking an
+        // option closes the panel and hands focus back to the
+        // composer — so keys typed afterwards (scripted or real)
+        // reach the text field and the next `/…`/`@…` popup can open
+        // without re-clicking it.
         let mut r = rt();
         r.frame(0.0);
         r.update(|s, _| {
@@ -14321,9 +14518,19 @@ mod tests {
             r.state.expanded.contains(MODELS_PANEL_KEY),
             "selecting a model keeps the panel open for thinking"
         );
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Thinking,
+            "model tap advances to step 2"
+        );
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
+        assert!(
+            r.find("model-item/deepseek-v4.1-flash").is_none(),
+            "step 2 replaces the model list"
+        );
+        assert!(r.find("model-back").is_some(), "step 2 shows Back");
         let (x, y) = r.find("model-effort/high").expect("high effort chip");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
@@ -14332,11 +14539,16 @@ mod tests {
         assert_eq!(r.state.draft_effort.as_deref(), Some("high"));
         assert!(
             !r.state.expanded.contains(MODELS_PANEL_KEY),
-            "picking a thinking chip closes the panel"
+            "picking a thinking option closes the panel"
+        );
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Models,
+            "close resets the picker to step 1"
         );
         assert!(
             r.state.draft.focused,
-            "chip tap returns focus to the composer"
+            "option tap returns focus to the composer"
         );
         for ch in ["/", "u", "s", "a", "g", "e"] {
             r.key(rune::KeyEvent {
@@ -14416,7 +14628,7 @@ mod tests {
         );
         assert_eq!(r.state.model_sel, None, "typing resets the highlight");
         // Arrows wrap among the filtered rows; Enter picks the
-        // highlighted model and keeps the panel open on its chips.
+        // highlighted model and advances to its thinking step.
         composer_key(&mut r, Key::Down);
         assert_eq!(r.state.model_sel, Some(0), "first Down highlights row 0");
         composer_key(&mut r, Key::Down);
@@ -14435,17 +14647,28 @@ mod tests {
             r.state.expanded.contains(MODELS_PANEL_KEY),
             "panel stays open for thinking"
         );
-        assert!(r.state.model_query.text.is_empty(), "query cleared on pick");
-        assert!(
-            r.find("model-item/kimi-k3").is_some(),
-            "full list back after the pick"
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Thinking,
+            "Enter on a model advances to step 2"
         );
+        assert!(r.state.model_query.text.is_empty(), "query cleared on pick");
+        settle(&mut r);
+        assert!(
+            r.find("model-item/kimi-k3").is_none(),
+            "step 2 replaces the model list"
+        );
+        assert!(
+            r.find("model-effort/max").is_some(),
+            "picked model's thinking options shown"
+        );
+        assert!(r.find("model-back").is_some(), "step 2 shows Back");
         assert_eq!(
             draft_selection_summary(&r.state),
             "deepseek-v4-pro \u{00b7} Auto \u{00b7} Applies to your next message",
             "footer summary shows the one-shot selection"
         );
-        // Thinking chip for the picked model: sets the one-shot
+        // Thinking option for the picked model: sets the one-shot
         // effort, closes the panel, refocuses the composer.
         settle(&mut r);
         let (x, y) = r.find("model-effort/max").expect("max effort chip");
@@ -14456,7 +14679,12 @@ mod tests {
         assert_eq!(r.state.draft_effort.as_deref(), Some("max"));
         assert!(
             !r.state.expanded.contains(MODELS_PANEL_KEY),
-            "chip pick closes the panel"
+            "thinking pick closes the panel"
+        );
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Models,
+            "close resets the picker to step 1"
         );
         assert!(r.state.draft.focused, "composer regains focus");
         assert_eq!(
@@ -14464,8 +14692,9 @@ mod tests {
             serde_json::json!({ "models": ["deepseek-v4-pro"], "effort": "max" }),
             "model + effort ride the next send"
         );
-        // Reopen via the composer label; the Auto chip clears the
-        // effort back to absence.
+        // Reopen via the composer label: always step 1 (the model
+        // list), never straight back to step 2. Picking the model
+        // again advances; Auto then clears the effort to absence.
         settle(&mut r);
         let (x, y) = r.find("composer-model-label").expect("model label");
         r.pointer_down(x, y);
@@ -14475,12 +14704,30 @@ mod tests {
             r.state.expanded.contains(MODELS_PANEL_KEY),
             "label reopens the panel"
         );
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Models,
+            "reopen starts at step 1"
+        );
+        let (x, y) = r
+            .find("model-item/deepseek-v4-pro")
+            .expect("deepseek-v4-pro row");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Thinking,
+            "model tap advances to step 2"
+        );
+        settle(&mut r);
         let (x, y) = r.find("model-effort/auto").expect("auto effort chip");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
         r.frame(1.0 / 60.0);
-        assert_eq!(r.state.draft_effort, None, "Auto chip clears the effort");
+        assert_eq!(r.state.draft_effort, None, "Auto option clears the effort");
         assert_eq!(
             turn_options_json(&r.state),
             serde_json::json!({ "models": ["deepseek-v4-pro"] }),
@@ -14507,7 +14754,176 @@ mod tests {
             !r.state.expanded.contains(MODELS_PANEL_KEY),
             "second Esc closes the panel"
         );
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Models,
+            "close resets the picker to step 1"
+        );
         assert!(r.state.draft.focused, "composer regains focus");
+    }
+
+    #[test]
+    fn models_panel_two_step_back_escape_and_enter_effort() {
+        fn entry(id: &str, efforts: &[&str], reasoning: bool) -> ModelEntry {
+            ModelEntry {
+                id: id.to_string(),
+                efforts: efforts.iter().map(|s| s.to_string()).collect(),
+                reasoning,
+                context: Some(1_000_000),
+                has_metadata: true,
+            }
+        }
+        fn settle(r: &mut Runtime<State>) {
+            for _ in 0..30 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} present"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+            r.frame(1.0 / 60.0);
+        }
+        // Picker order: effective default (kimi-k3) first, then the
+        // daemon list deduped: [kimi-k3, deepseek-v4.1-flash,
+        // deepseek-v4-pro]; flash thinking = [Auto, Low, High, Max].
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.models = vec![
+                entry("deepseek-v4.1-flash", &["low", "high", "max"], true),
+                entry("deepseek-v4-pro", &["high", "max"], true),
+                entry("kimi-k3", &[], false),
+            ];
+            open_panel(s, MODELS_PANEL_KEY);
+        });
+        settle(&mut r);
+        assert_eq!(r.state.model_step, ModelPickerStep::Models);
+        // Step 1: Enter on the first filtered model advances to step 2.
+        composer_type(&mut r, "deep");
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(
+            r.state.draft_model.as_deref(),
+            Some("deepseek-v4.1-flash"),
+            "Enter picks the first filtered model"
+        );
+        assert_eq!(r.state.model_step, ModelPickerStep::Thinking);
+        assert!(r.state.model_query.text.is_empty(), "query cleared");
+        settle(&mut r);
+        assert!(r.find("model-back").is_some(), "step 2 shows Back");
+        assert!(
+            r.find("model-thinking-model").is_some(),
+            "step 2 header shows the model"
+        );
+        assert!(
+            r.find("model-item/kimi-k3").is_none(),
+            "model list replaced by thinking options"
+        );
+        assert!(r.find("model-effort/auto").is_some(), "Auto option shown");
+        assert_eq!(
+            r.state.model_sel,
+            Some(0),
+            "highlight starts on the active option (Auto)"
+        );
+        // Arrows wrap among the thinking options in step 2.
+        composer_key(&mut r, Key::Down);
+        composer_key(&mut r, Key::Down);
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.model_sel, Some(3), "Down reaches Max");
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.model_sel, Some(0), "Down wraps to Auto");
+        composer_key(&mut r, Key::Up);
+        assert_eq!(r.state.model_sel, Some(3), "Up wraps to Max");
+        // Esc on step 2 is Back: step 1, model kept + highlighted,
+        // search focused again.
+        composer_key(&mut r, Key::Escape);
+        assert_eq!(r.state.model_step, ModelPickerStep::Models, "Esc = Back");
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "panel stays open on Back"
+        );
+        assert_eq!(
+            r.state.draft_model.as_deref(),
+            Some("deepseek-v4.1-flash"),
+            "Back keeps the provisional model"
+        );
+        assert_eq!(r.state.model_sel, Some(1), "picked row highlighted");
+        assert!(r.state.model_query.focused, "search regains focus");
+        settle(&mut r);
+        assert!(
+            r.find("model-item/kimi-k3").is_some(),
+            "model list back on step 1"
+        );
+        assert!(
+            r.find("model-effort/max").is_none(),
+            "thinking options gone on step 1"
+        );
+        // Enter on the highlighted model re-advances; the Back
+        // button then returns the same way Esc did.
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(r.state.model_step, ModelPickerStep::Thinking);
+        settle(&mut r);
+        tap(&mut r, "model-back");
+        assert_eq!(r.state.model_step, ModelPickerStep::Models, "Back button");
+        assert_eq!(r.state.model_sel, Some(1), "picked row highlighted");
+        // Re-advance and click Auto: closes, effort absent, composer focused.
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(r.state.model_step, ModelPickerStep::Thinking);
+        settle(&mut r);
+        tap(&mut r, "model-effort/auto");
+        assert_eq!(r.state.draft_effort, None, "Auto clears the effort");
+        assert_eq!(
+            r.state.draft_model.as_deref(),
+            Some("deepseek-v4.1-flash"),
+            "model kept after Auto"
+        );
+        assert!(
+            !r.state.expanded.contains(MODELS_PANEL_KEY),
+            "thinking pick closes the panel"
+        );
+        assert_eq!(r.state.model_step, ModelPickerStep::Models);
+        assert!(r.state.draft.focused, "composer regains focus");
+        assert_eq!(
+            turn_options_json(&r.state),
+            serde_json::json!({ "models": ["deepseek-v4.1-flash"] }),
+            "Auto sends no effort key"
+        );
+        // Reopen (step 1), tap the model (step 2), arrows + Enter on
+        // Max: closes with model + effort on the wire.
+        settle(&mut r);
+        tap(&mut r, "composer-model-label");
+        settle(&mut r);
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "label reopens the panel"
+        );
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Models,
+            "reopen starts at step 1"
+        );
+        tap(&mut r, "model-item/deepseek-v4.1-flash");
+        assert_eq!(
+            r.state.model_step,
+            ModelPickerStep::Thinking,
+            "model tap advances to step 2"
+        );
+        settle(&mut r);
+        composer_key(&mut r, Key::Up);
+        assert_eq!(r.state.model_sel, Some(3), "Up from Auto wraps to Max");
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(r.state.draft_effort.as_deref(), Some("max"));
+        assert!(
+            !r.state.expanded.contains(MODELS_PANEL_KEY),
+            "Enter pick closes the panel"
+        );
+        assert!(r.state.draft.focused, "composer regains focus");
+        assert_eq!(
+            turn_options_json(&r.state),
+            serde_json::json!({ "models": ["deepseek-v4.1-flash"], "effort": "max" }),
+            "model + effort ride the next send"
+        );
     }
 
     /// Focus the composer the way the pointer does, then drive keys
