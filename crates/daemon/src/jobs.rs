@@ -520,6 +520,11 @@ impl Daemon {
         self.journal.store().create_run(&run)?;
         let me = self.clone();
         let job = job.clone();
+        let script_token = me
+            .script_cancel
+            .lock()
+            .expect("script cancel poisoned")
+            .clone();
         tokio::spawn(async move {
             let ctx = ToolCtx {
                 workspace: dir,
@@ -536,7 +541,7 @@ impl Daemon {
                 sessions: None,
             };
             let result = tokio::select! {
-                () = me.shutdown.cancelled() => {
+                () = script_token.cancelled() => {
                     wot_core::tools::ToolResult::err("interrupted: the daemon is shutting down")
                 }
                 r = wot_core::tools::bash::BashTool.call(

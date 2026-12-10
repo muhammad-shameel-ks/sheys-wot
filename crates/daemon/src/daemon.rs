@@ -229,6 +229,12 @@ pub struct Daemon {
     /// cache, 300s TTL; successes and errors alike).
     go_usage_cache: Mutex<Option<(Instant, GoUsageData)>>,
     pub(crate) shutdown: CancellationToken,
+    /// Cancellation for spawned script-job runs (they hold no entry in
+    /// `running`). A wipe cancels and replaces this token, so in-flight
+    /// scripts stop while future runs get a fresh one.
+    pub(crate) script_cancel: Mutex<CancellationToken>,
+    /// Serializes concurrent `Op::WipeAllData` handlers.
+    wipe_lock: Mutex<()>,
 }
 
 /// `Op::GetGoUsage` payload (everything but the reply's `req_id`).
@@ -322,6 +328,63 @@ fn go_windows_of(report: &opencode::UsageReport) -> Vec<GoWindow> {
     .collect()
 }
 
+/// Delete everything *inside* `root` (the root itself stays), never
+/// following a symlink out of it: entries are canonicalized and
+/// prefix-checked first, symlinks are unlinked themselves, and the
+/// recursive remover walks with `symlink_metadata` only.
+fn delete_contents_under(root: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(root).map_err(|e| format!("creating {}: {e}", root.display()))?;
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    let entries: Vec<PathBuf> = match std::fs::read_dir(root) {
+        Ok(rd) => rd.filter_map(Result::ok).map(|e| e.path()).collect(),
+        Err(e) => return Err(format!("reading {}: {e}", root.display())),
+    };
+    let mut errors = Vec::new();
+    for path in entries {
+        if let Err(e) = remove_tree_no_follow(&path, &root_canon) {
+            errors.push(e);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Remove one path tree without following symlinks. Real directories must
+/// canonicalize to somewhere strictly inside `root_canon`.
+fn remove_tree_no_follow(
+    path: &std::path::Path,
+    root_canon: &std::path::Path,
+) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let kind = meta.file_type();
+    if kind.is_symlink() || !kind.is_dir() {
+        return std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    let canon = path
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if canon == root_canon || !canon.starts_with(root_canon) {
+        return Err(format!(
+            "refusing to delete {}: it resolves outside {}",
+            path.display(),
+            root_canon.display()
+        ));
+    }
+    let entries: Vec<PathBuf> = match std::fs::read_dir(path) {
+        Ok(rd) => rd.filter_map(Result::ok).map(|e| e.path()).collect(),
+        Err(e) => return Err(format!("reading {}: {e}", path.display())),
+    };
+    for child in entries {
+        remove_tree_no_follow(&child, root_canon)?;
+    }
+    std::fs::remove_dir(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// What the `wots` tool uses to reach the daemon's live roster and sessions.
 struct WotsHandle(std::sync::Weak<Daemon>);
 
@@ -386,6 +449,8 @@ impl Daemon {
             .map_or_else(|| bots_root.join(".chats"), |p| p.join("chats"));
         let bots = Bots::new(bots_root);
         bots.ensure_default();
+        let shutdown = CancellationToken::new();
+        let script_cancel = Mutex::new(shutdown.child_token());
         // `USER.md` used to be per wot; it is shared now.
         let old_notes: Vec<PathBuf> = bots
             .names()
@@ -426,7 +491,9 @@ impl Daemon {
             queue_hops: Mutex::new(HashMap::new()),
             urgent: Mutex::new(HashMap::new()),
             go_usage_cache: Mutex::new(None),
-            shutdown: CancellationToken::new(),
+            shutdown,
+            script_cancel,
+            wipe_lock: Mutex::new(()),
         });
         daemon.sweep_empty_chats();
         daemon
@@ -690,6 +757,7 @@ impl Daemon {
                 options,
             } => self.start_chat(bot, text, idempotency_key, options),
             Op::DeleteChat { session } => self.delete_chat(&session),
+            Op::WipeAllData => self.wipe_all_data(),
             Op::SendMessage {
                 session,
                 text,
@@ -1670,6 +1738,131 @@ impl Daemon {
             && dir != root
         {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Debug reset (`Op::WipeAllData`): stop everything, erase all state
+    /// held inside the data dir, and recreate the built-in `default` wot
+    /// so this daemon keeps answering with a fresh slate. Login
+    /// credentials and config-dir settings (global MCP config, model
+    /// settings) are never touched; the vault master key stays (see
+    /// `Vault::wipe_all`).
+    ///
+    /// The SQLite stores are cleared in place — their connections are
+    /// shared `Arc`s still held by connection/agent tasks, so unlinking
+    /// the files could not be reopened cleanly under them. Running turns
+    /// are cancelled first; their unwind appends then fail harmlessly
+    /// against the emptied tables. File failures are collected and
+    /// reported, never wedging the daemon: a retry finishes the job.
+    fn wipe_all_data(&self) -> Result<Reply, OpError> {
+        let _guard = self.wipe_lock.lock().expect("wipe lock poisoned");
+        let mut errors: Vec<String> = Vec::new();
+        let collect = |r: Result<(), String>, errors: &mut Vec<String>| {
+            if let Err(e) = r {
+                errors.push(e);
+            }
+        };
+
+        // Stop turns, script jobs, approval waits and background tasks.
+        {
+            let mut running = self.running.lock().expect("running map poisoned");
+            for token in running.values() {
+                token.cancel();
+            }
+            running.clear();
+        }
+        {
+            let mut token = self.script_cancel.lock().expect("script cancel poisoned");
+            token.cancel();
+            *token = self.shutdown.child_token();
+        }
+        self.approvals.cancel_all();
+        {
+            let mut tasks = self.tasks.lock().expect("tasks poisoned");
+            let drained: HashMap<String, crate::tasks::Task> = std::mem::take(&mut *tasks);
+            for task in drained.into_values() {
+                let _ = task.kill.send(true);
+            }
+        }
+        self.mcp.wipe();
+
+        // Forget per-session/per-wot in-memory state.
+        self.frozen_notes.lock().expect("frozen poisoned").clear();
+        self.reviewing.lock().expect("reviewing poisoned").clear();
+        self.dreaming.lock().expect("dreaming poisoned").clear();
+        self.last_dream.lock().expect("last_dream poisoned").clear();
+        self.last_tidy.lock().expect("last_tidy poisoned").clear();
+        self.hops.lock().expect("hops poisoned").clear();
+        self.queue_options
+            .lock()
+            .expect("queue options poisoned")
+            .clear();
+        self.urgent.lock().expect("urgent poisoned").clear();
+        self.precompact.lock().expect("precompact poisoned").clear();
+        self.allow.lock().expect("allow list poisoned").clear();
+        *self.go_usage_cache.lock().expect("go usage cache poisoned") = None;
+        *self
+            .global_prompt_override
+            .lock()
+            .expect("global prompt override poisoned") = None;
+
+        // Erase the durable stores (events/runs/sessions, memory, vault,
+        // jobs) inside their still-open connections/files.
+        collect(
+            self.journal.store().wipe_all().map_err(|e| e.to_string()),
+            &mut errors,
+        );
+        collect(
+            self.memory.wipe_all().map_err(|e| e.to_string()),
+            &mut errors,
+        );
+        collect(
+            self.vault.wipe_all().map_err(|e| e.to_string()),
+            &mut errors,
+        );
+        collect(self.jobs.wipe_all().map_err(|e| e.to_string()), &mut errors);
+
+        // Delete the on-disk trees: every wot (workspace, persona, notes,
+        // skills), quick-chat scratch dirs, shared notes/skills,
+        // background task logs, and per-wot MCP configs. The global MCP
+        // file lives in the config dir and is kept.
+        for dir in [
+            self.bots.root().to_path_buf(),
+            self.chats_dir.clone(),
+            self.shared_dir.clone(),
+            self.tasks_dir.clone(),
+            self.mcp.layout().wot_dir.clone(),
+        ] {
+            collect(delete_contents_under(&dir), &mut errors);
+        }
+
+        // Fresh first-run state: the built-in wot, exactly as on day one.
+        self.bots.ensure_default();
+
+        // A saved default wot that no longer exists falls back to the
+        // built-in one anyway; clear the stale pointer in the kept
+        // settings file too (best effort — never fails the wipe).
+        if let Some(store) = self.settings_store.get()
+            && let Ok(s) = store.load()
+            && s.default_bot
+                .as_deref()
+                .is_some_and(|b| !self.bots.exists(b))
+            && let Err(e) = store.set_default_bot(None)
+        {
+            tracing::warn!(error = %e, "wipe: could not clear the stale default wot setting");
+        }
+
+        tracing::warn!("wipe_all_data: deleted all bots, sessions and data (debug reset)");
+        if errors.is_empty() {
+            Ok(Reply::Ack)
+        } else {
+            Err(OpError::new(
+                ErrorCode::Internal,
+                format!(
+                    "wipe finished with errors; run it again to finish: {}",
+                    errors.join("; ")
+                ),
+            ))
         }
     }
 
@@ -2664,6 +2857,41 @@ mod go_usage_tests {
         assert_eq!(windows[1].key, "monthly");
         assert_eq!(windows[1].status, "rate-limited");
         assert!(go_windows_of(&opencode::UsageReport::default()).is_empty());
+    }
+
+    #[test]
+    fn wipe_contents_delete_never_follows_symlinks_out() {
+        let base = std::env::temp_dir().join(format!("wot-wipe-{}", TurnId::new()));
+        let root = base.join("data");
+        let victim = base.join("victim");
+        std::fs::create_dir_all(root.join("bot/memory")).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(root.join("bot/memory/USER.md"), "notes").unwrap();
+        std::fs::write(root.join("plain.txt"), "x").unwrap();
+        std::fs::write(victim.join("keep.txt"), "keep me").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, root.join("bot/escape")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(victim.join("keep.txt"), root.join("bot/file-link")).unwrap();
+
+        delete_contents_under(&root).unwrap();
+
+        assert!(root.is_dir(), "the root itself stays");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
+            "keep me",
+            "a symlink out of the tree is unlinked, never followed"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn wipe_contents_creates_a_missing_root() {
+        let root = std::env::temp_dir().join(format!("wot-wipe-new-{}", TurnId::new()));
+        delete_contents_under(&root).unwrap();
+        assert!(root.is_dir());
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 

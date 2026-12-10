@@ -48,6 +48,10 @@ impl Bots {
         self.root.join(name)
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn exists(&self, name: &str) -> bool {
         valid_name(name) && self.dir(name).join(AGENTS_FILE).is_file()
     }

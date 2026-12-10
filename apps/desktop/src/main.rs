@@ -3167,6 +3167,59 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
     }
 }
 
+/// Post-wipe local reset (the ack of a tracked `wipe_all` op): drop every
+/// session and roster entry this client holds, land on the fresh built-in
+/// Default wot's empty chat home, and clear the page caches so they
+/// refetch clean. The daemon already recreated Default; `list_all`
+/// confirms the roster/sessions we now show.
+pub(crate) fn reset_after_wipe(s: &mut State) {
+    s.settings.wipe_open = false;
+    s.settings.wipe_text = TextEdit::new("");
+    s.settings.wipe_busy = false;
+    s.settings.status = "Everything deleted. Fresh start.".to_string();
+    s.settings.status_error = false;
+    s.sessions.clear();
+    s.subscribed.clear();
+    s.pending.clear();
+    s.pending_delete_chats.clear();
+    s.confirm_delete = None;
+    s.secret_drafts.clear();
+    s.suppress_edit = None;
+    s.send_anchor = None;
+    s.editing = None;
+    s.popup_sel = None;
+    s.popup_dismissed = None;
+    s.recall_back = None;
+    s.draft_model = None;
+    s.draft_effort = None;
+    s.demo_reply = None;
+    let (accent, shape) = appearance("default");
+    s.bots = vec![Bot {
+        id: "default".to_string(),
+        preview: String::new(),
+        status: "idle".to_string(),
+        is_default: true,
+        accent,
+        shape,
+        agents_md: String::new(),
+        model_role_default: String::new(),
+    }];
+    s.selected_bot = "default".to_string();
+    s.draft_bot = "default".to_string();
+    s.sel = Sel::Draft;
+    s.page = Page::Chat;
+    s.last_page = Page::Chat;
+    s.last_page_bot = "default".to_string();
+    s.library = library::LibraryState::default();
+    s.mcp = mcp_page::McpState::default();
+    s.jobs = jobs_page::JobsState::default();
+    s.secrets_admin = secrets_page::SecretsState::default();
+    s.wot_admin = wot_admin::WotAdminState::default();
+    s.demo = false;
+    s.error_note = "Everything deleted. Fresh start.".to_string();
+    list_all(s);
+}
+
 fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
     let t = get_str(msg, "type");
     match t.as_str() {
@@ -3358,6 +3411,16 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
         }
         "error" => {
             s.error_note = get_str(msg, "message");
+            // A failed wipe must unbusy the danger zone and say so where
+            // the user is looking (the Settings footer, not just chat).
+            let req = get_str(msg, "req_id");
+            if let Some((kind, _)) = s.pending.remove(&req)
+                && kind == "wipe_all"
+            {
+                s.settings.wipe_busy = false;
+                s.settings.status = format!("Couldn't delete everything: {}", s.error_note.clone());
+                s.settings.status_error = true;
+            }
             true
         }
         "memory" | "dreamed" => library::handle_memory(s, msg),
@@ -3367,7 +3430,18 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
         "runs" => jobs_page::handle_runs(s, msg),
         "secrets" => secrets_page::handle_secrets(s, msg),
         "global_prompt" => wot_admin::handle_global(s, msg),
-        "ack" => false,
+        "ack" => {
+            // Only a tracked wipe ack changes anything (reset local state);
+            // every other ack stays a quiet no-op, as before.
+            let req = get_str(msg, "req_id");
+            match s.pending.remove(&req) {
+                Some((kind, _)) if kind == "wipe_all" => {
+                    reset_after_wipe(s);
+                    true
+                }
+                _ => false,
+            }
+        }
         // Unknown/future message kinds may still mount animated elements;
         // report changed so the poll rescue below animates their entrances
         // (animation audit §6 P0-2).
@@ -12040,6 +12114,16 @@ fn main() {
                 }
             }),
             ("settings", |s: &mut State| s.page = Page::Settings),
+            // Danger-zone proof frame (docs/built-wipe/settings-danger.png):
+            // General tab, confirm panel open with the word typed (armed).
+            // last_page bookkeeping stops poll's on-open reset from closing it.
+            ("settings-danger", |s: &mut State| {
+                s.page = Page::Settings;
+                s.settings.wipe_open = true;
+                s.settings.wipe_text = TextEdit::new("DELETE");
+                s.last_page = Page::Settings;
+                s.last_page_bot = s.display_bot();
+            }),
             ("memory", |s: &mut State| s.page = Page::Memory),
             // Memory variant M3 (master-detail) proof frames
             // (docs/built-memory/m3-*.png): main = first fact selected,
@@ -12234,6 +12318,151 @@ mod tests {
         assert_eq!(
             s.req_seq, seq_after_first,
             "no re-ask while the list is in hand"
+        );
+    }
+
+    #[test]
+    fn confirm_wipe_sends_once_and_its_ack_resets_local_state() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        let mut s = demo_state();
+        assert!(!s.sessions.is_empty(), "demo seed has sessions to clear");
+        let (mine, peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        *s.writer.lock().unwrap() = Some(mine);
+        s.settings.wipe_open = true;
+        s.settings.wipe_text = TextEdit::new("DELETE");
+        s.page = Page::Settings;
+        settings_page::confirm_wipe(&mut s);
+        assert!(s.settings.wipe_busy, "confirm marks the wipe in flight");
+        assert_eq!(s.pending.len(), 1);
+        let req_id = s.pending.keys().next().unwrap().clone();
+        assert_eq!(s.pending[&req_id].0, "wipe_all");
+
+        // Exactly one wire line, carrying the wipe op under our req_id.
+        let mut reader = BufReader::new(peer);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(sent["op"]["type"], "wipe_all_data", "{sent}");
+        assert_eq!(sent["req_id"], req_id, "{sent}");
+
+        // A second press while busy sends nothing more.
+        let seq = s.req_seq;
+        settings_page::confirm_wipe(&mut s);
+        assert_eq!(s.req_seq, seq, "busy confirm must not resend");
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let mut extra = String::new();
+        assert!(
+            matches!(reader.read_line(&mut extra), Ok(0) | Err(_)),
+            "no second send: {extra:?}"
+        );
+
+        // The ack folds into a fresh default-wot chat home.
+        assert!(apply_message(
+            &mut s,
+            &serde_json::json!({ "type": "ack", "req_id": req_id })
+        ));
+        assert!(s.sessions.is_empty(), "sessions cleared");
+        assert!(matches!(s.sel, Sel::Draft));
+        assert_eq!(s.page, Page::Chat);
+        assert_eq!(s.bots.len(), 1);
+        assert_eq!(s.bots[0].id, "default");
+        assert!(s.bots[0].is_default);
+        assert_eq!(s.selected_bot, "default");
+        assert_eq!(s.draft_bot, "default");
+        assert!(!s.settings.wipe_busy && !s.settings.wipe_open);
+        assert_eq!(s.settings.wipe_text.text, "");
+        assert!(
+            s.error_note.contains("Everything deleted. Fresh start."),
+            "{}",
+            s.error_note
+        );
+        assert!(s.pending.is_empty(), "wipe tracking consumed");
+    }
+
+    #[test]
+    fn wipe_error_reply_unbusies_the_danger_zone() {
+        let mut s = demo_state();
+        s.pending
+            .insert("rq1".into(), ("wipe_all".to_string(), String::new()));
+        s.settings.wipe_busy = true;
+        s.settings.wipe_open = true;
+        assert!(apply_message(
+            &mut s,
+            &serde_json::json!({ "type": "error", "req_id": "rq1", "code": "internal", "message": "disk error" })
+        ));
+        assert!(!s.settings.wipe_busy, "a failed wipe must not stick busy");
+        assert!(
+            s.settings.status.contains("disk error"),
+            "footer status: {}",
+            s.settings.status
+        );
+        assert!(s.settings.status_error);
+        assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn settings_general_renders_the_danger_zone_with_its_scope_copy() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("settings-danger-zone").is_some(),
+            "danger card renders on General"
+        );
+        let title = element_text(&r, "settings-danger-title").unwrap_or_default();
+        assert!(title.contains("Debug: delete everything"), "title: {title}");
+        // The scope copy renders as wrapping rich text (no plain `.text`
+        // for the harness to read); its wording is pinned by the pure
+        // `wipe_copy_states_the_full_scope_and_what_is_kept` test, so here
+        // presence of both lines is the render assertion.
+        assert!(
+            r.find("settings-danger-deleted").is_some(),
+            "deleted-scope copy renders"
+        );
+        assert!(
+            r.find("settings-danger-kept").is_some(),
+            "kept-scope copy renders"
+        );
+        assert!(
+            settings_page::WIPE_DELETED_COPY.contains("vault secret")
+                && settings_page::WIPE_KEPT_COPY.contains("sign-in"),
+            "scope constants wired into the card"
+        );
+        assert!(
+            r.find("settings-wipe-open").is_some(),
+            "opener button present while the panel is closed"
+        );
+        assert!(
+            r.find("settings-wipe-confirm").is_none(),
+            "no confirm button before the panel opens"
+        );
+
+        // Opening the panel reveals the typed-confirm field and both
+        // actions (the confirm enable gate itself is unit-tested via
+        // `wipe_confirm_ready` / `confirm_wipe`).
+        r.update(|s, _| {
+            s.settings.wipe_open = true;
+        });
+        for _ in 0..5 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("settings-wipe-text").is_some(), "confirm field");
+        assert!(r.find("settings-wipe-confirm").is_some(), "confirm button");
+        assert!(r.find("settings-wipe-cancel").is_some(), "cancel button");
+        assert!(
+            r.find("settings-wipe-explain").is_some(),
+            "destructive explanation renders"
         );
     }
 
