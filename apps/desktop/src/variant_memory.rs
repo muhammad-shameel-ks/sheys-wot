@@ -377,10 +377,66 @@ fn card_a(f: &Fact, idx: usize) -> El {
 // render (42 expanded, 7 forgotten, All facts, 42 shared) so the snap
 // matches round 3 without seeding State.
 
+/// Centred variant of `wrap_text` (B21, variant B only): same word-span
+/// wrapping, but each wrapped line centres inside the row so the Empty
+/// tile's guide text sits centred under the floating bot.
+fn wrap_text_centered_b(key: String, source: &str, color: Color, style: rune::TextStyle) -> El {
+    let mut out = row().key(key).w_full().flex_wrap().gap(0.0).center();
+    for word in source.split_inclusive(' ') {
+        let trailing_space = word.ends_with(' ');
+        let core = word.trim_end_matches(' ');
+        if core.is_empty() {
+            continue;
+        }
+        if core.chars().count() <= 28 {
+            out = out.child(text(word.to_string()).font(style).color(color).shrink());
+            continue;
+        }
+        let chars: Vec<char> = core.chars().collect();
+        let chunks = chars.chunks(28).len();
+        for (i, chunk) in chars.chunks(28).enumerate() {
+            let mut piece: String = chunk.iter().collect();
+            if i + 1 == chunks && trailing_space {
+                piece.push(' ');
+            }
+            out = out.child(text(piece).font(style).color(color).shrink());
+        }
+    }
+    out
+}
+
 /// Toggle one wiring key (main.rs expanded-toggle pattern).
 fn toggle_key_b(st: &mut State, key: &str) {
     if !st.expanded.remove(key) {
         st.expanded.insert(key.to_string());
+    }
+}
+
+/// B12 reveal state for one row: #42's specimen default is revealed,
+/// every other row's default is hidden; the `varmem:reveal:<id>` key
+/// flips its row (`actions_revealed` in `row_b` mirrors this).
+fn actions_revealed_b(s: &State, id: i64) -> bool {
+    (id == 42) ^ s.expanded.contains(&format!("varmem:reveal:{id}"))
+}
+
+/// B12 press toggle (exclusive, like moving hover/focus between
+/// rows): flip this row; when it turns revealed, force every other
+/// demo row hidden (#42 hidden = its key present, others = absent).
+fn toggle_actions_revealed_b(st: &mut State, id: i64) {
+    let key = format!("varmem:reveal:{id}");
+    let now_revealed = !actions_revealed_b(st, id);
+    toggle_key_b(st, &key);
+    if now_revealed {
+        for other in [42i64, 41, 43, 7, 9] {
+            if other == id {
+                continue;
+            }
+            let other_key = format!("varmem:reveal:{other}");
+            let want_key = other == 42;
+            if want_key != st.expanded.contains(&other_key) {
+                toggle_key_b(st, &other_key);
+            }
+        }
     }
 }
 
@@ -763,21 +819,34 @@ fn b_segmented_filter_b(s: &State) -> El {
 
 /// Gentle float for the Empty specimen's centred owner bot (B11):
 /// y 0 -> -4 -> 0 over 2.4s, repeating (the blink Sequence pattern).
+/// B19 clip gap (variant B only): normal-flow separation between the
+/// flexible list area and the specimen box below it, tuned (tree-
+/// verified) so the 1280x800 frame's hard clip lands just past the
+/// hairline after fact #41 — that row fully visible incl. its bottom
+/// line and hairline, #43 fully below the clip in its top padding,
+/// no fade ghost, no mid-body cut. The specimen box follows in the
+/// same root column flow; at taller heights the grow(1) list area
+/// absorbs the extra height.
+const MEM_B_CLIP_GAP_B: f32 = 58.0;
+
 static FLOAT_BEATS_B: [Beat; 3] = [
     Beat::new(0.0).translate(0.0, 0.0),
     Beat::new(1.2).translate(0.0, -4.0),
     Beat::new(2.4).translate(0.0, 0.0),
 ];
 
-/// States specimen box (B11/B16/B18, round-5 restructure): the four
-/// states are NOT part of the product page. A bordered specimen box
-/// docked below the scroll area holds four mini frames side by side;
+/// States specimen box (B11/B16/B18, round-6 B19 restructure): the
+/// four states are NOT part of the product page. A bordered specimen
+/// box below the list area in normal root flow (hard-clipped above
+/// it, never overlapping scroll content) holds four mini frames;
 /// each frame shows the list area *replaced* by that state (Empty /
 /// No results / Error / Loading), clearly labelled specimen, outside
 /// the main list flow — the main list above stays a clean product
 /// page. State buttons left-align to the frame padding (B11). Empty
-/// centres the floating owner bot (avatar breathe/blink + the float
-/// sequence above). Loading is real-row-shaped skeleton bars (72x24
+/// centres the floating owner bot at the 56px hero token (B21: face +
+/// 15/600 name mt12 + centred guide + centred action, one group;
+/// avatar breathe/blink + the float sequence above). Loading is
+/// real-row-shaped skeleton bars (72x24
 /// chip bar, meta bar, body bars, bottom bar) at SURFACE2 pulsing on
 /// LoopSpec::opacity .fps(30) (B16/B18; Rune holds loops under
 /// reduced motion, so the same frame is the static RM specimen).
@@ -788,28 +857,28 @@ fn b_states_specimen_b(s: &State, bot_name: &str) -> El {
     let chat_done = s.expanded.contains("varmem:chat");
     let clear_done = s.expanded.contains("varmem:clear");
     let retry_done = s.expanded.contains("varmem:retry");
-    // Owner bot face at hero size for the Empty frame (identity §2:
-    // empty-state hero >= 44px, the wot's own ACCENTS entry).
+    // Owner bot face at hero size for the Empty frame (identity §2 +
+    // B21: the one 56px hero token, same float sequence at the new size).
     let bot_id_s = s.display_bot();
     let bot_id_s = if bot_id_s.is_empty() {
         "default".to_string()
     } else {
         bot_id_s
     };
-    let face44 = match s.bot(&bot_id_s) {
-        Some(b) => avatar(b, 44.0, 0, false),
+    let face56 = match s.bot(&bot_id_s) {
+        Some(b) => avatar(b, 56.0, 0, false),
         None => el()
             .key("mem-state-empty-face-fallback-b")
-            .size(44.0, 44.0)
-            .radius(22.0)
+            .size(56.0, 56.0)
+            .radius(28.0)
             .fill(c(SURFACE2))
             .border(1.0, c(BORDER2)),
     };
     let face_float = el()
         .key("mem-state-empty-face-float-b")
-        .size(44.0, 44.0)
+        .size(56.0, 56.0)
         .sequence(Sequence::new(&FLOAT_BEATS_B).repeating())
-        .child(face44);
+        .child(face56);
     // Skeleton bar (B16/B18): SURFACE2, opacity pulse paced at fps30
     // so it self-wakes and keeps moving; phase offsets wave down rows.
     let bar = |key: &str, width: Option<f32>, height: f32, phase: f64| {
@@ -879,18 +948,23 @@ fn b_states_specimen_b(s: &State, bot_name: &str) -> El {
                 .child(face_float),
         )
         .child(
+            // B21: name 15/600 with mt12 under the hero (col gap 6 +
+            // this row's mt 6), centred with the face above it.
             row()
                 .key("mem-state-empty-name-row-b")
                 .w_full()
+                .mt(6.0)
                 .center()
                 .child(
                     text(bot_name.to_string())
-                        .font(body(13.0, 600.0))
+                        .font(body(15.0, 600.0))
                         .color(c(TEXT))
                         .shrink(),
                 ),
         )
-        .child(wrap_text(
+        // B21: guide centred under the bot (centred wrapped block at
+        // the tile text width), not left-aligned to the tile edge.
+        .child(wrap_text_centered_b(
             "mem-state-empty-text-b".to_string(),
             &format!(
                 "No facts yet \u{2014} ask {bot_name} to remember something and it lands here."
@@ -899,10 +973,12 @@ fn b_states_specimen_b(s: &State, bot_name: &str) -> El {
             body(13.0, 400.0),
         ))
         .child(
+            // B21: the action centres with the face+name+guide group so
+            // the tile reads as one centred empty state.
             row()
                 .key("mem-state-empty-btnrow-b")
                 .w_full()
-                .justify_start()
+                .center()
                 .child(quiet_button(
                     "mem-state-chat-b".to_string(),
                     if chat_done {
@@ -1176,16 +1252,28 @@ fn b_states_specimen_b(s: &State, bot_name: &str) -> El {
 /// Forget/Undo bottom-line swap reflow smoothly instead of jumping;
 /// the bottom line itself enters on `enter_snap` (B18).
 /// Wiring (B10): Show all/less, Make shared/private and Forget/Undo all
-/// toggle `varmem:*` keys; actions stay visible and pinned (Show toggle
-/// pinned whenever the row can expand/collapse) with hover_fill press
-/// feedback — no group-hover reveal callback exists in the main.rs
-/// patterns this file may copy, so reveal-on-hover (B12) is not faked.
+/// toggle `varmem:*` keys. Reveal (B12, honest interim): the kit has
+/// per-button `hover_fill` but no group-hover callback (main.rs: "no
+/// per-element hover state in the view"), so true hover reveal cannot
+/// be wired in this harness and is NOT faked with a dimmed specimen.
+/// Instead Share/Forget render only while the row is revealed —
+/// pressing the row's meta line or body toggles `varmem:reveal:<id>`
+/// exclusively (revealing one row hides the others, like moving
+/// focus; #42 specimen defaults revealed so one frame shows both
+/// states), and a revealed row carries the SURFACE focused fill. Show
+/// all/less stays pinned whenever the row can expand/collapse and
+/// Undo stays pinned on forgotten rows (identity §4/OQ2); real
+/// group hover/focus reveal remains build debt (B12/B20).
 fn row_b(s: &State, f: &Fact, idx: usize) -> El {
     let showall_key = format!("varmem:showall:{}", f.id);
     let forget_key = format!("varmem:forget:{}", f.id);
     let priv_key = format!("varmem:priv:{}", f.id);
     let expanded_toggled = s.expanded.contains(&showall_key);
     let is_expanded = (f.id == 42) ^ expanded_toggled;
+    // B12 specimen default: #42 starts revealed (like its expanded
+    // default) so the snap shows revealed + hidden rows side by side;
+    // pressing meta/body flips it exclusively (see the fn doc above).
+    let actions_revealed = actions_revealed_b(s, f.id);
     let forgotten = (f.id == 7) ^ s.expanded.contains(&forget_key);
     let shared_now = effective_shared_b(s, f);
     // B9 type lock: body 14/400 lh 1.5 via the `body()` token; meta and
@@ -1215,12 +1303,19 @@ fn row_b(s: &State, f: &Fact, idx: usize) -> El {
         text(txt).key(key).font(body(13.0, wt)).color(fg).shrink()
     };
     let sep = |key: String| seg(key, " \u{b7} ".to_string(), meta_dim, 400.0);
+    // B12: pressing the meta line toggles this row's revealed state
+    // (the harness stand-in for hover/focus-within; no group-hover
+    // callback exists — see the fn doc). The body press below does
+    // the same, so most of the row toggles; the bottom-line buttons
+    // keep their own presses.
+    let fid = f.id;
     let mut meta = row()
         .key(format!("fact-meta-b/{}", f.id))
         .w_full()
         .flex_wrap()
         .gap(0.0)
         .center_y()
+        .on_press(move |st: &mut State| toggle_actions_revealed_b(st, fid))
         .child(kind_chip_b(
             format!("fact-kind-b/{}", f.id),
             &kind_label,
@@ -1315,29 +1410,36 @@ fn row_b(s: &State, f: &Fact, idx: usize) -> El {
     } else {
         let priv_toggle = priv_key.clone();
         let forget_toggle = forget_key.clone();
+        // B12: Share/Forget exist only while the row is revealed —
+        // absent (never dimmed) when hidden, so this is a real
+        // toggle specimen, not a hover fake. Show all/less below
+        // stays pinned in both states (identity §4/OQ2).
         let mut actions = row()
             .key(format!("fact-actions-b/{}", f.id))
             .gap(8.0)
-            .center_y()
-            .child(quiet_button(
-                format!("fact-share-b/{}", f.id),
-                if shared_now {
-                    "Make private"
-                } else {
-                    "Make shared"
-                },
-                c(TEXT3),
-                false,
-                move |st: &mut State| toggle_key_b(st, &priv_toggle),
-            ))
-            .child(el().key(format!("fact-share-gap-b/{}", f.id)).w(8.0))
-            .child(quiet_button(
-                format!("fact-forget-b/{}", f.id),
-                "Forget",
-                c(TEXT3),
-                false,
-                move |st: &mut State| toggle_key_b(st, &forget_toggle),
-            ));
+            .center_y();
+        if actions_revealed {
+            actions = actions
+                .child(quiet_button(
+                    format!("fact-share-b/{}", f.id),
+                    if shared_now {
+                        "Make private"
+                    } else {
+                        "Make shared"
+                    },
+                    c(TEXT2),
+                    false,
+                    move |st: &mut State| toggle_key_b(st, &priv_toggle),
+                ))
+                .child(el().key(format!("fact-share-gap-b/{}", f.id)).w(8.0))
+                .child(quiet_button(
+                    format!("fact-forget-b/{}", f.id),
+                    "Forget",
+                    c(TEXT3),
+                    false,
+                    move |st: &mut State| toggle_key_b(st, &forget_toggle),
+                ));
+        }
         if is_clamped || is_expanded || expanded_toggled {
             let showall_toggle = showall_key.clone();
             actions = actions.child(quiet_button(
@@ -1366,7 +1468,9 @@ fn row_b(s: &State, f: &Fact, idx: usize) -> El {
             .child(actions);
     }
 
-    col()
+    // B12: the body press toggles reveal too (same exclusive toggle
+    // as the meta press above); bottom-line buttons keep their own.
+    let mut row_el = col()
         .key(format!("fact-b/{}", f.id))
         .w_full()
         .py(12.0)
@@ -1378,13 +1482,23 @@ fn row_b(s: &State, f: &Fact, idx: usize) -> El {
         .enter_in_instant()
         .enter_delay(idx as f32 * 0.03)
         .child(meta)
-        .child(wrap_text(
-            format!("fact-text-b/{}", f.id),
-            &shown,
-            if forgotten { c(MUTED) } else { c(TEXT) },
-            style,
-        ))
-        .child(bottom)
+        .child(
+            wrap_text(
+                format!("fact-text-b/{}", f.id),
+                &shown,
+                if forgotten { c(MUTED) } else { c(TEXT) },
+                style,
+            )
+            .on_press(move |st: &mut State| toggle_actions_revealed_b(st, fid)),
+        )
+        .child(bottom);
+    // B12 focused-row state: a revealed row carries one surface step
+    // (SURFACE fill, row radius) so focus-within reads at a glance;
+    // hidden rows keep the borderless hairline anatomy unchanged.
+    if actions_revealed {
+        row_el = row_el.fill(c(SURFACE)).radius(10.0);
+    }
+    row_el
 }
 
 pub fn variant_memory(s: &State, which: u8) -> El {
@@ -1471,25 +1585,34 @@ pub fn variant_memory(s: &State, which: u8) -> El {
         page = page.child(b_segmented_filter_b(s));
     }
     page = page.child(list);
+    // B19 (variant B only): the list area is the root column's flexible
+    // child with a HARD clip at its box boundary — no scroll-edge fade
+    // in this frame, so no row ghosts through the boundary. A tuned
+    // normal-flow gap (`MEM_B_CLIP_GAP_B`) puts that boundary on the
+    // hairline after #41 at 800px, and the state-frames specimen box
+    // sits below the list area in the same flow (never docked over
+    // scroll content). Variant A keeps its fade and flow unchanged.
+    let mut mem_scroll = col()
+        .key("mem-scroll")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    if which != 2 {
+        mem_scroll = mem_scroll.scroll_edge_fade(16.0);
+    }
     let mut root = col()
         .key("variant-memory")
         .w_full()
         .h_full()
         .fill(c(APP_BG))
-        .child(
-            col()
-                .key("mem-scroll")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_edge_fade(16.0)
-                .child(page),
-        );
+        .child(mem_scroll.child(page));
     if which == 2 {
-        root = root.child(b_states_specimen_b(s, &owner_name_b));
+        root = root
+            .child(el().key("mem-list-clip-gap-b").w_full().h(MEM_B_CLIP_GAP_B))
+            .child(b_states_specimen_b(s, &owner_name_b));
     }
     root
 }
