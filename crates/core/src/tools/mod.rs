@@ -11,6 +11,7 @@ pub mod memory;
 pub mod react;
 pub mod safe_bash;
 pub mod secret;
+pub mod sessions;
 pub mod skill;
 
 use std::path::{Component, Path, PathBuf};
@@ -37,6 +38,8 @@ pub struct ToolCtx {
     pub delegator: Option<delegate::DelegateCtx>,
     /// Present when the wot may run commands in the background.
     pub background: Option<background::BgCtx>,
+    /// Present when the wot may recall its own past sessions.
+    pub sessions: Option<sessions::SessionsCtx>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
