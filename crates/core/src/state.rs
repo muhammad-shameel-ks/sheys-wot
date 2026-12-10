@@ -371,6 +371,7 @@ mod tests {
             tool: "bash".into(),
             summary: "ls".into(),
             session_approvable: true,
+            session_pattern: Some("cargo test".into()),
         };
         let events = vec![
             SessionEvent::UserMessage {
@@ -394,6 +395,11 @@ mod tests {
         assert_eq!(snap.messages[1].text, "hello");
         assert_eq!(snap.status, SessionStatus::AwaitingApproval);
         assert_eq!(snap.pending_approvals.len(), 1);
+        assert_eq!(
+            snap.pending_approvals[0].session_pattern.as_deref(),
+            Some("cargo test"),
+            "the snapshot fold round-trips the display pattern"
+        );
 
         let mut events = events;
         events.push(SessionEvent::ApprovalResolved {
