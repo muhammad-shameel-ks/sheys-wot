@@ -316,6 +316,10 @@ impl AssistantScan {
         }
     }
 
+    // Retained for the scan-equivalence tests: finished-message
+    // rendering no longer gates on these flags (markdown chunking +
+    // chips handle long tokens/mentions at render time).
+    #[allow(dead_code)]
     fn flags(&self) -> (bool, bool) {
         (self.long, self.mention)
     }
@@ -330,6 +334,7 @@ fn scan_of(text: &str) -> AssistantScan {
 /// `(has_long_token, has_mention_token)` for an assistant item: the
 /// cached scan when it covers exactly this text, else the full scan
 /// (directly-built items whose `scan` was never fed).
+#[allow(dead_code)] // exercised by scan tests; see `flags` note above
 fn assistant_flags(text: &str, scan: &AssistantScan) -> (bool, bool) {
     if scan.len == text.len() {
         scan.flags()
@@ -706,6 +711,13 @@ struct State {
     models_gen: u64,
     selected_bot: String,
     draft_bot: String,
+    /// This draft was opened by clicking a wot row that has no
+    /// persistent (kind-less) session yet: its first send creates
+    /// that main session via `CreateSession` + `SendMessage` instead
+    /// of a quick chat, so clicking the wot again later reopens the
+    /// same persistent chat. Set only by `open_bot`'s draft fallback;
+    /// `new_chat`/session opens clear it.
+    draft_persistent: bool,
     sel: Sel,
     draft: TextEdit,
     /// Composer popup (@mention / slash): arrow-chosen flat row index;
@@ -770,6 +782,10 @@ struct State {
     writer: Arc<Mutex<Option<UnixStream>>>,
     req_seq: u64,
     pending: HashMap<String, (String, String)>, // req_id -> (kind, arg)
+    /// First message stashed while a persistent-session create is in
+    /// flight (`create_persistent` pending kind): sent via
+    /// `SendMessage` when the `SessionCreated` reply lands.
+    pending_persistent_send: Option<(String, serde_json::Value)>,
     subscribed: HashSet<String>,
     /// Secret input drafts, parallel to the current session's `secrets` order is NOT
     /// guaranteed—keyed by request id; the parallel-vec index is resolved in the view.
@@ -2957,6 +2973,7 @@ fn demo_state() -> State {
         sessions_reply_seen: false,
         selected_bot: "launch-bot".into(),
         draft_bot: "launch-bot".into(),
+        draft_persistent: false,
         sel: Sel::Session("demo-launch".into()),
         draft: TextEdit::new(""),
         popup_sel: None,
@@ -2983,6 +3000,7 @@ fn demo_state() -> State {
         writer: Arc::new(Mutex::new(None)),
         req_seq: 0,
         pending: HashMap::new(),
+        pending_persistent_send: None,
         subscribed: HashSet::new(),
         secret_drafts: Vec::new(),
         md_cache: Mutex::new(HashMap::new()),
@@ -4351,6 +4369,8 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.bots_reply_seen = false;
     s.sessions_reply_seen = false;
     s.pending.clear();
+    s.pending_persistent_send = None;
+    s.draft_persistent = false;
     s.pending_delete_chats.clear();
     s.confirm_delete = None;
     s.secret_drafts.clear();
@@ -4532,7 +4552,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // Wire shape: `session` is a bare SessionId string (protocol SessionCreated),
             // not a SessionSummary — the summary arrives via the next list_sessions.
             let req = get_str(msg, "req_id");
-            let (_, botarg) = s.pending.remove(&req).unwrap_or_default();
+            let (kind, botarg) = s.pending.remove(&req).unwrap_or_default();
             let sv = get(msg, "session");
             let sid = if sv.is_string() {
                 get_str(msg, "session")
@@ -4544,7 +4564,13 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     let mut ses = Session::default();
                     ses.id = sid.clone();
                     ses.bot = botarg.clone();
-                    ses.kind = Some("chat".into());
+                    // create_persistent sessions are kind-less mains;
+                    // start_chat sessions are quick chats.
+                    ses.kind = if kind == "create_persistent" {
+                        None
+                    } else {
+                        Some("chat".into())
+                    };
                     s.sessions.push(ses);
                 }
                 // A just-started chat is by definition the freshest activity.
@@ -4558,9 +4584,21 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                         serde_json::json!({ "type": "subscribe", "session": sid, "since_seq": null }),
                     );
                 }
-                s.sel = Sel::Session(sid);
+                s.sel = Sel::Session(sid.clone());
                 if !botarg.is_empty() {
                     s.selected_bot = botarg;
+                }
+                if kind == "create_persistent" {
+                    s.draft_persistent = false;
+                    if let Some((text, options)) = s.pending_persistent_send.take() {
+                        let _ = send_op(
+                            s,
+                            serde_json::json!({
+                                "type": "send_message", "session": sid, "text": text,
+                                "idempotency_key": uid(), "options": options,
+                            }),
+                        );
+                    }
                 }
             }
             true
@@ -4596,12 +4634,22 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // A failed wipe must unbusy the danger zone and say so where
             // the user is looking (the Settings footer, not just chat).
             let req = get_str(msg, "req_id");
-            if let Some((kind, _)) = s.pending.remove(&req)
-                && kind == "wipe_all"
-            {
-                s.settings.wipe_busy = false;
-                s.settings.status = format!("Couldn't delete everything: {}", s.error_note.clone());
-                s.settings.status_error = true;
+            if let Some((kind, _)) = s.pending.remove(&req) {
+                if kind == "wipe_all" {
+                    s.settings.wipe_busy = false;
+                    s.settings.status =
+                        format!("Couldn't delete everything: {}", s.error_note.clone());
+                    s.settings.status_error = true;
+                } else if kind == "create_persistent" {
+                    // Creation failed: hand the stashed first message
+                    // back to the composer (still a persistent draft,
+                    // so the next send retries the create).
+                    if let Some((text, _)) = s.pending_persistent_send.take()
+                        && s.draft.text.is_empty()
+                    {
+                        s.draft = TextEdit::new(text);
+                    }
+                }
             }
             true
         }
@@ -4941,6 +4989,10 @@ fn open_bot(s: &mut State, bot_id: &str) {
         Some(id) => Sel::Session(id),
         None => Sel::Draft,
     };
+    // No persistent session yet: this draft's first send creates the
+    // wot's main session (see send_current) instead of a quick chat,
+    // so the next click on this wot reopens the same conversation.
+    s.draft_persistent = matches!(s.sel, Sel::Draft);
     if let Sel::Session(id) = &s.sel.clone() {
         refetch_evicted_session(s, id);
     }
@@ -4953,6 +5005,8 @@ fn new_chat(s: &mut State) {
         s.selected_bot.clone()
     };
     s.sel = Sel::Draft;
+    // "+ New chat" is always a quick chat, never the persistent one.
+    s.draft_persistent = false;
     s.send_anchor = None;
     s.editing = None;
     s.page = Page::Chat;
@@ -4985,6 +5039,7 @@ fn open_session_by_id(s: &mut State, id: &str) {
     // Already subscribed but history evicted (MED 8): refetch snapshot.
     refetch_evicted_session(s, id);
     s.sel = Sel::Session(id.to_string());
+    s.draft_persistent = false;
     s.send_anchor = None;
     s.page = Page::Chat;
     s.editing = None;
@@ -5126,7 +5181,11 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                 let mut ses = Session::default();
                 ses.id = sid.clone();
                 ses.bot = s.draft_bot.clone();
-                ses.kind = Some("chat".into());
+                ses.kind = if s.draft_persistent {
+                    None
+                } else {
+                    Some("chat".into())
+                };
                 ses.title = Some(text.clone());
                 ses.status = "running".into();
                 ses.updated_at_ms = now_ms();
@@ -5140,6 +5199,24 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                 s.sessions.push(ses);
                 s.sel = Sel::Session(sid);
                 schedule_demo_reply(s);
+            } else if s.draft_persistent && s.pending_persistent_send.is_none() {
+                // Wot-row draft with no persistent session yet: create
+                // the bot's main (kind-less) session first; the stashed
+                // first message is sent when SessionCreated lands (see
+                // the session_created handler). A second send while the
+                // create is in flight falls through to start_chat below
+                // rather than overwriting the stash.
+                let req = s.next_req();
+                s.pending.insert(
+                    req.clone(),
+                    ("create_persistent".into(), s.draft_bot.clone()),
+                );
+                s.pending_persistent_send = Some((text.clone(), turn_options_json(s)));
+                let _ = send_op_with_id(
+                    s,
+                    req,
+                    serde_json::json!({ "type": "create_session", "bot": s.draft_bot }),
+                );
             } else {
                 let req = s.next_req();
                 s.pending
@@ -6962,6 +7039,7 @@ fn relay_body_shown(text: &str, expanded: bool, body_w: f32) -> (String, bool) {
 /// True when any whitespace-separated token is longer than 28 chars —
 /// the point where plain word spans stop breaking inside their box and
 /// the text needs pre-chunking (Memory B pattern).
+#[allow(dead_code)] // scan-test reference implementation; see `flags` note
 fn has_long_token(text: &str) -> bool {
     text.split_whitespace().any(|w| w.chars().count() > 28)
 }
@@ -8654,7 +8732,6 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             key,
             text: txt,
             worked_s,
-            scan,
             ..
         } => {
             let streaming = ses.streaming_turn.as_deref()
@@ -8670,7 +8747,6 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .enter_in_instant()
                 .enter_delay((window_rel_idx(ses, idx) % 5) as f32 * 0.03)
                 .opacity(if ses.status == "paused" { 0.65 } else { 1.0 });
-            let (long_tok, mention_tok) = assistant_flags(txt, scan);
             let mut body_col = col()
                 .key(format!("abody/{key}"))
                 .w_full()
@@ -8679,28 +8755,24 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 // markdown parse per token (the final frame at
                 // `assistant_message_done` parses once, from cache).
                 // Visual delta during the stream: raw markers/mentions
-                // and no long-token chunking until the turn completes.
-                // Finished messages: word-span markdown (cached parse);
-                // a >28-char unbroken token goes through the chunked
-                // wrapper so it breaks inside the measure instead of
-                // past its edge. Flags come from the item's incremental
-                // scan, never a full-text rescan per rebuild.
+                // until the turn completes.
+                // Finished messages: word-span markdown (cached parse)
+                // with the roster for @mention chips; over-long span
+                // words are chunked at render (markdown::chunk_span_text)
+                // so they wrap mid-token inside their box. This branch
+                // used to fall back to plain wrap_text for the whole
+                // message when a >28-char token (e.g. a link URL in the
+                // raw text) or an @mention appeared anywhere in it —
+                // which made **bold**/[links] render literally in
+                // exactly the messages that contained URLs or mentions.
                 .child(if streaming {
                     text(txt.clone())
                         .key(format!("md-plain/{key}"))
                         .font(body(15.0, 400.0))
                         .color(c(TEXT))
                         .w_full()
-                } else if long_tok || mention_tok {
-                    wrap_text(
-                        &format!("wrap/{key}"),
-                        txt,
-                        c(TEXT),
-                        body(15.0, 400.0),
-                        Some(&s.bots),
-                    )
                 } else {
-                    markdown::render_markdown_parsed(&s.md_parsed(key, txt))
+                    markdown::render_markdown_parsed(&s.md_parsed(key, txt), Some(&s.bots), key)
                 });
             if streaming {
                 body_col = body_col.child(
@@ -9238,8 +9310,21 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
 /// its own 28px blob face, name + one-line preview truncating in-row,
 /// and a small dot that is this wot's own accent while running (data,
 /// not chrome). Selected = the same neutral raised fill for every wot.
+/// Wot-row highlight: only while viewing this wot's persistent
+/// (kind-less, incl. legacy peer) session. A quick chat (kind=chat)
+/// selected from the Chats section highlights its chat row only —
+/// the wot row stays unselected even though the chat is this wot's.
+fn bot_row_selected(s: &State, bot_id: &str) -> bool {
+    match &s.sel {
+        Sel::Session(id) => s.session(id).is_some_and(|x| {
+            x.bot == bot_id && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job"))
+        }),
+        Sel::Draft => false,
+    }
+}
+
 fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
-    let selected = s.display_bot() == bot.id && matches!(s.sel, Sel::Session(_));
+    let selected = bot_row_selected(s, &bot.id);
     let id = bot.id.clone();
     // F11: prettified once per row (label + name text share it).
     let pretty = prettify(&bot.id);
@@ -9911,6 +9996,7 @@ fn split_mention_word(word: &str) -> Option<(String, String)> {
     Some((format!("@{name}"), rest[name_len..].to_string()))
 }
 
+#[allow(dead_code)] // scan-test reference implementation; see `flags` note
 fn has_mention_token(text: &str) -> bool {
     text.split_whitespace()
         .any(|w| split_mention_word(w).is_some())
@@ -18884,14 +18970,14 @@ mod tests {
         });
         r.frame(1.0 / 60.0);
         r.frame(1.0 / 60.0);
-        // User bubble chip (word 0) and assistant chip (word 1, via the
-        // has_mention_token wrap_text path) both carry the 18px avatar.
+        // User bubble chip (word 0, wrap_text) and assistant chip
+        // (word 1, markdown span chip) both carry the 18px avatar.
         assert!(
             r.find("wrap/msg/m1-mention-0-0").is_some(),
             "user mention chip keyed in the tree"
         );
         assert!(
-            r.find("wrap/msg/m2-mention-0-1").is_some(),
+            r.find("msg/m2-mention-0-1").is_some(),
             "assistant mention chip keyed in the tree"
         );
         let els = r.elements();
@@ -18930,7 +19016,7 @@ mod tests {
             "known assistant chip drops @, shows prettified name"
         );
         assert!(
-            r.find("wrap/msg/m3-mention-0-0").is_some(),
+            r.find("msg/m3-mention-0-0").is_some(),
             "unknown mention chip keyed in the tree"
         );
         assert_eq!(
@@ -18942,6 +19028,71 @@ mod tests {
             !els.iter().any(|e| e.path.contains("m3-mention-0-0")
                 && e.key.as_deref().is_some_and(|k| k.starts_with("avatar/"))),
             "unknown chip is avatarless"
+        );
+    }
+
+    #[test]
+    fn finished_assistant_markdown_with_long_links_tokens_and_mentions() {
+        // Regression: a finished message containing a >28-char token
+        // (a link URL in the raw text counts) or an @mention used to
+        // render via plain wrap_text for the WHOLE message, so
+        // **bold** and [links](url) showed literally. Finished
+        // messages always take the markdown path now: long spans are
+        // chunked, link destinations dropped, mentions chipped.
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.items.push(Item::Assistant {
+                    scan: AssistantScan::default(),
+                    key: "msg/md1".into(),
+                    turn: "md1".into(),
+                    text: "Big **win** — see [the report](https://example.com/some/very/long/path/that/goes/on) and ping @launch-bot, or read https://bare.example.com/a/very/long/unbroken/token/that/keeps/going here."
+                        .into(),
+                    worked_s: None,
+                });
+            }
+        });
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        let els = r.elements();
+        let texts: Vec<&str> = els
+            .iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        assert!(
+            !texts.iter().any(|t| t.contains("**")),
+            "no literal bold markers: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("](https") || t.contains("(https://")),
+            "no literal link syntax: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("example.com/some")),
+            "link destination is dropped, label remains"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("win")),
+            "bold word renders as its own span"
+        );
+        assert!(
+            texts.concat().contains("bare.example.com"),
+            "bare long token survives chunking"
+        );
+        assert!(
+            els.iter().any(|e| e
+                .key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("msg/md1-mention-"))),
+            "assistant mention renders as a markdown chip"
+        );
+        assert!(
+            texts.contains(&"Launch Bot"),
+            "mention chip shows the prettified bot name"
         );
     }
 
@@ -22315,6 +22466,79 @@ mod tests {
         }
         open_bot(&mut s, "data-bot");
         assert_eq!(s.sel, Sel::Session("main-new".into()));
+    }
+
+    #[test]
+    fn open_bot_without_main_marks_persistent_draft_and_created_session_sends_stash() {
+        use serde_json::json;
+        let mut s = demo_state();
+        s.demo = false;
+        // data-bot has no main session in the seed: clicking its row
+        // lands in a persistent draft (first send creates the main),
+        // while "+ New chat" is always a quick-chat draft.
+        open_bot(&mut s, "data-bot");
+        assert_eq!(s.sel, Sel::Draft);
+        assert!(
+            s.draft_persistent,
+            "wot-row draft creates the persistent main on send"
+        );
+        new_chat(&mut s);
+        assert_eq!(s.sel, Sel::Draft);
+        assert!(!s.draft_persistent, "new-chat draft stays a quick chat");
+        // launch-bot has demo-launch (kind-less): no draft, no flag.
+        open_bot(&mut s, "launch-bot");
+        assert_eq!(s.sel, Sel::Session("demo-launch".into()));
+        assert!(!s.draft_persistent);
+
+        // The create reply lands: a kind-less session shell is made,
+        // selected, and the stashed first message is consumed for the
+        // follow-up send.
+        open_bot(&mut s, "data-bot");
+        s.pending
+            .insert("rx".into(), ("create_persistent".into(), "data-bot".into()));
+        s.pending_persistent_send = Some(("hello main".into(), json!({})));
+        apply_message(
+            &mut s,
+            &json!({ "type": "session_created", "req_id": "rx", "session": "main-1" }),
+        );
+        let ses = s.session("main-1").expect("persistent shell created");
+        assert_eq!(ses.kind, None, "persistent main is kind-less, not a chat");
+        assert_eq!(ses.bot, "data-bot");
+        assert_eq!(s.sel, Sel::Session("main-1".into()));
+        assert!(!s.draft_persistent);
+        assert!(
+            s.pending_persistent_send.is_none(),
+            "stash consumed by the follow-up send"
+        );
+        // And now open_bot finds it: clicking away and back reopens
+        // the same persistent chat instead of a fresh draft.
+        new_chat(&mut s);
+        open_bot(&mut s, "data-bot");
+        assert_eq!(s.sel, Sel::Session("main-1".into()));
+    }
+
+    #[test]
+    fn bot_row_selected_only_for_persistent_sessions_not_quick_chats() {
+        let mut s = demo_state();
+        // demo-launch is launch-bot's kind-less main, currently selected.
+        assert!(bot_row_selected(&s, "launch-bot"));
+        assert!(!bot_row_selected(&s, "data-bot"));
+        // A quick chat of launch-bot selected from Chats: no wot-row
+        // highlight (the chat row carries the selection).
+        let mut chat = Session::default();
+        chat.id = "quick-1".into();
+        chat.bot = "launch-bot".into();
+        chat.kind = Some("chat".into());
+        s.sessions.push(chat);
+        s.sel = Sel::Session("quick-1".into());
+        assert!(
+            !bot_row_selected(&s, "launch-bot"),
+            "quick chat selection must not highlight the wot row"
+        );
+        // Draft (new chat composer) highlights neither.
+        s.sel = Sel::Draft;
+        s.draft_bot = "launch-bot".into();
+        assert!(!bot_row_selected(&s, "launch-bot"));
     }
 
     #[test]

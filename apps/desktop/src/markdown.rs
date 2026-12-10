@@ -17,7 +17,7 @@
 //! `rich_text` split, which is what makes the flex-wrap row wrap at word
 //! boundaries. `@mentions` are recognised at render time, like `rich_text`.
 
-use crate::{BORDER2, MENTION, TEXT, TEXT2, body, c};
+use crate::{BORDER2, Bot, MENTION, TEXT, TEXT2, body, c};
 use rune::{Color, El, TextStyle, col, el, row, text};
 use std::collections::HashMap;
 
@@ -349,20 +349,80 @@ fn span_style(span: &Span, base_color: Color, style: TextStyle) -> (TextStyle, C
     (st, colr)
 }
 
-#[allow(dead_code)] // kept for non-chat surfaces; chat uses the cached path
-pub fn render_inline(source: &str, base_color: Color, style: TextStyle) -> El {
-    render_inline_spans(&parse_spans(source), base_color, style)
+/// Split one span's text into ≤28-char pieces (char-boundary safe,
+/// concatenation preserved exactly), so a long unbroken token in the
+/// flex-wrap row wraps mid-token instead of overflowing its box —
+/// the chunking half of the old `wrap_text` fallback, now inside the
+/// markdown renderer so long URLs/tokens no longer force the whole
+/// message onto the plain path.
+pub(crate) fn chunk_span_text(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 28 {
+        return vec![text.to_string()];
+    }
+    chars.chunks(28).map(|c| c.iter().collect()).collect()
 }
 
-fn render_inline_spans(spans: &[Span], base_color: Color, style: TextStyle) -> El {
+#[allow(dead_code)] // kept for non-chat surfaces; chat uses the cached path
+pub fn render_inline(source: &str, base_color: Color, style: TextStyle) -> El {
+    render_inline_spans(
+        &parse_spans(source),
+        base_color,
+        style,
+        None,
+        "md-mention-0",
+    )
+}
+
+fn render_inline_spans(
+    spans: &[Span],
+    base_color: Color,
+    style: TextStyle,
+    bots: Option<&[Bot]>,
+    chip_prefix: &str,
+) -> El {
     let mut out = row().key("md-inline").w_full().flex_wrap().gap(0.0);
     if spans.is_empty() {
         // Keep an empty paragraph's line height, as rich_text's " " did.
         return out.child(text(" ".to_string()).font(style).color(base_color).shrink());
     }
-    for span in spans {
+    for (si, span) in spans.iter().enumerate() {
         let (st, colr) = span_style(span, base_color, style);
-        out = out.child(text(span.text.clone()).font(st).color(colr).shrink());
+        // Mention chips (chat bodies only, when a roster is supplied):
+        // a plain (unbolded, non-code/italic/link) @word span becomes
+        // the same avatar chip wrap_text used to require its own path
+        // for — leading/trailing spaces and trailing punctuation stay
+        // as plain text elements around the chip.
+        if let Some(bots) = bots
+            && !span.bold
+            && !span.code
+            && !span.italic
+            && !span.link
+        {
+            let trimmed = span.text.trim();
+            if trimmed.len() > 1 {
+                if let Some((mention, suffix)) = crate::split_mention_word(trimmed) {
+                    if span.text.starts_with(' ') {
+                        out = out.child(text(" ".to_string()).font(st).color(base_color).shrink());
+                    }
+                    out = out.child(crate::mention_chip(
+                        format!("{chip_prefix}-{si}"),
+                        bots,
+                        &mention,
+                    ));
+                    if !suffix.is_empty() {
+                        out = out.child(text(suffix).font(st).color(base_color).shrink());
+                    }
+                    if span.text.ends_with(' ') {
+                        out = out.child(text(" ".to_string()).font(st).color(base_color).shrink());
+                    }
+                    continue;
+                }
+            }
+        }
+        for piece in chunk_span_text(&span.text) {
+            out = out.child(text(piece).font(st).color(colr).shrink());
+        }
     }
     out
 }
@@ -420,24 +480,42 @@ impl ParsedMd {
 
 #[allow(dead_code)] // kept for non-chat surfaces; chat uses the cached path
 pub fn render_markdown(source: &str) -> El {
-    render_markdown_parsed(&ParsedMd::parse(source))
+    render_markdown_parsed(&ParsedMd::parse(source), None, "md")
 }
 
-pub(crate) fn render_markdown_parsed(parsed: &ParsedMd) -> El {
+/// Render parsed blocks. `bots` enables @mention chips in chat bodies
+/// (assistant rows pass the roster; other surfaces pass `None` and
+/// mentions stay coloured text). `key_prefix` namespaces chip keys
+/// per message (the assistant item key) so chips stay unique.
+pub(crate) fn render_markdown_parsed(
+    parsed: &ParsedMd,
+    bots: Option<&[Bot]>,
+    key_prefix: &str,
+) -> El {
     let mut out = col().key("md").w_full().gap(8.0);
     for (idx, block) in parsed.blocks.iter().enumerate() {
         let el_block = match block {
             Block::Heading(level, text) => {
                 let size =
                     HEADING_SIZES[((*level).max(1) as usize - 1).min(HEADING_SIZES.len() - 1)];
-                render_inline_spans(parsed.spans_for(text), c(TEXT), body(size, 600.0))
-                    .key(format!("md-h{idx}"))
-                    .mt(4.0)
+                render_inline_spans(
+                    parsed.spans_for(text),
+                    c(TEXT),
+                    body(size, 600.0),
+                    bots,
+                    &format!("{key_prefix}-mention-{idx}"),
+                )
+                .key(format!("md-h{idx}"))
+                .mt(4.0)
             }
-            Block::Para(text) => {
-                render_inline_spans(parsed.spans_for(text), c(TEXT), body(15.0, 400.0))
-                    .key(format!("md-p{idx}"))
-            }
+            Block::Para(text) => render_inline_spans(
+                parsed.spans_for(text),
+                c(TEXT),
+                body(15.0, 400.0),
+                bots,
+                &format!("{key_prefix}-mention-{idx}"),
+            )
+            .key(format!("md-p{idx}")),
             Block::Code(code) => {
                 let code = if code.is_empty() {
                     " ".to_string()
@@ -478,6 +556,8 @@ pub(crate) fn render_markdown_parsed(parsed: &ParsedMd) -> El {
                                 parsed.spans_for(item),
                                 c(TEXT),
                                 body(15.0, 400.0),
+                                bots,
+                                &format!("{key_prefix}-mention-{idx}-{j}"),
                             )),
                     );
                 }
@@ -492,6 +572,8 @@ pub(crate) fn render_markdown_parsed(parsed: &ParsedMd) -> El {
                     parsed.spans_for(text),
                     c(TEXT2),
                     body(15.0, 400.0),
+                    bots,
+                    &format!("{key_prefix}-mention-{idx}"),
                 )),
             Block::Rule => el()
                 .key(format!("md-rule{idx}"))
@@ -583,6 +665,19 @@ mod tests {
         assert!(spans.iter().all(|s| !s.text.contains("https")));
         assert!(spans.iter().all(|s| !s.text.contains('[')));
         assert_eq!(texts(&spans), ["see ", "wot ", "docs", " now"]);
+    }
+
+    #[test]
+    fn chunk_span_text_splits_long_tokens_losslessly() {
+        assert_eq!(chunk_span_text("short"), vec!["short".to_string()]);
+        let long = "https://bare.example.com/a/very/long/unbroken/token";
+        let chunks = chunk_span_text(long);
+        assert!(chunks.len() > 1, "{chunks:?}");
+        assert!(chunks.iter().all(|c| c.chars().count() <= 28), "{chunks:?}");
+        assert_eq!(chunks.concat(), long, "chunking preserves every char");
+        // A leading-space span (word after a marker) keeps its space.
+        let joined = chunk_span_text(" word").concat();
+        assert_eq!(joined, " word");
     }
 
     #[test]
