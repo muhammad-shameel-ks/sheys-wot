@@ -10,10 +10,11 @@
 //!   scrubbed of stored values before it reaches the model, the log or a client.
 //! * Secrets are private to one wot, or shared with all (`scope = "*"`).
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -70,7 +71,31 @@ type Store = BTreeMap<String, BTreeMap<String, Entry>>;
 pub struct Vault {
     dir: PathBuf,
     lock: Mutex<()>,
+    cache: Mutex<CacheState>,
 }
+
+/// `(len, modified nanos)` of `vault.json` and `vault.key`: the cache stamp.
+type Stamp = (Option<(u64, u128)>, Option<(u64, u128)>);
+
+/// Cached scrub needles and secret lists, keyed by bot, plus batched
+/// `last_used` updates not yet written back. Entries are only served while
+/// the on-disk stamp matches the one they were built from, and this
+/// instance's own writes invalidate them outright — so a secret added,
+/// replaced or deleted through any `Vault` on this directory (mtime) or
+/// this one (explicit invalidation) is never missed by `scrub`.
+#[derive(Default)]
+struct CacheState {
+    stamp: Option<Stamp>,
+    /// bot → (needle, secret name) pairs, longest needle first.
+    needles: HashMap<String, Arc<Vec<(String, String)>>>,
+    /// bot → visible secrets (names/descriptions/policies, no values).
+    lists: HashMap<String, Arc<Vec<SecretInfo>>>,
+    /// `(scope, name) → last_used_ms` pending a batched write-back.
+    dirty_used: BTreeMap<(String, String), i64>,
+}
+/// Flush batched `last_used` updates here instead of rewriting (and fsyncing)
+/// the whole vault on every `resolve`.
+const DIRTY_FLUSH_AT: usize = 16;
 
 /// What the user allows for a secret.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -128,7 +153,51 @@ impl Vault {
         Self {
             dir: dir.into(),
             lock: Mutex::new(()),
+            cache: Mutex::new(CacheState::default()),
         }
+    }
+
+    fn stamp_of(path: &Path) -> Option<(u64, u128)> {
+        let m = std::fs::metadata(path).ok()?;
+        let modified = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        Some((m.len(), modified))
+    }
+
+    fn current_stamp(&self) -> Stamp {
+        (
+            Self::stamp_of(&self.data_path()),
+            Self::stamp_of(&self.key_path()),
+        )
+    }
+
+    /// True when the cache was built from the files as they are now; a stamp
+    /// change (another instance or process rewrote the vault) drops the
+    /// cached needles/lists. Batched `last_used` updates are kept either way.
+    fn cache_fresh(&self, cache: &mut CacheState) -> bool {
+        let stamp = self.current_stamp();
+        if cache.stamp == Some(stamp) {
+            return true;
+        }
+        cache.stamp = Some(stamp);
+        cache.needles.clear();
+        cache.lists.clear();
+        false
+    }
+
+    /// This instance changed a secret: cached needles/lists are stale now,
+    /// whatever the files' stamps say.
+    fn invalidate_entry(&self, scope: &str, name: &str) {
+        let mut cache = self.cache.lock().expect("vault cache poisoned");
+        cache.needles.clear();
+        cache.lists.clear();
+        cache.stamp = None;
+        cache
+            .dirty_used
+            .remove(&(scope.to_owned(), name.to_owned()));
     }
 
     fn data_path(&self) -> PathBuf {
@@ -282,7 +351,9 @@ impl Vault {
                 last_used_ms: None,
             },
         );
-        self.save(&store)
+        self.save(&store)?;
+        self.invalidate_entry(scope, name);
+        Ok(())
     }
 
     pub fn delete(&self, scope: &str, name: &str) -> Result<bool, VaultError> {
@@ -294,6 +365,7 @@ impl Vault {
         if removed {
             store.retain(|_, m| !m.is_empty());
             self.save(&store)?;
+            self.invalidate_entry(scope, name);
         }
         Ok(removed)
     }
@@ -310,7 +382,41 @@ impl Vault {
 
     /// Names and descriptions visible to `bot` (its own, then the shared ones). No values.
     pub fn list(&self, bot: &str) -> Result<Vec<SecretInfo>, VaultError> {
+        let mut out = (*self.list_arc(bot)?).clone();
+        // The cache may predate a batched `resolve`: overlay its timestamps
+        // on every call so uses read back before the file catches up.
+        let cache = self.cache.lock().expect("vault cache poisoned");
+        if !cache.dirty_used.is_empty() {
+            for info in &mut out {
+                let scope = if info.shared { SHARED } else { bot };
+                if let Some(ts) = cache.dirty_used.get(&(scope.to_owned(), info.name.clone())) {
+                    info.last_used_ms = Some(*ts);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The cached list for `bot` (see `CacheState`): rebuilt from the file
+    /// only when the stamp changed or this instance wrote a secret.
+    fn list_arc(&self, bot: &str) -> Result<Arc<Vec<SecretInfo>>, VaultError> {
+        {
+            let mut cache = self.cache.lock().expect("vault cache poisoned");
+            if self.cache_fresh(&mut cache)
+                && let Some(list) = cache.lists.get(bot)
+            {
+                return Ok(list.clone());
+            }
+        }
         let _g = self.lock.lock().expect("vault poisoned");
+        {
+            let mut cache = self.cache.lock().expect("vault cache poisoned");
+            if self.cache_fresh(&mut cache)
+                && let Some(list) = cache.lists.get(bot)
+            {
+                return Ok(list.clone());
+            }
+        }
         let store = self.load()?;
         let mut out = Vec::new();
         for (scope, shared) in [(bot, false), (SHARED, true)] {
@@ -331,29 +437,83 @@ impl Vault {
                 }
             }
         }
-        Ok(out)
+        // Overlay batched (not yet written back) uses, so `last_used_ms`
+        // reads back at once even though the file catches up later.
+        {
+            let cache = self.cache.lock().expect("vault cache poisoned");
+            for info in &mut out {
+                let scope = if info.shared { SHARED } else { bot };
+                if let Some(ts) = cache.dirty_used.get(&(scope.to_owned(), info.name.clone())) {
+                    info.last_used_ms = Some(*ts);
+                }
+            }
+        }
+        let arc = Arc::new(out);
+        {
+            let mut cache = self.cache.lock().expect("vault cache poisoned");
+            cache.stamp = Some(self.current_stamp());
+            cache.lists.insert(bot.to_owned(), arc.clone());
+        }
+        Ok(arc)
     }
 
     /// The policy of the secret `bot` would get under `name` (its own first, then shared).
     pub fn policy(&self, bot: &str, name: &str) -> Option<Policy> {
-        self.list(bot)
+        self.list_arc(bot)
             .ok()?
-            .into_iter()
+            .iter()
             .find(|s| s.name == name)
             .map(|s| Policy {
-                description: s.description,
+                description: s.description.clone(),
                 autonomous: s.autonomous,
-                hosts: s.hosts,
+                hosts: s.hosts.clone(),
             })
     }
 
     pub fn exists(&self, bot: &str, name: &str) -> bool {
-        self.list(bot)
+        self.list_arc(bot)
             .is_ok_and(|l| l.iter().any(|s| s.name == name))
+    }
+
+    /// Write batched `last_used` updates back (see `resolve`). Called when
+    /// enough uses pile up, explicitly, and on drop.
+    pub fn flush(&self) -> Result<(), VaultError> {
+        let _g = self.lock.lock().expect("vault poisoned");
+        self.flush_locked()
+    }
+
+    fn flush_locked(&self) -> Result<(), VaultError> {
+        let dirty: BTreeMap<(String, String), i64> = {
+            let mut cache = self.cache.lock().expect("vault cache poisoned");
+            std::mem::take(&mut cache.dirty_used)
+        };
+        if dirty.is_empty() {
+            return Ok(());
+        }
+        let result = (|| {
+            let mut store = self.load()?;
+            for ((scope, name), ts) in &dirty {
+                if let Some(entry) = store.get_mut(scope).and_then(|m| m.get_mut(name)) {
+                    entry.last_used_ms = Some(*ts);
+                }
+            }
+            self.save(&store)
+        })();
+        if result.is_err() {
+            // Put the updates back; losing them silently is worse than a
+            // stale timestamp, and the next flush retries the write.
+            let mut cache = self.cache.lock().expect("vault cache poisoned");
+            cache.dirty_used.extend(dirty);
+        }
+        result
     }
 
     /// The values of `names` for `bot` (its own win over shared), recording the use. Only the
     /// tool layer calls this, to put them in a child process's environment.
+    ///
+    /// Uses are batched in memory (`CacheState::dirty_used`) and written back
+    /// by `flush` instead of rewriting and fsyncing the vault on every call;
+    /// `list` already reports the batched timestamps.
     pub fn resolve(
         &self,
         bot: &str,
@@ -361,11 +521,12 @@ impl Vault {
         now_ms: i64,
     ) -> Result<Vec<(String, String)>, VaultError> {
         let _g = self.lock.lock().expect("vault poisoned");
-        let mut store = self.load()?;
+        let store = self.load()?;
         let Some(cipher) = self.cipher(false)? else {
             return Err(VaultError::Invalid("the vault is empty".into()));
         };
         let mut out = Vec::new();
+        let mut used: Vec<(String, String)> = Vec::new();
         for name in names {
             if is_internal(name) {
                 return Err(VaultError::Invalid(format!("no secret named {name}")));
@@ -377,49 +538,113 @@ impl Vault {
                 return Err(VaultError::Invalid(format!("no secret named {name}")));
             };
             let entry = store
-                .get_mut(scope)
-                .and_then(|m| m.get_mut(name))
+                .get(scope)
+                .and_then(|m| m.get(name))
                 .expect("found above");
             out.push((name.clone(), self.decrypt(&cipher, entry)?));
-            entry.last_used_ms = Some(now_ms);
+            used.push((scope.to_owned(), name.clone()));
         }
-        self.save(&store)?;
+        {
+            let mut cache = self.cache.lock().expect("vault cache poisoned");
+            for key in used {
+                cache.dirty_used.insert(key, now_ms);
+            }
+        }
+        if self
+            .cache
+            .lock()
+            .expect("vault cache poisoned")
+            .dirty_used
+            .len()
+            >= DIRTY_FLUSH_AT
+        {
+            self.flush_locked()?;
+        }
         Ok(out)
     }
 
     /// `text` with every secret `bot` can use replaced by `[secret:NAME]`. Applied to all tool
     /// output. Catches the value and its base64 / URL-encoded forms, nothing cleverer.
     pub fn scrub(&self, bot: &str, text: &str) -> String {
+        self.scrub_text(bot, text).into_owned()
+    }
+
+    /// Borrowing `scrub`: the input itself when no needle occurs in it (the
+    /// common case), a scrubbed copy only on a hit. Needles are cached per
+    /// bot (see `CacheState`), so this decrypts nothing per call.
+    pub fn scrub_text<'a>(&self, bot: &str, text: &'a str) -> Cow<'a, str> {
+        let needles = self.needles_for(bot);
+        if needles.is_empty() || needles.iter().all(|(n, _)| !text.contains(n.as_str())) {
+            return Cow::Borrowed(text);
+        }
+        let mut out = text.to_owned();
+        for (v, name) in needles.iter() {
+            if out.contains(v.as_str()) {
+                out = out.replace(v.as_str(), &format!("[secret:{name}]"));
+            }
+        }
+        Cow::Owned(out)
+    }
+
+    /// The cached needle set for `bot`: every value it can use (its own and
+    /// the shared ones, internal credentials included) in raw, base64,
+    /// URL-encoded and backslash/quote-escaped form, longest first. Built
+    /// from the encrypted store on a cache miss, exactly as `scrub` built
+    /// it inline before.
+    fn needles_for(&self, bot: &str) -> Arc<Vec<(String, String)>> {
+        {
+            let mut cache = self.cache.lock().expect("vault cache poisoned");
+            if self.cache_fresh(&mut cache)
+                && let Some(needles) = cache.needles.get(bot)
+            {
+                return needles.clone();
+            }
+        }
         let _g = self.lock.lock().expect("vault poisoned");
-        let (Ok(store), Ok(Some(cipher))) = (self.load(), self.cipher(false)) else {
-            return text.to_owned();
-        };
+        {
+            let mut cache = self.cache.lock().expect("vault cache poisoned");
+            if self.cache_fresh(&mut cache)
+                && let Some(needles) = cache.needles.get(bot)
+            {
+                return needles.clone();
+            }
+        }
         let mut needles: Vec<(String, String)> = Vec::new();
-        for scope in [bot, SHARED] {
-            for (name, e) in store.get(scope).into_iter().flatten() {
-                let Ok(v) = self.decrypt(&cipher, e) else {
-                    continue;
-                };
-                for form in [
-                    v.clone(),
-                    B64.encode(v.as_bytes()),
-                    url_encode(&v),
-                    v.replace('\\', "\\\\").replace('"', "\\\""),
-                ] {
-                    if form.len() >= MIN_SCRUB_LEN {
-                        needles.push((form, name.clone()));
+        if let (Ok(store), Ok(Some(cipher))) = (self.load(), self.cipher(false)) {
+            for scope in [bot, SHARED] {
+                for (name, e) in store.get(scope).into_iter().flatten() {
+                    let Ok(v) = self.decrypt(&cipher, e) else {
+                        continue;
+                    };
+                    for form in [
+                        v.clone(),
+                        B64.encode(v.as_bytes()),
+                        url_encode(&v),
+                        v.replace('\\', "\\\\").replace('"', "\\\""),
+                    ] {
+                        if form.len() >= MIN_SCRUB_LEN {
+                            needles.push((form, name.clone()));
+                        }
                     }
                 }
             }
+            needles.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
         }
-        needles.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
-        let mut out = text.to_owned();
-        for (v, name) in needles {
-            if out.contains(&v) {
-                out = out.replace(&v, &format!("[secret:{name}]"));
-            }
+        let arc = Arc::new(needles);
+        {
+            let mut cache = self.cache.lock().expect("vault cache poisoned");
+            cache.stamp = Some(self.current_stamp());
+            cache.needles.insert(bot.to_owned(), arc.clone());
         }
-        out
+        arc
+    }
+}
+
+impl Drop for Vault {
+    /// Last chance to write batched `last_used` updates back. Best-effort:
+    /// a failed flush only loses usage timestamps, never secrets.
+    fn drop(&mut self) {
+        let _ = self.flush();
     }
 }
 
@@ -630,6 +855,65 @@ mod tests {
             let m = std::fs::metadata(d.path().join("vault").join(f)).unwrap();
             assert_eq!(m.permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn scrub_cache_covers_escaped_form_and_invalidates_on_change() {
+        let d = TempDir::new();
+        let v = Vault::open(d.path());
+        // Empty vault: no needles, input borrowed back untouched.
+        assert!(matches!(
+            v.scrub_text("ada", "plain"),
+            Cow::Borrowed("plain")
+        ));
+        v.set("ada", "TOKEN", "first-value-1", &Policy::default(), 1)
+            .unwrap();
+        v.set("ada", "ESCY", "a\"b\\cdef", &Policy::default(), 1)
+            .unwrap();
+        // The cached needles include the JSON-escaped form.
+        let escaped = "a\\\"b\\\\cdef";
+        let out = v.scrub("ada", &format!("raw a\"b\\cdef esc {escaped} ok"));
+        assert_eq!(out.matches("[secret:ESCY]").count(), 2, "{out}");
+        assert_eq!(v.scrub("ada", "leak first-value-1"), "leak [secret:TOKEN]");
+        assert!(matches!(
+            v.scrub_text("ada", "nothing here"),
+            Cow::Borrowed(_)
+        ));
+
+        // Replacing a value invalidates the cache: old form passes through
+        // (borrowed), new form is scrubbed.
+        v.set("ada", "TOKEN", "second-value-2", &Policy::default(), 2)
+            .unwrap();
+        assert!(matches!(
+            v.scrub_text("ada", "first-value-1"),
+            Cow::Borrowed("first-value-1")
+        ));
+        assert_eq!(v.scrub("ada", "leak second-value-2"), "leak [secret:TOKEN]");
+
+        // Deleting does too.
+        assert!(v.delete("ada", "TOKEN").unwrap());
+        assert!(matches!(
+            v.scrub_text("ada", "second-value-2"),
+            Cow::Borrowed("second-value-2")
+        ));
+    }
+
+    #[test]
+    fn resolve_batches_last_used_until_flush() {
+        let d = TempDir::new();
+        let v = Vault::open(d.path());
+        v.set("ada", "TOKEN", "valuevalue", &Policy::default(), 1)
+            .unwrap();
+        v.resolve("ada", &["TOKEN".into()], 42).unwrap();
+        // This instance reports the use at once (overlay)…
+        assert_eq!(v.list("ada").unwrap()[0].last_used_ms, Some(42));
+        // …but the file does not have it yet (a fresh instance proves it).
+        let again = Vault::open(d.path());
+        assert_eq!(again.list("ada").unwrap()[0].last_used_ms, None);
+        drop(again);
+        v.flush().unwrap();
+        let after = Vault::open(d.path());
+        assert_eq!(after.list("ada").unwrap()[0].last_used_ms, Some(42));
     }
 
     #[test]
