@@ -420,6 +420,12 @@ pub struct PendingApproval {
     pub tool: String,
     /// Human-readable summary of what will happen (command line, file diff, ...).
     pub summary: String,
+    /// Whether "approve for this session" may cover later calls of this tool.
+    /// False for calls the server never honors for the session (MCP-server
+    /// management, anything carrying a secret): clients must not offer it.
+    /// Defaults false so approvals logged by older daemons parse uninferred.
+    #[serde(default)]
+    pub session_approvable: bool,
 }
 
 /// One OpenCode Go rate-limit window (`GET /v1/usage`): `key` is
@@ -742,6 +748,26 @@ mod tests {
         let json = serde_json::to_string(&stamped).unwrap();
         assert!(json.contains(r#""ts_ms":1700000000000"#), "json: {json}");
         let back: Message = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, stamped);
+    }
+
+    #[test]
+    fn pending_approval_without_session_approvable_parses_as_false() {
+        // Approvals logged before the field existed must still parse, and must
+        // not claim session approval the server may ignore.
+        let old: PendingApproval = serde_json::from_str(
+            r#"{"id":"a1","turn":"t1","call":"c1","tool":"mcp","summary":"add server"}"#,
+        )
+        .unwrap();
+        assert!(!old.session_approvable);
+        let mut stamped = old.clone();
+        stamped.session_approvable = true;
+        let json = serde_json::to_string(&stamped).unwrap();
+        assert!(
+            json.contains(r#""session_approvable":true"#),
+            "json: {json}"
+        );
+        let back: PendingApproval = serde_json::from_str(&json).unwrap();
         assert_eq!(back, stamped);
     }
 

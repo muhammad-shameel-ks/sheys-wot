@@ -155,6 +155,81 @@ pub fn parse(content: &str) -> (Option<String>, String) {
     (description, body)
 }
 
+/// Bytes of a `SKILL.md` read just to list it: descriptions live in the
+/// frontmatter (max 240 chars by validation), so a head is normally enough.
+const LIST_HEAD_BYTES: usize = 8 * 1024;
+
+/// `(description, bytes)` for a listing, reading only the head of the file
+/// when the description is decidable from it and the whole file otherwise
+/// (no closing frontmatter within the head, a first line running past it,
+/// invalid UTF-8, ...). The fallback is the original full-read logic, so
+/// listings — prompt-index bytes included — are unchanged.
+fn listing_description(path: &Path, meta: Option<&std::fs::Metadata>) -> Option<(String, usize)> {
+    use std::io::Read;
+    let file_len = meta.map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX));
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take((LIST_HEAD_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let truncated = buf.len() > LIST_HEAD_BYTES;
+    let head_len = buf.len().min(LIST_HEAD_BYTES);
+    if let Ok(head) = std::str::from_utf8(&buf[..head_len])
+        && let Some(description) = head_description(head, truncated)
+    {
+        return Some((description, file_len.unwrap_or(head_len)));
+    }
+    if !truncated {
+        // The head was the whole file and it is not valid UTF-8 (or no
+        // description was decidable, which the full read below re-checks):
+        // invalid UTF-8 means the old listing skipped this skill entirely.
+        if std::str::from_utf8(&buf[..head_len]).is_err() {
+            return None;
+        }
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    let (description, body) = parse(&content);
+    let description = description.unwrap_or_else(|| {
+        body.lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    });
+    Some((description, content.len()))
+}
+
+/// The listing description decidable from `head`, or `None` when it needs
+/// bytes past the head. `truncated` says the file continues past `head`.
+fn head_description(head: &str, truncated: bool) -> Option<String> {
+    let first_line = |text: &str| -> Option<String> {
+        for line in text.split_inclusive('\n') {
+            if !line.trim().is_empty() {
+                return if truncated && !line.ends_with('\n') {
+                    None
+                } else {
+                    Some(line.trim().to_owned())
+                };
+            }
+        }
+        if truncated { None } else { Some(String::new()) }
+    };
+    let Some(rest) = head.strip_prefix("---\n") else {
+        return first_line(head);
+    };
+    let Some(end) = rest.find("\n---") else {
+        return if truncated { None } else { first_line(head) };
+    };
+    let front = &rest[..end];
+    if let Some(description) = front.lines().find_map(|l| {
+        l.strip_prefix("description:")
+            .map(|v| v.trim().trim_matches('"').to_owned())
+    }) {
+        return Some(description);
+    }
+    first_line(rest[end + 4..].trim_start_matches('\n'))
+}
+
 fn validate(name: &str, description: &str, body: &str) -> Result<()> {
     let bad = |m: &str| Err(MemoryError::Invalid(m.to_owned()));
     if !valid_name(name) {
@@ -340,25 +415,18 @@ impl Skills {
                     return None;
                 }
                 let path = e.path().join(SKILL_FILE);
-                let content = std::fs::read_to_string(&path).ok()?;
-                let (description, body) = parse(&content);
-                let description = description.unwrap_or_else(|| {
-                    body.lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned()
-                });
-                let updated_ms = std::fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .ok()
+                let meta = std::fs::metadata(&path).ok();
+                let (description, bytes) = listing_description(&path, meta.as_ref())?;
+                let updated_ms = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
                 Some(SkillInfo {
                     name,
                     description,
                     scope,
-                    bytes: content.len(),
+                    bytes,
                     updated_ms,
                     pinned: e.path().join(PINNED_FILE).exists(),
                 })
@@ -780,10 +848,33 @@ pub fn index_delta(known: &[(String, String)], current: &[(String, String)]) -> 
     Some(out)
 }
 
-fn idle_days(store: &MemoryStore, bot: &str, skills: &Skills, info: &SkillInfo, now: i64) -> i64 {
-    let (st, _) = stats(store, bot, skills, &info.name);
-    let last = info.updated_ms.max(st.last_used_ms.unwrap_or(0));
-    (now - last).max(0) / DAY_MS
+/// `(owner, name)` -> counters: one bulk stats lookup for many skills.
+pub(crate) type StatsByKey = std::collections::HashMap<(String, String), (Stats, Option<String>)>;
+
+/// Stats for all `infos` in one bulk query, keyed by `(owner, name)`.
+/// A failed bulk read degrades to "no stats", exactly as the old per-skill
+/// `get_stats` failures degraded to defaults.
+fn bulk_stats(store: &MemoryStore, bot: &str, infos: &[SkillInfo]) -> StatsByKey {
+    let keys: Vec<(String, String)> = infos
+        .iter()
+        .map(|s| (owner(bot, s.scope).to_owned(), s.name.clone()))
+        .collect();
+    store.get_stats_bulk(&keys).unwrap_or_default()
+}
+
+fn idle_at_least(
+    info: &SkillInfo,
+    stats: Option<&(Stats, Option<String>)>,
+    days: i64,
+    now: i64,
+) -> bool {
+    let last_used = stats.and_then(|(st, _)| st.last_used_ms).unwrap_or(0);
+    let last = info.updated_ms.max(last_used);
+    (now - last).max(0) / DAY_MS >= days
+}
+
+fn is_stale(info: &SkillInfo, stats: Option<&(Stats, Option<String>)>, now: i64) -> bool {
+    !info.pinned && idle_at_least(info, stats, STALE_DAYS, now)
 }
 
 /// Skills nobody has used for [`STALE_DAYS`]: left out of the prompt index (still loadable).
@@ -794,12 +885,47 @@ pub fn stale_names(
     skills: &Skills,
     now: i64,
 ) -> std::collections::HashSet<String> {
-    skills
-        .list()
-        .into_iter()
-        .filter(|s| !s.pinned && idle_days(store, bot, skills, s, now) >= STALE_DAYS)
-        .map(|s| s.name)
+    let infos = skills.list();
+    let stats = bulk_stats(store, bot, &infos);
+    infos
+        .iter()
+        .filter(|s| {
+            is_stale(
+                s,
+                stats.get(&(owner(bot, s.scope).to_owned(), s.name.clone())),
+                now,
+            )
+        })
+        .map(|s| s.name.clone())
         .collect()
+}
+
+/// `(stale names, index entries)` from a single listing and a single bulk
+/// stats query — where the agent used to list twice and query stats per
+/// skill. Entries keep `Skills::list` order (by name), so the prompt index
+/// bytes are unchanged.
+pub fn index_with_stale(
+    store: &MemoryStore,
+    bot: &str,
+    skills: &Skills,
+    now: i64,
+) -> (std::collections::HashSet<String>, Vec<(String, String)>) {
+    let infos = skills.list();
+    let stats = bulk_stats(store, bot, &infos);
+    let mut hidden = std::collections::HashSet::new();
+    let mut current = Vec::with_capacity(infos.len());
+    for s in &infos {
+        if is_stale(
+            s,
+            stats.get(&(owner(bot, s.scope).to_owned(), s.name.clone())),
+            now,
+        ) {
+            hidden.insert(s.name.clone());
+        } else {
+            current.push((s.name.clone(), s.description.clone()));
+        }
+    }
+    (hidden, current)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -820,8 +946,15 @@ pub fn housekeeping(
     now: i64,
 ) -> Result<Housekeeping> {
     let mut report = Housekeeping::default();
-    for info in skills.list() {
-        if info.pinned || idle_days(store, bot, skills, &info, now) < ARCHIVE_DAYS {
+    // One listing + one bulk stats query serve the archive pass and the
+    // stale count below (archived skills are excluded from the count,
+    // exactly as when it re-listed after deleting them).
+    let infos = skills.list();
+    let all_stats = bulk_stats(store, bot, &infos);
+    let stats_of =
+        |info: &SkillInfo| all_stats.get(&(owner(bot, info.scope).to_owned(), info.name.clone()));
+    for info in &infos {
+        if info.pinned || !idle_at_least(info, stats_of(info), ARCHIVE_DAYS, now) {
             continue;
         }
         let Some(content) = skills.read_in(info.scope, &info.name) else {
@@ -841,9 +974,15 @@ pub fn housekeeping(
             now,
         )?;
         skills.delete(&info.name, now)?;
-        report.archived.push(info.name);
+        report.archived.push(info.name.clone());
     }
-    report.stale = u32::try_from(stale_names(store, bot, skills, now).len()).unwrap_or(0);
+    report.stale = u32::try_from(
+        infos
+            .iter()
+            .filter(|s| !report.archived.contains(&s.name) && is_stale(s, stats_of(s), now))
+            .count(),
+    )
+    .unwrap_or(0);
 
     // Judge the latest background edit of each skill by how its ratings moved afterwards.
     let mut seen = std::collections::HashSet::new();
@@ -1203,6 +1342,111 @@ mod tests {
         assert!(note.contains("New: c — does c"), "{note}");
         assert!(note.contains("Updated: a — does a better"), "{note}");
         assert!(note.contains("No longer available: b"), "{note}");
+    }
+
+    #[test]
+    fn index_with_stale_matches_the_old_two_pass_result() {
+        let (store, skills, dir) = setup();
+        save(&store, &skills, "ada", ns("old", "x"), T0).unwrap();
+        save(&store, &skills, "ada", ns("pinned", "x"), T0).unwrap();
+        save(&store, &skills, "ada", ns("fresh", "x"), T0).unwrap();
+        skills.set_pinned("pinned", true).unwrap();
+        let real_now = crate::memory::now_ms() + 1;
+        record_load(&store, "ada", &skills, "fresh");
+        // Age `old` (and `pinned`, excluded by its pin) past the stale line
+        // by back-dating their files; `fresh` was just used.
+        for name in ["old", "pinned"] {
+            let file = skills.dir().join(name).join("SKILL.md");
+            let f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+            let old_time = std::time::UNIX_EPOCH
+                + std::time::Duration::from_millis((real_now - 40 * DAY_MS) as u64);
+            f.set_times(std::fs::FileTimes::new().set_modified(old_time))
+                .unwrap();
+        }
+        let now = real_now;
+        let (hidden, current) = index_with_stale(&store, "ada", &skills, now);
+        // The old composition (stale_names + index_entries) agrees exactly…
+        let old_hidden = stale_names(&store, "ada", &skills, now);
+        let old_current = skills.index_entries(&old_hidden);
+        assert_eq!(hidden, old_hidden);
+        assert_eq!(current, old_current);
+        // …and the explicit expectation: only `old` is stale (fresh was used
+        // just now, pinned never goes stale); order is by name.
+        assert_eq!(hidden, std::collections::HashSet::from(["old".to_owned()]));
+        assert_eq!(
+            current,
+            vec![
+                ("fresh".to_owned(), "Deploy services with Docker".to_owned()),
+                (
+                    "pinned".to_owned(),
+                    "Deploy services with Docker".to_owned()
+                ),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bulk_stats_match_single_lookups() {
+        let (store, skills, dir) = setup();
+        save(&store, &skills, "ada", ns("deploy", "x"), T0).unwrap();
+        record_load(&store, "ada", &skills, "deploy");
+        record_feedback(&store, "ada", &skills, "deploy", false, Some("nope")).unwrap();
+        let keys = vec![
+            ("ada".to_owned(), "deploy".to_owned()),
+            (crate::memory::GLOBAL.to_owned(), "deploy".to_owned()),
+            ("ada".to_owned(), "missing".to_owned()),
+        ];
+        let bulk = store.get_stats_bulk(&keys).unwrap();
+        for key in &keys {
+            match store.get_stats(&key.0, &key.1).unwrap() {
+                (st, _) if st == Stats::default() => {
+                    assert!(!bulk.contains_key(key) || bulk[key].0 == st)
+                }
+                single => assert_eq!(bulk.get(key).cloned().unwrap_or_default(), single),
+            }
+        }
+        assert_eq!(bulk[&keys[0]].0.loads, 1);
+        assert_eq!(bulk[&keys[0]].0.fails, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn listing_reads_big_files_without_changing_descriptions() {
+        let (store, skills, dir) = setup();
+        let _ = &store;
+        let write = |name: &str, content: String| {
+            let d = skills.dir().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"), &content).unwrap();
+            content.len()
+        };
+        // Description in the frontmatter, body far past the listing head.
+        let big = write(
+            "bigdesc",
+            render("bigdesc", "short desc", &"x".repeat(20_000)),
+        );
+        // No description anywhere: the first line itself runs past the head,
+        // so the listing must fall back to a full read.
+        let long_line = "L".repeat(9_000);
+        let long = write("longline", format!("{long_line}\nbody\n"));
+        // Frontmatter without a description: first body line, big body.
+        let nodesc = write(
+            "nodesc",
+            format!(
+                "---\nname: nodesc\n---\n\nfallback line here\n{}",
+                "y".repeat(20_000)
+            ),
+        );
+        let list = skills.list();
+        let by_name = |n: &str| list.iter().find(|s| s.name == n).unwrap();
+        assert_eq!(by_name("bigdesc").description, "short desc");
+        assert_eq!(by_name("bigdesc").bytes, big);
+        assert_eq!(by_name("longline").description, long_line);
+        assert_eq!(by_name("longline").bytes, long);
+        assert_eq!(by_name("nodesc").description, "fallback line here");
+        assert_eq!(by_name("nodesc").bytes, nodesc);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -226,6 +226,47 @@ async fn a_server_that_adds_tools_is_picked_up() {
 }
 
 #[tokio::test]
+async fn snapshot_arc_is_cached_until_the_tool_list_changes() {
+    if !have_python() {
+        return;
+    }
+    let e = Env::new("cache");
+    e.layout
+        .upsert(wot_core::mcp::config::Scope::Wot, "ada", "g", e.fake(&[]))
+        .unwrap();
+    e.ensure("ada").await;
+    let first = e.hub.snapshot_arc("ada");
+    let hash = e.hub.snapshot_hash("ada");
+    let generation = e.hub.generation("ada");
+    // Unchanged: same allocation, same hash, no recomputation.
+    assert!(Arc::ptr_eq(&first, &e.hub.snapshot_arc("ada")));
+    assert_eq!(e.hub.snapshot_hash("ada"), hash);
+    assert_eq!(first.len(), 4);
+
+    // The server grows its tool list (`tools/list_changed`): a new Arc with
+    // a new hash replaces the cached one.
+    e.hub
+        .call("ada", &e.ws(), "g", "grow", json!({}))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        e.ensure("ada").await;
+        if e.hub.snapshot_arc("ada").len() == 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let grown = e.hub.snapshot_arc("ada");
+    assert_eq!(grown.len(), 5);
+    assert!(
+        !Arc::ptr_eq(&first, &grown),
+        "changed list, new cache entry"
+    );
+    assert_ne!(e.hub.snapshot_hash("ada"), hash);
+    assert!(e.hub.generation("ada") > generation);
+}
+
+#[tokio::test]
 async fn allow_and_deny_filter_the_offered_tools() {
     if !have_python() {
         return;
