@@ -383,13 +383,29 @@ struct State {
     /// deflate trigger is its true→false crossing. `None` until the first
     /// report (and reset on session change, whose remount re-reports).
     tail_far_prev: Option<bool>,
-    /// Last scroll-motion source for the transcript scroller, fed by its
-    /// `on_scroll_offset` observer (the only scroller observer that
-    /// cannot touch state, hence the shared cell). Lets the deflate
-    /// triggers tell a programmatic anchor glide (whose own crossing
-    /// must not deflate — it would collapse the spacer mid-landing)
-    /// from manual wheel/touch scrolling (`Direct`/`Momentum`).
-    scroll_source: Arc<Mutex<rune::ScrollSource>>,
+    /// Jump-to-latest button press, set by its `on_press` and consumed
+    /// by the next `poll` (which deflates the spacer and glides to the
+    /// bottom; see the consume site there).
+    jump_latest_pending: bool,
+    /// Jump-to-latest button visibility, recomputed by `poll` from
+    /// the scroll-pos cell + `tail_far_prev` (see the compute site
+    /// there) and read by the view. Stored (rather than read from the
+    /// cell in the view) so poll can flag `changed` on a flip — the
+    /// cell mutates outside state tracking, so nothing else rebuilds
+    /// the view when the reader scrolls up or lands at the bottom.
+    jump_latest_visible: bool,
+    /// Last reported transcript scroll position (offset/max/source),
+    /// fed by its `on_scroll_offset` observer (the only scroller
+    /// observer that cannot touch state, hence the shared cell). The
+    /// `source` lets the deflate triggers tell a programmatic anchor
+    /// glide (whose own crossing must not deflate — it would collapse
+    /// the spacer mid-landing) from manual wheel/touch scrolling
+    /// (`Direct`/`Momentum`); the offset/max let the view tell "at the
+    /// guard landing" from "scrolled above it" for the jump-to-latest
+    /// button, which `tail_far_prev` alone cannot (it reports far at
+    /// the pinned landing too: end−offset there is spacer + 16 > the
+    /// margin).
+    scroll_pos: Arc<Mutex<rune::ScrollPos>>,
     search_open: bool,
     search: TextEdit,
     suppress_edit: Option<(String, String)>, // (turn, text) of a locally-applied edit
@@ -1429,7 +1445,9 @@ fn demo_state() -> State {
         messages_scroller_session: None,
         spacer_deflated: false,
         tail_far_prev: None,
-        scroll_source: Arc::new(Mutex::new(rune::ScrollSource::None)),
+        jump_latest_pending: false,
+        jump_latest_visible: false,
+        scroll_pos: Arc::new(Mutex::new(rune::ScrollPos::default())),
         search_open: false,
         search: TextEdit::new(""),
         suppress_edit: None,
@@ -2540,6 +2558,55 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if s.send_anchor.is_some() {
         try_send_anchor(s, tx);
     }
+    // Jump-to-latest button press (set by `on_press`, consumed on the
+    // first poll after it): deflate the spacer first so the glide's
+    // bottom is the real content bottom — with the spacer inflated the
+    // bottom would be the spacer's end, a blank viewport past the last
+    // message — then glide there. Landing at the max re-attaches
+    // stick-bottom follow. `tail_far_prev` is cleared so the button
+    // fades out at once instead of waiting for the next tail-gap
+    // report (which would only say not-far anyway at the bottom).
+    if s.jump_latest_pending {
+        s.jump_latest_pending = false;
+        s.spacer_deflated = true;
+        s.tail_far_prev = Some(false);
+        tx.scroll_to_bottom(BOTTOM_SPACER_KEY);
+        changed = true;
+    }
+    // Jump-to-latest visibility, recomputed each cycle from the
+    // scroll-pos cell: the tail-gap `far` report AND the reported
+    // offset standing above the guard landing (`max − spacer − 16`,
+    // the stream column's bottom padding). `far` alone also reports
+    // true at the pinned guard landing (end−offset there is
+    // spacer + 16, just over the margin), so the offset term keeps
+    // the button hidden at the bottom and on a transcript that fits
+    // the viewport (guard landing clamps to offset 0). The 1.5 pt
+    // epsilon only damps sub-pixel landing jitter at the boundary.
+    // Mirrors the view's spacer height and empty-transcript gate; a
+    // flip flags `changed` so the button fades in/out on SNAP.
+    {
+        let jump_spacer_h = if s.spacer_deflated && s.send_anchor.is_none() {
+            0.0
+        } else {
+            bottom_spacer_height(s.messages_viewport_h)
+        };
+        let pos = s.scroll_pos.lock().map(|g| *g).unwrap_or_default();
+        let has_transcript = s.cur().is_some_and(|x| {
+            !(x.items.is_empty()
+                && x.approvals.is_empty()
+                && x.secrets.is_empty()
+                && x.status != "running"
+                && x.status != "paused")
+        });
+        let jump_visible = s.page == Page::Chat
+            && has_transcript
+            && s.tail_far_prev == Some(true)
+            && pos.offset[1] < pos.max[1] - jump_spacer_h - 16.0 - 1.5;
+        if jump_visible != s.jump_latest_visible {
+            s.jump_latest_visible = jump_visible;
+            changed = true;
+        }
+    }
     // Idle ticks with &mut State, every cycle (cheap expiry checks
     // inside): Memory pending-forget flush (B-C1/OQ1 — library owns the
     // logic, this is only the call) and deferred chat-delete flush
@@ -2888,7 +2955,7 @@ fn bottom_spacer_height(viewport_h: Option<f32>) -> f32 {
 /// landing needs. A poisoned cell reads as manual (fail open).
 fn scroll_was_programmatic(s: &State) -> bool {
     matches!(
-        s.scroll_source.lock().map(|g| *g),
+        s.scroll_pos.lock().map(|g| g.source),
         Ok(rune::ScrollSource::Programmatic)
     )
 }
@@ -8868,13 +8935,15 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     .with_end(ScrollFade::strength(16.0)),
             )
             .on_layout_tx(messages_viewport_layout)
-            // Record each frame's scroll-motion source for the deflate
-            // triggers (see `scroll_was_programmatic`).
+            // Record each frame's scroll position for the deflate
+            // triggers (see `scroll_was_programmatic`) and the
+            // jump-to-latest button's visibility (see the overlay
+            // assembly below).
             .on_scroll_offset({
-                let cell = s.scroll_source.clone();
+                let cell = s.scroll_pos.clone();
                 move |pos| {
                     if let Ok(mut g) = cell.lock() {
-                        *g = pos.source;
+                        *g = pos;
                     }
                 }
             })
@@ -8909,25 +8978,66 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // messages (pinned out of flow inside the stream wrap, centred
     // horizontally) — the chat's only bot identity besides the header
     // name/status text. Empty transcripts centre the same pill in-flow.
+    // The jump-to-latest button pins to the stream wrap's bottom-right
+    // corner under the same gate.
     let stream = if s.page == Page::Chat && !show_empty {
-        match centre_bot_pill(s) {
-            Some(pill) => col()
-                .key("stream-wrap")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .child(stream)
-                .child(
-                    row()
-                        .key("centre-pill-overlay")
-                        .w_full()
-                        .center()
-                        .pin(Some(0.0), Some(10.0), Some(0.0), None)
-                        .child(pill),
-                ),
-            None => stream,
+        let mut wrap = col()
+            .key("stream-wrap")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(stream);
+        if let Some(pill) = centre_bot_pill(s) {
+            wrap = wrap.child(
+                row()
+                    .key("centre-pill-overlay")
+                    .w_full()
+                    .center()
+                    // Top −6 relative to the stream wrap (56px header
+                    // +10px was pin 10, centre-y 82): puts the 32px
+                    // pill's centre at 66, the same line as the
+                    // sidebar "+ New chat" row (top 48 + height 36).
+                    .pin(Some(0.0), Some(-6.0), Some(0.0), None)
+                    .child(pill),
+            );
         }
+        // Jump-to-latest visibility is computed in `poll` (stored in
+        // `jump_latest_visible`) so a flip rebuilds this view.
+        let jump_visible = s.jump_latest_visible;
+        let mut jump_btn = el()
+            .key("jump-latest-btn")
+            .role("button")
+            .label("Jump to latest")
+            .size(36.0, 36.0)
+            .center()
+            .radius(18.0)
+            .fill(c(SURFACE2))
+            .border(1.0, c(BORDER2))
+            .shadow(2.0, 8.0, c("#00000055"))
+            .opacity(if jump_visible { 1.0 } else { 0.0 })
+            .scale(if jump_visible { 1.0 } else { 0.8 })
+            .motion(motion::SNAP)
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .preserve_focus_on_press(true)
+            .on_press(|st: &mut State| st.jump_latest_pending = true)
+            .child(centre_chevron("jump-latest-chevron", false));
+        if !jump_visible {
+            // Hidden must not take presses: opacity 0 alone still hits
+            // (the kit's primary-target test ignores authored opacity),
+            // while `inert` removes the subtree from hit testing
+            // entirely — presses pass through to the transcript below.
+            // `disabled` also drops it from focus/a11y while hidden.
+            jump_btn = jump_btn.inert().disabled(true);
+        }
+        wrap = wrap.child(
+            row()
+                .key("jump-latest-overlay")
+                .pin(None, None, Some(24.0), Some(16.0))
+                .child(jump_btn),
+        );
+        wrap
     } else {
         stream
     };
@@ -9027,9 +9137,11 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // draft shows the same arrow dimmed and truly disabled: no role,
     // no press scale/motion, no hover, no handler (M-C1 — the old Mic
     // no-op button is gone; there is no voice path to wire). Focus
-    // rings (M-B4/M-C2): a neutral TEXT ring offset 2px on the composer
-    // pill while focus is inside it (`focus_within_ring` below), and
-    // the same `focus_ring` on the 36px slot itself when it is armed.
+    // (M-B4/M-C2): the bar rests at 0.98 paint scale unfocused and
+    // expands to 1.0 on field focus while a pinned neutral TEXT ring
+    // fades in on SNAP (below; replaces the instant `focus_within_ring`
+    // outline) — and the same `focus_ring` on the 36px slot itself
+    // when it is armed.
     let has_text = !s.draft.text.trim().is_empty();
     let running_now = ses.is_some_and(|x| x.status == "running");
     let slot_kind = slot_state(has_text, running_now);
@@ -9135,6 +9247,26 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         // in `composer_on_key` must hang off the input itself.
         .on_input_key(composer_on_key)
         .on_submit(send_current);
+    // Focus expansion: unfocused the bar rests at 0.98 paint scale
+    // (layout box unchanged; kit scale pivots about the centre) and
+    // expands to 1.0 on field focus while a pinned TEXT ring fades
+    // in — paint-only, no reflow. Both ride mechanisms that play on
+    // a landing commit (the field-press commit lands, so authored
+    // scale/opacity property tracks snap — Runtime samples prove
+    // it): the scale is a finite sequence swapped by focus state (a
+    // changed spec restarts its track; the played-out pose holds),
+    // and the ring mounts/unmounts with a SNAP presence fade, like
+    // the composer popup. The ring is a plain border element (no
+    // handler, hit flag, role or focus), so it never takes presses
+    // meant for the field or bar buttons. Under Reduce Motion: no
+    // sequence (scale stays 1.0) and the ring mounts/unmounts with
+    // no transition. Focus source is the field itself
+    // (`draft.focused`): the model label preserves field focus on
+    // press, so pointer focus anywhere in the bar reads the same;
+    // Tabbing off the field to a bar button blurs it and bar + ring
+    // rest.
+    let composer_focused = s.draft.focused;
+    let reduced_motion = _cx.is_reduced_motion();
     let mut composer = row()
         .key("composer-bar")
         .w_full()
@@ -9146,8 +9278,19 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .radius(28.0)
         .fill(c(SURFACE))
         .border(1.0, c(BORDER2))
-        .focus_within_ring(1.5, 2.0, c(TEXT))
+        .motion(motion::SNAP)
         .child(field);
+    if !reduced_motion {
+        static COMPOSER_FOCUS_BEATS: [Beat; 2] =
+            [Beat::new(0.0).scale(0.98), Beat::new(0.25).scale(1.0)];
+        static COMPOSER_REST_BEATS: [Beat; 2] =
+            [Beat::new(0.0).scale(1.0), Beat::new(0.25).scale(0.98)];
+        composer = composer.sequence(Sequence::new(if composer_focused {
+            &COMPOSER_FOCUS_BEATS
+        } else {
+            &COMPOSER_REST_BEATS
+        }));
+    }
     if let Some(m) = &s.draft_model {
         composer = composer.child(
             el().key("composer-model-label")
@@ -9174,7 +9317,20 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 ),
         );
     }
-    let composer = composer.child(slot);
+    let mut composer = composer.child(slot);
+    if composer_focused {
+        let mut ring = el()
+            .key("composer-ring")
+            .pin(Some(-2.0), Some(-2.0), Some(-2.0), Some(-2.0))
+            .radius(30.0)
+            .border(1.5, c(TEXT));
+        if !reduced_motion {
+            ring = ring
+                .transition(Transition::opacity().springs(motion::pair::SNAP))
+                .enter_in_instant();
+        }
+        composer = composer.child(ring);
+    }
     if s.page == Page::Chat {
         let mut zone = col()
             .key("composer-zone")
@@ -10902,6 +11058,77 @@ mod tests {
     }
 
     #[test]
+    fn centre_pill_aligns_with_new_chat_row() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..5 {
+            r.frame(1.0 / 60.0);
+        }
+        // Started session (demo launch): the overlay pill's centre sits
+        // on the sidebar "+ New chat" row's centreline. Pin top −6
+        // (was 10, 16px low) puts the 32px pill at y50 — 6px above the
+        // stream wrap's top (56), over the empty header strip.
+        let pill = rect_of(&r, "centre-bot-pill");
+        let btn = rect_of(&r, "new-chat-btn");
+        let stream = rect_of(&r, "stream-wrap");
+        let pill_cy = pill[1] + pill[3] / 2.0;
+        let btn_cy = btn[1] + btn[3] / 2.0;
+        assert!(
+            (pill_cy - btn_cy).abs() <= 1.0,
+            "pill centre-y {pill_cy} aligns with New chat centre-y {btn_cy}: pill {pill:?} btn {btn:?}"
+        );
+        assert!(
+            pill[1] >= 0.0 && pill[1] < stream[1],
+            "negative pin paints above the stream wrap, inside the window: pill {pill:?} stream {stream:?}"
+        );
+        // Paint order: the pill lists after header and stream wrap, so
+        // it draws (and hits) above both despite the header overlap.
+        let els = r.elements();
+        let pos = |key: &str| {
+            els.iter()
+                .position(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap_or_else(|| panic!("{key} in element order"))
+        };
+        assert!(
+            pos("centre-bot-pill") > pos("header") && pos("centre-bot-pill") > pos("stream-wrap"),
+            "pill paints above header and transcript"
+        );
+        // Still pressable at its (raised) centre: opens the centre menu,
+        // which hangs below the pill without covering the overflow
+        // button or clipping at the window top.
+        let overflow = rect_of(&r, "overflow-btn");
+        let (x, y) = r.find("centre-bot-pill").expect("pill pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "pill press at aligned centre opens the menu"
+        );
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        let menu = rect_of(&r, "centre-bot-menu");
+        let pill_bottom = pill[1] + pill[3];
+        assert!(
+            menu[1] >= pill_bottom - 1.0 && (menu[1] - (pill_bottom + 6.0)).abs() <= 1.0,
+            "menu hangs just under the pill: menu {menu:?} pill bottom {pill_bottom}"
+        );
+        assert!(menu[1] >= 0.0, "menu not clipped at window top: {menu:?}");
+        assert!(
+            menu[0] + menu[2] <= overflow[0] || menu[1] >= overflow[1] + overflow[3],
+            "menu does not cover overflow button: menu {menu:?} overflow {overflow:?}"
+        );
+    }
+
+    #[test]
     fn centre_pill_session_selection_starts_new_draft() {
         // Session bot is fixed once started: selecting the current bot
         // only closes the menu; another bot starts a new draft chat
@@ -11901,6 +12128,190 @@ mod tests {
     }
 
     #[test]
+    fn composer_bar_expands_and_ring_fades_on_field_focus() {
+        fn bar(r: &Runtime<State>) -> (f32, [f32; 4]) {
+            let e = r
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("composer-bar") && !e.exiting)
+                .expect("composer bar present");
+            (e.scale, e.rect)
+        }
+        fn ring(r: &Runtime<State>) -> Option<(f32, [f32; 4])> {
+            // Includes an exiting ring (blur fade-out still playing).
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("composer-ring"))
+                .map(|e| (e.opacity, e.rect))
+        }
+        fn settle(r: &mut Runtime<State>) {
+            for _ in 0..90 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+
+        let mut r = rt();
+        r.frame(0.0);
+        assert!(
+            !r.state.draft.focused,
+            "demo starts with the field unfocused"
+        );
+        // The rest scale is a finite sequence (1.0 -> 0.98): it plays
+        // once as a settle-in at launch, then holds its final pose.
+        settle(&mut r);
+        let (rest_scale, rest_rect) = bar(&r);
+        assert!(
+            (rest_scale - 0.98).abs() < 0.005,
+            "unfocused bar rests at 0.98 paint scale: {rest_scale}"
+        );
+        assert!(ring(&r).is_none(), "ring unmounted at rest");
+        let rest_cx = rest_rect[0] + rest_rect[2] / 2.0;
+        let rest_cy = rest_rect[1] + rest_rect[3] / 2.0;
+
+        // Press the field centre to focus it. (Hit-through with the
+        // ring visible is proven below on the model label; here the
+        // ring mounts as a result of this very press.)
+        let (x, y) = r.find("composer").expect("composer field");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        // Sample the tweens: some frame must catch scale and ring
+        // strictly between their endpoints (neither instant nor stuck).
+        let mut saw_mid_scale = false;
+        let mut saw_mid_ring = false;
+        let mut samples: Vec<(f32, f32)> = Vec::new();
+        for _ in 0..12 {
+            r.frame(1.0 / 60.0);
+            let (s, _) = bar(&r);
+            saw_mid_scale |= s > 0.98 && s < 1.0;
+            let o = ring(&r).map_or(0.0, |(o, _)| o);
+            saw_mid_ring |= o > 0.0 && o < 1.0;
+            samples.push((s, o));
+        }
+        assert!(
+            r.state.draft.focused,
+            "field-centre press focuses the field"
+        );
+        assert!(
+            saw_mid_scale,
+            "bar scale tweens 0.98 -> 1.0, not instant: {samples:?}"
+        );
+        assert!(
+            saw_mid_ring,
+            "ring opacity tweens 0 -> 1, not instant: {samples:?}"
+        );
+
+        settle(&mut r);
+        let (focus_scale, focus_rect) = bar(&r);
+        assert!(
+            (focus_scale - 1.0).abs() < 0.005,
+            "focused bar settles at 1.0: {focus_scale}"
+        );
+        let (ring_opacity, ring_rect) = ring(&r).expect("ring mounted when focused");
+        assert!(
+            (ring_opacity - 1.0).abs() < 0.005,
+            "ring settles visible: {ring_opacity}"
+        );
+        // Centre pivot: the painted rect grows about the same centre
+        // (layout box unchanged) — rest width is the focused width
+        // painted at 0.98.
+        let focus_cx = focus_rect[0] + focus_rect[2] / 2.0;
+        let focus_cy = focus_rect[1] + focus_rect[3] / 2.0;
+        assert!(
+            (focus_cx - rest_cx).abs() <= 1.0 && (focus_cy - rest_cy).abs() <= 1.0,
+            "scale pivots about the centre: rest {rest_rect:?} focused {focus_rect:?}"
+        );
+        assert!(
+            (focus_rect[2] - rest_rect[2] / 0.98).abs() < 1.5,
+            "painted width grows by exactly the scale: rest {} focused {}",
+            rest_rect[2],
+            focus_rect[2]
+        );
+        // Ring geometry at scale 1.0: pinned 2px outside the bar.
+        assert!(
+            (ring_rect[0] - (focus_rect[0] - 2.0)).abs() <= 1.5
+                && (ring_rect[1] - (focus_rect[1] - 2.0)).abs() <= 1.5
+                && (ring_rect[2] - (focus_rect[2] + 4.0)).abs() <= 1.5
+                && (ring_rect[3] - (focus_rect[3] + 4.0)).abs() <= 1.5,
+            "ring pinned 2px outside the bar: ring {ring_rect:?} bar {focus_rect:?}"
+        );
+
+        // Hit-through with the ring fully visible: it covers the
+        // whole bar, so a press on the model label (under the ring's
+        // rect) must still reach the button — and keep field focus.
+        r.update(|s, _| s.draft_model = Some("kimi-k3".to_string()));
+        r.frame(1.0 / 60.0);
+        let (x, y) = r.find("composer-model-label").expect("model label");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "model-label press reaches through the visible ring"
+        );
+        assert!(
+            r.state.draft.focused,
+            "model-label press keeps field focus (ring/scale stay up)"
+        );
+
+        // Blur from the transcript: bar and ring rest again, both
+        // tweening back (ring as an exit fade).
+        let (x, y) = r.find("stream-wrap").expect("stream transcript");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        let mut saw_mid_blur_scale = false;
+        let mut saw_exit_ring = false;
+        let mut blur_samples: Vec<(f32, f32)> = Vec::new();
+        for _ in 0..12 {
+            r.frame(1.0 / 60.0);
+            let (s, _) = bar(&r);
+            saw_mid_blur_scale |= s > 0.98 && s < 1.0;
+            let o = ring(&r).map_or(0.0, |(o, _)| o);
+            saw_exit_ring |= o > 0.0 && o < 1.0;
+            blur_samples.push((s, o));
+        }
+        assert!(!r.state.draft.focused, "transcript press blurs the field");
+        assert!(
+            saw_mid_blur_scale,
+            "blur scale tweens 1.0 -> 0.98: {blur_samples:?}"
+        );
+        assert!(saw_exit_ring, "ring fades out on blur: {blur_samples:?}");
+        settle(&mut r);
+        let (blur_scale, _) = bar(&r);
+        assert!(
+            (blur_scale - 0.98).abs() < 0.005,
+            "blurred bar rests at 0.98 again: {blur_scale}"
+        );
+        assert!(ring(&r).is_none(), "ring unmounted after blur settles");
+
+        // Reduce Motion: no rest shrink, and the ring lands at once.
+        let mut r = rt();
+        r.set_system_reduced_motion(true);
+        r.frame(0.0);
+        let (rm_scale, _) = bar(&r);
+        assert!(
+            (rm_scale - 1.0).abs() < 0.005,
+            "Reduce Motion rest scale is 1.0 (no shrink): {rm_scale}"
+        );
+        assert!(ring(&r).is_none(), "Reduce Motion ring unmounted at rest");
+        let (x, y) = r.find("composer").expect("composer field");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.draft.focused, "Reduce Motion press still focuses");
+        let rm_ring = ring(&r).expect("Reduce Motion ring mounted on focus");
+        assert!(
+            rm_ring.0 > 0.99,
+            "Reduce Motion ring appears without tween: {}",
+            rm_ring.0
+        );
+        let (rm_focus_scale, _) = bar(&r);
+        assert!(
+            (rm_focus_scale - 1.0).abs() < 0.005,
+            "Reduce Motion focused scale stays 1.0: {rm_focus_scale}"
+        );
+    }
+
+    #[test]
     fn composer_popup_pops_in_once_on_open_not_on_filter_edits() {
         fn popup_opacity(r: &Runtime<State>) -> Option<f32> {
             r.elements()
@@ -12401,13 +12812,13 @@ mod tests {
         // Programmatic motion (anchor glide) suppresses both triggers;
         // manual motion records the crossing and deflates on the next.
         let mut s = demo_state();
-        *s.scroll_source.lock().unwrap() = rune::ScrollSource::Programmatic;
+        s.scroll_pos.lock().unwrap().source = rune::ScrollSource::Programmatic;
         assert!(!on_messages_tail_gap(&mut s, true));
         assert!(!on_messages_tail_gap(&mut s, false));
         assert!(!s.spacer_deflated, "glide crossing recorded, not deflated");
         assert!(!on_messages_at_bottom(&mut s, true));
         assert!(!s.spacer_deflated, "backstop also suppressed mid-glide");
-        *s.scroll_source.lock().unwrap() = rune::ScrollSource::Direct;
+        s.scroll_pos.lock().unwrap().source = rune::ScrollSource::Direct;
         assert!(!on_messages_tail_gap(&mut s, true));
         assert!(on_messages_tail_gap(&mut s, false));
         assert!(s.spacer_deflated, "manual crossing deflates");
@@ -12684,6 +13095,178 @@ mod tests {
             "only row intersects viewport (not scrolled away into blank): \
              row {only:?}, viewport {vp:?}"
         );
+    }
+
+    /// Jump-to-latest button paint state (opacity, scale) from the
+    /// laid-out element list; the button stays mounted always and
+    /// fades/scales instead (hidden = inert, see the overlay assembly).
+    fn jump_btn_paint(r: &Runtime<State>) -> (f32, f32) {
+        let e = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("jump-latest-btn") && !e.exiting)
+            .expect("jump-to-latest button mounted");
+        (e.opacity, e.scale)
+    }
+
+    fn jump_btn_centre(r: &Runtime<State>) -> (f32, f32) {
+        let rect = keyed_rect(r, "jump-latest-btn").expect("jump button rect");
+        (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0)
+    }
+
+    #[test]
+    fn jump_latest_button_shows_on_scroll_up_jumps_and_reattaches_stick() {
+        let mut r = rt();
+        load_long_a(&mut r);
+        let key = "messages/demo-launch";
+        settle_frames(&mut r, 30);
+        // Pinned at the guard landing: hidden, even though the
+        // tail-gap report there is `far` (spacer + 16 > margin).
+        assert_eq!(
+            r.state.tail_far_prev,
+            Some(true),
+            "pinned landing reports far (the guard-landing offset term hides the button)"
+        );
+        let (opacity, scale) = jump_btn_paint(&r);
+        assert!(
+            opacity.abs() < 0.005 && (scale - 0.8).abs() < 0.005,
+            "button hidden at pinned bottom: opacity {opacity}, scale {scale}"
+        );
+        // A press at the hidden button's centre passes through to the
+        // transcript: the pending jump must not fire.
+        let (x, y) = jump_btn_centre(&r);
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            !r.state.jump_latest_pending,
+            "hidden (inert) button does not intercept the press"
+        );
+
+        // Scroll up: the button fades/scales in on SNAP.
+        wheel_settled(&mut r, key, 400.0, 2);
+        let (mid, _) = scroll_y(&r, key);
+        let guard = guard_landing(&r, key);
+        assert!(mid < guard - 100.0, "scrolled up: mid {mid}, guard {guard}");
+        settle_frames(&mut r, 90);
+        let (opacity, scale) = jump_btn_paint(&r);
+        assert!(
+            (opacity - 1.0).abs() < 0.005 && (scale - 1.0).abs() < 0.005,
+            "button visible after wheel up: opacity {opacity}, scale {scale}"
+        );
+
+        // Press it: poll consumes the pending flag, deflates first,
+        // then glides to the (deflated) bottom.
+        let (x, y) = jump_btn_centre(&r);
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            !r.state.jump_latest_pending,
+            "poll consumed the jump press on the next frame"
+        );
+        assert!(
+            r.state.spacer_deflated,
+            "jump deflated the spacer before the glide"
+        );
+        // Bounded settle for the glide spring.
+        let mut settled = false;
+        for _ in 0..600 {
+            r.frame(1.0 / 60.0);
+            let (off, max) = scroll_y(&r, key);
+            if (max - off).abs() < 4.0 {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "glide landed at the deflated max");
+        let (off, max) = scroll_y(&r, key);
+        assert!(
+            (max - off).abs() < 4.0,
+            "jump landed at scroll max (deflated guard): off {off}, max {max}"
+        );
+        assert!(spacer_h(&r) < 1.0, "spacer deflated after jump");
+        // The pinned flag itself may flip a few frames after the
+        // glide's last pixels land; the growth-follow assert below is
+        // the functional proof either way.
+        let mut pinned = false;
+        for _ in 0..180 {
+            r.frame(1.0 / 60.0);
+            if r.scroll_pinned(key) == Some(true) {
+                pinned = true;
+                break;
+            }
+        }
+        assert!(pinned, "landing at max re-attached stick-bottom");
+        settle_frames(&mut r, 90);
+        let (opacity, scale) = jump_btn_paint(&r);
+        assert!(
+            opacity.abs() < 0.005 && (scale - 0.8).abs() < 0.005,
+            "button hidden again at the bottom: opacity {opacity}, scale {scale}"
+        );
+
+        // Stick re-attached: streaming growth is followed to the new
+        // bottom without the button reappearing.
+        let (off0, _) = scroll_y(&r, key);
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.status = "running".into();
+                for i in 0..6 {
+                    ses.items.push(Item::Assistant {
+                        key: format!("msg/j{i}"),
+                        turn: format!("j{i}"),
+                        text: "reply growth after the jump that extends the \
+                               transcript past the previous bottom so a \
+                               following stick-bottom visibly moves"
+                            .into(),
+                        worked_s: None,
+                    });
+                }
+            }
+        });
+        scroll_frames(&mut r);
+        scroll_frames(&mut r);
+        let (off1, max1) = scroll_y(&r, key);
+        assert!(
+            off1 > off0 + 50.0 && (max1 - off1).abs() < 4.0,
+            "growth followed after jump: off {off0}->{off1}, max {max1}"
+        );
+        settle_frames(&mut r, 30);
+        assert!(
+            jump_btn_paint(&r).0.abs() < 0.005,
+            "button stays hidden while following growth"
+        );
+    }
+
+    #[test]
+    fn jump_latest_button_never_shows_when_transcript_fits_viewport() {
+        let mut r = rt();
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.items = vec![t_user("msg/only")];
+                ses.approvals.clear();
+                ses.secrets.clear();
+                ses.status = "idle".into();
+                ses.streaming_turn = None;
+            }
+            s.sel = Sel::Session("demo-launch".into());
+        });
+        scroll_frames(&mut r);
+        let key = "messages/demo-launch";
+        settle_frames(&mut r, 30);
+        assert!(
+            jump_btn_paint(&r).0.abs() < 0.005,
+            "short transcript: button hidden on load"
+        );
+        wheel_settled(&mut r, key, 400.0, 3);
+        wheel_settled(&mut r, key, -800.0, 3);
+        settle_frames(&mut r, 90);
+        let (opacity, scale) = jump_btn_paint(&r);
+        assert!(
+            opacity.abs() < 0.005 && (scale - 0.8).abs() < 0.005,
+            "short transcript: button never visible: opacity {opacity}, scale {scale}"
+        );
+        assert!(!r.state.jump_latest_pending, "no jump ever armed");
     }
 
     #[test]
