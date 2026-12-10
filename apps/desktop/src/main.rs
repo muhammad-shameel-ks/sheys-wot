@@ -20,6 +20,7 @@
 // are built default-then-filled from snapshot JSON — both read clearer un-collapsed.
 #![allow(clippy::collapsible_if, clippy::field_reassign_with_default)]
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -29,8 +30,8 @@ use std::time::{Duration, Instant};
 
 use rune::tok::motion;
 use rune::{
-    Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, Key, KeyEvent, LoopSpec, Mark, MarkRange,
-    PillStyle, Pixels, PointerEvent, ScrollFade, ScrollSpec, Sequence, Span, TextEdit, TextStyle,
+    Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, GrowthSpec, Key, KeyEvent, LoopSpec, Mark,
+    MarkRange, PillStyle, Pixels, PointerEvent, ScrollFade, ScrollSpec, Sequence, Span, TextEdit, TextStyle,
     Transition, Tx, Waker, auto_grow, col, color, el, row, text, text_input,
 };
 
@@ -391,6 +392,14 @@ struct State {
     go_loading: bool,
     go_fetched_once: bool,
     sessions: Vec<Session>,
+    /// Sidebar Chats order (session ids): `kind = chat` sessions filtered
+    /// by the sidebar search text, most-recently-active first. Recomputed
+    /// by `refresh_chat_order` in poll (the build closures of the virtual
+    /// row list receive `&State` and cannot capture view locals, so the
+    /// order lives here); `chat_order_gen` bumps only when the recomputed
+    /// order differs, as the list's `virtual_rows_version`.
+    chat_order: Vec<String>,
+    chat_order_gen: u64,
     selected_bot: String,
     draft_bot: String,
     sel: Sel,
@@ -611,6 +620,39 @@ fn sort_chats_by_recency(chats: &mut Vec<&Session>) {
             .cmp(&a.updated_at_ms)
             .then_with(|| b.id.cmp(&a.id))
     });
+}
+
+/// Recompute the sidebar Chats order (`State::chat_order`): chats only,
+/// filtered by the sidebar search text, most-recently-active first.
+/// Runs in poll after the folds (and after the deferred-delete flush),
+/// so session/search changes made by handlers or folds land here even
+/// when nothing else flagged the frame changed. Bumps
+/// `chat_order_gen` — the virtual list's `virtual_rows_version` — only
+/// when the resulting order actually changed; a same-order refresh
+/// (e.g. a title edit, or search text that narrows to the same set)
+/// leaves the version alone so layout skips the key scan. Returns
+/// whether the order changed.
+fn refresh_chat_order(s: &mut State) -> bool {
+    let q = s.search.text.trim().to_lowercase();
+    let mut chats: Vec<&Session> = s
+        .sessions
+        .iter()
+        .filter(|x| x.kind.as_deref() == Some("chat"))
+        .filter(|x| q.is_empty() || x.title.as_deref().unwrap_or("").to_lowercase().contains(&q))
+        .collect();
+    sort_chats_by_recency(&mut chats);
+    let unchanged = chats.len() == s.chat_order.len()
+        && chats
+            .iter()
+            .zip(&s.chat_order)
+            .all(|(chat, id)| chat.id == *id);
+    if unchanged {
+        return false;
+    }
+    let order: Vec<String> = chats.iter().map(|chat| chat.id.clone()).collect();
+    s.chat_order = order;
+    s.chat_order_gen = s.chat_order_gen.wrapping_add(1);
+    true
 }
 
 fn now_ms() -> i64 {
@@ -2030,7 +2072,7 @@ fn demo_state() -> State {
             worked_s: Some(6),
         },
     ];
-    State {
+    let mut state = State {
         bots,
         models: Vec::new(),
         models_requested: false,
@@ -2041,6 +2083,8 @@ fn demo_state() -> State {
         go_loading: false,
         go_fetched_once: false,
         sessions: vec![launch, demo_chat],
+        chat_order: Vec::new(),
+        chat_order_gen: 0,
         selected_bot: "launch-bot".into(),
         draft_bot: "launch-bot".into(),
         sel: Sel::Session("demo-launch".into()),
@@ -2098,7 +2142,11 @@ fn demo_state() -> State {
         jobs: jobs_page::JobsState::default(),
         secrets_admin: secrets_page::SecretsState::default(),
         wot_admin: wot_admin::WotAdminState::default(),
-    }
+    };
+    // Seed the sidebar Chats order so the very first frame (before poll)
+    // already virtualizes over the demo chat.
+    refresh_chat_order(&mut state);
+    state
 }
 
 fn init() -> State {
@@ -3608,6 +3656,12 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
         s.last_page = s.page;
         s.last_page_bot = bot_now;
+        changed = true;
+    }
+    // Sidebar Chats order, recomputed after every fold/flush above (and
+    // after handler-side search edits / send stamps): a changed order
+    // rekeys the virtual row list in place and flags this frame.
+    if refresh_chat_order(s) {
         changed = true;
     }
     if changed || !drained.is_empty() {
@@ -10666,6 +10720,186 @@ fn page_view(s: &State) -> El {
     }
 }
 
+/// One sidebar Chats row, built by the `virtual_rows` list in `view`
+/// for index `i` of `State::chat_order` (kept current by
+/// `refresh_chat_order` in poll). Handlers key by session id, never
+/// by index, so a row kept across a reorder still acts on its own
+/// chat. The pending-deferred-delete branch renders the Undo strip
+/// in the row's place (same 34pt height).
+fn chat_sidebar_row(s: &State, i: usize) -> El {
+    let Some(chat_id) = s.chat_order.get(i) else {
+        return el().w_full().h(34.0);
+    };
+    let Some(chat) = s.session(chat_id) else {
+        return el().key(format!("chat/{chat_id}")).w_full().h(34.0);
+    };
+    // Pending deferred delete (SB-C2): the row is hidden and an
+    // Undo strip stands in its place until the poll tick flushes
+    // the real delete. Undo drops the pending entry locally —
+    // no daemon op was sent, so the row simply comes back.
+    if s.pending_delete_chats.contains_key(&chat.id) {
+        let sid_undo = chat.id.clone();
+        return row()
+            .key(format!("chat-undo/{}", chat.id))
+            .w_full()
+            .h(34.0)
+            .px(10.0)
+            .radius(10.0)
+            .center_y()
+            .fill(c(SURFACE))
+            .transition(enter_snap())
+            .motion(motion::SNAP)
+            .child(
+                text("Chat deleted".to_string())
+                    .ml(8.0)
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT2))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                el().key(format!("chat-undo-btn/{}", chat.id))
+                    .role("button")
+                    .label("Undo chat delete".to_string())
+                    .h(24.0)
+                    .px(10.0)
+                    .center()
+                    .radius(12.0)
+                    .fill(c(SURFACE2))
+                    .border(1.0, c(BORDER2))
+                    .hover_fill(c(BUBBLE_BOT))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .on_press(move |st: &mut State| {
+                        undo_chat_delete(st, &sid_undo);
+                    })
+                    .shrink()
+                    .child(
+                        text("Undo".to_string())
+                            .font(body(13.0, 500.0))
+                            .color(c(TEXT)),
+                    ),
+            );
+    }
+    let cid = chat.id.clone();
+    let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
+    let tag = format!("@{}", chat.bot);
+    let selected = matches!(&s.sel, Sel::Session(id) if id == &chat.id);
+    // Lead with the chat wot's blob face at the 20px sender-cluster
+    // size (plain Idle face via `avatar`, roster index for the
+    // breathe/blink stagger); with no such wot in the roster, an
+    // 8px neutral dot centred in a 20px slot keeps the title x
+    // identical across known/unknown rows.
+    let leading = match s.bot(&chat.bot) {
+        Some(bot) => {
+            let roster_idx = s.bots.iter().position(|b| b.id == bot.id).unwrap_or(0);
+            avatar(bot, 20.0, roster_idx, bot.status == "running")
+        }
+        None => el().size(20.0, 20.0).center().shrink().child(
+            el().key("chat-dot")
+                .size(8.0, 8.0)
+                .radius(4.0)
+                .fill(c(BORDER3))
+                .shrink(),
+        ),
+    };
+    let mut r = el()
+        .key(format!("chat/{}", chat.id))
+        .role("button")
+        .label(title.clone())
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .radius(10.0)
+        .center_y()
+        .hover_fill(c(SURFACE))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .transition(enter_snap())
+        .on_press(move |st: &mut State| {
+            // Selecting a different chat disarms any delete confirm.
+            if st.confirm_delete.as_deref() != Some(cid.as_str()) {
+                st.confirm_delete = None;
+            }
+            st.sel = Sel::Session(cid.clone());
+            st.page = Page::Chat;
+            st.selected_bot = st.session(&cid).map(|x| x.bot.clone()).unwrap_or_default();
+        });
+    // Delete-confirm arm for this row (SB-B2), read before `r`
+    // captures anything: the armed slot widens to "Sure?".
+    let armed = s.confirm_delete.as_deref() == Some(chat.id.as_str());
+    if selected {
+        // Delete sits out of flow at the row's right edge; the
+        // row's right padding grows to absorb it (28px for the
+        // x slot, 60px for the armed "Sure?" pill) so the tag
+        // pins before it and the title truncates last.
+        r = r.fill(c(SURFACE2)).pr(if armed { 60.0 } else { 28.0 });
+    }
+    // Inner gap is 8px on selected rows too (SB-B4): the delete
+    // slot is absorbed by right padding only, never by the
+    // icon-to-label gap.
+    let inner_gap = 8.0;
+    r = r
+        .child(leading)
+        .child(
+            text(title)
+                .ml(inner_gap)
+                .font(body(13.0, if selected { 600.0 } else { 500.0 }))
+                .color(if selected { c(TEXT) } else { c(TEXT2) })
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(tag)
+                .ml(inner_gap)
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .shrink(),
+        );
+    if selected {
+        // Two-step delete (SB-B2), deferred (SB-C2): first press
+        // arms this slot ("Sure?" pill, destructive red); only a
+        // second press while armed hides the row as a pending
+        // delete with Undo — the daemon op waits for the window.
+        let sid_del = chat.id.clone();
+        let mut del = el()
+            .key(format!("chat-del/{}", chat.id))
+            .role("button")
+            .label(if armed {
+                "Delete chat — press again to confirm".to_string()
+            } else {
+                "Delete chat".to_string()
+            })
+            .absolute(if armed { 172.0 } else { 204.0 }, 5.0)
+            .size(if armed { 56.0 } else { 24.0 }, 24.0)
+            .center()
+            .radius(12.0)
+            .hover_fill(if armed { c(RED) } else { c(BUBBLE_BOT) })
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .on_press(move |st: &mut State| press_chat_delete(st, &sid_del))
+            .shrink();
+        del = if armed {
+            del.fill(c(RED)).child(
+                text("Sure?".to_string())
+                    .font(body(13.0, 600.0))
+                    .color(c(APP_BG)),
+            )
+        } else {
+            del.child(delete_icon(&format!("chat-del-icon/{}", chat.id), TEXT3))
+        };
+        r = r.child(del);
+    }
+    r
+}
+
 fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let q = s.search.text.trim().to_lowercase();
     let visible: Vec<&Bot> = s
@@ -10673,15 +10907,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .iter()
         .filter(|b| q.is_empty() || b.id.contains(&q))
         .collect();
-    let mut chats: Vec<&Session> = s
-        .sessions
-        .iter()
-        .filter(|x| x.kind.as_deref() == Some("chat"))
-        .filter(|x| q.is_empty() || x.title.as_deref().unwrap_or("").to_lowercase().contains(&q))
-        .collect();
-    // Sidebar Chats are most-recently-active first (bot rows keep roster
-    // order — this sort feeds only the Chats section).
-    sort_chats_by_recency(&mut chats);
+    // Sidebar Chats order (search-filtered, most-recently-active first)
+    // is `s.chat_order`, refreshed by poll — the virtual rows below index
+    // it through `&State`, so the view never sorts or filters here.
 
     // ---- sidebar: three hard zones (Sidebar winner). Fixed top, the
     // sole scrolling middle (`min_h(0)`, no edge fade — a hard clip on a
@@ -10826,7 +11054,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // The "Chats" label always renders (SB-B3); with no chats a
     // one-line guide keeps first-run users off a bare void.
     middle = middle.child(section_label("chats-label", "Chats"));
-    if chats.is_empty() {
+    if s.chat_order.is_empty() {
         middle = middle.child(
             text("No chats yet".to_string())
                 .key("chats-empty")
@@ -10836,176 +11064,38 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .color(c(TEXT3)),
         );
     } else {
-        for chat in &chats {
-            // Pending deferred delete (SB-C2): the row is hidden and an
-            // Undo strip stands in its place until the poll tick flushes
-            // the real delete. Undo drops the pending entry locally —
-            // no daemon op was sent, so the row simply comes back.
-            if s.pending_delete_chats.contains_key(&chat.id) {
-                let sid_undo = chat.id.clone();
-                middle = middle.child(
-                    row()
-                        .key(format!("chat-undo/{}", chat.id))
-                        .w_full()
-                        .h(34.0)
-                        .px(10.0)
-                        .radius(10.0)
-                        .center_y()
-                        .fill(c(SURFACE))
-                        .transition(enter_snap())
-                        .motion(motion::SNAP)
-                        .child(
-                            text("Chat deleted".to_string())
-                                .ml(8.0)
-                                .font(body(13.0, 400.0))
-                                .color(c(TEXT2))
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        .child(
-                            el().key(format!("chat-undo-btn/{}", chat.id))
-                                .role("button")
-                                .label("Undo chat delete".to_string())
-                                .h(24.0)
-                                .px(10.0)
-                                .center()
-                                .radius(12.0)
-                                .fill(c(SURFACE2))
-                                .border(1.0, c(BORDER2))
-                                .hover_fill(c(BUBBLE_BOT))
-                                .press_scale(0.97)
-                                .token_press_motion(motion::INSTANT, motion::SNAP)
-                                .motion(motion::SNAP)
-                                .on_press(move |st: &mut State| {
-                                    undo_chat_delete(st, &sid_undo);
-                                })
-                                .shrink()
-                                .child(
-                                    text("Undo".to_string())
-                                        .font(body(13.0, 500.0))
-                                        .color(c(TEXT)),
-                                ),
-                        ),
-                );
-                continue;
-            }
-            let cid = chat.id.clone();
-            let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
-            let tag = format!("@{}", chat.bot);
-            let selected = matches!(&s.sel, Sel::Session(id) if id == &chat.id);
-            // Lead with the chat wot's blob face at the 20px sender-cluster
-            // size (plain Idle face via `avatar`, roster index for the
-            // breathe/blink stagger); with no such wot in the roster, an
-            // 8px neutral dot centred in a 20px slot keeps the title x
-            // identical across known/unknown rows.
-            let leading = match s.bot(&chat.bot) {
-                Some(bot) => {
-                    let roster_idx = s.bots.iter().position(|b| b.id == bot.id).unwrap_or(0);
-                    avatar(bot, 20.0, roster_idx, bot.status == "running")
-                }
-                None => el().size(20.0, 20.0).center().shrink().child(
-                    el().key("chat-dot")
-                        .size(8.0, 8.0)
-                        .radius(4.0)
-                        .fill(c(BORDER3))
-                        .shrink(),
-                ),
-            };
-            let mut r = el()
-                .key(format!("chat/{}", chat.id))
-                .role("button")
-                .label(title.clone())
-                .w_full()
-                .h(34.0)
-                .px(10.0)
-                .radius(10.0)
-                .center_y()
-                .hover_fill(c(SURFACE))
-                .press_scale(0.97)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .transition(enter_snap())
-                .on_press(move |st: &mut State| {
-                    // Selecting a different chat disarms any delete confirm.
-                    if st.confirm_delete.as_deref() != Some(cid.as_str()) {
-                        st.confirm_delete = None;
-                    }
-                    st.sel = Sel::Session(cid.clone());
-                    st.page = Page::Chat;
-                    st.selected_bot = st.session(&cid).map(|x| x.bot.clone()).unwrap_or_default();
-                });
-            // Delete-confirm arm for this row (SB-B2), read before `r`
-            // captures anything: the armed slot widens to "Sure?".
-            let armed = s.confirm_delete.as_deref() == Some(chat.id.as_str());
-            if selected {
-                // Delete sits out of flow at the row's right edge; the
-                // row's right padding grows to absorb it (28px for the
-                // x slot, 60px for the armed "Sure?" pill) so the tag
-                // pins before it and the title truncates last.
-                r = r.fill(c(SURFACE2)).pr(if armed { 60.0 } else { 28.0 });
-            }
-            // Inner gap is 8px on selected rows too (SB-B4): the delete
-            // slot is absorbed by right padding only, never by the
-            // icon-to-label gap.
-            let inner_gap = 8.0;
-            r = r
-                .child(leading)
-                .child(
-                    text(title)
-                        .ml(inner_gap)
-                        .font(body(13.0, if selected { 600.0 } else { 500.0 }))
-                        .color(if selected { c(TEXT) } else { c(TEXT2) })
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(
-                    text(tag)
-                        .ml(inner_gap)
-                        .font(body(13.0, 400.0))
-                        .color(c(TEXT3))
-                        .shrink(),
-                );
-            if selected {
-                // Two-step delete (SB-B2), deferred (SB-C2): first press
-                // arms this slot ("Sure?" pill, destructive red); only a
-                // second press while armed hides the row as a pending
-                // delete with Undo — the daemon op waits for the window.
-                let sid_del = chat.id.clone();
-                let mut del = el()
-                    .key(format!("chat-del/{}", chat.id))
-                    .role("button")
-                    .label(if armed {
-                        "Delete chat — press again to confirm".to_string()
-                    } else {
-                        "Delete chat".to_string()
-                    })
-                    .absolute(if armed { 172.0 } else { 204.0 }, 5.0)
-                    .size(if armed { 56.0 } else { 24.0 }, 24.0)
-                    .center()
-                    .radius(12.0)
-                    .hover_fill(if armed { c(RED) } else { c(BUBBLE_BOT) })
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .on_press(move |st: &mut State| press_chat_delete(st, &sid_del))
-                    .shrink();
-                del = if armed {
-                    del.fill(c(RED)).child(
-                        text("Sure?".to_string())
-                            .font(body(13.0, 600.0))
-                            .color(c(APP_BG)),
-                    )
-                } else {
-                    del.child(delete_icon(&format!("chat-del-icon/{}", chat.id), TEXT3))
-                };
-                r = r.child(del);
-            }
-            middle = middle.child(r);
-        }
+        // Virtualized Chats: only the viewport (plus overscan) rows
+        // are built, so thousands of chats cost what the visible
+        // screenful costs. `chat_order_gen` bumps only when poll's
+        // recompute changes the order/search result, letting layout
+        // skip the per-row key scan on steady frames. Recency bumps
+        // rekey in place — Rune anchoring keeps the reader's row
+        // put — and only a selection change reveals (below).
+        let selected_key = match &s.sel {
+            Sel::Session(id) if s.chat_order.contains(id) => Some(format!("chat/{id}")),
+            _ => None,
+        };
+        let chat_list = col()
+            .key("chat-list")
+            .w_full()
+            .gap(2.0)
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.chat_order.len(),
+                // Row height; the list's 2pt gap is added by the extent
+                // index on top of the estimate for unmounted rows.
+                34.0,
+                |s: &State, i| match s.chat_order.get(i) {
+                    Some(id) => Cow::Owned(format!("chat/{id}")),
+                    None => Cow::Owned(format!("chat/missing-{i}")),
+                },
+                chat_sidebar_row,
+            )
+            .virtual_rows_version(s.chat_order_gen)
+            .virtual_overscan(1.0, 0.5)
+            .reveal_selected(true)
+            .virtual_selected_row(selected_key.as_deref());
+        middle = middle.child(chat_list);
     }
     side = side.child(
         col()
@@ -11018,6 +11108,13 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            // Hold the first visible row in place when content above it
+            // changes (a chat bump reordering the virtual list, bot rows
+            // filtering): the virtual list anchors inserts/removals on
+            // its own, and this covers the reorders it deliberately
+            // slides instead. Inert at the very top, so a bumped chat
+            // still lands visibly at the top there.
+            .scroll_anchor()
             .child(middle),
     );
     // Pinned footer (solid fill, painted after the scroller): hairline,
@@ -19361,6 +19458,271 @@ mod tests {
             sent_y < newer_y,
             "sent chat bumps to the top of Chats: sent {sent_y}, newer {newer_y}"
         );
+    }
+
+    /// Seed `n` chats (`seed-chat-00000` newest … last oldest) plus the
+    /// demo launch session, selected, so no chat starts selected (which
+    /// would reveal-scroll the list on first mount).
+    fn seed_chats(r: &mut Runtime<State>, n: usize) {
+        r.update(|s, _| {
+            s.sessions.retain(|x| x.id == "demo-launch");
+            for i in 0..n {
+                let mut ses = Session::default();
+                ses.id = format!("seed-chat-{i:05}");
+                ses.bot = "launch-bot".into();
+                ses.kind = Some("chat".into());
+                ses.title = Some(format!("Seed chat {i}"));
+                ses.status = "idle".into();
+                ses.updated_at_ms = 10_000_000 - (i as i64) * 1_000;
+                s.sessions.push(ses);
+            }
+            s.sel = Sel::Session("demo-launch".into());
+        });
+    }
+
+    fn mounted_chat_rows(r: &Runtime<State>) -> usize {
+        r.elements()
+            .iter()
+            .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("chat/")))
+            .count()
+    }
+
+    #[test]
+    fn sidebar_chats_virtualize_to_the_viewport() {
+        let mut counts = Vec::new();
+        for n in [2_000usize, 5_000] {
+            let mut r = rt();
+            seed_chats(&mut r, n);
+            settle_frames(&mut r, 120);
+            let mounted = mounted_chat_rows(&r);
+            assert!(
+                mounted > 0 && mounted <= 150,
+                "{n} chats mount {mounted} rows (viewport + overscan only)"
+            );
+            assert!(has_key(&r, "chat/seed-chat-00000"), "top row mounted");
+            assert!(
+                !has_key(&r, &format!("chat/seed-chat-{:05}", n / 2)),
+                "mid-list row is not built"
+            );
+            counts.push(mounted);
+        }
+        assert!(
+            (counts[0] as i64 - counts[1] as i64).abs() <= 8,
+            "mounted rows are invariant in the seed size: {counts:?}"
+        );
+    }
+
+    #[test]
+    fn bumping_an_offscreen_chat_does_not_move_the_sidebar_anchor() {
+        let mut r = rt();
+        seed_chats(&mut r, 500);
+        settle_frames(&mut r, 60);
+        r.update(|_, tx| tx.scroll_to_instant("sidebar-scroll", 0.0, 6_000.0));
+        settle_frames(&mut r, 60);
+        let scroller = keyed_rect(&r, "sidebar-scroll").expect("sidebar scroller");
+        let mut rows: Vec<(String, [f32; 4])> = r
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("chat/")))
+            .map(|e| (e.key.expect("chat row key"), e.rect))
+            .collect();
+        rows.sort_by(|a, b| a.1[1].partial_cmp(&b.1[1]).expect("row y order"));
+        let (anchor_key, anchor_rect) = rows
+            .iter()
+            .find(|(_, rect)| rect[1] >= scroller[1] && rect[1] < scroller[1] + scroller[3])
+            .expect("a chat row fully in the viewport to anchor on")
+            .clone();
+        let anchor_y = anchor_rect[1];
+        // Bump the bottom chat to the top: a prepend above the anchor.
+        let bottom_id = r.state.chat_order.last().expect("chats seeded").clone();
+        r.update(|s, _| {
+            s.session_mut(&bottom_id)
+                .expect("bottom chat")
+                .updated_at_ms = 99_000_000;
+        });
+        settle_frames(&mut r, 90);
+        assert_eq!(r.state.chat_order[0], bottom_id, "bump reached the top");
+        let after_y = keyed_rect(&r, &anchor_key).expect("anchor row still mounted")[1];
+        assert!(
+            (after_y - anchor_y).abs() < 1.0,
+            "anchor {anchor_key} held its y across the prepend: {anchor_y} -> {after_y}"
+        );
+        // A brand-new chat inserted at the top (count grows) must hold
+        // the anchor too — neither mechanism may compensate twice.
+        r.update(|s, _| {
+            let mut ses = Session::default();
+            ses.id = "seed-chat-new".into();
+            ses.bot = "launch-bot".into();
+            ses.kind = Some("chat".into());
+            ses.title = Some("Brand new".into());
+            ses.status = "idle".into();
+            ses.updated_at_ms = 100_000_000;
+            s.sessions.push(ses);
+        });
+        settle_frames(&mut r, 90);
+        assert_eq!(r.state.chat_order[0], "seed-chat-new");
+        let after_insert_y = keyed_rect(&r, &anchor_key).expect("anchor row still mounted")[1];
+        assert!(
+            (after_insert_y - anchor_y).abs() < 1.0,
+            "anchor {anchor_key} held its y across the insert: {anchor_y} -> {after_insert_y}"
+        );
+    }
+
+    #[test]
+    fn selecting_a_deep_chat_reveals_its_sidebar_row() {
+        let mut r = rt();
+        seed_chats(&mut r, 2_000);
+        settle_frames(&mut r, 60);
+        assert!(
+            !has_key(&r, "chat/seed-chat-01500"),
+            "deep row starts unmounted"
+        );
+        r.update(|s, _| s.sel = Sel::Session("seed-chat-01500".into()));
+        let mut shown = false;
+        for _ in 0..300 {
+            r.frame(1.0 / 60.0);
+            if let (Some(rect), Some(sc)) = (
+                keyed_rect(&r, "chat/seed-chat-01500"),
+                keyed_rect(&r, "sidebar-scroll"),
+            ) && rect[1] >= sc[1] - 0.5
+                && rect[1] + rect[3] <= sc[1] + sc[3] + 0.5
+            {
+                shown = true;
+                break;
+            }
+        }
+        assert!(shown, "selected deep chat row revealed and mounted");
+    }
+
+    #[test]
+    fn sidebar_search_narrows_the_virtual_chats() {
+        let mut r = rt();
+        seed_chats(&mut r, 300);
+        settle_frames(&mut r, 30);
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("seed-chat-00123") {
+                ses.title = Some("needle in a haystack".into());
+            }
+            s.search_open = true;
+            s.search = TextEdit::new("needle");
+        });
+        settle_frames(&mut r, 60);
+        assert_eq!(
+            r.state.chat_order,
+            vec!["seed-chat-00123".to_string()],
+            "search narrows the order poll feeds the virtual list"
+        );
+        assert_eq!(mounted_chat_rows(&r), 1, "only the match mounts");
+        assert!(has_key(&r, "chat/seed-chat-00123"));
+        let gen_before = r.state.chat_order_gen;
+        r.update(|s, _| s.search = TextEdit::new(""));
+        settle_frames(&mut r, 60);
+        assert_eq!(r.state.chat_order.len(), 300, "clearing restores all chats");
+        assert!(
+            r.state.chat_order_gen > gen_before,
+            "gen bumps again when the narrowed order reverts"
+        );
+    }
+
+    #[test]
+    fn clicking_a_reordered_chat_row_opens_that_chat() {
+        let mut r = rt();
+        seed_chats(&mut r, 12);
+        settle_frames(&mut r, 30);
+        let bottom_id = r.state.chat_order.last().expect("chats seeded").clone();
+        r.update(|s, _| {
+            s.session_mut(&bottom_id)
+                .expect("bottom chat")
+                .updated_at_ms = 99_000_000;
+        });
+        settle_frames(&mut r, 60);
+        assert_eq!(r.state.chat_order[0], bottom_id, "bump reached the top");
+        let (x, y) = r
+            .find(&format!("chat/{bottom_id}"))
+            .expect("bumped row mounted at the top");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert_eq!(
+            r.state.sel,
+            Sel::Session(bottom_id),
+            "click opens the chat the row now shows, not its old index"
+        );
+    }
+
+    #[test]
+    fn pending_delete_mounts_the_undo_strip_in_the_virtual_list() {
+        let mut r = rt();
+        seed_chats(&mut r, 12);
+        settle_frames(&mut r, 30);
+        let target = r.state.chat_order[1].clone();
+        r.update(|s, _| {
+            s.pending_delete_chats.insert(target.clone(), 1.0e9);
+        });
+        settle_frames(&mut r, 30);
+        let btn_key = format!("chat-undo-btn/{target}");
+        let (x, y) = r
+            .find(&btn_key)
+            .unwrap_or_else(|| panic!("undo strip mounted for {target}"));
+        assert!(
+            !has_key(&r, &format!("chat-del/{target}")),
+            "no delete button while pending"
+        );
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            !r.state.pending_delete_chats.contains_key(&target),
+            "undo press cancels the pending delete"
+        );
+        settle_frames(&mut r, 30);
+        assert!(
+            r.find(&btn_key).is_none(),
+            "undo strip gone once the row is restored"
+        );
+    }
+
+    #[test]
+    fn sidebar_chats_empty_state_stays_outside_the_virtual_list() {
+        let mut r = rt();
+        r.update(|s, _| {
+            s.sessions.retain(|x| x.kind.as_deref() != Some("chat"));
+        });
+        settle_frames(&mut r, 30);
+        assert!(r.state.chat_order.is_empty());
+        assert!(has_key(&r, "chats-label"), "Chats header always renders");
+        assert!(has_key(&r, "chats-empty"), "empty guide renders");
+        assert_eq!(mounted_chat_rows(&r), 0, "no chat rows mount");
+    }
+
+    #[test]
+    fn chat_order_gen_bumps_only_when_the_order_changes() {
+        let mut s = demo_state();
+        let gen_before = s.chat_order_gen;
+        assert!(!refresh_chat_order(&mut s), "steady state: no change");
+        assert_eq!(s.chat_order_gen, gen_before);
+        // Search text that matches the same set keeps the order (and gen).
+        s.search = TextEdit::new("Launch");
+        assert!(
+            !refresh_chat_order(&mut s),
+            "same resulting order: no bump (demo chat title matches)"
+        );
+        assert_eq!(s.chat_order_gen, gen_before);
+        // A recency bump reorders: bump + gen advance.
+        s.search = TextEdit::new("");
+        s.sessions.push({
+            let mut ses = Session::default();
+            ses.id = "chat-bumped".into();
+            ses.bot = "launch-bot".into();
+            ses.kind = Some("chat".into());
+            ses.title = Some("Bumped".into());
+            ses.status = "idle".into();
+            ses.updated_at_ms = i64::MAX - 1;
+            ses
+        });
+        assert!(refresh_chat_order(&mut s), "new top chat: order changed");
+        assert_eq!(s.chat_order_gen, gen_before + 1);
+        assert_eq!(s.chat_order[0], "chat-bumped");
     }
 
     #[test]
