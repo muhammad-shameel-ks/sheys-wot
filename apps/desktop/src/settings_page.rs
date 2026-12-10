@@ -745,10 +745,19 @@ fn check_icon(key: &str, colour: &str) -> El {
         )
 }
 
+/// A dropdown pill is enabled only with something to pick and not
+/// mid-save (S-C2): the Default wot pill therefore renders its disabled,
+/// plain state on a real field whenever no wots have loaded yet, and the
+/// Default model pill disables while a save is in flight.
+fn dropdown_pill_enabled(option_count: usize, saving: bool) -> bool {
+    option_count > 0 && !saving
+}
+
 /// Label-above dropdown pill: outlined h36 pill, value left (truncates
 /// before the chevron), chevron pinned right. Press toggles `toggle_key`
 /// in `expanded` (pressing again closes); when open, `menu` floats
-/// absolutely 4px under the pill at pill width. Disabled pills are plain.
+/// absolutely 4px under the pill at pill width. Disabled pills are plain:
+/// no button role, no press, and no focus ring (S-C1/S-C2).
 #[allow(clippy::too_many_arguments)]
 fn dropdown_pill(
     key: &str,
@@ -797,6 +806,7 @@ fn dropdown_pill(
         pill = pill
             .role("button")
             .label(format!("{field}, currently {value}"))
+            .focus_ring(1.5, 2.0, c(TEXT))
             .hover_fill(c(BUBBLE_BOT))
             .press_scale(0.97)
             .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -827,6 +837,7 @@ fn menu_option(
         .key(key.to_string())
         .role("button")
         .label(label.to_string())
+        .focus_ring(1.5, 2.0, c(TEXT))
         .w_full()
         .h(32.0)
         .px(10.0)
@@ -936,6 +947,7 @@ fn segmented(
             .key(format!("{key}/seg-{i}"))
             .role("button")
             .label(l.to_string())
+            .focus_ring(1.5, 2.0, c(TEXT))
             .grow(1.0)
             .shrink()
             .min_w(0.0)
@@ -976,6 +988,7 @@ fn switch(key: &str, label: &str, on: bool, setter: fn(&mut State, bool)) -> El 
         .key(key.to_string())
         .role("button")
         .label(format!("{label}, {}", if on { "on" } else { "off" }))
+        .focus_ring(1.5, 2.0, c(TEXT))
         .w(46.0)
         .h(26.0)
         .radius(13.0)
@@ -1218,6 +1231,7 @@ fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
         .key(key.to_string())
         .role("button")
         .label(label.to_string())
+        .focus_ring(1.5, 2.0, c(TEXT))
         .w_full()
         .h(34.0)
         .px(10.0)
@@ -1347,12 +1361,12 @@ fn segmented_block(
     labelled_block(key, title, summary, segmented(key, options, setter))
 }
 
-/// Focus ring (S25/S-B3): the `TextEdit.focused` flag drives a TEXT
-/// border on the focused text field (RED when the tokens field is in
-/// error). Non-text controls (dropdown pills, segments, switches, rail
-/// rows) have no focus query in this view — `main.rs` likewise exposes
-/// none beyond `TextEdit.focused` — so no ring is faked for them; that
-/// ring debt stays open until the kit exposes a focus query for them.
+/// Focus rings (S25/S-C1): text fields drive a TEXT border from the
+/// `TextEdit.focused` flag via `field_border` (RED when the tokens field
+/// is in error). Non-text button-role controls — dropdown pills and
+/// their menu options, segmented options, switches, and rail rows —
+/// take the kit's `focus_ring(1.5, 2.0, TEXT)` directly, the same call
+/// the composer slot uses in `main.rs`; disabled pills get no ring.
 fn field_border(focused: bool, error: bool) -> (f32, &'static str) {
     if error {
         (1.5, RED)
@@ -1493,6 +1507,7 @@ fn basics_group(s: &State) -> El {
         .map(|m| (m.clone(), m))
         .collect();
     let model_value = model_display(&st.default_model.text);
+    let model_enabled = dropdown_pill_enabled(model_opts.len(), st.saving);
     let model_col = col()
         .key("settings-field-model")
         .grow(1.0)
@@ -1512,7 +1527,7 @@ fn basics_group(s: &State) -> El {
                 None,
                 MODEL_MENU_OPEN,
                 s.expanded.contains(MODEL_MENU_OPEN),
-                true,
+                model_enabled,
                 Some(dropdown_menu(
                     "settings-model-menu",
                     &model_opts,
@@ -1537,6 +1552,8 @@ fn basics_group(s: &State) -> El {
         .map(|b| (b.id.clone(), prettify(&b.id)))
         .collect();
     let wot_selected = current_bot.map(|b| b.id.clone()).unwrap_or_default();
+    // Disabled on a real field until wots load: no bots, nothing to pick.
+    let wot_enabled = dropdown_pill_enabled(wot_opts.len(), st.saving);
     let wot_col = col()
         .key("settings-field-wot")
         .grow(1.0)
@@ -1556,7 +1573,7 @@ fn basics_group(s: &State) -> El {
                 wot_blob,
                 WOT_MENU_OPEN,
                 s.expanded.contains(WOT_MENU_OPEN),
-                !s.bots.is_empty(),
+                wot_enabled,
                 Some(dropdown_menu(
                     "settings-wot-menu",
                     &wot_opts,
@@ -1798,8 +1815,10 @@ fn embeddings_group(s: &State) -> El {
 
 /// General's own group (S-B5): a read-only summary of the current
 /// defaults (the editable controls for these live in Basics only, so no
-/// field renders as a control in two rail sections). The global prompt
-/// editor follows as its own group in `global_group`.
+/// field renders as a control in two rail sections). Values render in
+/// TEXT at the Basics pill size/weight, so one data item keeps one
+/// prominence across destinations (S-C3). The global prompt editor
+/// follows as its own group in `global_group`.
 fn general_group(s: &State) -> El {
     let st = &s.settings;
     let values = general_default_values(
@@ -1829,7 +1848,7 @@ fn general_group(s: &State) -> El {
             let value_el = text(value.clone())
                 .key(format!("settings-general-value-{i}"))
                 .font(body(13.5, 500.0))
-                .color(c(TEXT2))
+                .color(c(TEXT))
                 .shrink()
                 .min_w(0.0)
                 .truncate();
@@ -2378,6 +2397,16 @@ mod tests {
         assert!(!rail_groups("Basics").contains(&"general"));
         // Unknown destinations fall back to General, like `rail_selected`.
         assert_eq!(rail_groups("Nope"), &["general"]);
+    }
+
+    #[test]
+    fn dropdown_pills_disabled_without_options_or_while_saving() {
+        // S-C2: the disabled pill state is exercised on real fields —
+        // Default wot with no wots loaded, either pill mid-save.
+        assert!(dropdown_pill_enabled(2, false));
+        assert!(!dropdown_pill_enabled(0, false));
+        assert!(!dropdown_pill_enabled(2, true));
+        assert!(!dropdown_pill_enabled(0, true));
     }
 
     #[test]
