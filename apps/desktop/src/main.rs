@@ -356,6 +356,17 @@ struct State {
     /// One-shot model chosen in the `/models` picker; attached as
     /// `TurnOptions.models` to the next send only, then cleared.
     draft_model: Option<String>,
+    /// `/models` panel search: the query edit (focused while the panel
+    /// is open so typing filters at once) and the keyboard highlight
+    /// (index into the filtered rows; `None` until arrows move, then
+    /// wrapping). Both reset on every panel close (`close_panels`).
+    model_query: TextEdit,
+    model_sel: Option<usize>,
+    /// One-shot thinking effort (wire string) chosen in the `/models`
+    /// panel; attached as `TurnOptions.effort` to the next send only,
+    /// then cleared. `None` = Auto, represented by absence on the wire
+    /// (the daemon maps Auto to the saved default effort).
+    draft_effort: Option<String>,
     /// `/undo` / Up-arrow recall walk: `Some(back)` = how many user
     /// messages back from the most recent (0 = last). Reset on send,
     /// session switch, and any typed text.
@@ -1487,6 +1498,9 @@ fn demo_state() -> State {
         centre_query: TextEdit::new(""),
         centre_sel: None,
         draft_model: None,
+        model_query: TextEdit::new(""),
+        model_sel: None,
+        draft_effort: None,
         recall_back: None,
         edit_draft: TextEdit::new(""),
         editing: None,
@@ -2853,6 +2867,9 @@ fn open_bot(s: &mut State, bot_id: &str) {
     s.page = Page::Chat;
     close_centre_menu(s);
     close_panels(s);
+    // Session switch: a one-shot model/effort never carries over.
+    s.draft_model = None;
+    s.draft_effort = None;
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
@@ -2896,6 +2913,9 @@ fn new_chat(s: &mut State) {
     s.page = Page::Chat;
     close_centre_menu(s);
     close_panels(s);
+    // Session switch: a one-shot model/effort never carries over.
+    s.draft_model = None;
+    s.draft_effort = None;
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
@@ -2923,6 +2943,9 @@ fn open_session_by_id(s: &mut State, id: &str) {
     s.editing = None;
     close_centre_menu(s);
     close_panels(s);
+    // Session switch: a one-shot model/effort never carries over.
+    s.draft_model = None;
+    s.draft_effort = None;
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
@@ -3115,9 +3138,10 @@ fn send_current(s: &mut State, tx: &mut Tx) {
             }
         }
     }
-    // One-shot model is consumed by this send; panels/popup/recall
-    // state never survives a send.
+    // One-shot model + effort are consumed by this send;
+    // panels/popup/recall state never survives a send.
     s.draft_model = None;
+    s.draft_effort = None;
     close_panels(s);
     s.popup_sel = None;
     s.popup_dismissed = None;
@@ -6909,6 +6933,9 @@ fn select_centre_bot(s: &mut State, bot_id: &str) {
     s.sel = Sel::Draft;
     s.editing = None;
     close_panels(s);
+    // Session switch: a one-shot model/effort never carries over.
+    s.draft_model = None;
+    s.draft_effort = None;
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
@@ -7153,7 +7180,18 @@ const SLASH_COMMANDS: &[SlashCommand] = &[
 const MODELS_PANEL_KEY: &str = "models-panel-open";
 const USAGE_PANEL_KEY: &str = "usage-panel-open";
 
+/// Reset the `/models` search state (query, highlight, field focus).
+/// Every panel close goes through `close_panels`, so the query never
+/// survives a close.
+fn reset_model_search(s: &mut State) {
+    s.model_query.clear();
+    s.model_query.focused = false;
+    s.model_sel = None;
+}
+
 /// Open exactly one composer panel (models/usage), reset popup state.
+/// Opening `/models` focuses its search field (model-driven
+/// `TextEdit.focused`, the centre-menu path) so typing filters at once.
 fn open_panel(s: &mut State, key: &str) {
     s.expanded.remove(MODELS_PANEL_KEY);
     s.expanded.remove(USAGE_PANEL_KEY);
@@ -7161,6 +7199,8 @@ fn open_panel(s: &mut State, key: &str) {
     s.popup_sel = None;
     s.popup_dismissed = None;
     if key == MODELS_PANEL_KEY {
+        reset_model_search(s);
+        s.model_query.focused = true;
         request_models(s);
     }
 }
@@ -7168,6 +7208,7 @@ fn open_panel(s: &mut State, key: &str) {
 fn close_panels(s: &mut State) {
     s.expanded.remove(MODELS_PANEL_KEY);
     s.expanded.remove(USAGE_PANEL_KEY);
+    reset_model_search(s);
 }
 
 fn panel_is_open(s: &State) -> bool {
@@ -7209,20 +7250,89 @@ fn model_picker_options(s: &State) -> Vec<String> {
     out
 }
 
+/// Models matching the panel query, in picker order: case-insensitive
+/// substring of the id; an empty/whitespace query matches all (pure,
+/// unit-testable).
+fn filter_model_options(options: &[String], query: &str) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return options.to_vec();
+    }
+    options
+        .iter()
+        .filter(|m| m.to_lowercase().contains(&q))
+        .cloned()
+        .collect()
+}
+
+/// The filtered rows the `/models` panel renders (and its keyboard
+/// navigation indexes).
+fn filtered_model_options(s: &State) -> Vec<String> {
+    filter_model_options(&model_picker_options(s), &s.model_query.text)
+}
+
 /// Picker selection transition: set/clear the one-shot draft model
-/// and close the picker (the wire attach happens in `send_current`).
+/// (the wire attach happens in `send_current`). The panel STAYS open
+/// so the thinking (effort) chips for the newly chosen model can be
+/// picked next; an effort the new model doesn't offer resets to Auto
+/// (the settings ladder rule), a supported one carries over. The
+/// search clears and highlights the picked row in the full list, with
+/// the search field keeping focus. Picking an effort chip (or ×/Esc)
+/// is what closes the panel.
 fn select_draft_model(s: &mut State, model: Option<String>) {
+    let target = model.clone().unwrap_or_else(|| effective_default_model(s));
+    s.draft_effort =
+        settings_page::effort_after_model_change(&target, &s.models, s.draft_effort.take());
     s.draft_model = model;
+    s.model_query.clear();
+    s.model_query.focused = s.expanded.contains(MODELS_PANEL_KEY);
+    let options = model_picker_options(s);
+    s.model_sel = options.iter().position(|m| m == &target);
+}
+
+/// Effort-chip selection transition: set the one-shot draft effort
+/// (wire string; `None` = Auto, which clears it — Auto is represented
+/// by absence in `TurnOptions`, never an `"auto"` wire value), close
+/// the panel and hand typing back to the composer.
+fn select_draft_effort(s: &mut State, effort: Option<String>) {
+    s.draft_effort = effort.filter(|w| w != "auto");
     close_panels(s);
+    s.draft.focused = true;
+}
+
+/// `/models` panel footer line: the current one-shot selection
+/// (chosen model + effort label, Auto when unset) and its scope.
+fn draft_selection_summary(s: &State) -> String {
+    let chosen = s
+        .draft_model
+        .clone()
+        .unwrap_or_else(|| effective_default_model(s));
+    match &s.draft_effort {
+        Some(w) => format!(
+            "{} \u{00b7} {} \u{00b7} Applies to your next message",
+            chosen,
+            settings_page::effort_wire_label(w)
+        ),
+        None => format!("{chosen} \u{00b7} Auto \u{00b7} Applies to your next message"),
+    }
 }
 
 /// `TurnOptions` for the next send: `{models:[chosen]}` when an
-/// explicit one-shot model is picked, else `{}` (saved default).
+/// explicit one-shot model is picked and/or `{effort:"<wire>"}` when
+/// a one-shot effort is picked, else `{}` (saved defaults). Auto is
+/// absence: no effort key is sent, matching the daemon's
+/// `EffortChoice::Auto -> None` (saved default effort) mapping.
 fn turn_options_json(s: &State) -> serde_json::Value {
-    match &s.draft_model {
-        Some(m) => serde_json::json!({ "models": [m] }),
-        None => serde_json::json!({}),
+    let mut obj = serde_json::Map::new();
+    if let Some(m) = &s.draft_model {
+        obj.insert("models".to_string(), serde_json::json!([m]));
     }
+    if let Some(w) = &s.draft_effort {
+        if w != "auto" {
+            obj.insert("effort".to_string(), serde_json::json!(w));
+        }
+    }
+    serde_json::Value::Object(obj)
 }
 
 /// The `back`-th most recent user message text (0 = last), for
@@ -7993,16 +8103,86 @@ fn panel_close_btn(key: &str, icon_key: &str, panel_key: &'static str) -> El {
         .preserve_focus_on_press(true)
         .on_press(move |st: &mut State| {
             st.expanded.remove(panel_key);
+            reset_model_search(st);
         })
         .shrink()
         .child(delete_icon(icon_key, TEXT3))
 }
 
+/// `/models` search-field keys, on `on_key_preview` (the earliest kit
+/// hook, the composer-popup pattern) scoped to this field: Down/Up
+/// move the highlight among the FILTERED rows (wrapping), Enter
+/// picks the highlighted row (else the first filtered row) and keeps
+/// the panel open on the effort chips, edit keys reset the highlight
+/// and type through. Esc choice: the first Esc clears the query (and
+/// the highlight) and stays open; a second Esc closes the panel and
+/// returns focus to the composer. Returns true = consumed.
+fn models_search_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.expanded.contains(MODELS_PANEL_KEY) {
+        return false;
+    }
+    let filtered = filtered_model_options(s);
+    let n = filtered.len();
+    match &ev.key {
+        Key::Down => {
+            if n > 0 {
+                let next = match s.model_sel.filter(|i| *i < n) {
+                    None => 0,
+                    Some(i) => (i + 1) % n,
+                };
+                s.model_sel = Some(next);
+            }
+            true
+        }
+        Key::Up => {
+            if n > 0 {
+                let next = match s.model_sel.filter(|i| *i < n) {
+                    None => n - 1,
+                    Some(i) => (i + n - 1) % n,
+                };
+                s.model_sel = Some(next);
+            }
+            true
+        }
+        Key::Enter => {
+            if n == 0 {
+                return true;
+            }
+            let i = s.model_sel.filter(|&i| i < n).unwrap_or(0);
+            let picked = filtered[i].clone();
+            select_draft_model(s, Some(picked));
+            true
+        }
+        Key::Escape => {
+            if !s.model_query.text.is_empty() {
+                let focused = s.model_query.focused;
+                reset_model_search(s);
+                s.model_query.focused = focused;
+                true
+            } else {
+                close_panels(s);
+                s.draft.focused = true;
+                tx.focus("composer", false);
+                true
+            }
+        }
+        Key::Text(_) | Key::Backspace | Key::Delete => {
+            s.model_sel = None;
+            false
+        }
+        _ => false,
+    }
+}
+
 /// `/models` picker panel (w360 above the composer): header + ×,
+/// focused search field (live substring filter over the model ids),
 /// optional "Use default" row, model rows (selected = raised +
-/// check, settings default carries a Default badge), footer hint.
-/// Selection applies to the NEXT message only via
-/// `TurnOptions.models` (see `turn_options_json`).
+/// check, settings default carries a Default badge, keyboard
+/// highlight ringed), the chosen model's Thinking (effort) chips,
+/// and a footer summary of the one-shot selection. Selection applies
+/// to the NEXT message only via `TurnOptions` (see
+/// `turn_options_json`); picking a model keeps the panel open for
+/// the effort chips, picking a chip closes it.
 fn models_panel(s: &State) -> Option<El> {
     if !s.expanded.contains(MODELS_PANEL_KEY) {
         return None;
@@ -8037,6 +8217,36 @@ fn models_panel(s: &State) -> Option<El> {
                     MODELS_PANEL_KEY,
                 )),
         );
+    // Search field at the top of the panel (focused on open, like the
+    // centre-bot menu search): typing live-filters the rows below.
+    // Its focus ring mirrors that pill: 1.5px brightest while
+    // focused, 1px hairline otherwise.
+    let (search_bw, search_bc) = if s.model_query.focused {
+        (1.5, TEXT)
+    } else {
+        (1.0, BORDER2)
+    };
+    card = card.child(
+        text_input(&s.model_query, body(13.0, 400.0))
+            .key("model-search")
+            .label("Search models")
+            .placeholder("Search models\u{2026}", c(TEXT3))
+            .color(c(TEXT))
+            .align_y(Align::Center)
+            .w_full()
+            .h(36.0)
+            .px(10.0)
+            .mb(6.0)
+            .radius(8.0)
+            .fill(c(SURFACE2))
+            .border(search_bw, c(search_bc))
+            .motion(motion::SNAP)
+            .autofocus()
+            .on_edit(|st: &mut State| &mut st.model_query)
+            .on_key_preview(models_search_preview_key),
+    );
+    let filtered = filtered_model_options(s);
+    let kb_sel = s.model_sel.filter(|i| *i < filtered.len());
     if s.draft_model.is_some() && chosen != eff {
         card = card.child(
             el().key("model-use-default")
@@ -8070,8 +8280,22 @@ fn models_panel(s: &State) -> Option<El> {
                 ),
         );
     }
-    for m in model_picker_options(s) {
-        let selected = m == chosen;
+    if filtered.is_empty() {
+        card = card.child(
+            text(format!("No models match \"{}\"", s.model_query.text))
+                .key("model-empty")
+                .h(36.0)
+                .px(8.0)
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    for (pos, m) in filtered.iter().enumerate() {
+        let selected = *m == chosen;
+        let kb_highlighted = kb_sel == Some(pos);
         let mc = m.clone();
         let mut r = el()
             .key(format!("model-item/{m}"))
@@ -8097,7 +8321,7 @@ fn models_panel(s: &State) -> Option<El> {
                     .min_w(0.0)
                     .truncate(),
             );
-        if m == eff {
+        if *m == eff {
             r = r.child(
                 el().key(format!("model-default-badge/{m}"))
                     .h(20.0)
@@ -8114,8 +8338,19 @@ fn models_panel(s: &State) -> Option<El> {
                     ),
             );
         }
+        // The chosen model stays raised SURFACE2 (its check below);
+        // the keyboard-highlighted row gets the hover-step fill and a
+        // BORDER3 ring, so the two never fight (centre-menu rows).
         if selected {
-            r = r.fill(c(SURFACE2)).child(
+            r = r.fill(c(SURFACE2));
+        } else if kb_highlighted {
+            r = r.fill(c(BUBBLE_BOT));
+        }
+        if kb_highlighted {
+            r = r.border(1.0, c(BORDER3));
+        }
+        if selected {
+            r = r.child(
                 text("\u{2713}".to_string())
                     .ml(8.0)
                     .font(body(13.0, 700.0))
@@ -8125,12 +8360,71 @@ fn models_panel(s: &State) -> Option<El> {
         }
         card = card.child(r);
     }
+    // Thinking (effort) for the chosen model: Auto plus its ladder
+    // from the daemon metadata (settings fallback until it arrives),
+    // as neutral chips — active = raised step, never a wot colour.
+    // A stale unsupported stored effort offers no chip (switching
+    // models already resets it to Auto).
     card = card.child(
-        text("Applies to your next message".to_string())
+        text("Thinking".to_string())
+            .key("model-effort-title")
             .ml(8.0)
-            .mt(4.0)
+            .mt(8.0)
+            .mb(4.0)
             .font(body(13.0, 400.0))
             .color(c(TEXT3)),
+    );
+    let mut effort_row = row()
+        .key("model-effort-row")
+        .w_full()
+        .px(8.0)
+        .gap(4.0)
+        .flex_wrap();
+    for opt in settings_page::effort_options(&chosen, &s.models, s.draft_effort.as_deref())
+        .into_iter()
+        .filter(|o| !o.unsupported)
+    {
+        let wire = if opt.value == "auto" {
+            None
+        } else {
+            Some(opt.value.clone())
+        };
+        let active = opt.active;
+        effort_row = effort_row.child(
+            el().key(format!("model-effort/{}", opt.value))
+                .role("button")
+                .label(opt.label.clone())
+                .h(28.0)
+                .px(10.0)
+                .center()
+                .radius(14.0)
+                .fill(c(if active { BUBBLE_BOT } else { SURFACE2 }))
+                .border(1.0, c(if active { BORDER3 } else { BORDER2 }))
+                .hover_fill(c(BUBBLE_BOT))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .preserve_focus_on_press(true)
+                .on_press(move |st: &mut State| select_draft_effort(st, wire.clone()))
+                .shrink()
+                .child(
+                    text(opt.label.clone())
+                        .font(body(13.0, if active { 600.0 } else { 400.0 }))
+                        .color(c(if active { TEXT } else { TEXT2 })),
+                ),
+        );
+    }
+    card = card.child(effort_row);
+    card = card.child(
+        text(draft_selection_summary(s))
+            .key("models-selection-summary")
+            .ml(8.0)
+            .mt(8.0)
+            .font(body(13.0, 400.0))
+            .color(c(TEXT3))
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
     );
     Some(row().key("models-panel-row").w_full().center().child(card))
 }
@@ -9701,7 +9995,14 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             &COMPOSER_REST_BEATS
         }));
     }
-    if let Some(m) = &s.draft_model {
+    // Visible whenever a one-shot model OR effort is armed (effort
+    // alone rides the saved default model); pressing it reopens the
+    // picker on the same selection.
+    let label_model = s
+        .draft_model
+        .clone()
+        .or_else(|| s.draft_effort.as_ref().map(|_| effective_default_model(s)));
+    if let Some(m) = &label_model {
         composer = composer.child(
             el().key("composer-model-label")
                 .role("button")
@@ -13098,20 +13399,159 @@ mod tests {
         );
         assert_eq!(s.draft_model, None);
         s.expanded.insert(MODELS_PANEL_KEY.to_string());
+        s.model_query.replace_text("deep");
         select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
         assert_eq!(s.draft_model.as_deref(), Some("deepseek-v4.1-flash"));
         assert!(
-            !s.expanded.contains(MODELS_PANEL_KEY),
-            "select closes picker"
+            s.expanded.contains(MODELS_PANEL_KEY),
+            "select keeps the picker open for the thinking chips"
         );
+        assert!(s.model_query.text.is_empty(), "search cleared on pick");
+        assert_eq!(s.model_sel, Some(1), "highlight lands on the picked row");
         assert_eq!(
             turn_options_json(&s),
             serde_json::json!({ "models": ["deepseek-v4.1-flash"] }),
             "one-shot model rides TurnOptions"
         );
+        // Effort chip: rides alongside the model; Auto clears it back
+        // to absence (no `effort` key).
+        select_draft_effort(&mut s, Some("high".to_string()));
+        assert_eq!(s.draft_effort.as_deref(), Some("high"));
+        assert!(
+            !s.expanded.contains(MODELS_PANEL_KEY),
+            "chip closes the panel"
+        );
+        assert_eq!(
+            turn_options_json(&s),
+            serde_json::json!({ "models": ["deepseek-v4.1-flash"], "effort": "high" }),
+            "one-shot effort rides TurnOptions"
+        );
+        s.expanded.insert(MODELS_PANEL_KEY.to_string());
+        select_draft_effort(&mut s, None);
+        assert_eq!(s.draft_effort, None, "Auto chip clears the effort");
+        assert_eq!(
+            turn_options_json(&s),
+            serde_json::json!({ "models": ["deepseek-v4.1-flash"] }),
+            "Auto sends no effort key"
+        );
+        // Effort alone (saved default model) still rides the wire.
         select_draft_model(&mut s, None);
         assert_eq!(s.draft_model, None);
+        select_draft_effort(&mut s, Some("none".to_string()));
+        assert_eq!(
+            turn_options_json(&s),
+            serde_json::json!({ "effort": "none" }),
+            "explicit Off is a real wire value, unlike Auto"
+        );
+        select_draft_effort(&mut s, None);
         assert_eq!(turn_options_json(&s), serde_json::json!({}));
+    }
+
+    #[test]
+    fn filter_model_options_is_case_insensitive_substring() {
+        let options: Vec<String> = [
+            "kimi-k3",
+            "deepseek-v4.1-flash",
+            "deepseek-v4-pro",
+            "glm-5.4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(filter_model_options(&options, ""), options, "empty = all");
+        assert_eq!(
+            filter_model_options(&options, "  "),
+            options,
+            "whitespace-only = all"
+        );
+        assert_eq!(
+            filter_model_options(&options, "deep"),
+            vec![
+                "deepseek-v4.1-flash".to_string(),
+                "deepseek-v4-pro".to_string()
+            ],
+            "substring keeps picker order"
+        );
+        assert_eq!(
+            filter_model_options(&options, "DEEP"),
+            filter_model_options(&options, "deep"),
+            "case-insensitive"
+        );
+        assert_eq!(
+            filter_model_options(&options, "seek-v4-p"),
+            vec!["deepseek-v4-pro".to_string()],
+            "mid-id substring"
+        );
+        assert_eq!(
+            filter_model_options(&options, "zzz"),
+            Vec::<String>::new(),
+            "no match = empty"
+        );
+    }
+
+    #[test]
+    fn model_switch_resets_unsupported_effort_and_keeps_supported() {
+        let mut s = demo_state();
+        s.expanded.insert(MODELS_PANEL_KEY.to_string());
+        // No daemon metadata yet: the fallback ladders apply (flash =
+        // low/high/max, everything else the broad generic ladder).
+        s.draft_effort = Some("medium".to_string());
+        select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
+        assert_eq!(s.draft_effort, None, "unsupported effort resets to Auto");
+        s.draft_effort = Some("high".to_string());
+        select_draft_model(&mut s, Some("kimi-k3".to_string()));
+        assert_eq!(
+            s.draft_effort.as_deref(),
+            Some("high"),
+            "supported effort carries over"
+        );
+        // Switching to the saved default applies the same rule.
+        s.draft_effort = Some("xhigh".to_string());
+        select_draft_model(&mut s, None);
+        assert_eq!(s.draft_model, None);
+        assert_eq!(
+            s.draft_effort.as_deref(),
+            Some("xhigh"),
+            "generic ladder of the default supports xhigh"
+        );
+    }
+
+    #[test]
+    fn send_clears_one_shot_model_and_effort() {
+        let mut s = demo_state();
+        s.draft = TextEdit::new("hello there");
+        s.draft_model = Some("deepseek-v4.1-flash".to_string());
+        s.draft_effort = Some("high".to_string());
+        let mut tx = Tx::default();
+        send_current(&mut s, &mut tx);
+        assert_eq!(s.draft_model, None, "model consumed by the send");
+        assert_eq!(s.draft_effort, None, "effort consumed by the send");
+    }
+
+    #[test]
+    fn session_switches_clear_one_shot_model_and_effort() {
+        fn dirty(s: &mut State) {
+            s.draft_model = Some("deepseek-v4.1-flash".to_string());
+            s.draft_effort = Some("high".to_string());
+            s.model_query.replace_text("deep");
+            s.model_sel = Some(0);
+        }
+        fn assert_cleared(s: &State, what: &str) {
+            assert_eq!(s.draft_model, None, "{what}: model cleared");
+            assert_eq!(s.draft_effort, None, "{what}: effort cleared");
+            assert!(s.model_query.text.is_empty(), "{what}: query cleared");
+            assert_eq!(s.model_sel, None, "{what}: highlight cleared");
+        }
+        let mut s = demo_state();
+        dirty(&mut s);
+        new_chat(&mut s);
+        assert_cleared(&s, "new_chat");
+        dirty(&mut s);
+        open_bot(&mut s, "data-bot");
+        assert_cleared(&s, "open_bot");
+        dirty(&mut s);
+        open_session_by_id(&mut s, "demo-launch");
+        assert_cleared(&s, "open_session_by_id");
     }
 
     #[test]
@@ -13136,9 +13576,12 @@ mod tests {
 
     #[test]
     fn popup_and_panel_taps_keep_composer_focus() {
-        // A tap on a popup/panel row must not blur the composer: keys
-        // typed afterwards (scripted or real) go to the text field, so
-        // the next `/…`/`@…` popup can open without re-clicking it.
+        // Opening the `/models` panel moves typing to its focused
+        // search field; picking a model keeps the panel open on the
+        // thinking chips, and picking a chip closes the panel and
+        // hands focus back to the composer — so keys typed afterwards
+        // (scripted or real) reach the text field and the next
+        // `/…`/`@…` popup can open without re-clicking it.
         let mut r = rt();
         r.frame(0.0);
         r.update(|s, _| {
@@ -13160,7 +13603,13 @@ mod tests {
         r.frame(1.0 / 60.0);
         r.frame(1.0 / 60.0);
         assert!(r.state.expanded.contains(MODELS_PANEL_KEY), "panel open");
-        assert!(r.state.draft.focused, "slash-row tap keeps composer focus");
+        assert!(
+            r.state.model_query.focused,
+            "panel opens with its search field focused"
+        );
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
         let (x, y) = r.find("model-item/kimi-k3").expect("kimi-k3 row");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
@@ -13168,10 +13617,26 @@ mod tests {
         r.frame(1.0 / 60.0);
         assert_eq!(r.state.draft_model.as_deref(), Some("kimi-k3"));
         assert!(
-            !r.state.expanded.contains(MODELS_PANEL_KEY),
-            "selecting a model closes the panel"
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "selecting a model keeps the panel open for thinking"
         );
-        assert!(r.state.draft.focused, "model-row tap keeps composer focus");
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        let (x, y) = r.find("model-effort/high").expect("high effort chip");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.draft_effort.as_deref(), Some("high"));
+        assert!(
+            !r.state.expanded.contains(MODELS_PANEL_KEY),
+            "picking a thinking chip closes the panel"
+        );
+        assert!(
+            r.state.draft.focused,
+            "chip tap returns focus to the composer"
+        );
         for ch in ["/", "u", "s", "a", "g", "e"] {
             r.key(rune::KeyEvent {
                 key: Key::Text(ch.into()),
@@ -13181,6 +13646,167 @@ mod tests {
         }
         assert_eq!(r.state.draft.text, "/usage", "keys reach the composer");
         assert!(popup_open(&r.state).is_some(), "next slash popup opens");
+    }
+
+    #[test]
+    fn models_panel_search_filters_arrows_wrap_and_enter_picks() {
+        fn entry(id: &str, efforts: &[&str], reasoning: bool) -> ModelEntry {
+            ModelEntry {
+                id: id.to_string(),
+                efforts: efforts.iter().map(|s| s.to_string()).collect(),
+                reasoning,
+                context: Some(1_000_000),
+                has_metadata: true,
+            }
+        }
+        fn settle(r: &mut Runtime<State>) {
+            for _ in 0..30 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.models = vec![
+                entry("deepseek-v4.1-flash", &["low", "high", "max"], true),
+                entry("deepseek-v4-pro", &["high", "max"], true),
+                entry("kimi-k3", &[], false),
+            ];
+            open_panel(s, MODELS_PANEL_KEY);
+        });
+        settle(&mut r);
+        assert!(r.find("model-search").is_some(), "search field mounted");
+        assert!(
+            r.state.model_query.focused,
+            "search focused the moment the panel opens"
+        );
+        // No match: honest empty line, Enter is a no-op.
+        composer_type(&mut r, "zzz");
+        assert_eq!(r.state.model_query.text, "zzz");
+        assert!(r.find("model-empty").is_some(), "no-match line shown");
+        assert!(r.find("model-item/kimi-k3").is_none(), "no rows remain");
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(
+            r.state.draft_model, None,
+            "Enter with no matches picks nothing"
+        );
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "panel stays open"
+        );
+        for _ in 0..3 {
+            composer_key(&mut r, Key::Backspace);
+        }
+        assert!(r.state.model_query.text.is_empty(), "query backspaced away");
+        // Live filter: only matching rows render.
+        composer_type(&mut r, "deep");
+        assert_eq!(r.state.model_query.text, "deep");
+        assert!(
+            r.find("model-item/deepseek-v4.1-flash").is_some(),
+            "matching row stays"
+        );
+        assert!(
+            r.find("model-item/deepseek-v4-pro").is_some(),
+            "matching row stays"
+        );
+        assert!(
+            r.find("model-item/kimi-k3").is_none(),
+            "non-matching row filtered out"
+        );
+        assert_eq!(r.state.model_sel, None, "typing resets the highlight");
+        // Arrows wrap among the filtered rows; Enter picks the
+        // highlighted model and keeps the panel open on its chips.
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.model_sel, Some(0), "first Down highlights row 0");
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.model_sel, Some(1), "second Down highlights row 1");
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.model_sel, Some(0), "Down wraps to the first row");
+        composer_key(&mut r, Key::Up);
+        assert_eq!(r.state.model_sel, Some(1), "Up wraps to the last row");
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(
+            r.state.draft_model.as_deref(),
+            Some("deepseek-v4-pro"),
+            "Enter picks the highlighted model"
+        );
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "panel stays open for thinking"
+        );
+        assert!(r.state.model_query.text.is_empty(), "query cleared on pick");
+        assert!(
+            r.find("model-item/kimi-k3").is_some(),
+            "full list back after the pick"
+        );
+        assert_eq!(
+            draft_selection_summary(&r.state),
+            "deepseek-v4-pro \u{00b7} Auto \u{00b7} Applies to your next message",
+            "footer summary shows the one-shot selection"
+        );
+        // Thinking chip for the picked model: sets the one-shot
+        // effort, closes the panel, refocuses the composer.
+        settle(&mut r);
+        let (x, y) = r.find("model-effort/max").expect("max effort chip");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.draft_effort.as_deref(), Some("max"));
+        assert!(
+            !r.state.expanded.contains(MODELS_PANEL_KEY),
+            "chip pick closes the panel"
+        );
+        assert!(r.state.draft.focused, "composer regains focus");
+        assert_eq!(
+            turn_options_json(&r.state),
+            serde_json::json!({ "models": ["deepseek-v4-pro"], "effort": "max" }),
+            "model + effort ride the next send"
+        );
+        // Reopen via the composer label; the Auto chip clears the
+        // effort back to absence.
+        settle(&mut r);
+        let (x, y) = r.find("composer-model-label").expect("model label");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        settle(&mut r);
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "label reopens the panel"
+        );
+        let (x, y) = r.find("model-effort/auto").expect("auto effort chip");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.draft_effort, None, "Auto chip clears the effort");
+        assert_eq!(
+            turn_options_json(&r.state),
+            serde_json::json!({ "models": ["deepseek-v4-pro"] }),
+            "no effort key after Auto"
+        );
+    }
+
+    #[test]
+    fn models_panel_escape_clears_query_then_closes() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| open_panel(s, MODELS_PANEL_KEY));
+        composer_type(&mut r, "dat");
+        assert_eq!(r.state.model_query.text, "dat");
+        composer_key(&mut r, Key::Escape);
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "first Esc only clears the query"
+        );
+        assert!(r.state.model_query.text.is_empty(), "query cleared");
+        assert!(r.state.model_query.focused, "search keeps focus");
+        composer_key(&mut r, Key::Escape);
+        assert!(
+            !r.state.expanded.contains(MODELS_PANEL_KEY),
+            "second Esc closes the panel"
+        );
+        assert!(r.state.draft.focused, "composer regains focus");
     }
 
     /// Focus the composer the way the pointer does, then drive keys
@@ -13529,7 +14155,9 @@ mod tests {
 
         // Hit-through with the ring fully visible: it covers the
         // whole bar, so a press on the model label (under the ring's
-        // rect) must still reach the button — and keep field focus.
+        // rect) must still reach the button. Opening the panel takes
+        // typing to its search field by design, so the composer
+        // field itself blurs.
         r.update(|s, _| s.draft_model = Some("kimi-k3".to_string()));
         r.frame(1.0 / 60.0);
         let (x, y) = r.find("composer-model-label").expect("model label");
@@ -13541,8 +14169,8 @@ mod tests {
             "model-label press reaches through the visible ring"
         );
         assert!(
-            r.state.draft.focused,
-            "model-label press keeps field focus (ring/scale stay up)"
+            r.state.model_query.focused,
+            "opened panel focuses its search field"
         );
 
         // Blur from the transcript: bar and ring rest again, both
