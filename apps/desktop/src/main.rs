@@ -129,6 +129,20 @@ fn enter_snap() -> Transition {
 
 // ---------------------------------------------------------------- model
 
+/// One model entry from the daemon's `models` reply: id plus the effort
+/// ladder the provider advertises for it (wire strings), reasoning support
+/// and context window when reported. Plain string ids fold to defaults
+/// with `has_metadata` false (the effort control then uses its built-in
+/// fallback ladder for the id instead of trusting the empty fields).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ModelEntry {
+    id: String,
+    efforts: Vec<String>,
+    reasoning: bool,
+    context: Option<u64>,
+    has_metadata: bool,
+}
+
 #[derive(Clone, Debug)]
 struct Bot {
     id: String,
@@ -240,6 +254,12 @@ struct Session {
     title: Option<String>,
     status: String,
     seq: u64,
+    /// Last activity, epoch ms: the daemon's `SessionSummary.updated_at_ms`
+    /// (stamped on every appended event), folded in `apply_sessions`.
+    /// Local sends/deltas bump it on the same wall-ms base (`now_ms` /
+    /// event `ts_ms`), and the next relist reconciles via max, so a local
+    /// bump never moves a chat backwards. 0 = unknown (older daemon/demo).
+    updated_at_ms: i64,
     items: Vec<Item>,
     approvals: Vec<Approval>,
     secrets: Vec<SecretReq>,
@@ -293,11 +313,15 @@ impl Page {
 
 struct State {
     bots: Vec<Bot>,
-    /// Model ids the daemon has told us about, if any (folded from a
-    /// `models` reply; see `apply_message`). Empty today — the protocol
-    /// has no list-models op yet — and the Settings model pill falls back
-    /// to its known-models list while this is empty.
-    pub models: Vec<String>,
+    /// Models the daemon has told us about (folded from a `models` reply;
+    /// see `apply_message`), with each model's advertised effort ladder.
+    /// Empty until a `list_models` reply lands; the Settings model pill and
+    /// effort control fall back to built-in knowledge while it is empty.
+    pub models: Vec<ModelEntry>,
+    /// A `list_models` request is in flight (or already answered with a
+    /// non-empty list): don't re-ask. An empty/error reply (or a failed
+    /// send) clears it so the next panel/Basics open retries.
+    pub models_requested: bool,
     sessions: Vec<Session>,
     selected_bot: String,
     draft_bot: String,
@@ -482,6 +506,26 @@ impl State {
         self.req_seq += 1;
         format!("r{}-{}", self.req_seq, nanos())
     }
+}
+
+/// Stamp `at_ms` (epoch ms, the `SessionSummary.updated_at_ms` base) as
+/// a session's last activity, never moving it backwards.
+fn bump_session_activity(ses: &mut Session, at_ms: i64) {
+    if at_ms > ses.updated_at_ms {
+        ses.updated_at_ms = at_ms;
+    }
+}
+
+/// Order sidebar chats most-recently-active first. Ties (including the
+/// all-zero stamps of an older daemon/demo seed) fall back to id
+/// descending, mirroring the daemon store's
+/// `ORDER BY updated_ms DESC, id DESC` so local and relisted order agree.
+fn sort_chats_by_recency(chats: &mut Vec<&Session>) {
+    chats.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| b.id.cmp(&a.id))
+    });
 }
 
 fn now_ms() -> i64 {
@@ -1418,6 +1462,7 @@ fn demo_state() -> State {
     State {
         bots,
         models: Vec::new(),
+        models_requested: false,
         sessions: vec![launch, demo_chat],
         selected_bot: "launch-bot".into(),
         draft_bot: "launch-bot".into(),
@@ -1530,6 +1575,20 @@ fn send_op_with_id(s: &mut State, req_id: String, op: serde_json::Value) -> bool
 fn list_all(s: &mut State) {
     let _ = send_op(s, serde_json::json!({ "type": "list_bots" }));
     let _ = send_op(s, serde_json::json!({ "type": "list_sessions" }));
+}
+
+/// Ask the daemon for its model list (ids + per-model effort ladders),
+/// lazily: once per run while the list is empty. A failed send clears the
+/// flag so the next open/panel retries; an empty reply clears it in the
+/// `models` fold arm. Never called per-frame.
+fn request_models(s: &mut State) {
+    if s.models_requested || !s.models.is_empty() {
+        return;
+    }
+    s.models_requested = true;
+    if !send_op(s, serde_json::json!({ "type": "list_models" })) {
+        s.models_requested = false;
+    }
 }
 
 fn dbg_on() -> bool {
@@ -1825,6 +1884,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
         let bot = get_str(sum, "bot");
         let title = get(sum, "title").as_str().map(|x| x.to_string());
         let status = get_str(sum, "status");
+        let updated_at_ms = get_i64(sum, "updated_at_ms");
         match s.session(&id) {
             Some(_) => {
                 let ses = s.session_mut(&id).unwrap();
@@ -1836,6 +1896,9 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
                 } else {
                     ses.status.clone()
                 };
+                // Max, so an older daemon's absent field (0) or a relist
+                // racing ahead of a local bump never moves recency back.
+                bump_session_activity(ses, updated_at_ms);
             }
             None => {
                 let mut ses = Session::default();
@@ -1844,6 +1907,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
                 ses.kind = kind;
                 ses.title = title;
                 ses.status = status;
+                ses.updated_at_ms = updated_at_ms;
                 s.sessions.push(ses);
             }
         }
@@ -1904,6 +1968,7 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
                 kind: x.kind.clone(),
                 title: x.title.clone(),
                 status: x.status.clone(),
+                updated_at_ms: x.updated_at_ms,
                 ..Default::default()
             }
         }
@@ -1920,6 +1985,14 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
         .cloned()
         .unwrap_or_default();
     let notices = get(snap, "notices").as_array().cloned().unwrap_or_default();
+    // Snapshots carry no `updated_at_ms` (only message `ts_ms`): seed
+    // recency from the latest message, keeping any fresher local stamp.
+    let latest_ms = messages
+        .iter()
+        .map(|m| get_i64(m, "ts_ms"))
+        .max()
+        .unwrap_or(0);
+    bump_session_activity(&mut ses, latest_ms);
     let mut notice_at: HashMap<usize, Vec<serde_json::Value>> = HashMap::new();
     for n in &notices {
         let at = get(n, "at_message").as_u64().unwrap_or(0) as usize;
@@ -2066,6 +2139,11 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
         return; // dedupe replayed deltas
     }
     ses.seq = seq.max(ses.seq);
+    // Recency mirrors the daemon, which stamps `updated_ms` on every
+    // appended event: the event's own `ts_ms` when it carries one, else
+    // this delta's arrival time on the same wall-ms base.
+    let ev_ts = get_i64(&ev, "ts_ms");
+    bump_session_activity(ses, if ev_ts > 0 { ev_ts } else { now_ms() });
     match etype.as_str() {
         "user_message" => {
             let turn = id_str(get(&ev, "turn"));
@@ -2465,26 +2543,51 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             }
             true
         }
-        // Forward seam: no protocol op requests a model list today, but if
-        // the daemon ever sends one (`models` as id strings or objects
-        // with `id`/`name`), fold it into `State.models` for the Settings
-        // model pill. Entries that carry neither shape are skipped.
+        // Reply to `list_models`: entries are protocol `ModelInfo` objects
+        // (`id`/`efforts`/`reasoning`/`context`); plain strings and
+        // `name`-keyed objects are tolerated for older daemons. Entries
+        // that carry neither shape are skipped. An empty reply clears the
+        // requested flag so the next open retries.
         "models" => {
             if let Some(a) = get(msg, "models").as_array() {
                 s.models = a
                     .iter()
                     .filter_map(|v| {
-                        v.as_str().map(str::to_string).or_else(|| {
-                            let id = get_str(v, "id");
-                            if !id.is_empty() {
-                                Some(id)
-                            } else {
-                                let name = get_str(v, "name");
-                                (!name.is_empty()).then_some(name)
-                            }
+                        if let Some(id) = v.as_str() {
+                            return Some(ModelEntry {
+                                id: id.to_string(),
+                                ..Default::default()
+                            });
+                        }
+                        let id = get_str(v, "id");
+                        let id = if !id.is_empty() {
+                            id
+                        } else {
+                            get_str(v, "name")
+                        };
+                        if id.is_empty() {
+                            return None;
+                        }
+                        let efforts: Vec<String> = get(v, "efforts")
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|e| e.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Some(ModelEntry {
+                            id,
+                            efforts,
+                            reasoning: get(v, "reasoning").as_bool().unwrap_or(false),
+                            context: get(v, "context").as_u64(),
+                            has_metadata: v.get("reasoning").is_some()
+                                || v.get("efforts").is_some()
+                                || v.get("context").is_some(),
                         })
                     })
                     .collect();
+                s.models_requested = !s.models.is_empty();
             }
             true
         }
@@ -2506,6 +2609,10 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     ses.bot = botarg.clone();
                     ses.kind = Some("chat".into());
                     s.sessions.push(ses);
+                }
+                // A just-started chat is by definition the freshest activity.
+                if let Some(ses) = s.session_mut(&sid) {
+                    bump_session_activity(ses, now_ms());
                 }
                 if !s.subscribed.contains(&sid) {
                     s.subscribed.insert(sid.clone());
@@ -2578,6 +2685,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                 });
                 ses.status = "idle".into();
                 ses.streaming_turn = None;
+                bump_session_activity(ses, now_ms());
             }
             changed = true;
         }
@@ -2930,6 +3038,7 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                 ses.kind = Some("chat".into());
                 ses.title = Some(text.clone());
                 ses.status = "running".into();
+                ses.updated_at_ms = now_ms();
                 let turn = format!("demo-{}", s.demo_turn);
                 ses.items.push(Item::User {
                     key: format!("msg/{turn}"),
@@ -2966,9 +3075,15 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                         reactions: Vec::new(),
                     });
                     ses.status = "running".into();
+                    bump_session_activity(ses, now_ms());
                 }
                 schedule_demo_reply(s);
             } else {
+                // Bump before the daemon echoes the user_message delta, so
+                // the chat tops the sidebar Chats list immediately.
+                if let Some(ses) = s.session_mut(&sid) {
+                    bump_session_activity(ses, now_ms());
+                }
                 let _ = send_op(
                     s,
                     serde_json::json!({
@@ -7024,6 +7139,9 @@ fn open_panel(s: &mut State, key: &str) {
     s.expanded.insert(key.to_string());
     s.popup_sel = None;
     s.popup_dismissed = None;
+    if key == MODELS_PANEL_KEY {
+        request_models(s);
+    }
 }
 
 fn close_panels(s: &mut State) {
@@ -7064,7 +7182,7 @@ fn model_picker_options(s: &State) -> Vec<String> {
         }
     } else {
         for m in &s.models {
-            push(m, &mut out);
+            push(&m.id, &mut out);
         }
     }
     out
@@ -8319,12 +8437,15 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .iter()
         .filter(|b| q.is_empty() || b.id.contains(&q))
         .collect();
-    let chats: Vec<&Session> = s
+    let mut chats: Vec<&Session> = s
         .sessions
         .iter()
         .filter(|x| x.kind.as_deref() == Some("chat"))
         .filter(|x| q.is_empty() || x.title.as_deref().unwrap_or("").to_lowercase().contains(&q))
         .collect();
+    // Sidebar Chats are most-recently-active first (bot rows keep roster
+    // order — this sort feeds only the Chats section).
+    sort_chats_by_recency(&mut chats);
 
     // ---- sidebar: three hard zones (Sidebar winner). Fixed top, the
     // sole scrolling middle (`min_h(0)`, no edge fade — a hard clip on a
@@ -9818,9 +9939,140 @@ mod tests {
         assert!(s.models.is_empty());
         assert!(apply_message(
             &mut s,
-            &json!({ "type": "models", "models": ["kimi-k3", { "id": "glm-5.4" }, { "name": "deepseek-v4.1-flash" }, 42, {}] }),
+            &json!({ "type": "models", "models": [
+                "kimi-k3",
+                { "id": "glm-5.4", "efforts": ["low", "high", "max"], "reasoning": true, "context": 200000 },
+                { "name": "deepseek-v4.1-flash" },
+                { "id": "deepseek-v4-pro", "efforts": ["high", "max"], "reasoning": true, "context": 1000000 },
+                42, {}
+            ] }),
         ));
-        assert_eq!(s.models, ["kimi-k3", "glm-5.4", "deepseek-v4.1-flash"]);
+        let ids: Vec<&str> = s.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "kimi-k3",
+                "glm-5.4",
+                "deepseek-v4.1-flash",
+                "deepseek-v4-pro"
+            ]
+        );
+        // Efforts/context captured from objects; strings tolerated bare.
+        let glm = s.models.iter().find(|m| m.id == "glm-5.4").unwrap();
+        assert_eq!(glm.efforts, ["low", "high", "max"]);
+        assert!(glm.reasoning);
+        assert_eq!(glm.context, Some(200_000));
+        let kimi = s.models.iter().find(|m| m.id == "kimi-k3").unwrap();
+        assert!(kimi.efforts.is_empty() && !kimi.reasoning && kimi.context.is_none());
+        let pro = s.models.iter().find(|m| m.id == "deepseek-v4-pro").unwrap();
+        assert_eq!(pro.efforts, ["high", "max"]);
+        assert_eq!(pro.context, Some(1_000_000));
+        // A non-empty reply counts as requested (no re-ask); an empty one
+        // clears the flag so the next open retries.
+        assert!(s.models_requested);
+        assert!(apply_message(
+            &mut s,
+            &json!({ "type": "models", "models": [] })
+        ));
+        assert!(s.models.is_empty());
+        assert!(!s.models_requested);
+    }
+
+    #[test]
+    fn request_models_is_lazy_and_once_per_run() {
+        let mut s = demo_state();
+        // Offline/demo: no writer, send fails, flag clears for a next retry.
+        request_models(&mut s);
+        assert!(!s.models_requested);
+        // With a list in hand it never re-asks.
+        s.models.push(ModelEntry {
+            id: "kimi-k3".into(),
+            ..Default::default()
+        });
+        request_models(&mut s);
+        assert!(!s.models_requested);
+        let seq_after_first = s.req_seq;
+        assert_eq!(seq_after_first, 1, "one failed send attempt happened");
+        request_models(&mut s);
+        assert_eq!(
+            s.req_seq, seq_after_first,
+            "no re-ask while the list is in hand"
+        );
+    }
+
+    #[test]
+    fn longest_effort_ladder_fits_basics_card() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        fn entry(id: &str, efforts: &[&str]) -> ModelEntry {
+            ModelEntry {
+                id: id.to_string(),
+                efforts: efforts.iter().map(|s| s.to_string()).collect(),
+                reasoning: true,
+                context: Some(1_000_000),
+                has_metadata: true,
+            }
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        // Longest ladder (gpt-6-luna shape: Auto + 6 levels) on Basics:
+        // the control must render as the dropdown pill and fit the card.
+        // Enter Settings first and let its on-open load settle, then set
+        // the fields (the load would otherwise overwrite them from disk).
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+            s.expanded.insert("settings-rail/sel/Basics".to_string());
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        r.update(|s, _| {
+            s.models = vec![entry(
+                "gpt-6-luna",
+                &["none", "low", "medium", "high", "xhigh", "max"],
+            )];
+            s.settings.default_model.text = "gpt-6-luna".to_string();
+            s.settings.default_effort = Some("max".to_string());
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("settings-val-effort").is_some(),
+            "long ladder uses the dropdown pill"
+        );
+        let card = rect_of(&r, "settings-basics-block");
+        let pill = rect_of(&r, "settings-val-effort");
+        assert!(
+            pill[0] >= card[0] - 0.5 && pill[0] + pill[2] <= card[0] + card[2] + 0.5,
+            "effort pill {pill:?} fits basics card {card:?}"
+        );
+        // Short ladder (DeepSeek Flash: Auto + low/high/max) renders as
+        // segments and also fits inside the card.
+        r.update(|s, _| {
+            s.models = vec![entry("deepseek-v4.1-flash", &["low", "high", "max"])];
+            s.settings.default_model.text = "deepseek-v4.1-flash".to_string();
+            s.settings.default_effort = Some("high".to_string());
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("settings-val-effort").is_none(),
+            "short ladder is segments"
+        );
+        let card = rect_of(&r, "settings-basics-block");
+        let track = rect_of(&r, "settings/effort");
+        assert!(
+            track[0] >= card[0] - 0.5 && track[0] + track[2] <= card[0] + card[2] + 0.5,
+            "effort segments {track:?} fit basics card {card:?}"
+        );
     }
 
     #[test]
@@ -14175,6 +14427,118 @@ mod tests {
         assert!(set.contains("dislike/msg/a") && !set.contains("like/msg/a"));
         toggle_reaction(&mut set, "msg/a", false);
         assert!(set.is_empty());
+    }
+
+    #[test]
+    fn chats_sort_most_recent_first_with_id_tiebreak() {
+        fn chat(id: &str, updated_at_ms: i64) -> Session {
+            let mut ses = Session::default();
+            ses.id = id.into();
+            ses.kind = Some("chat".into());
+            ses.updated_at_ms = updated_at_ms;
+            ses
+        }
+        let sessions = [
+            chat("chat-old", 100),
+            chat("chat-tie-a", 200),
+            chat("chat-new", 300),
+            chat("chat-tie-b", 200),
+        ];
+        let mut chats: Vec<&Session> = sessions.iter().collect();
+        sort_chats_by_recency(&mut chats);
+        let ids: Vec<&str> = chats.iter().map(|c| c.id.as_str()).collect();
+        // Newest first; the 200 ms tie goes to the larger id first
+        // (mirrors the daemon's `updated_ms DESC, id DESC` list order).
+        assert_eq!(ids, ["chat-new", "chat-tie-b", "chat-tie-a", "chat-old"]);
+    }
+
+    #[test]
+    fn sessions_fold_and_delta_bump_recency() {
+        use serde_json::json;
+        let mut s = demo_state();
+        s.demo = false;
+        let fold = |s: &mut State, v: serde_json::Value| {
+            apply_sessions(s, v.as_array().expect("sessions array"));
+        };
+        fold(
+            &mut s,
+            json!([
+                { "id": "chat-a", "bot": "launch-bot", "status": "idle", "kind": "chat", "title": "A", "updated_at_ms": 100 },
+                { "id": "chat-b", "bot": "launch-bot", "status": "idle", "kind": "chat", "title": "B", "updated_at_ms": 200 },
+            ]),
+        );
+        assert_eq!(s.session("chat-a").unwrap().updated_at_ms, 100);
+        assert_eq!(s.session("chat-b").unwrap().updated_at_ms, 200);
+        // A relist from an older daemon without the field (0) must not
+        // wipe a known/local activity stamp.
+        fold(
+            &mut s,
+            json!([
+                { "id": "chat-a", "bot": "launch-bot", "status": "idle", "kind": "chat", "title": "A" },
+                { "id": "chat-b", "bot": "launch-bot", "status": "idle", "kind": "chat", "title": "B" },
+            ]),
+        );
+        assert_eq!(s.session("chat-b").unwrap().updated_at_ms, 200);
+        // A live delta stamps its event ts; a deduped replay does not bump.
+        apply_delta(
+            &mut s,
+            &json!({ "type": "delta", "seq": 1, "session": "chat-a",
+                     "event": { "type": "user_message", "turn": "t1", "text": "hi", "ts_ms": 500 } }),
+        );
+        assert_eq!(s.session("chat-a").unwrap().updated_at_ms, 500);
+        apply_delta(
+            &mut s,
+            &json!({ "type": "delta", "seq": 1, "session": "chat-a",
+                     "event": { "type": "user_message", "turn": "t1", "text": "hi", "ts_ms": 900 } }),
+        );
+        assert_eq!(s.session("chat-a").unwrap().updated_at_ms, 500);
+    }
+
+    #[test]
+    fn sending_in_bottom_chat_bumps_it_to_top_of_chats() {
+        fn row_y(r: &Runtime<State>, key: &str) -> f32 {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect[1])
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        let mut r = rt();
+        r.update(|s, _| {
+            let mut newer = Session::default();
+            newer.id = "demo-chat-newer".into();
+            newer.bot = "launch-bot".into();
+            newer.kind = Some("chat".into());
+            newer.title = Some("Newer chat".into());
+            newer.status = "idle".into();
+            newer.updated_at_ms = 2_000;
+            s.sessions.push(newer);
+            if let Some(ses) = s.session_mut("demo-chat-1") {
+                ses.updated_at_ms = 1_000;
+            }
+            s.sel = Sel::Session("demo-chat-1".into());
+            s.draft = TextEdit::new("bump me");
+        });
+        r.frame(0.0);
+        assert!(
+            row_y(&r, "chat/demo-chat-newer") < row_y(&r, "chat/demo-chat-1"),
+            "newer chat starts on top"
+        );
+        r.update(send_current);
+        // Let the row's SNAP motion settle at its new layout position.
+        for _ in 0..60 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.state.session("demo-chat-1").unwrap().updated_at_ms > 2_000,
+            "send stamps the chat's activity"
+        );
+        let sent_y = row_y(&r, "chat/demo-chat-1");
+        let newer_y = row_y(&r, "chat/demo-chat-newer");
+        assert!(
+            sent_y < newer_y,
+            "sent chat bumps to the top of Chats: sent {sent_y}, newer {newer_y}"
+        );
     }
 
     #[test]
