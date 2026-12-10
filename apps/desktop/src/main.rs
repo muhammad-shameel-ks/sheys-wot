@@ -3555,7 +3555,6 @@ enum NavIcon {
     Mcp,
     Jobs,
     Secrets,
-    Settings,
     Persona,
     Search,
     Plus,
@@ -3786,34 +3785,6 @@ fn nav_icon(kind: NavIcon, key: &str, colour: &str) -> El {
                     0.0,
                     colour,
                 ));
-        }
-        // Settings: gear — disc with eight teeth.
-        NavIcon::Settings => {
-            for k in 0..8 {
-                let a = k as f32 * std::f32::consts::FRAC_PI_4;
-                let cx = 8.0 + 5.25 * a.sin();
-                let cy = 8.0 - 5.25 * a.cos();
-                s = s.child(ni_bar(
-                    &format!("{key}-tooth{k}"),
-                    cx - 1.75,
-                    cy - 2.25,
-                    3.5,
-                    4.5,
-                    0.8,
-                    a,
-                    colour,
-                ));
-            }
-            s = s.child(ni_bar(
-                &format!("{key}-disc"),
-                2.5,
-                2.5,
-                11.0,
-                11.0,
-                5.5,
-                0.0,
-                colour,
-            ));
         }
         // Persona: head circle + shoulders bar.
         NavIcon::Persona => {
@@ -5235,6 +5206,43 @@ fn library_icon_row(s: &State) -> El {
     r
 }
 
+/// Footer gear: a 28 px box (the profile avatar's size) with a 20 px
+/// gear centred in it, so the Settings row carries the same leading
+/// visual mass as the profile row. Tooth/disc gear drawn on a 16 px grid,
+/// scaled by 20/16.
+fn settings_gear(key: &str, colour: &str) -> El {
+    const BOX: f32 = 28.0;
+    const K: f32 = 20.0 / 16.0;
+    let mid = BOX / 2.0;
+    let mut s = el().key(key.to_string()).size(BOX, BOX).shrink();
+    for k in 0..8 {
+        let a = k as f32 * std::f32::consts::FRAC_PI_4;
+        let cx = mid + 5.25 * K * a.sin();
+        let cy = mid - 5.25 * K * a.cos();
+        s = s.child(ni_bar(
+            &format!("{key}-tooth{k}"),
+            cx - 1.75 * K,
+            cy - 2.25 * K,
+            3.5 * K,
+            4.5 * K,
+            0.8 * K,
+            a,
+            colour,
+        ));
+    }
+    let d = 11.0 * K;
+    s.child(ni_bar(
+        &format!("{key}-disc"),
+        mid - d / 2.0,
+        mid - d / 2.0,
+        d,
+        d,
+        d / 2.0,
+        0.0,
+        colour,
+    ))
+}
+
 /// Pinned Settings row (Sidebar winner): drawn gear + label + trailing
 /// chevron; active state is the neutral raised fill, never a coloured dot.
 fn settings_row(s: &State) -> El {
@@ -5259,15 +5267,15 @@ fn settings_row(s: &State) -> El {
         r = r.fill(c(SURFACE2));
     }
     let colour = if active { TEXT } else { TEXT3 };
-    // Alignment law (sidebar px16 + row px10): the gear's left edge is
-    // the wot reference x26, and the label starts on the wot name
-    // column x64 (26 + 16 gear + 22 gap), matching the profile row
-    // (26 + 28 avatar + 10 gap) and the wot rows (26 + 28 + 10).
-    r.child(nav_icon(NavIcon::Settings, "settings-icon", colour))
+    // Alignment law (sidebar px16 + row px10): the gear sits in a 28 px
+    // box, the same box as the profile avatar, so both rows share the
+    // left edge x26 AND the optical centre x40; the label starts on the
+    // wot name column x64 (26 + 28 box + 10 gap), like the profile row.
+    r.child(settings_gear("settings-icon", colour))
         .child(
             text("Settings".to_string())
                 .key("settings-label")
-                .ml(22.0)
+                .ml(10.0)
                 .font(body(13.0, if active { 600.0 } else { 500.0 }))
                 .color(if active { c(TEXT) } else { c(TEXT2) })
                 .grow(1.0)
@@ -8527,12 +8535,13 @@ mod tests {
             "disconnected demo shows the tiny profile-row Retry"
         );
         // Leading edges (centre minus half the element): wot avatar 28,
-        // Settings gear 16, profile avatar 28 — all on x26.
+        // Settings gear box 28, profile avatar 28 — all on x26, so the
+        // gear and avatar optical centres coincide too.
         let (wx, _) = r.find("avatar/launch-bot/28").expect("wot avatar");
         let (sx, _) = r.find("settings-icon").expect("settings gear");
         let (px, _) = r.find("user-avatar").expect("profile avatar");
         let wot_left = wx - 14.0;
-        let settings_left = sx - 8.0;
+        let settings_left = sx - 14.0;
         let profile_left = px - 14.0;
         assert!(
             (settings_left - wot_left).abs() < 3.0,
@@ -8541,6 +8550,10 @@ mod tests {
         assert!(
             (profile_left - wot_left).abs() < 3.0,
             "profile avatar left {profile_left} vs wot avatar left {wot_left}"
+        );
+        assert!(
+            (sx - px).abs() < 0.5,
+            "settings gear centre {sx} vs profile avatar centre {px}"
         );
         // Connected (fresh runtime: a direct state poke does not dirty
         // the live tree): still no banner, and no Retry button at all.
