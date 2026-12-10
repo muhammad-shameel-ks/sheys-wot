@@ -20,8 +20,9 @@ use std::path::PathBuf;
 /// Plain, UI-free snapshot of every settings field this page edits.
 /// Strings are the raw text-field contents (trimmed/emptied at save time);
 /// `None` options mean "unset" and delete the key on save. Enum-ish options
-/// store their wire values: effort `low|medium|high` (core `Effort` serde is
-/// lowercase; `None` = auto), approval mode `ask|auto|yolo` (`None` = ask),
+/// store their wire values: effort `none|minimal|low|medium|high|xhigh|max`
+/// (core `Effort` serde is lowercase; `None` = auto, distinct from the
+/// explicit `none`), approval mode `ask|auto|yolo` (`None` = ask),
 /// compaction method `auto|summary|snap` (`None` = auto). Boolean toggles
 /// that default to on use `None` = on, `Some(false)` = off.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -64,7 +65,12 @@ pub(crate) fn fields_from_doc(doc: &Value) -> SettingsFields {
         default_effort: doc
             .get("default_effort")
             .and_then(Value::as_str)
-            .filter(|s| matches!(*s, "low" | "medium" | "high"))
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                )
+            })
             .map(str::to_string),
         default_mode: doc
             .get("default_mode")
@@ -603,6 +609,7 @@ const RAIL_LABELS: [&str; 6] = [
 
 const MODEL_MENU_OPEN: &str = "settings/model-menu/open";
 const WOT_MENU_OPEN: &str = "settings/wot-menu/open";
+const EFFORT_MENU_OPEN: &str = "settings/effort-menu/open";
 
 fn wrap(key: &str, s: &str) -> El {
     rich_text(s, c(TEXT3), body(13.0, 400.0)).key(key.to_string())
@@ -618,16 +625,156 @@ fn toggle_expanded(s: &mut State, key: &str) {
     }
 }
 
-/// Segment option lists with exactly one active entry per stored value
-/// (pure, so the mapping is unit-testable). `None` means the built-in
-/// default: effort auto, mode ask, method auto, vision auto, snap scale 2.
-fn effort_segments(v: Option<&str>) -> [(&'static str, &'static str, bool); 4] {
-    [
-        ("auto", "Auto", v.is_none()),
-        ("low", "Low", v == Some("low")),
-        ("medium", "Medium", v == Some("medium")),
-        ("high", "High", v == Some("high")),
-    ]
+/// Display label for one effort wire value.
+pub(crate) fn effort_wire_label(wire: &str) -> String {
+    match wire {
+        "none" => "Off".to_string(),
+        "minimal" => "Minimal".to_string(),
+        "xhigh" => "XHigh".to_string(),
+        "max" => "Max".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// Built-in ladder used while the daemon's model metadata hasn't arrived
+/// (offline / old daemon): exact verified ladders for the models we know,
+/// else the broad generic ladder. Fallback-until-reply — the connected
+/// path (`ModelEntry` metadata) is exact.
+fn fallback_efforts(model_id: &str) -> Vec<&'static str> {
+    match model_id {
+        "deepseek-v4.1-flash" => vec!["low", "high", "max"],
+        "deepseek-v4-pro" => vec!["high", "max"],
+        _ => vec!["low", "medium", "high", "xhigh", "max"],
+    }
+}
+
+/// The effective effort ladder for a model: its advertised efforts when
+/// metadata is present, the fallback table otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EffortLadder {
+    wires: Vec<String>,
+    /// Metadata from the provider was used (vs the fallback table).
+    known: bool,
+    /// Reasoning model with no effort list ("toggle-only").
+    toggle_only: bool,
+    /// Model that does not reason at all.
+    non_reasoning: bool,
+}
+
+fn effort_ladder(model_id: &str, models: &[ModelEntry]) -> EffortLadder {
+    let id = {
+        let t = model_id.trim();
+        if t.is_empty() { "kimi-k3" } else { t }
+    };
+    if let Some(m) = models.iter().find(|m| m.id == id) {
+        if m.has_metadata {
+            return EffortLadder {
+                toggle_only: m.reasoning && m.efforts.is_empty(),
+                non_reasoning: !m.reasoning,
+                wires: m.efforts.clone(),
+                known: true,
+            };
+        }
+    }
+    EffortLadder {
+        wires: fallback_efforts(id)
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        known: false,
+        toggle_only: false,
+        non_reasoning: false,
+    }
+}
+
+/// One selectable effort entry. `value` is the wire string (`"auto"` for
+/// the unset/Auto entry, which is distinct from the explicit `"none"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EffortOption {
+    pub(crate) value: String,
+    pub(crate) label: String,
+    pub(crate) active: bool,
+    /// The stored effort isn't offered by this model (stale setting).
+    pub(crate) unsupported: bool,
+}
+
+/// Effort options for the SELECTED model (pure, unit-testable): Auto plus
+/// that model's ladder. A stored effort outside the ladder is appended,
+/// flagged unsupported, and active — so the control says so honestly
+/// instead of silently pretending Auto (or some other level) is selected.
+pub(crate) fn effort_options(
+    model_id: &str,
+    models: &[ModelEntry],
+    current: Option<&str>,
+) -> Vec<EffortOption> {
+    let ladder = effort_ladder(model_id, models);
+    let mut out = vec![EffortOption {
+        value: "auto".to_string(),
+        label: "Auto".to_string(),
+        active: current.is_none(),
+        unsupported: false,
+    }];
+    for w in &ladder.wires {
+        out.push(EffortOption {
+            value: w.clone(),
+            label: effort_wire_label(w),
+            active: current == Some(w.as_str()),
+            unsupported: false,
+        });
+    }
+    if let Some(cur) = current {
+        if !ladder.wires.iter().any(|w| w == cur) {
+            out.push(EffortOption {
+                label: format!("{} (unsupported for this model)", effort_wire_label(cur)),
+                value: cur.to_string(),
+                active: true,
+                unsupported: true,
+            });
+        }
+    }
+    out
+}
+
+/// The effort block's summary line for the selected model/current effort.
+fn effort_summary(model_id: &str, models: &[ModelEntry], current: Option<&str>) -> String {
+    let ladder = effort_ladder(model_id, models);
+    if let Some(cur) = current {
+        if !ladder.wires.iter().any(|w| w == cur) {
+            return format!(
+                "{} isn't offered by this model — pick a supported level or Auto.",
+                effort_wire_label(cur)
+            );
+        }
+    }
+    if ladder.toggle_only {
+        return "This model manages its own thinking level.".to_string();
+    }
+    if ladder.non_reasoning {
+        return "Auto only — this model doesn't support thinking levels.".to_string();
+    }
+    "How hard the model thinks by default. Auto leaves it to the model.".to_string()
+}
+
+/// Switching the default model resets an effort the new model doesn't
+/// offer back to Auto (`None`); a supported effort carries over.
+pub(crate) fn effort_after_model_change(
+    new_model: &str,
+    models: &[ModelEntry],
+    current: Option<String>,
+) -> Option<String> {
+    let cur = current?;
+    let ladder = effort_ladder(new_model, models);
+    if ladder.wires.iter().any(|w| w == &cur) {
+        Some(cur)
+    } else {
+        None
+    }
 }
 
 fn mode_segments(v: Option<&str>) -> [(&'static str, &'static str, bool); 3] {
@@ -659,12 +806,11 @@ fn snap_scale_segments(v: Option<u64>) -> [(&'static str, &'static str, bool); 2
 }
 
 /// Model options for the Default-model pill. When the daemon has given
-/// us a list (`State.models`, empty today — the protocol has no
-/// list-models op yet), the menu is that list (plus the currently-set
-/// model first, so a custom saved value stays selectable). While the
-/// list is empty, fall back to the currently-set model plus the two
-/// known fallbacks; new custom names still cannot be typed either way.
-fn model_options(current: &str, known: &[String]) -> Vec<String> {
+/// us a list (`State.models`), the menu is that list (plus the
+/// currently-set model first, so a custom saved value stays selectable).
+/// While the list is empty, fall back to the currently-set model plus the
+/// two known fallbacks; new custom names still cannot be typed either way.
+fn model_options(current: &str, known: &[ModelEntry]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let cur = current.trim();
     if !cur.is_empty() {
@@ -681,7 +827,7 @@ fn model_options(current: &str, known: &[String]) -> Vec<String> {
         }
     } else {
         for m in known {
-            push(m.trim(), &mut out);
+            push(m.id.trim(), &mut out);
         }
     }
     out
@@ -908,6 +1054,10 @@ fn dropdown_menu(
 fn pick_model(s: &mut State, v: &str) {
     touched(s);
     s.settings.default_model.text = v.to_string();
+    // Switching models resets an effort the new model doesn't offer to Auto.
+    let prev = s.settings.default_effort.take();
+    s.settings.default_effort = effort_after_model_change(v, &s.models, prev);
+    s.expanded.remove(EFFORT_MENU_OPEN);
 }
 
 fn pick_wot(s: &mut State, v: &str) {
@@ -926,11 +1076,7 @@ fn pick_wot(s: &mut State, v: &str) {
 
 /// Full-width matched-pill segmented track: one raised pill (keyed
 /// `{key}/selection`, SNAP) flies to the active segment; labels tween.
-fn segmented(
-    key: &str,
-    options: &[(&'static str, &'static str, bool)],
-    setter: fn(&mut State, &str),
-) -> El {
+fn segmented(key: &str, options: &[(&str, &str, bool)], setter: fn(&mut State, &str)) -> El {
     let mut track = row()
         .key(key.to_string())
         .w_full()
@@ -942,7 +1088,7 @@ fn segmented(
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER));
     for (i, (value, label, active)) in options.iter().enumerate() {
-        let (v, l, selected) = (*value, *label, *active);
+        let (v, l, selected) = (value.to_string(), *label, *active);
         let mut seg = el()
             .key(format!("{key}/seg-{i}"))
             .role("button")
@@ -958,7 +1104,7 @@ fn segmented(
             .press_scale(0.97)
             .token_press_motion(motion::INSTANT, motion::SNAP)
             .motion(motion::SNAP)
-            .on_press(move |st: &mut State| setter(st, v));
+            .on_press(move |st: &mut State| setter(st, &v));
         if selected {
             seg = seg.child(
                 el().key("sel-pill")
@@ -1198,18 +1344,19 @@ fn default_wot_value(s: &State) -> String {
 /// Read-only defaults shown on General (S-B5): label + current value for
 /// each Basics-owned default, as plain text — never the editable controls,
 /// which live in Basics only. Pure: display labels come from the same
-/// segment mappings Basics edits through.
+/// mappings Basics edits through.
 fn general_default_values(
     model: &str,
+    models: &[ModelEntry],
     effort: Option<&str>,
     mode: Option<&str>,
     default_wot: &str,
 ) -> [(&'static str, String); 4] {
-    let effort_label = effort_segments(effort)
-        .iter()
-        .find(|o| o.2)
-        .map(|o| o.1)
-        .unwrap_or("Auto");
+    let effort_label = effort_options(model, models, effort)
+        .into_iter()
+        .find(|o| o.active)
+        .map(|o| o.label)
+        .unwrap_or_else(|| "Auto".to_string());
     let mode_label = mode_segments(mode)
         .iter()
         .find(|o| o.2)
@@ -1217,7 +1364,7 @@ fn general_default_values(
         .unwrap_or("Ask");
     [
         ("Default model", model_display(model)),
-        ("Effort", effort_label.to_string()),
+        ("Effort", effort_label),
         ("Approval mode", mode_label.to_string()),
         ("Default wot", default_wot.to_string()),
     ]
@@ -1248,6 +1395,10 @@ fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
             st.expanded.insert(sel_key.clone());
             st.expanded.remove(MODEL_MENU_OPEN);
             st.expanded.remove(WOT_MENU_OPEN);
+            st.expanded.remove(EFFORT_MENU_OPEN);
+            if label == "Basics" {
+                request_models(st);
+            }
         });
     if selected {
         item = item.child(
@@ -1355,10 +1506,49 @@ fn segmented_block(
     key: &str,
     title: &str,
     summary: &str,
-    options: &[(&'static str, &'static str, bool)],
+    options: &[(&str, &str, bool)],
     setter: fn(&mut State, &str),
 ) -> El {
     labelled_block(key, title, summary, segmented(key, options, setter))
+}
+
+/// The Effort block for the selected model. Short ladders (Auto + up to 3
+/// levels) render as segments; longer ones (up to Auto + 6) use the
+/// model-pill dropdown pattern so the Basics card never overflows. A
+/// single-option ladder (toggle-only / non-reasoning) renders one Auto
+/// segment. The summary line carries the toggle-only/stale notes.
+fn effort_block(s: &State, key: &str, summary: &str, options: &[EffortOption]) -> El {
+    if options.len() > 4 {
+        let selected = options.iter().find(|o| o.active).unwrap_or(&options[0]);
+        let menu_opts: Vec<(String, String)> = options
+            .iter()
+            .map(|o| (o.value.clone(), o.label.clone()))
+            .collect();
+        let enabled = dropdown_pill_enabled(options.len(), s.settings.saving);
+        let control = dropdown_pill(
+            "settings-val-effort",
+            "Effort",
+            &selected.label,
+            None,
+            EFFORT_MENU_OPEN,
+            s.expanded.contains(EFFORT_MENU_OPEN),
+            enabled,
+            Some(dropdown_menu(
+                "settings-effort-menu",
+                &menu_opts,
+                &selected.value,
+                set_effort,
+                EFFORT_MENU_OPEN,
+            )),
+        );
+        labelled_block(key, "Effort", summary, control)
+    } else {
+        let tuples: Vec<(&str, &str, bool)> = options
+            .iter()
+            .map(|o| (o.value.as_str(), o.label.as_str(), o.active))
+            .collect();
+        labelled_block(key, "Effort", summary, segmented(key, &tuples, set_effort))
+    }
 }
 
 /// Focus rings (S25/S-C1): text fields drive a TEXT border from the
@@ -1616,7 +1806,8 @@ fn basics_group(s: &State) -> El {
         "yolo" => "Yolo — everything is allowed without asking. Only for disposable workspaces.",
         _ => "Ask — reads and read-only commands run freely; writes and other commands ask first.",
     };
-    let effort = effort_segments(st.default_effort.as_deref());
+    let effort_opts = effort_options(&model_value, &s.models, st.default_effort.as_deref());
+    let effort_help = effort_summary(&model_value, &s.models, st.default_effort.as_deref());
     let mode = mode_segments(st.default_mode.as_deref());
     group(
         "settings-basics",
@@ -1624,13 +1815,7 @@ fn basics_group(s: &State) -> El {
         0,
         vec![
             fields_block,
-            segmented_block(
-                "settings/effort",
-                "Effort",
-                "How hard the model thinks by default. Auto leaves it to the model.",
-                &effort,
-                set_effort,
-            ),
+            effort_block(s, "settings/effort", &effort_help, &effort_opts),
             segmented_block("settings/mode", "Approval mode", mode_help, &mode, set_mode),
         ],
     )
@@ -1823,6 +2008,7 @@ fn general_group(s: &State) -> El {
     let st = &s.settings;
     let values = general_default_values(
         &st.default_model.text,
+        &s.models,
         st.default_effort.as_deref(),
         st.default_mode.as_deref(),
         &default_wot_value(s),
@@ -2337,10 +2523,6 @@ mod tests {
                 .collect()
         }
         // Unset = the documented built-in default segment.
-        assert_eq!(active(&effort_segments(None)), ["auto"]);
-        assert_eq!(active(&effort_segments(Some("low"))), ["low"]);
-        assert_eq!(active(&effort_segments(Some("medium"))), ["medium"]);
-        assert_eq!(active(&effort_segments(Some("high"))), ["high"]);
         assert_eq!(active(&mode_segments(None)), ["ask"]);
         assert_eq!(active(&mode_segments(Some("ask"))), ["ask"]);
         assert_eq!(active(&mode_segments(Some("auto"))), ["auto"]);
@@ -2370,7 +2552,13 @@ mod tests {
         );
         // A real daemon list wins and replaces the fallbacks; the current
         // custom value still leads so it stays selectable.
-        let known = vec!["glm-5.4".to_string(), "kimi-k3".to_string()];
+        let known: Vec<ModelEntry> = ["glm-5.4", "kimi-k3"]
+            .iter()
+            .map(|id| ModelEntry {
+                id: id.to_string(),
+                ..Default::default()
+            })
+            .collect();
         assert_eq!(
             model_options("custom-model", &known),
             ["custom-model", "glm-5.4", "kimi-k3"]
@@ -2421,7 +2609,7 @@ mod tests {
     #[test]
     fn general_default_values_use_the_basics_display_labels() {
         // Unset = built-in defaults, exactly as Basics shows them.
-        let v = general_default_values("", None, None, "Launch Bot");
+        let v = general_default_values("", &[], None, None, "Launch Bot");
         assert_eq!(
             v,
             [
@@ -2431,10 +2619,142 @@ mod tests {
                 ("Default wot", "Launch Bot".to_string()),
             ]
         );
-        let v = general_default_values("glm-5.4", Some("high"), Some("yolo"), "Ops");
+        let v = general_default_values("glm-5.4", &[], Some("high"), Some("yolo"), "Ops");
         assert_eq!(v[0], ("Default model", "glm-5.4".to_string()));
         assert_eq!(v[1], ("Effort", "High".to_string()));
         assert_eq!(v[2], ("Approval mode", "Yolo".to_string()));
         assert_eq!(v[3], ("Default wot", "Ops".to_string()));
+    }
+
+    fn meta_entry(id: &str, efforts: &[&str], reasoning: bool) -> ModelEntry {
+        ModelEntry {
+            id: id.to_string(),
+            efforts: efforts.iter().map(|s| s.to_string()).collect(),
+            reasoning,
+            context: Some(1_000_000),
+            has_metadata: true,
+        }
+    }
+
+    fn opt_values(opts: &[EffortOption]) -> Vec<&str> {
+        opts.iter().map(|o| o.value.as_str()).collect()
+    }
+
+    #[test]
+    fn effort_options_follow_the_selected_models_ladder() {
+        let models = vec![
+            meta_entry("deepseek-v4.1-flash", &["low", "high", "max"], true),
+            meta_entry("deepseek-v4-pro", &["high", "max"], true),
+            meta_entry(
+                "gpt-6-luna",
+                &["none", "low", "medium", "high", "xhigh", "max"],
+                true,
+            ),
+            meta_entry("toggle-model", &[], true),
+            meta_entry("embed-model", &[], false),
+        ];
+        // DeepSeek Flash: no medium, has max.
+        let opts = effort_options("deepseek-v4.1-flash", &models, Some("high"));
+        assert_eq!(opt_values(&opts), ["auto", "low", "high", "max"]);
+        assert_eq!(opts[2].label, "High");
+        assert!(opts[2].active && !opts[0].active);
+        // Pro: high/max only.
+        let opts = effort_options("deepseek-v4-pro", &models, None);
+        assert_eq!(opt_values(&opts), ["auto", "high", "max"]);
+        assert!(opts[0].active);
+        // Longest ladder: labels none->Off, xhigh->XHigh, max->Max.
+        let opts = effort_options("gpt-6-luna", &models, Some("none"));
+        assert_eq!(
+            opt_values(&opts),
+            ["auto", "none", "low", "medium", "high", "xhigh", "max"]
+        );
+        let labels: Vec<&str> = opts.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Auto", "Off", "Low", "Medium", "High", "XHigh", "Max"]
+        );
+        assert!(
+            opts[1].active,
+            "explicit none is active, distinct from Auto"
+        );
+        // Toggle-only reasoning: Auto only + the manages-its-own note.
+        let opts = effort_options("toggle-model", &models, None);
+        assert_eq!(opt_values(&opts), ["auto"]);
+        assert_eq!(
+            effort_summary("toggle-model", &models, None),
+            "This model manages its own thinking level."
+        );
+        // Non-reasoning: Auto only.
+        let opts = effort_options("embed-model", &models, None);
+        assert_eq!(opt_values(&opts), ["auto"]);
+        assert!(effort_summary("embed-model", &models, None).contains("Auto only"));
+    }
+
+    #[test]
+    fn effort_options_fallback_ladders_until_metadata_arrives() {
+        // No daemon list yet: exact built-in ladders for the verified two,
+        // generic broad ladder for everything else.
+        assert_eq!(
+            opt_values(&effort_options("deepseek-v4.1-flash", &[], None)),
+            ["auto", "low", "high", "max"]
+        );
+        assert_eq!(
+            opt_values(&effort_options("deepseek-v4-pro", &[], None)),
+            ["auto", "high", "max"]
+        );
+        assert_eq!(
+            opt_values(&effort_options("some-other-model", &[], None)),
+            ["auto", "low", "medium", "high", "xhigh", "max"]
+        );
+        // Empty model id = the built-in kimi-k3 fallback (generic ladder).
+        assert_eq!(
+            opt_values(&effort_options("", &[], None)),
+            ["auto", "low", "medium", "high", "xhigh", "max"]
+        );
+    }
+
+    #[test]
+    fn stale_effort_is_flagged_unsupported_and_reset_on_model_switch() {
+        let models = vec![meta_entry(
+            "deepseek-v4.1-flash",
+            &["low", "high", "max"],
+            true,
+        )];
+        // Stored "medium" is not in Flash's ladder: flagged, active, honest.
+        let opts = effort_options("deepseek-v4.1-flash", &models, Some("medium"));
+        let stale = opts.last().unwrap();
+        assert_eq!(stale.value, "medium");
+        assert!(stale.unsupported && stale.active);
+        assert_eq!(stale.label, "Medium (unsupported for this model)");
+        assert!(!opts[0].active, "Auto must not pretend to be selected");
+        let summary = effort_summary("deepseek-v4.1-flash", &models, Some("medium"));
+        assert!(summary.contains("isn't offered by this model"), "{summary}");
+        // Switching to that model resets the stale effort to Auto...
+        assert_eq!(
+            effort_after_model_change("deepseek-v4.1-flash", &models, Some("medium".to_string())),
+            None
+        );
+        // ...while a supported effort carries over.
+        assert_eq!(
+            effort_after_model_change("deepseek-v4.1-flash", &models, Some("max".to_string())),
+            Some("max".to_string())
+        );
+        // And Auto stays Auto.
+        assert_eq!(
+            effort_after_model_change("deepseek-v4.1-flash", &models, None),
+            None
+        );
+    }
+
+    #[test]
+    fn settings_parse_accepts_the_full_effort_vocabulary() {
+        for wire in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            let f = fields_from_doc(&json!({ "default_effort": wire }));
+            assert_eq!(f.default_effort.as_deref(), Some(wire), "{wire}");
+        }
+        // Unknown values still fall back to unset (whole-value test above
+        // covers "xlarge" -> None).
+        let weird = fields_from_doc(&json!({ "default_effort": "turbo" }));
+        assert_eq!(weird.default_effort, None);
     }
 }

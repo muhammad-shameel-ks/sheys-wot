@@ -205,6 +205,10 @@ impl Conn {
             Op::Subscribe { session, since_seq } => {
                 self.subscribe(req_id, session, since_seq).await
             }
+            Op::ListModels => {
+                let models = self.daemon.list_model_infos().await;
+                self.send(ServerMessage::Models { req_id, models }).await
+            }
             Op::Dream { bot } => match self.daemon.dream(&bot).await {
                 Ok(report) => self.send(ServerMessage::Dreamed { req_id, report }).await,
                 Err(e) => self.error(Some(req_id), e.code, e.message).await,

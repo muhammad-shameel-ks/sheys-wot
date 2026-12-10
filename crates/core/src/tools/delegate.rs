@@ -21,7 +21,7 @@ use crate::llm::ToolSpec;
 pub struct SubSpec {
     /// Model id (e.g. a cheaper one for exploration).
     pub model: Option<String>,
-    /// `low` | `medium` | `high` | `auto`.
+    /// `none` | `minimal` | `low` | `medium` | `high` | `xhigh` | `max` | `auto`.
     pub effort: Option<String>,
     /// Tool names the sub-agent may use (already expanded from presets); `None` = all it can have.
     pub tools: Option<Vec<String>>,
@@ -150,7 +150,7 @@ impl Tool for DelegateTool {
                     "task": {"type": "string", "description": "start: the complete task"},
                     "wait": {"type": "boolean", "description": "start: wait for the report (default true)"},
                     "model": {"type": "string", "description": "start: model id for the sub-agent (default: yours)"},
-                    "effort": {"type": "string", "enum": ["auto", "low", "medium", "high"], "description": "start: thinking effort (default: yours)"},
+                    "effort": {"type": "string", "enum": ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "start: thinking effort (default: yours; availability depends on the model)"},
                     "tools": {"type": "array", "items": {"type": "string"}, "description": "start: tools it may use: read_only (preset) or any of read, write, edit, bash, memory, skill, http, react, mcp_tools (all your MCP tools), mcp__<server> (one server's tools). Default: all"},
                     "id": {"type": "string", "description": "get / cancel: the run id"}
                 },
