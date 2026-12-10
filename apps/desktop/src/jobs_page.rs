@@ -74,6 +74,16 @@ pub struct JobsState {
     /// Job ids armed for delete confirmation (second tap deletes).
     pub armed_delete: HashSet<String>,
     /// Demo rows were seeded (or real data fetched): don't reseed over edits.
+    /// V3 global rail: open state, drill level (1 routines / 2 runs / 3 detail), selections.
+    pub rail_open: bool,
+    pub rail_level: u32,
+    pub selected_job: Option<String>,
+    pub selected_run: Option<String>,
+    /// Jobs table live search.
+    pub query: TextEdit,
+    /// Poll-clock (`State.clock_t`) of the last jobs/runs refresh, so the
+    /// ~10s freshness poll in `main::poll` can pace itself.
+    pub last_refresh_t: f64,
     pub seeded: bool,
 }
 
@@ -90,6 +100,12 @@ impl Default for JobsState {
             runs: Vec::new(),
             expanded: HashSet::new(),
             armed_delete: HashSet::new(),
+            rail_open: false,
+            rail_level: 1,
+            selected_job: None,
+            selected_run: None,
+            query: TextEdit::new(""),
+            last_refresh_t: -100.0,
             seeded: false,
         }
     }
@@ -113,6 +129,7 @@ fn owner_bot(s: &State) -> String {
 }
 
 fn refresh(s: &mut State) {
+    s.jobs.last_refresh_t = s.clock_t;
     if !s.connected {
         return;
     }
@@ -124,21 +141,38 @@ fn refresh(s: &mut State) {
 }
 
 fn seed_demo(j: &mut JobsState) {
+    // Demo-only rows (offline): bot matches the demo state's display wot
+    // (`launch-bot`) so the rail's current-bot filter is populated.
     j.seeded = true;
     let now = now_ms();
     let jobs_json = serde_json::json!([
         {
-            "id": "j1", "bot": "default", "name": "Daily briefing", "kind": "agent",
+            "id": "j1", "bot": "launch-bot", "name": "Daily briefing", "kind": "agent",
             "cron": "0 9 * * *", "task": "Summarize overnight mail and post the briefing",
             "script": "", "secrets": [], "enabled": true,
             "next_run_ms": now + 86_400_000, "last_status": "succeeded",
             "last_run_ms": now - 86_400_000, "last_summary": "Posted to #daily"
         },
         {
-            "id": "j2", "bot": "default", "name": "Disk cleanup", "kind": "script",
+            "id": "j3", "bot": "launch-bot", "name": "Overnight sourcing", "kind": "agent",
+            "cron": "0 1 * * *", "task": "Collect overnight leads and draft outreach notes",
+            "script": "", "secrets": [], "enabled": true,
+            "next_run_ms": now + 18_000_000, "last_status": "succeeded",
+            "last_run_ms": now - 18_000_000, "last_summary": "12 leads drafted"
+        },
+        {
+            "id": "j2", "bot": "launch-bot", "name": "Disk cleanup", "kind": "script",
             "cron": "0 3 * * 0", "task": "",
-            "script": "df -h; find /tmp -mtime +30 -delete", "secrets": [],
-            "enabled": false, "next_run_ms": null, "last_status": null,
+            "script": "#!/bin/sh\nset -eu\ndf -h / /tmp\nfind /tmp -type f -mtime +30 -delete\ndu -sh /tmp",
+            "secrets": [], "enabled": true,
+            "next_run_ms": now + 259_200_000, "last_status": "succeeded",
+            "last_run_ms": now - 172_800_000, "last_summary": "exit 0 · /tmp cleaned 1.2G"
+        },
+        {
+            "id": "j4", "bot": "launch-bot", "name": "Inbox sweep", "kind": "agent",
+            "cron": "30 8 * * 1-5", "task": "Triage unread mail and flag anything urgent",
+            "script": "", "secrets": [], "enabled": false,
+            "next_run_ms": null, "last_status": null,
             "last_run_ms": null, "last_summary": null
         }
     ]);
@@ -148,17 +182,44 @@ fn seed_demo(j: &mut JobsState) {
         .unwrap_or_default();
     let runs_json = serde_json::json!([
         {
-            "id": "r1", "bot": "default", "kind": "job", "job_id": "j1",
-            "name": "Daily briefing", "task": "Summarize overnight mail…",
+            "id": "r1", "bot": "launch-bot", "kind": "job", "job_id": "j1",
+            "name": "Daily briefing", "task": "Summarize overnight mail and post the briefing",
             "status": "running", "report": "", "session": "run-session-1",
-            "parent_session": null, "started_ms": now, "finished_ms": null
+            "parent_session": null, "started_ms": now - 240_000, "finished_ms": null
         },
         {
-            "id": "r2", "bot": "default", "kind": "job", "job_id": "j2",
-            "name": "Disk cleanup", "task": "df -h; find /tmp -mtime +30 -delete",
-            "status": "succeeded", "report": "exit 0\n/tmp cleaned 1.2G",
+            "id": "r4", "bot": "launch-bot", "kind": "job", "job_id": "j3",
+            "name": "Overnight sourcing", "task": "Collect overnight leads and draft outreach notes",
+            "status": "succeeded",
+            "report": "STATUS: success - 12 leads collected and outreach notes drafted.",
+            "session": "run-session-4",
+            "parent_session": null,
+            "started_ms": now - 18_000_000, "finished_ms": now - 17_820_000
+        },
+        {
+            "id": "r3", "bot": "launch-bot", "kind": "job", "job_id": "j1",
+            "name": "Daily briefing", "task": "Summarize overnight mail and post the briefing",
+            "status": "succeeded",
+            "report": "STATUS: success - Posted the morning briefing to #daily.\n\nOvernight mail summarized: 14 threads, 3 needing a reply (flagged in the transcript).",
+            "session": "run-session-3",
+            "parent_session": null,
+            "started_ms": now - 86_400_000, "finished_ms": now - 86_220_000
+        },
+        {
+            "id": "r2", "bot": "launch-bot", "kind": "job", "job_id": "j2",
+            "name": "Disk cleanup", "task": "script: #!/bin/sh",
+            "status": "succeeded",
+            "report": "exit 0\n$ df -h / /tmp\nFilesystem  Size  Used Avail Use%\n/dev/disk3s1  460G  310G  130G  71% /\n/tmp cleaned 1.2G\nDone.",
             "session": null, "parent_session": null,
-            "started_ms": now - 86_400_000, "finished_ms": now - 86_400_000 + 60_000
+            "started_ms": now - 172_800_000, "finished_ms": now - 172_752_000
+        },
+        {
+            "id": "r5", "bot": "launch-bot", "kind": "job", "job_id": "j2",
+            "name": "Disk cleanup", "task": "script: #!/bin/sh",
+            "status": "failed",
+            "report": "exit 1\nfind: /tmp/private: permission denied",
+            "session": null, "parent_session": null,
+            "started_ms": now - 259_200_000, "finished_ms": now - 259_140_000
         }
     ]);
     j.runs = runs_json
@@ -167,6 +228,13 @@ fn seed_demo(j: &mut JobsState) {
         .unwrap_or_default();
     j.armed_delete.clear();
     j.expanded.clear();
+}
+
+/// Freshness entry for the shell poll (`main::poll`): re-list jobs/runs
+/// when the rail is open or the Jobs page is visible. No-op offline (the
+/// demo seed is local), so demo scenes never churn.
+pub fn refresh_now(s: &mut State) {
+    refresh(s);
 }
 
 pub fn on_open(s: &mut State) {
@@ -333,9 +401,10 @@ fn submit_create(s: &mut State) {
     }
 }
 
-/// Epoch milliseconds -> `"YYYY-MM-DD HH:MM"` (UTC), via a civil-from-days
-/// conversion (Howard Hinnant's algorithm) on the day count.
-fn fmt_ms(ms: i64) -> String {
+/// Civil parts `(year, month, day, hour, minute)` (UTC) for epoch
+/// milliseconds, via a civil-from-days conversion (Howard Hinnant's
+/// algorithm) on the day count.
+fn civil_ms(ms: i64) -> (i64, i64, i64, i64, i64) {
     let secs = ms.div_euclid(1_000);
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400);
@@ -353,7 +422,55 @@ fn fmt_ms(ms: i64) -> String {
     if month <= 2 {
         year += 1;
     }
+    (year, month, day, hour, minute)
+}
+
+/// Epoch milliseconds -> `"YYYY-MM-DD HH:MM"` (UTC).
+fn fmt_ms(ms: i64) -> String {
+    let (year, month, day, hour, minute) = civil_ms(ms);
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+/// Epoch milliseconds -> `"Dec 11"` (UTC): the short date for squeezed
+/// table sublines, where the full `fmt_ms` stamp would ellipsis-truncate.
+fn fmt_ms_short_date(ms: i64) -> String {
+    let (_, month, day, _, _) = civil_ms(ms);
+    let mon = match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    };
+    format!("{mon} {day}")
+}
+
+/// Epoch milliseconds -> `"Dec 11 \u{00b7} 9 AM"` (UTC; minutes shown only
+/// when non-zero): fits the Name subline beside the docked rail.
+fn fmt_ms_short(ms: i64) -> String {
+    let (_, _, _, hour, minute) = civil_ms(ms);
+    let (hh, ap) = if hour == 0 {
+        (12, "AM")
+    } else if hour < 12 {
+        (hour, "AM")
+    } else if hour == 12 {
+        (12, "PM")
+    } else {
+        (hour - 12, "PM")
+    };
+    let time = if minute == 0 {
+        format!("{hh} {ap}")
+    } else {
+        format!("{hh}:{minute:02} {ap}")
+    };
+    format!("{} \u{00b7} {time}", fmt_ms_short_date(ms))
 }
 
 fn field_label(label: &str, key: &str) -> El {
@@ -368,7 +485,7 @@ fn field_label(label: &str, key: &str) -> El {
 /// `incomplete`/`cancelled` (muted).
 fn status_pill(status: &str, prefix: &str) -> El {
     let (bg, fg) = match status {
-        "running" => ("#14b8a633", "#3ee6d2"),
+        "running" => ("#14b8a633", TEXT),
         "succeeded" => ("#3ddc8426", GREEN_OK),
         "failed" => ("#ff5f5726", RED),
         "blocked" => ("#f5a62326", AMBER),
@@ -408,418 +525,1500 @@ fn kind_pill(kind: &str, key: String) -> El {
         .child(text(label).font(body(11.0, 600.0)).color(c(TEXT2)))
 }
 
-fn job_card(s: &State, job: &JobRow, idx: usize) -> El {
-    let armed = s.jobs.armed_delete.contains(&job.id);
-    let mut card = col()
-        .key(format!("job/{}", job.id))
-        .w_full()
-        .radius(18.0)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
-        .px(16.0)
-        .py(14.0)
-        .gap(8.0)
-        .motion(motion::SNAP)
-        .transition(enter_snap())
-        .enter_in_instant()
-        .enter_delay((idx.min(8) as f32) * 0.04);
+// ---------------------------------------------------------------------------
+// Winner (V3 iteration): global right rail DOCKED in the shell row after
+// the main pane (300px third column; Chat transcript/composer narrow into
+// the middle column and stay usable, the Jobs table squeezes beside it).
+// Rail drill: L1 routines -> L2 runs -> L3 run detail.
 
-    card = card.child(
-        row()
-            .key(format!("job-head/{}", job.id))
-            .w_full()
-            .gap(10.0)
-            .center_y()
-            .child(
-                text(job.name.clone())
-                    .key(format!("job-name/{}", job.id))
-                    .font(body(15.0, 600.0))
-                    .color(c(TEXT))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(kind_pill(&job.kind, format!("job-kind-pill/{}", job.id)))
-            .child(
-                el().key(format!("job-enabled-dot/{}", job.id))
-                    .label(if job.enabled { "Enabled" } else { "Paused" })
-                    .size(8.0, 8.0)
-                    .radius(4.0)
-                    .fill(if job.enabled {
-                        c(GREEN_OK)
-                    } else {
-                        c("#3a3a3a")
-                    }),
-            )
-            .child(
-                text(if job.enabled { "On" } else { "Paused" }.to_string())
-                    .font(body(11.5, 400.0))
-                    .color(c(TEXT3)),
-            ),
+/// Human schedule for the common cron shapes; anything else falls back to
+/// the raw cron string (client-side only — the wire has no human form).
+fn human_schedule(cron: &str) -> String {
+    let f: Vec<&str> = cron.split_whitespace().collect();
+    if f.len() != 5 {
+        return cron.to_string();
+    }
+    let (minute, hour, dom, month, dow) = (f[0], f[1], f[2], f[3], f[4]);
+    let Ok(hour_n) = hour.parse::<i64>() else {
+        return cron.to_string();
+    };
+    let Ok(min_n) = minute.parse::<i64>() else {
+        return cron.to_string();
+    };
+    let (hh, ap) = if hour_n == 0 {
+        (12, "AM")
+    } else if hour_n < 12 {
+        (hour_n, "AM")
+    } else if hour_n == 12 {
+        (12, "PM")
+    } else {
+        (hour_n - 12, "PM")
+    };
+    let time = format!("{hh}:{min_n:02} {ap}");
+    if dom == "*" && month == "*" && dow == "*" {
+        if hour_n < 5 {
+            return format!("Nightly {time}");
+        }
+        return format!("Daily {time}");
+    }
+    if dom == "*" && month == "*" {
+        return match dow {
+            "0" | "7" => format!("Weekly Sun {time}"),
+            "1" => format!("Weekly Mon {time}"),
+            "2" => format!("Weekly Tue {time}"),
+            "3" => format!("Weekly Wed {time}"),
+            "4" => format!("Weekly Thu {time}"),
+            "5" => format!("Weekly Fri {time}"),
+            "6" => format!("Weekly Sat {time}"),
+            "1-5" | "1,2,3,4,5" => format!("Weekdays {time}"),
+            "0,6" | "6,0" => format!("Weekends {time}"),
+            _ => cron.to_string(),
+        };
+    }
+    cron.to_string()
+}
+
+fn duration_str(started_ms: i64, finished_ms: Option<i64>) -> String {
+    let end = finished_ms.unwrap_or_else(now_ms);
+    let secs = ((end - started_ms) / 1000).max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn dot_for_status(status: &str) -> El {
+    match status {
+        "running" => status_dot("running"),
+        "succeeded" => el().size(8.0, 8.0).radius(4.0).fill(c(GREEN_OK)).shrink(),
+        "failed" => el().size(8.0, 8.0).radius(4.0).fill(c(RED)).shrink(),
+        "blocked" => el().size(8.0, 8.0).radius(4.0).fill(c(AMBER)).shrink(),
+        other => el()
+            .key(format!("status-dot-{other}"))
+            .size(8.0, 8.0)
+            .radius(4.0)
+            .fill(c("#3a3a3a"))
+            .shrink(),
+    }
+}
+
+/// Derived running state: `JobInfo.last_status` still describes the previous
+/// finished run while one is in flight, so it comes from the runs list.
+fn job_is_running(s: &State, job_id: &str) -> bool {
+    s.jobs
+        .runs
+        .iter()
+        .any(|r| r.job_id.as_deref() == Some(job_id) && r.status == "running")
+}
+
+fn set_job_enabled(s: &mut State, id: &str, next: bool) {
+    if !s.connected {
+        if let Some(j) = s.jobs.jobs.iter_mut().find(|x| x.id == id) {
+            j.enabled = next;
+        }
+    } else {
+        let _ = send_op(
+            s,
+            serde_json::json!({ "type": "set_job", "id": id, "enabled": next }),
+        );
+        refresh(s);
+    }
+}
+
+fn run_job_now(s: &mut State, job: &JobRow) {
+    let (id, bot, name, kind) = (
+        job.id.clone(),
+        job.bot.clone(),
+        job.name.clone(),
+        job.kind.clone(),
     );
-
-    card = card.child(
-        row()
-            .key(format!("job-meta/{}", job.id))
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(format!("@{}", job.bot))
-                    .font(body(12.5, 500.0))
-                    .color(c(MENTION))
-                    .shrink(),
-            )
-            .child(
-                text(job.cron.clone())
-                    .font(body(12.5, 400.0).mono())
-                    .color(c(TEXT2))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            ),
-    );
-
-    let snippet = if job.kind == "script" && !job.script.trim().is_empty() {
+    let task = if kind == "script" {
         job.script.clone()
     } else {
         job.task.clone()
     };
-    if !snippet.trim().is_empty() {
-        let snippet_font = if job.kind == "script" {
-            body(12.5, 400.0).mono()
+    if !s.connected {
+        s.jobs.runs.insert(
+            0,
+            RunRow {
+                id: format!("run-{}", now_ms()),
+                bot,
+                kind: "job".to_string(),
+                job_id: Some(id),
+                name,
+                task,
+                status: "running".to_string(),
+                report: String::new(),
+                session: if kind == "agent" {
+                    Some(format!("run-session-{}", now_ms()))
+                } else {
+                    None
+                },
+                started_ms: now_ms(),
+                finished_ms: None,
+            },
+        );
+    } else {
+        let _ = send_op(s, serde_json::json!({ "type": "run_job", "id": id }));
+        refresh(s);
+    }
+}
+
+fn delete_job_armed(s: &mut State, id: &str) {
+    if !s.jobs.armed_delete.contains(id) {
+        s.jobs.armed_delete.insert(id.to_string());
+        return;
+    }
+    s.jobs.armed_delete.remove(id);
+    if s.jobs.selected_job.as_deref() == Some(id) {
+        s.jobs.selected_job = None;
+        s.jobs.selected_run = None;
+        s.jobs.rail_level = 1;
+    }
+    if !s.connected {
+        s.jobs.jobs.retain(|x| x.id != id);
+        s.jobs.runs.retain(|x| x.job_id.as_deref() != Some(id));
+    } else {
+        let _ = send_op(s, serde_json::json!({ "type": "delete_job", "id": id }));
+        refresh(s);
+    }
+}
+
+fn cancel_run_now(s: &mut State, id: &str) {
+    if !s.connected {
+        if let Some(r) = s.jobs.runs.iter_mut().find(|x| x.id == id) {
+            r.status = "cancelled".to_string();
+            r.finished_ms = Some(now_ms());
+        }
+    } else {
+        let _ = send_op(s, serde_json::json!({ "type": "cancel_run", "id": id }));
+        refresh(s);
+    }
+}
+
+/// Open the V3 rail, fetching/seeding its data (the rail now lives outside
+/// the Jobs page, so page-open seeding alone is not enough).
+pub fn open_rail(s: &mut State) {
+    s.jobs.rail_open = true;
+    if !s.connected {
+        if !s.jobs.seeded {
+            seed_demo(&mut s.jobs);
+        }
+    } else {
+        s.jobs.seeded = true;
+        refresh(s);
+    }
+}
+
+pub fn toggle_rail(s: &mut State) {
+    if s.jobs.rail_open {
+        s.jobs.rail_open = false;
+    } else {
+        open_rail(s);
+    }
+}
+
+/// Demo-scene entry: seed (offline) and preset the rail drill state.
+pub fn show_rail_scene(s: &mut State, level: u32, job: Option<&str>, run: Option<&str>) {
+    if !s.jobs.seeded {
+        seed_demo(&mut s.jobs);
+    }
+    s.jobs.rail_open = true;
+    s.jobs.rail_level = level;
+    s.jobs.selected_job = job.map(|x| x.to_string());
+    s.jobs.selected_run = run.map(|x| x.to_string());
+}
+
+fn rail_close_btn(key: &str) -> El {
+    el().key(key.to_string())
+        .role("button")
+        .label("Close routines".to_string())
+        .size(32.0, 32.0)
+        .center()
+        .radius(16.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .hover_fill(c(BUBBLE_BOT))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .shrink()
+        .on_press(|st: &mut State| {
+            st.jobs.rail_open = false;
+        })
+        .child(delete_icon(&format!("{key}-x"), TEXT2))
+}
+
+/// Rail-header gear: a real handler — it navigates to the Jobs page (the
+/// management surface for this wot's jobs/table/create). The rail stays
+/// docked beside it.
+fn rail_gear_btn(key: &str) -> El {
+    el().key(key.to_string())
+        .role("button")
+        .label("Manage routines in Jobs".to_string())
+        .size(32.0, 32.0)
+        .center()
+        .radius(16.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .hover_fill(c(BUBBLE_BOT))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .shrink()
+        .on_press(|st: &mut State| {
+            st.page = Page::Jobs;
+        })
+        .child(settings_gear(&format!("{key}-icon"), TEXT2))
+}
+
+fn rail_back_row(key: &str, label: &str, target_level: u32) -> El {
+    el().key(key.to_string())
+        .role("button")
+        .label(label.to_string())
+        .h(32.0)
+        .px(8.0)
+        .center_y()
+        .radius(8.0)
+        .hover_fill(c(SURFACE2))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .on_press(move |st: &mut State| {
+            st.jobs.rail_level = target_level;
+            if target_level == 1 {
+                st.jobs.selected_run = None;
+            }
+        })
+        .child(
+            text(label.to_string())
+                .font(body(13.5, 600.0))
+                .color(c(TEXT2)),
+        )
+}
+
+/// The run the L1 preview card shows: this wot's currently running job run
+/// if any, else its latest finished job run. Delegate runs (`job_id` none)
+/// never preview on the wot's computer.
+fn preview_run(s: &State, owner: &str) -> Option<RunRow> {
+    let mut job_runs = s
+        .jobs
+        .runs
+        .iter()
+        .filter(|r| r.bot == owner && r.kind == "job" && r.job_id.is_some());
+    job_runs
+        .clone()
+        .find(|r| r.status == "running")
+        .cloned()
+        .or_else(|| job_runs.next().cloned())
+}
+
+/// L1 preview card (reference anatomy, honest translation — there is no
+/// bot desktop screen to screenshot, so the card shows the run itself):
+/// routine name + kind pill, status (pulsing dot + elapsed while running),
+/// a 2–3 line excerpt (script output tail in mono; agent report), and a
+/// right-aligned real action under the card. Never "Take control".
+fn rail_preview(s: &State, owner: &str) -> Option<El> {
+    let run = preview_run(s, owner)?;
+    let job: Option<JobRow> = run
+        .job_id
+        .as_ref()
+        .and_then(|id| s.jobs.jobs.iter().find(|j| &j.id == id))
+        .cloned();
+    let is_script = job.as_ref().is_some_and(|j| j.kind == "script");
+    let kind_label = job.as_ref().map(|j| j.kind.clone()).unwrap_or_else(|| {
+        if is_script {
+            "script".into()
         } else {
-            body(13.0, 400.0)
-        };
-        card = card.child(
-            text(snippet)
-                .key(format!("job-snippet/{}", job.id))
-                .font(snippet_font)
-                .color(c(TEXT2))
-                .w_full()
-                .max_lines(2),
-        );
-    }
-
-    if !job.secrets.is_empty() {
-        card = card.child(
-            text(format!("Secrets: {}", job.secrets.join(", ")))
-                .key(format!("job-secrets/{}", job.id))
-                .font(body(11.5, 400.0).mono())
-                .color(c(MUTED))
-                .w_full()
-                .max_lines(1),
-        );
-    }
-
-    if let Some(status) = &job.last_status {
-        let mut srow = row()
-            .key(format!("job-last/{}", job.id))
+            "agent".into()
+        }
+    });
+    let running = run.status == "running";
+    let status_text = if running {
+        format!("Running \u{00b7} {}", duration_str(run.started_ms, None))
+    } else {
+        prettify(&run.status)
+    };
+    let excerpt: String = if is_script {
+        if run.report.trim().is_empty() {
+            "No output yet \u{2014} output lands when the run finishes.".to_string()
+        } else {
+            let lines: Vec<&str> = run.report.lines().collect();
+            if lines.len() > 3 {
+                lines[lines.len() - 3..].join("\n")
+            } else {
+                run.report.clone()
+            }
+        }
+    } else if !run.report.trim().is_empty() {
+        run.report.clone()
+    } else if running {
+        job.as_ref()
+            .map(|j| j.task.clone())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "No report yet \u{2014} the run is still going.".to_string())
+    } else {
+        "No report yet.".to_string()
+    };
+    let excerpt_el = if is_script {
+        text(excerpt)
+            .key("jobs-rail-preview-excerpt")
+            .font(body(12.5, 400.0).mono())
+            .color(c(TEXT2))
             .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(status_pill(status, &format!("job/{}", job.id)));
-        if let Some(summary) = &job.last_summary {
-            if !summary.trim().is_empty() {
-                srow = srow.child(
-                    text(summary.clone())
-                        .key(format!("job-last-summary/{}", job.id))
-                        .font(body(12.5, 400.0))
-                        .color(c(TEXT2))
+            .max_lines(3)
+    } else {
+        text(excerpt)
+            .key("jobs-rail-preview-excerpt")
+            .font(body(13.0, 400.0))
+            .color(c(TEXT2))
+            .w_full()
+            .max_lines(3)
+    };
+    let card = col()
+        .key("jobs-rail-preview")
+        .w_full()
+        .px(12.0)
+        .py(12.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .child(
+            row()
+                .key("jobs-rail-preview-head")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(run.name.clone())
+                        .key("jobs-rail-preview-name")
+                        .font(body(14.0, 600.0))
+                        .color(c(TEXT))
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
-                        .max_lines(2),
-                );
-            }
+                        .truncate(),
+                )
+                .child(kind_pill(&kind_label, "jobs-rail-preview-kind".to_string())),
+        )
+        .child(
+            row()
+                .key("jobs-rail-preview-status")
+                .gap(8.0)
+                .center_y()
+                .child(if running {
+                    status_dot("running")
+                } else {
+                    dot_for_status(&run.status)
+                })
+                .child(
+                    text(status_text)
+                        .key("jobs-rail-preview-status-text")
+                        .font(body(13.0, 500.0))
+                        .color(c(TEXT2)),
+                ),
+        )
+        .child(excerpt_el);
+    // Real action under the card, right-aligned: agent runs open their
+    // transcript (the rail stays docked beside the chat column); script
+    // runs drill this rail to the run detail (L3, with script + output).
+    let session = run.session.clone().filter(|x| !x.is_empty());
+    let action: El = if !is_script {
+        if let Some(sess) = session {
+            pill_button(
+                "jobs-rail-preview-open".to_string(),
+                "Open transcript".to_string(),
+                true,
+                move |st: &mut State| {
+                    crate::open_session_by_id(st, &sess);
+                },
+            )
+        } else {
+            let (jid, rid) = preview_view_ids(&run);
+            pill_button(
+                "jobs-rail-preview-view".to_string(),
+                "View run".to_string(),
+                false,
+                move |st: &mut State| {
+                    st.jobs.selected_job = jid.clone();
+                    st.jobs.selected_run = Some(rid.clone());
+                    st.jobs.rail_level = 3;
+                },
+            )
         }
-        card = card.child(srow);
-    } else if let Some(summary) = &job.last_summary {
+    } else {
+        let (jid, rid) = preview_view_ids(&run);
+        pill_button(
+            "jobs-rail-preview-view".to_string(),
+            "View run".to_string(),
+            false,
+            move |st: &mut State| {
+                st.jobs.selected_job = jid.clone();
+                st.jobs.selected_run = Some(rid.clone());
+                st.jobs.rail_level = 3;
+            },
+        )
+    };
+    Some(
+        col()
+            .key("jobs-rail-preview-wrap")
+            .w_full()
+            .gap(8.0)
+            .child(card)
+            .child(
+                row()
+                    .key("jobs-rail-preview-action-row")
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .justify_end()
+                    .child(action),
+            ),
+    )
+}
+
+fn preview_view_ids(run: &RunRow) -> (Option<String>, String) {
+    (run.job_id.clone(), run.id.clone())
+}
+
+fn rail_section_label(key: &str, label: &str) -> El {
+    text(label.to_string())
+        .key(key.to_string())
+        .mt(8.0)
+        .mb(4.0)
+        .font(body(13.0, 600.0))
+        .color(c(TEXT3))
+}
+
+fn rail_l1(s: &State) -> El {
+    let owner = owner_bot(s);
+    let mut panel_col = col().key("jobs-rail-l1").w_full().gap(4.0);
+    if let Some(preview) = rail_preview(s, &owner) {
+        panel_col = panel_col.child(preview);
+    }
+    let running: Vec<RunRow> = s
+        .jobs
+        .runs
+        .iter()
+        .filter(|r| {
+            r.bot == owner && r.status == "running" && r.job_id.is_some() && r.kind == "job"
+        })
+        .cloned()
+        .collect();
+    if !running.is_empty() {
+        panel_col = panel_col.child(rail_section_label("jobs-rail-running-label", "Running"));
+        for run in &running {
+            let jid = run.job_id.clone().unwrap_or_default();
+            let rid = run.id.clone();
+            let meta = format!("running {}", duration_str(run.started_ms, None));
+            panel_col = panel_col.child(
+                row()
+                    .key(format!("jobs-rail-running/{}", run.id))
+                    .role("button")
+                    .label(run.name.clone())
+                    .w_full()
+                    .px(8.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(10.0)
+                    .hover_fill(c(SURFACE2))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .on_press(move |st: &mut State| {
+                        st.jobs.selected_job = Some(jid.clone());
+                        st.jobs.selected_run = Some(rid.clone());
+                        st.jobs.rail_level = 3;
+                    })
+                    .child(status_dot("running"))
+                    .child(
+                        col()
+                            .key(format!("jobs-rail-running-text/{}", run.id))
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(run.name.clone())
+                                    .key(format!("jobs-rail-running-name/{}", run.id))
+                                    .font(body(14.0, 600.0))
+                                    .color(c(TEXT))
+                                    .w_full()
+                                    .truncate(),
+                            )
+                            .child(
+                                text(meta)
+                                    .key(format!("jobs-rail-running-meta/{}", run.id))
+                                    .font(body(13.0, 400.0))
+                                    .color(c(TEXT3))
+                                    .w_full()
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        text("\u{203a}".to_string())
+                            .font(body(16.0, 400.0))
+                            .color(c(TEXT3)),
+                    ),
+            );
+        }
+        panel_col = panel_col.child(hairline_el("jobs-rail-div-running", BORDER));
+    }
+    panel_col = panel_col.child(rail_section_label("jobs-rail-routines-label", "Routines"));
+    let bot_jobs: Vec<JobRow> = s
+        .jobs
+        .jobs
+        .iter()
+        .filter(|j| j.bot == owner)
+        .cloned()
+        .collect();
+    if bot_jobs.is_empty() {
+        panel_col = panel_col.child(
+            text("No routines yet for this wot.".to_string())
+                .key("jobs-rail-empty")
+                .mt(8.0)
+                .font(body(13.5, 400.0))
+                .color(c(TEXT3))
+                .w_full(),
+        );
+    } else {
+        for job in &bot_jobs {
+            let running_job = job_is_running(s, &job.id);
+            let jid = job.id.clone();
+            let name_color = if job.enabled { TEXT } else { TEXT3 };
+            let sched = human_schedule(&job.cron);
+            let mut leading = el()
+                .key(format!("jobs-rail-job-dot-slot/{}", job.id))
+                .size(8.0, 8.0)
+                .shrink();
+            if running_job {
+                leading = status_dot("running");
+            } else if job.last_status.as_deref() == Some("failed") {
+                leading = dot_for_status("failed");
+            } else if job.last_status.as_deref() == Some("blocked") {
+                leading = dot_for_status("blocked");
+            }
+            panel_col = panel_col.child(
+                row()
+                    .key(format!("jobs-rail-job/{}", job.id))
+                    .role("button")
+                    .label(job.name.clone())
+                    .w_full()
+                    .px(8.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(10.0)
+                    .hover_fill(c(SURFACE2))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .on_press(move |st: &mut State| {
+                        st.jobs.selected_job = Some(jid.clone());
+                        st.jobs.selected_run = None;
+                        st.jobs.rail_level = 2;
+                    })
+                    .child(leading)
+                    .child(
+                        text(job.name.clone())
+                            .key(format!("jobs-rail-job-name/{}", job.id))
+                            .font(body(14.0, 500.0))
+                            .color(c(name_color))
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        text(sched)
+                            .key(format!("jobs-rail-job-sched/{}", job.id))
+                            .font(body(13.0, 400.0))
+                            .color(c(TEXT3))
+                            .shrink()
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+    panel_col
+}
+
+fn rail_l2(s: &State) -> El {
+    let mut panel_col = col().key("jobs-rail-l2").w_full().gap(8.0);
+    let Some(job) = s
+        .jobs
+        .selected_job
+        .as_ref()
+        .and_then(|id| s.jobs.jobs.iter().find(|j| &j.id == id))
+        .cloned()
+    else {
+        return panel_col.child(
+            text("Select a routine to see its runs.".to_string())
+                .key("jobs-rail-l2-none")
+                .font(body(13.5, 400.0))
+                .color(c(TEXT3))
+                .w_full(),
+        );
+    };
+    let armed = s.jobs.armed_delete.contains(&job.id);
+    let jid = job.id.clone();
+    let jid_run = job.id.clone();
+    let jid_del = job.id.clone();
+    let job_for_run = job.clone();
+    panel_col = panel_col
+        .child(
+            text(job.name.clone())
+                .key("jobs-rail-l2-title")
+                .mt(4.0)
+                .font(body(16.0, 600.0))
+                .color(c(TEXT))
+                .w_full()
+                .truncate(),
+        )
+        .child(
+            row()
+                .key("jobs-rail-l2-meta-row")
+                .gap(8.0)
+                .center_y()
+                .child(kind_pill(&job.kind, "jobs-rail-l2-kind".to_string()))
+                .child(
+                    text(if job.enabled { "On" } else { "Paused" }.to_string())
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3)),
+                )
+                .child(
+                    text(human_schedule(&job.cron))
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT2))
+                        .shrink()
+                        .truncate(),
+                ),
+        );
+    let mut times = match job.next_run_ms {
+        Some(ms) => format!("Next {}", fmt_ms(ms)),
+        None => "No next run scheduled".to_string(),
+    };
+    if let Some(ms) = job.last_run_ms {
+        times.push_str(&format!(" \u{00b7} Last {}", fmt_ms(ms)));
+    }
+    panel_col = panel_col.child(
+        text(times)
+            .key("jobs-rail-l2-times")
+            .font(body(12.5, 400.0).mono())
+            .color(c(TEXT3))
+            .w_full()
+            .max_lines(2),
+    );
+    if let Some(summary) = &job.last_summary {
         if !summary.trim().is_empty() {
-            card = card.child(
+            panel_col = panel_col.child(
                 text(summary.clone())
-                    .key(format!("job-last-summary/{}", job.id))
-                    .font(body(12.5, 400.0))
+                    .key("jobs-rail-l2-summary")
+                    .font(body(13.0, 400.0))
                     .color(c(TEXT2))
                     .w_full()
                     .max_lines(2),
             );
         }
     }
-
-    let mut times = match job.next_run_ms {
-        Some(ms) => format!("Next run {}", fmt_ms(ms)),
-        None => "No next run scheduled".to_string(),
-    };
-    if let Some(ms) = job.last_run_ms {
-        times.push_str(&format!(" · Last run {}", fmt_ms(ms)));
-    }
-    card = card.child(
-        text(times)
-            .key(format!("job-times/{}", job.id))
-            .font(body(11.5, 400.0).mono())
-            .color(c(TEXT3))
-            .w_full()
-            .truncate(),
-    );
-
-    let pid = job.id.clone();
-    let pnext = !job.enabled;
-    let rid = job.id.clone();
-    let rname = job.name.clone();
-    let rbot = job.bot.clone();
-    let rtask = if job.kind == "script" {
-        job.script.clone()
-    } else {
-        job.task.clone()
-    };
-    let did = job.id.clone();
-    let toggle_label = if job.enabled { "Pause" } else { "Resume" };
-    let delete_label = if armed { "Confirm delete" } else { "Delete" };
-    card = card.child(
+    panel_col = panel_col.child(
         row()
-            .key(format!("job-actions/{}", job.id))
+            .key("jobs-rail-l2-actions")
             .w_full()
             .gap(8.0)
             .center_y()
-            .mt(2.0)
+            .mt(4.0)
             .child(mini_pill(
-                &format!("job-toggle/{}", job.id),
-                toggle_label,
-                false,
-                move |st: &mut State| {
-                    if !st.connected {
-                        if let Some(j) = st.jobs.jobs.iter_mut().find(|x| x.id == pid) {
-                            j.enabled = pnext;
-                        }
-                    } else {
-                        let _ = send_op(
-                            st,
-                            serde_json::json!({ "type": "set_job", "id": pid, "enabled": pnext }),
-                        );
-                        refresh(st);
-                    }
-                },
-            ))
-            .child(mini_pill(
-                &format!("job-run-now/{}", job.id),
+                "jobs-rail-l2-run-now",
                 "Run now",
                 false,
                 move |st: &mut State| {
-                    if !st.connected {
-                        st.jobs.runs.insert(
-                            0,
-                            RunRow {
-                                id: format!("run-{}", now_ms()),
-                                bot: rbot.clone(),
-                                kind: "job".to_string(),
-                                job_id: Some(rid.clone()),
-                                name: rname.clone(),
-                                task: rtask.clone(),
-                                status: "running".to_string(),
-                                report: String::new(),
-                                session: None,
-                                started_ms: now_ms(),
-                                finished_ms: None,
-                            },
-                        );
-                        if let Some(j) = st.jobs.jobs.iter_mut().find(|x| x.id == rid) {
-                            j.last_status = Some("running".to_string());
-                        }
-                    } else {
-                        let _ = send_op(st, serde_json::json!({ "type": "run_job", "id": rid }));
-                        refresh(st);
-                    }
+                    let j = st
+                        .jobs
+                        .jobs
+                        .iter()
+                        .find(|x| x.id == jid_run)
+                        .cloned()
+                        .unwrap_or_else(|| job_for_run.clone());
+                    run_job_now(st, &j);
                 },
             ))
             .child(mini_pill(
-                &format!("job-delete/{}", job.id),
-                delete_label,
+                "jobs-rail-l2-toggle",
+                if job.enabled { "Pause" } else { "Resume" },
                 false,
-                move |st: &mut State| {
-                    if !st.jobs.armed_delete.contains(&did) {
-                        st.jobs.armed_delete.insert(did.clone());
-                        return;
-                    }
-                    st.jobs.armed_delete.remove(&did);
-                    if !st.connected {
-                        st.jobs.jobs.retain(|x| x.id != did.as_str());
-                    } else {
-                        let _ = send_op(
-                            st,
-                            serde_json::json!({ "type": "delete_job", "id": did.clone() }),
-                        );
-                        refresh(st);
-                    }
-                },
+                move |st: &mut State| set_job_enabled(st, &jid, !job.enabled),
+            ))
+            .child(mini_pill(
+                "jobs-rail-l2-delete",
+                if armed { "Confirm delete" } else { "Delete" },
+                false,
+                move |st: &mut State| delete_job_armed(st, &jid_del),
             )),
     );
-    card
-}
-
-fn run_row(s: &State, run: &RunRow, idx: usize) -> El {
-    let expanded = s.jobs.expanded.contains(&run.id);
-    let mut card = col()
-        .key(format!("run/{}", run.id))
-        .w_full()
-        .radius(18.0)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
-        .px(16.0)
-        .py(14.0)
-        .motion(motion::SNAP)
-        .transition(enter_snap())
-        .enter_in_instant()
-        .enter_delay((idx.min(8) as f32) * 0.04);
-
-    let kind_label = if run.kind.trim().is_empty() {
-        "Run".to_string()
+    let runs: Vec<RunRow> = s
+        .jobs
+        .runs
+        .iter()
+        .filter(|r| r.job_id.as_deref() == Some(job.id.as_str()))
+        .cloned()
+        .collect();
+    panel_col = panel_col.child(rail_section_label(
+        "jobs-rail-runs-label",
+        &format!("Runs ({})", runs.len()),
+    ));
+    if runs.is_empty() {
+        panel_col = panel_col.child(
+            text("No runs yet for this routine.".to_string())
+                .key("jobs-rail-runs-empty")
+                .font(body(13.5, 400.0))
+                .color(c(TEXT3))
+                .w_full(),
+        );
     } else {
-        prettify(&run.kind)
-    };
-    let toggle_id = run.id.clone();
-    let header = row()
-        .key(format!("run-toggle/{}", run.id))
-        .role("button")
-        .label(if expanded {
-            "Collapse report"
-        } else {
-            "Expand report"
-        })
-        .w_full()
-        .gap(10.0)
-        .center_y()
-        .on_press(move |st: &mut State| {
-            if !st.jobs.expanded.remove(&toggle_id) {
-                st.jobs.expanded.insert(toggle_id.clone());
-            }
-        })
-        .child(status_pill(&run.status, &format!("run/{}", run.id)))
-        .child(
-            col()
-                .key(format!("run-head-text/{}", run.id))
+        for run in &runs {
+            let rid = run.id.clone();
+            let mut sub = col()
+                .key(format!("jobs-rail-run-sub/{}", run.id))
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .gap(2.0)
                 .child(
-                    text(run.name.clone())
-                        .key(format!("run-name/{}", run.id))
-                        .font(body(14.5, 600.0))
+                    text(fmt_ms(run.started_ms))
+                        .key(format!("jobs-rail-run-when/{}", run.id))
+                        .font(body(13.5, 500.0))
                         .color(c(TEXT))
                         .w_full()
                         .truncate(),
                 )
                 .child(
                     text(format!(
-                        "@{} · {} · {}",
-                        run.bot,
-                        kind_label,
-                        fmt_ms(run.started_ms)
+                        "{} · {}",
+                        duration_str(run.started_ms, run.finished_ms),
+                        prettify(&run.status)
                     ))
-                    .key(format!("run-meta/{}", run.id))
-                    .font(body(11.5, 400.0))
+                    .key(format!("jobs-rail-run-meta/{}", run.id))
+                    .font(body(13.0, 400.0))
                     .color(c(TEXT3))
                     .w_full()
                     .truncate(),
-                ),
-        )
-        .child(
-            text(if expanded { "\u{2304}" } else { "\u{2303}" }.to_string())
-                .font(body(13.0, 400.0))
-                .color(c(MUTED)),
-        );
-    card = card.child(header);
-
-    if expanded {
-        if let Some(job_id) = &run.job_id {
-            card = card.child(
-                text(format!("Job {job_id}"))
-                    .key(format!("run-job/{}", run.id))
-                    .mt(10.0)
-                    .font(body(11.5, 400.0))
-                    .color(c(MUTED)),
-            );
-        }
-        if !run.task.trim().is_empty() {
-            card = card.child(
-                text(format!("Task: {}", run.task))
-                    .key(format!("run-task/{}", run.id))
-                    .mt(10.0)
-                    .font(body(12.5, 400.0))
-                    .color(c(TEXT3))
-                    .w_full(),
-            );
-        }
-        let report = if run.report.trim().is_empty() {
-            "No report yet".to_string()
-        } else {
-            run.report.clone()
-        };
-        card = card.child(
-            text(report)
-                .key(format!("run-report/{}", run.id))
-                .mt(6.0)
-                .font(body(13.0, 400.0))
-                .color(c(TEXT2))
-                .w_full(),
-        );
-        if let Some(ms) = run.finished_ms {
-            card = card.child(
-                text(format!("Finished {}", fmt_ms(ms)))
-                    .key(format!("run-finished/{}", run.id))
-                    .mt(6.0)
-                    .font(body(11.5, 400.0))
-                    .color(c(MUTED)),
+                );
+            if run.status == "blocked" {
+                sub = sub.child(
+                    text("Needs approval — open the transcript".to_string())
+                        .key(format!("jobs-rail-run-blocked/{}", run.id))
+                        .font(body(13.0, 500.0))
+                        .color(c(AMBER))
+                        .w_full()
+                        .truncate(),
+                );
+            }
+            panel_col = panel_col.child(
+                row()
+                    .key(format!("jobs-rail-run/{}", run.id))
+                    .role("button")
+                    .label(run.name.clone())
+                    .w_full()
+                    .px(8.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(10.0)
+                    .hover_fill(c(SURFACE2))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .on_press(move |st: &mut State| {
+                        st.jobs.selected_run = Some(rid.clone());
+                        st.jobs.rail_level = 3;
+                    })
+                    .child(dot_for_status(&run.status))
+                    .child(sub)
+                    .child(
+                        text("\u{203a}".to_string())
+                            .font(body(16.0, 400.0))
+                            .color(c(TEXT3)),
+                    ),
             );
         }
     }
+    panel_col
+}
 
-    let has_session = run.session.as_ref().is_some_and(|x| !x.is_empty());
-    if has_session || run.status == "running" {
-        let mut brow = row()
-            .key(format!("run-actions/{}", run.id))
+fn rail_mono_box(key: &str, text_s: &str, height: f32) -> El {
+    col()
+        .key(key.to_string())
+        .w_full()
+        .h(height)
+        .radius(10.0)
+        .fill(c("#101010"))
+        .border(1.0, c(BORDER2))
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            col()
+                .key(format!("{key}-inner"))
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                // Chunked word spans (main.rs `wrap_text`): long mono lines
+                // wrap mid-token inside the box instead of clipping past it.
+                .child(wrap_text(
+                    &format!("{key}-wrapped"),
+                    text_s,
+                    c(TEXT2),
+                    body(12.5, 400.0).mono(),
+                    None,
+                )),
+        )
+}
+
+fn rail_l3(s: &State) -> El {
+    let mut panel_col = col().key("jobs-rail-l3").w_full().gap(8.0);
+    let Some(run) = s
+        .jobs
+        .selected_run
+        .as_ref()
+        .and_then(|id| s.jobs.runs.iter().find(|r| &r.id == id))
+        .cloned()
+    else {
+        return panel_col.child(
+            text("Select a run to see its detail.".to_string())
+                .key("jobs-rail-l3-none")
+                .font(body(13.5, 400.0))
+                .color(c(TEXT3))
+                .w_full(),
+        );
+    };
+    let job: Option<JobRow> = run
+        .job_id
+        .as_ref()
+        .and_then(|id| s.jobs.jobs.iter().find(|j| &j.id == id))
+        .cloned();
+    let is_script = job.as_ref().is_some_and(|j| j.kind == "script");
+    panel_col = panel_col
+        .child(
+            row()
+                .key("jobs-rail-l3-head")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(run.name.clone())
+                        .key("jobs-rail-l3-title")
+                        .font(body(16.0, 600.0))
+                        .color(c(TEXT))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(status_pill(&run.status, "rail-l3")),
+        )
+        .child(
+            text(format!(
+                "{} · {} · @{}",
+                fmt_ms(run.started_ms),
+                duration_str(run.started_ms, run.finished_ms),
+                run.bot
+            ))
+            .key("jobs-rail-l3-meta")
+            .font(body(13.0, 400.0))
+            .color(c(TEXT3))
             .w_full()
-            .gap(8.0)
-            .center_y()
-            .mt(12.0);
-        if let Some(session) = &run.session {
-            if !session.is_empty() {
-                let sess = session.clone();
-                brow = brow.child(mini_pill(
-                    &format!("run-open/{}", run.id),
-                    "Open transcript",
-                    false,
+            .truncate(),
+        );
+    if run.status == "blocked" {
+        panel_col = panel_col.child(
+            text("Needs approval — open the transcript to look.".to_string())
+                .key("jobs-rail-l3-blocked")
+                .font(body(13.0, 500.0))
+                .color(c(AMBER))
+                .w_full(),
+        );
+    }
+    if !run.task.trim().is_empty() {
+        panel_col = panel_col.child(
+            text(run.task.clone())
+                .key("jobs-rail-l3-task")
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .w_full()
+                .max_lines(3),
+        );
+    }
+    if is_script {
+        let script_text = job.as_ref().map(|j| j.script.clone()).unwrap_or_default();
+        panel_col = panel_col
+            .child(rail_section_label("jobs-rail-script-label", "Script"))
+            .child(
+                el().key("jobs-rail-script-block")
+                    .w_full()
+                    .radius(10.0)
+                    .fill(c("#101010"))
+                    .border(1.0, c(BORDER2))
+                    .px(12.0)
+                    .py(10.0)
+                    .child(wrap_text(
+                        "jobs-rail-script-wrapped",
+                        &script_text,
+                        c(TEXT2),
+                        body(12.5, 400.0).mono(),
+                        None,
+                    )),
+            )
+            .child(rail_section_label("jobs-rail-output-label", "Output"));
+        if let Some(j) = &job {
+            if !j.secrets.is_empty() {
+                panel_col = panel_col.child(
+                    text(format!("Vault secrets: {}", j.secrets.join(", ")))
+                        .key("jobs-rail-script-secrets")
+                        .font(body(13.0, 400.0).mono())
+                        .color(c(TEXT3))
+                        .w_full()
+                        .truncate(),
+                );
+            }
+        }
+        let output = if run.report.trim().is_empty() {
+            "No output yet — output lands when the run finishes.".to_string()
+        } else {
+            run.report.clone()
+        };
+        panel_col = panel_col.child(rail_mono_box("jobs-rail-output", &output, 168.0));
+        if !run.report.trim().is_empty() {
+            let copied_key = format!("jobs-rail-copied/{}", run.id);
+            let copied = s.expanded.contains(&copied_key);
+            let report_copy = run.report.clone();
+            let ck = copied_key.clone();
+            panel_col = panel_col.child(
+                el().key(format!("jobs-rail-copy/{}", run.id))
+                    .role("button")
+                    .label("Copy output".to_string())
+                    .h(30.0)
+                    .px(11.0)
+                    .center()
+                    .radius(15.0)
+                    .fill(c("#1a1a1a"))
+                    .border(1.0, c(BORDER3))
+                    .hover_fill(c("#2a2a2a"))
+                    .press_scale(0.96)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .on_press(move |_st: &mut State, tx: &mut Tx| {
+                        let k = ck.clone();
+                        tx.copy_then(report_copy.clone(), move |st2: &mut State, res, _tx| {
+                            if res.is_ok() {
+                                st2.expanded.insert(k);
+                            }
+                        });
+                    })
+                    .child(
+                        text(if copied { "Copied" } else { "Copy output" }.to_string())
+                            .font(body(13.0, 600.0))
+                            .color(c(TEXT)),
+                    ),
+            );
+        }
+    } else {
+        panel_col = panel_col.child(rail_section_label("jobs-rail-report-label", "Report"));
+        let report = if run.report.trim().is_empty() {
+            "No report yet — the run is still going.".to_string()
+        } else {
+            run.report.clone()
+        };
+        panel_col = panel_col.child(rail_mono_box("jobs-rail-report", &report, 168.0));
+        if let Some(sess) = &run.session {
+            if !sess.is_empty() {
+                let sess2 = sess.clone();
+                panel_col = panel_col.child(pill_button(
+                    "jobs-rail-open-transcript".to_string(),
+                    "Open transcript".to_string(),
+                    true,
                     move |st: &mut State| {
-                        crate::open_session_by_id(st, &sess);
+                        // Docked rail stays open beside the transcript
+                        // column, so the run context remains in view.
+                        crate::open_session_by_id(st, &sess2);
                     },
                 ));
             }
         }
-        if run.status == "running" {
-            let cid = run.id.clone();
-            brow = brow.child(mini_pill(
-                &format!("run-cancel/{}", run.id),
-                "Cancel",
-                false,
-                move |st: &mut State| {
-                    if !st.connected {
-                        if let Some(r) = st.jobs.runs.iter_mut().find(|x| x.id == cid) {
-                            r.status = "cancelled".to_string();
-                            r.finished_ms = Some(now_ms());
-                        }
-                    } else {
-                        let _ = send_op(st, serde_json::json!({ "type": "cancel_run", "id": cid }));
-                        refresh(st);
-                    }
-                },
-            ));
-        }
-        card = card.child(brow);
+        // Honest steer copy (backend audit §3a): a message sent to a running
+        // agent run queues but never drains when the turn ends today, so
+        // this line must not promise queued steering.
+        panel_col = panel_col.child(
+            text("Open transcript to follow along.".to_string())
+                .key("jobs-rail-follow-hint")
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .w_full(),
+        );
     }
-    card
+    if run.status == "running" {
+        let cid = run.id.clone();
+        panel_col = panel_col.child(
+            row()
+                .key("jobs-rail-l3-actions")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .mt(4.0)
+                .child(mini_pill(
+                    &format!("jobs-rail-cancel/{}", run.id),
+                    "Cancel run",
+                    false,
+                    move |st: &mut State| cancel_run_now(st, &cid),
+                )),
+        );
+    }
+    panel_col
+}
+
+/// The docked rail panel (solid SURFACE, 300px). Mounted by the shell
+/// root as an in-flow third column after the main pane (with a 1px
+/// divider), so Chat transcript/composer narrow into the middle column
+/// and stay usable, and the Jobs table squeezes instead of being covered.
+pub fn rail_panel(s: &State) -> El {
+    let owner = owner_bot(s);
+    let level = s.jobs.rail_level;
+    let header: El = match level {
+        2 => row()
+            .key("jobs-rail-header-l2")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(rail_back_row(
+                "jobs-rail-back-routines",
+                "\u{2039} Routines",
+                1,
+            ))
+            .child(el().key("jobs-rail-head-grow2").grow(1.0))
+            .child(rail_close_btn("jobs-rail-close-l2")),
+        3 => row()
+            .key("jobs-rail-header-l3")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(rail_back_row("jobs-rail-back-runs", "\u{2039} Runs", 2))
+            .child(el().key("jobs-rail-head-grow3").grow(1.0))
+            .child(rail_close_btn("jobs-rail-close-l3")),
+        _ => row()
+            .key("jobs-rail-header-l1")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                col()
+                    .key("jobs-rail-title-col")
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(format!("{}'s computer", prettify(&owner)))
+                            .key("jobs-rail-title")
+                            .font(body(16.0, 600.0))
+                            .color(c(TEXT))
+                            .w_full()
+                            .truncate(),
+                    )
+                    .child(
+                        text(format!(
+                            "Routines ({})",
+                            s.jobs.jobs.iter().filter(|j| j.bot == owner).count()
+                        ))
+                        .key("jobs-rail-subtitle")
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3))
+                        .w_full()
+                        .truncate(),
+                    ),
+            )
+            .child(rail_gear_btn("jobs-rail-gear"))
+            .child(rail_close_btn("jobs-rail-close")),
+    };
+    let content = match level {
+        2 => rail_l2(s),
+        3 => rail_l3(s),
+        _ => rail_l1(s),
+    };
+    let panel_body = col()
+        .key(format!("jobs-rail-body-{level}"))
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            col()
+                .key("jobs-rail-body-inner")
+                .w_full()
+                .pb(8.0)
+                .child(content),
+        );
+    let footer = col()
+        .key("jobs-rail-footer")
+        .w_full()
+        .shrink()
+        .child(hairline_el("jobs-rail-footer-line", BORDER))
+        .child(
+            el().key("jobs-rail-new")
+                .role("button")
+                .label("New routine".to_string())
+                .w_full()
+                .h(PILL_BUTTON_HEIGHT)
+                .px(PILL_BUTTON_PADDING_X)
+                .mt(12.0)
+                .center()
+                .radius(PILL_BUTTON_RADIUS)
+                .fill(c(SURFACE2))
+                .border(1.0, c(BORDER2))
+                .hover_fill(c(BUBBLE_BOT))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(|st: &mut State| {
+                    // Navigate to the Jobs page (create card is there);
+                    // the docked rail stays open beside it.
+                    st.page = Page::Jobs;
+                })
+                .child(
+                    row()
+                        .key("jobs-rail-new-row")
+                        .gap(8.0)
+                        .center_y()
+                        .child(nav_icon(NavIcon::Plus, "jobs-rail-new-plus", TEXT))
+                        .child(
+                            text("New routine".to_string())
+                                .font(body(13.5, 600.0))
+                                .color(c(TEXT)),
+                        ),
+                ),
+        );
+    // Fixed 300px, deliberately no `shrink`: at the 900px minimum window
+    // the flex row must take the squeeze out of the grow main pane, not
+    // crush the rail itself away.
+    col()
+        .key("jobs-rail")
+        .w(300.0)
+        .h_full()
+        .fill(c(SURFACE))
+        .px(16.0)
+        .pt(16.0)
+        .pb(12.0)
+        .gap(12.0)
+        .motion(motion::SNAP)
+        .transition(enter_snap())
+        .enter_in_instant()
+        .child(header)
+        .child(panel_body)
+        .child(footer)
+}
+
+fn table_status_cell(s: &State, job: &JobRow) -> El {
+    let running = job_is_running(s, &job.id);
+    let (word, dot): (&str, El) = if running {
+        ("Running", status_dot("running"))
+    } else if !job.enabled {
+        ("Paused", dot_for_status("paused"))
+    } else if job.last_status.as_deref() == Some("failed") {
+        ("Failed", dot_for_status("failed"))
+    } else if job.last_status.as_deref() == Some("blocked") {
+        ("Blocked", dot_for_status("blocked"))
+    } else {
+        ("On", dot_for_status("succeeded"))
+    };
+    row()
+        .key(format!("jobs-row-status/{}", job.id))
+        .w(if s.jobs.rail_open { 80.0 } else { 88.0 })
+        .shrink()
+        .gap(6.0)
+        .center_y()
+        .child(dot)
+        .child(
+            text(word.to_string())
+                .font(body(13.0, 500.0))
+                .color(c(TEXT2)),
+        )
+}
+
+fn jobs_table(s: &State) -> El {
+    // Docked-rail squeeze: with the 300px rail in flow beside this page the
+    // fixed columns narrow (name truncates first) so Actions always stay
+    // inside the main pane instead of running under the rail.
+    let (gap_w, status_w, kind_w, sched_w, actions_w) = if s.jobs.rail_open {
+        (8.0, 80.0, 68.0, 136.0, 200.0)
+    } else {
+        (12.0, 88.0, 76.0, 168.0, 232.0)
+    };
+    let q = s.jobs.query.text.trim().to_lowercase();
+    let filtered: Vec<JobRow> = s
+        .jobs
+        .jobs
+        .iter()
+        .filter(|j| {
+            q.is_empty()
+                || j.name.to_lowercase().contains(&q)
+                || j.task.to_lowercase().contains(&q)
+                || j.script.to_lowercase().contains(&q)
+                || j.bot.to_lowercase().contains(&q)
+                || j.kind.to_lowercase().contains(&q)
+        })
+        .cloned()
+        .collect();
+    let mut table = col()
+        .key("jobs-table")
+        .w_full()
+        .radius(12.0)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER2))
+        .px(16.0)
+        .child(
+            row()
+                .key("jobs-table-head")
+                .w_full()
+                .h(36.0)
+                .gap(gap_w)
+                .center_y()
+                .child(
+                    text("Status".to_string())
+                        .key("jobs-th-status")
+                        .w(status_w)
+                        .shrink()
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT3)),
+                )
+                .child(
+                    text("Name".to_string())
+                        .key("jobs-th-name")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT3)),
+                )
+                .child(
+                    el().key("jobs-th-kind-slot").w(kind_w).shrink().child(
+                        text("Kind".to_string())
+                            .key("jobs-th-kind")
+                            .font(body(13.0, 600.0))
+                            .color(c(TEXT3)),
+                    ),
+                )
+                .child(
+                    text("Schedule".to_string())
+                        .key("jobs-th-schedule")
+                        .w(sched_w)
+                        .shrink()
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT3)),
+                )
+                .child(
+                    row()
+                        .key("jobs-th-actions")
+                        .w(actions_w)
+                        .shrink()
+                        .justify_end()
+                        .child(
+                            text("Actions".to_string())
+                                .key("jobs-th-actions-label")
+                                .font(body(13.0, 600.0))
+                                .color(c(TEXT3)),
+                        ),
+                ),
+        )
+        .child(hairline_el("jobs-table-div-head", BORDER));
+    if filtered.is_empty() {
+        let msg = if s.jobs.jobs.is_empty() {
+            "No jobs yet — create one below.".to_string()
+        } else {
+            format!(
+                "No jobs match \u{201c}{}\u{201d}.",
+                s.jobs.query.text.trim()
+            )
+        };
+        table = table.child(
+            row().key("jobs-table-empty").w_full().py(16.0).child(
+                text(msg)
+                    .key("jobs-table-empty-text")
+                    .font(body(13.5, 400.0))
+                    .color(c(TEXT3))
+                    .w_full(),
+            ),
+        );
+        return table;
+    }
+    for (i, job) in filtered.iter().enumerate() {
+        if i > 0 {
+            table = table.child(hairline_el(&format!("jobs-table-div-{i}"), BORDER));
+        }
+        let armed = s.jobs.armed_delete.contains(&job.id);
+        let jid_name = job.id.clone();
+        let jid_run = job.id.clone();
+        let job_run = job.clone();
+        let jid_toggle = job.id.clone();
+        let enabled_now = job.enabled;
+        let jid_del = job.id.clone();
+        // Short subline so it fits the squeezed Name column beside the
+        // docked rail instead of ellipsis-truncating mid-stamp; when the
+        // rail is docked the Last date drops (Next is the actionable one).
+        // The full stamps stay available on the row's a11y label.
+        let nextlast_full = match (job.next_run_ms, job.last_run_ms) {
+            (Some(n), Some(l)) => format!("Next {} \u{00b7} Last {}", fmt_ms(n), fmt_ms(l)),
+            (Some(n), None) => format!("Next {}", fmt_ms(n)),
+            (None, Some(l)) => format!("Last {}", fmt_ms(l)),
+            (None, None) => "No next run scheduled".to_string(),
+        };
+        // Beside the docked rail the Name column fits only a date, and the
+        // Schedule column beside it already carries the time of day.
+        let nextlast = if s.jobs.rail_open {
+            match (job.next_run_ms, job.last_run_ms) {
+                (Some(n), _) => format!("Next {}", fmt_ms_short_date(n)),
+                (None, Some(l)) => format!("Last {}", fmt_ms_short_date(l)),
+                (None, None) => "No next run".to_string(),
+            }
+        } else {
+            match (job.next_run_ms, job.last_run_ms) {
+                (Some(n), Some(l)) => {
+                    format!(
+                        "Next {} \u{00b7} Last {}",
+                        fmt_ms_short(n),
+                        fmt_ms_short_date(l)
+                    )
+                }
+                (Some(n), None) => format!("Next {}", fmt_ms_short(n)),
+                (None, Some(l)) => format!("Last {}", fmt_ms_short(l)),
+                (None, None) => "No next run".to_string(),
+            }
+        };
+        let row_label = format!("{} \u{2014} {}", job.name, nextlast_full);
+        table = table.child(
+            row()
+                .key(format!("jobs-row/{}", job.id))
+                .w_full()
+                .gap(gap_w)
+                .center_y()
+                .py(12.0)
+                .motion(motion::SNAP)
+                .transition(enter_snap())
+                .enter_in_instant()
+                .enter_delay(((i.min(8)) as f32) * 0.04)
+                .child(table_status_cell(s, job))
+                .child(
+                    el().key(format!("jobs-row-name/{}", job.id))
+                        .role("button")
+                        .label(row_label)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .center_y()
+                        .radius(8.0)
+                        .hover_fill(c(SURFACE2))
+                        .press_scale(0.97)
+                        .token_press_motion(motion::INSTANT, motion::SNAP)
+                        .motion(motion::SNAP)
+                        .on_press(move |st: &mut State| {
+                            st.jobs.selected_job = Some(jid_name.clone());
+                            st.jobs.selected_run = None;
+                            st.jobs.rail_level = 2;
+                            st.jobs.rail_open = true;
+                            if !st.connected && !st.jobs.seeded {
+                                seed_demo(&mut st.jobs);
+                            }
+                        })
+                        .child(
+                            col()
+                                .key(format!("jobs-row-name-col/{}", job.id))
+                                .w_full()
+                                .gap(2.0)
+                                .child(
+                                    text(job.name.clone())
+                                        .key(format!("jobs-row-name-text/{}", job.id))
+                                        .font(body(14.5, 600.0))
+                                        .color(c(TEXT))
+                                        .w_full()
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(nextlast)
+                                        .key(format!("jobs-row-nextlast/{}", job.id))
+                                        .font(body(12.5, 400.0).mono())
+                                        .color(c(TEXT3))
+                                        .w_full()
+                                        .truncate(),
+                                ),
+                        ),
+                )
+                .child(
+                    el().key(format!("jobs-row-kind-slot/{}", job.id))
+                        .w(kind_w)
+                        .shrink()
+                        .child(kind_pill(&job.kind, format!("jobs-row-kind/{}", job.id))),
+                )
+                .child(
+                    col()
+                        .key(format!("jobs-row-schedule/{}", job.id))
+                        .w(sched_w)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(human_schedule(&job.cron))
+                                .key(format!("jobs-row-sched-human/{}", job.id))
+                                .font(body(13.0, 500.0))
+                                .color(c(TEXT2))
+                                .w_full()
+                                .truncate(),
+                        )
+                        .child(
+                            text(job.cron.clone())
+                                .key(format!("jobs-row-sched-cron/{}", job.id))
+                                .font(body(12.5, 400.0).mono())
+                                .color(c(TEXT3))
+                                .w_full()
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(format!("jobs-row-actions/{}", job.id))
+                        .w(actions_w)
+                        .shrink()
+                        .gap(8.0)
+                        .center_y()
+                        .justify_end()
+                        .child(mini_pill(
+                            &format!("jobs-row-run/{}", job.id),
+                            "Run",
+                            false,
+                            move |st: &mut State| run_job_now(st, &job_run),
+                        ))
+                        .child(mini_pill(
+                            &format!("jobs-row-toggle/{}", job.id),
+                            if enabled_now { "Pause" } else { "Resume" },
+                            false,
+                            move |st: &mut State| set_job_enabled(st, &jid_toggle, !enabled_now),
+                        ))
+                        .child(mini_pill(
+                            &format!("jobs-row-delete/{}", job.id),
+                            if armed { "Confirm?" } else { "Delete" },
+                            false,
+                            move |st: &mut State| delete_job_armed(st, &jid_del),
+                        )),
+                ),
+        );
+        let _ = jid_run;
+    }
+    table
 }
 
 pub fn view(s: &State) -> El {
@@ -1042,49 +2241,50 @@ pub fn view(s: &State) -> El {
                 |st: &mut State| submit_create(st),
             )),
     );
-    page = page.child(card);
 
-    // ---- jobs list
+    // ---- toolbar: live search + rail toggle (V3)
+    let search_field = text_input(&j.query, body(13.5, 400.0))
+        .key("jobs-search")
+        .label("Search jobs")
+        .placeholder("Search jobs…", c(TEXT3))
+        .color(c(TEXT))
+        .align_y(Align::Center)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(36.0)
+        .px(12.0)
+        .radius(18.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .motion(motion::SNAP)
+        .on_edit(|st: &mut State| &mut st.jobs.query);
+    page = page.child(
+        row()
+            .key("jobs-toolbar")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(search_field)
+            .child(pill_button(
+                "jobs-rail-toggle-btn".to_string(),
+                "Routines".to_string(),
+                j.rail_open,
+                |st: &mut State| toggle_rail(st),
+            )),
+    );
+
+    // ---- jobs table (management surface; runs live in the rail drill)
     page = page.child(
         text(format!("Jobs ({})", j.jobs.len()))
             .key("jobs-head")
             .font(body(16.0, 600.0))
             .color(c(TEXT)),
     );
-    if j.jobs.is_empty() {
-        page = page.child(
-            text("No jobs yet. Create one above and it will run on its cron schedule.".to_string())
-                .key("jobs-empty")
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .w_full(),
-        );
-    } else {
-        for (i, job) in j.jobs.iter().enumerate() {
-            page = page.child(job_card(s, job, i));
-        }
-    }
+    page = page.child(jobs_table(s));
 
-    // ---- runs list (newest first, as delivered)
-    page = page.child(
-        text(format!("Runs ({})", j.runs.len()))
-            .key("runs-head")
-            .font(body(16.0, 600.0))
-            .color(c(TEXT)),
-    );
-    if j.runs.is_empty() {
-        page = page.child(
-            text("No runs yet. When a job runs, its report will appear here.".to_string())
-                .key("runs-empty")
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .w_full(),
-        );
-    } else {
-        for (i, run) in j.runs.iter().enumerate() {
-            page = page.child(run_row(s, run, i));
-        }
-    }
+    // ---- create-job card (below the table, as before)
+    page = page.child(card);
 
     page
 }
@@ -1094,11 +2294,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn human_schedule_common_shapes() {
+        assert_eq!(human_schedule("0 1 * * *"), "Nightly 1:00 AM");
+        assert_eq!(human_schedule("0 9 * * *"), "Daily 9:00 AM");
+        assert_eq!(human_schedule("30 13 * * *"), "Daily 1:30 PM");
+        assert_eq!(human_schedule("30 8 * * 1-5"), "Weekdays 8:30 AM");
+        assert_eq!(human_schedule("0 3 * * 0"), "Weekly Sun 3:00 AM");
+        assert_eq!(human_schedule("* * * * *"), "* * * * *");
+        assert_eq!(human_schedule("bogus"), "bogus");
+    }
+
+    #[test]
+    fn rail_scene_state_and_derived_running() {
+        let mut s = crate::demo_state();
+        super::show_rail_scene(&mut s, 1, None, None);
+        assert!(s.jobs.rail_open);
+        assert_eq!(s.jobs.rail_level, 1);
+        assert!(!s.jobs.jobs.is_empty(), "demo jobs seeded for the rail bot");
+        assert!(
+            s.jobs.jobs.iter().all(|j| j.bot == "launch-bot"),
+            "seeded jobs belong to the demo display wot"
+        );
+        assert!(
+            super::job_is_running(&s, "j1"),
+            "j1 derives Running from its running run, not last_status"
+        );
+        super::show_rail_scene(&mut s, 3, Some("j2"), Some("r2"));
+        assert_eq!(s.jobs.selected_run.as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn preview_run_prefers_running_then_latest() {
+        let mut s = crate::demo_state();
+        super::show_rail_scene(&mut s, 1, None, None);
+        let p = super::preview_run(&s, "launch-bot").expect("a preview run");
+        assert_eq!(p.id, "r1", "running run previews first");
+        assert_eq!(p.status, "running");
+        // Finish it: the preview falls back to the latest job run (r4,
+        // newest by delivery order after r1 in the seed list order).
+        for r in s.jobs.runs.iter_mut() {
+            if r.id == "r1" {
+                r.status = "succeeded".to_string();
+            }
+        }
+        let p2 = super::preview_run(&s, "launch-bot").expect("a preview run");
+        assert_ne!(p2.status, "running");
+        assert!(super::preview_run(&s, "no-such-bot").is_none());
+    }
+
+    #[test]
     fn fmt_ms_known_values() {
         assert_eq!(fmt_ms(0), "1970-01-01 00:00");
         assert_eq!(fmt_ms(1_700_000_000_000), "2023-11-14 22:13");
         assert_eq!(fmt_ms(86_400_000), "1970-01-02 00:00");
         assert_eq!(fmt_ms(1_700_000_000_000 + 60_000), "2023-11-14 22:14");
+        // Short forms for the squeezed table subline.
+        assert_eq!(fmt_ms_short_date(0), "Jan 1");
+        assert_eq!(fmt_ms_short(0), "Jan 1 \u{00b7} 12 AM");
+        assert_eq!(fmt_ms_short(1_700_000_000_000), "Nov 14 \u{00b7} 10:13 PM");
+        assert_eq!(fmt_ms_short(86_400_000), "Jan 2 \u{00b7} 12 AM");
     }
 
     #[test]
