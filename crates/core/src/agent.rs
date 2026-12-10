@@ -116,6 +116,8 @@ pub struct AgentConfig {
     pub delegator: Option<crate::tools::delegate::DelegateCtx>,
     /// Lets the wot run commands in the background (adds the `task` tool, enables bash `background`).
     pub background: Option<crate::tools::background::BgCtx>,
+    /// Live state of the wots sharing this daemon (adds the read-only `wots` tool).
+    pub wots: Option<crate::tools::wots::WotsCtx>,
     /// Nobody is watching (a sub-agent or job run): approvals are never requested. Safe calls run;
     /// risky or credentialed ones are judged by the guardian; if it is unsure the run stops with
     /// `PauseReason::NeedsApproval`.
@@ -159,6 +161,7 @@ impl AgentConfig {
             jobs: None,
             delegator: None,
             background: None,
+            wots: None,
             unattended: false,
             allowed_tools: None,
             mcp: None,
@@ -256,6 +259,9 @@ impl Agent {
                 }
                 if cfg.delegator.is_some() {
                     t = t.with(Box::new(crate::tools::delegate::DelegateTool));
+                }
+                if cfg.wots.is_some() {
+                    t = t.with(Box::new(crate::tools::wots::WotsTool));
                 }
                 if let Some(m) = &cfg.mcp
                     && !cfg.unattended
@@ -900,6 +906,7 @@ impl Agent {
             jobs: self.cfg.jobs.clone(),
             delegator: self.cfg.delegator.clone(),
             background: self.cfg.background.clone(),
+            wots: self.cfg.wots.clone(),
         }
     }
 
