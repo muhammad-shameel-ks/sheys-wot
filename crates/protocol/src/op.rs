@@ -28,6 +28,9 @@ pub enum Op {
     /// advertised capabilities (effort ladder, reasoning, context). Replies
     /// `Models`. Brief asks the daemon to fetch it fresh (with its key).
     ListModels,
+    /// Ask the daemon for the account's OpenCode Go rate-limit windows.
+    /// Replies `GoUsage` (cached 300s daemon-side).
+    GetGoUsage,
     /// Create a wot with its persona (`agents_md` on the wire). `name` is `[a-z0-9][a-z0-9_-]{0,31}`.
     CreateBot {
         name: String,

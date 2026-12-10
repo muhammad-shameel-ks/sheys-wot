@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use wot_protocol::{
     BotId, CompactMethod, Message, Notice, PendingApproval, QueuedMessage, Role, SessionEvent,
-    SessionId, SessionSnapshot, SessionStatus, Spend, TurnId,
+    SessionId, SessionSnapshot, SessionStatus, SessionUsage, Spend, TurnId,
 };
 
 /// Status after applying one event. Also used by the store to keep the
@@ -73,14 +73,25 @@ pub fn fold_numbered_timed<'a>(
         messages: Vec::new(),
         pending_approvals: Vec::new(),
         spend: Spend::default(),
+        usage: Some(SessionUsage::default()),
         notices: Vec::new(),
         queue: Vec::new(),
         pending_secrets: Vec::new(),
     };
 
     let mut active: Vec<(u64, i64, &'a SessionEvent)> = Vec::new();
+    // Usage side-channel for `SessionUsage`: (seq, input+output, input)
+    // per `Usage` event and the seqs that start a run (`UserMessage` /
+    // `Resumed`, exactly `stuck::run_tokens`'s boundaries), both pruned
+    // by `Rewound` alongside `active` so the derived run tokens match
+    // `stuck::run_tokens` over the active log.
+    let mut usage_marks: Vec<(u64, u64, u64)> = Vec::new();
+    let mut run_starts: Vec<u64> = Vec::new();
     for (seq, ts_ms, ev) in events {
         snap.status = next_status(snap.status, ev);
+        if matches!(ev, SessionEvent::UserMessage { .. } | SessionEvent::Resumed) {
+            run_starts.push(seq);
+        }
         match ev {
             SessionEvent::Usage { spend, .. } => {
                 snap.spend.input_tokens =
@@ -93,6 +104,11 @@ pub fn fold_numbered_timed<'a>(
                     .spend
                     .cost_micro_usd
                     .saturating_add(spend.cost_micro_usd);
+                usage_marks.push((
+                    seq,
+                    spend.input_tokens.saturating_add(spend.output_tokens),
+                    spend.input_tokens,
+                ));
             }
             SessionEvent::MessageQueued { id, text } => snap.queue.push(QueuedMessage {
                 id: id.clone(),
@@ -101,6 +117,8 @@ pub fn fold_numbered_timed<'a>(
             SessionEvent::MessageDequeued { id, .. } => snap.queue.retain(|q| &q.id != id),
             SessionEvent::Rewound { to_seq } => {
                 active.retain(|(s, _, _)| *s <= *to_seq);
+                usage_marks.retain(|(s, _, _)| *s <= *to_seq);
+                run_starts.retain(|s| *s <= *to_seq);
             }
             _ => active.push((seq, ts_ms, ev)),
         }
@@ -171,6 +189,20 @@ pub fn fold_numbered_timed<'a>(
             SessionEvent::ApprovalResolved { approval, .. } => {
                 snap.pending_approvals.retain(|p| &p.id != approval);
             }
+            SessionEvent::ToolCallStarted { tool, .. } => {
+                if let Some(u) = snap.usage.as_mut() {
+                    u.tool_calls = u.tool_calls.saturating_add(1);
+                    if tool == "skill" {
+                        u.skill_calls = u.skill_calls.saturating_add(1);
+                    }
+                    if let Some(srv) = mcp_server_of(tool) {
+                        u.mcp_calls = u.mcp_calls.saturating_add(1);
+                        if !u.mcp_servers.iter().any(|x| x == srv) {
+                            u.mcp_servers.push(srv.to_string());
+                        }
+                    }
+                }
+            }
             SessionEvent::Compacted {
                 method,
                 summary,
@@ -179,27 +211,54 @@ pub fn fold_numbered_timed<'a>(
                 manual,
                 saved_memories,
                 ..
-            } => snap.notices.push(Notice {
-                at_message: snap.messages.len() as u32,
-                kind: "compacted".into(),
-                title: format!(
-                    "Compacted ({}{}): {} → {} tokens{}",
-                    match method {
-                        CompactMethod::Remote => "provider",
-                        CompactMethod::Snap => "snap",
-                        CompactMethod::Summary => "summary",
-                    },
-                    if *manual { ", manual" } else { "" },
-                    tokens_before,
-                    tokens_after,
-                    if *saved_memories > 0 {
-                        format!(" · saved {saved_memories} to memory")
-                    } else {
-                        String::new()
-                    }
-                ),
-                detail: summary.clone(),
-            }),
+            } => {
+                if let Some(u) = snap.usage.as_mut() {
+                    let saved = tokens_before.saturating_sub(*tokens_after);
+                    u.compaction_saved_total =
+                        Some(u.compaction_saved_total.unwrap_or(0).saturating_add(saved));
+                    u.compaction_last_before = Some(*tokens_before);
+                    u.compaction_last_after = Some(*tokens_after);
+                }
+                snap.notices.push(Notice {
+                    at_message: snap.messages.len() as u32,
+                    kind: "compacted".into(),
+                    title: format!(
+                        "Compacted ({}{}): {} → {} tokens{}",
+                        match method {
+                            CompactMethod::Remote => "provider",
+                            CompactMethod::Snap => "snap",
+                            CompactMethod::Summary => "summary",
+                        },
+                        if *manual { ", manual" } else { "" },
+                        tokens_before,
+                        tokens_after,
+                        if *saved_memories > 0 {
+                            format!(" · saved {saved_memories} to memory")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    detail: summary.clone(),
+                });
+            }
+            // Both compaction tiers free context: `Shaken` savings count
+            // toward the panel's compaction-saved total and can be the
+            // most recent pair, exactly like `Compacted` above. This arm
+            // runs over the active (post-rewind) log, so rewound-away
+            // shakes are excluded like rewound compactions.
+            SessionEvent::Shaken {
+                tokens_before,
+                tokens_after,
+                ..
+            } => {
+                if let Some(u) = snap.usage.as_mut() {
+                    let saved = tokens_before.saturating_sub(*tokens_after);
+                    u.compaction_saved_total =
+                        Some(u.compaction_saved_total.unwrap_or(0).saturating_add(saved));
+                    u.compaction_last_before = Some(*tokens_before);
+                    u.compaction_last_after = Some(*tokens_after);
+                }
+            }
             SessionEvent::SkillLearned {
                 name,
                 kind,
@@ -230,7 +289,31 @@ pub fn fold_numbered_timed<'a>(
             m.ts_ms = 0;
         }
     }
+    // Run tokens + context fallback from the pruned side-channel: the
+    // run is everything after the last active run-start (matching
+    // `stuck::run_tokens`); the context fallback is the last active
+    // `Usage` report's input size (the daemon replaces it with its
+    // system+events estimate when it can).
+    if let Some(u) = snap.usage.as_mut() {
+        let last_start = run_starts.last().copied().unwrap_or(0);
+        u.run_tokens = usage_marks
+            .iter()
+            .filter(|(s, _, _)| *s > last_start)
+            .fold(0u64, |acc, (_, t, _)| acc.saturating_add(*t));
+        if u.context_tokens.is_none()
+            && let Some((_, _, input)) = usage_marks.last()
+            && *input > 0
+        {
+            u.context_tokens = Some(*input);
+        }
+    }
     snap
+}
+
+/// MCP server name from a tool name `mcp__<server>__<tool>`.
+fn mcp_server_of(tool: &str) -> Option<&str> {
+    let srv = tool.strip_prefix("mcp__")?.split("__").next()?;
+    if srv.is_empty() { None } else { Some(srv) }
 }
 
 #[cfg(test)]
@@ -290,6 +373,141 @@ mod tests {
         assert!(snap.pending_approvals.is_empty());
         assert_eq!(snap.status, SessionStatus::Idle);
         assert_eq!(snap.spend.input_tokens, 10);
+    }
+
+    #[test]
+    fn fold_computes_usage_counters_run_tokens_and_compaction_savings() {
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        let started = |turn: &TurnId, tool: &str| SessionEvent::ToolCallStarted {
+            turn: turn.clone(),
+            call: ToolCallId::new(),
+            tool: tool.into(),
+            args: serde_json::Value::Null,
+        };
+        let usage = |turn: &TurnId, input: u64, output: u64| SessionEvent::Usage {
+            turn: turn.clone(),
+            spend: Spend {
+                input_tokens: input,
+                output_tokens: output,
+                cached_tokens: 0,
+                cost_micro_usd: 0,
+            },
+        };
+        let events = vec![
+            SessionEvent::UserMessage {
+                turn: t1.clone(),
+                text: "one".into(),
+            },
+            started(&t1, "bash"),
+            started(&t1, "skill"),
+            started(&t1, "mcp__github__search"),
+            started(&t1, "mcp__figma__get"),
+            started(&t1, "mcp__github__get_file"),
+            usage(&t1, 100, 50),
+            SessionEvent::Compacted {
+                method: CompactMethod::Summary,
+                summary: "s".into(),
+                first_kept_seq: 1,
+                tokens_before: 1000,
+                tokens_after: 250,
+                files_read: vec![],
+                files_modified: vec![],
+                frames: vec![],
+                archive: String::new(),
+                saved_memories: 0,
+                focus: None,
+                manual: false,
+            },
+            SessionEvent::UserMessage {
+                turn: t2.clone(),
+                text: "two".into(),
+            },
+            usage(&t2, 40, 10),
+            usage(&t2, 60, 5),
+        ];
+        let snap = fold(SessionId::new(), BotId("b".into()), &events);
+        let u = snap.usage.expect("fold always records usage");
+        assert_eq!(u.tool_calls, 5);
+        assert_eq!(u.skill_calls, 1);
+        assert_eq!(u.mcp_calls, 3);
+        assert_eq!(u.mcp_servers, ["github", "figma"]);
+        assert_eq!(u.compaction_saved_total, Some(750));
+        assert_eq!(u.compaction_last_before, Some(1000));
+        assert_eq!(u.compaction_last_after, Some(250));
+        // Second run only: (40+10) + (60+5); first run's 150 excluded.
+        assert_eq!(u.run_tokens, 115);
+        // Context fallback: last Usage report's input size.
+        assert_eq!(u.context_tokens, Some(60));
+        // Daemon enrichment fields stay unset in the pure fold.
+        assert_eq!(u.window, None);
+        assert_eq!(u.guard_cap, None);
+    }
+
+    #[test]
+    fn fold_compaction_savings_sum_compacted_and_shaken_and_respect_rewind() {
+        let t = TurnId::new();
+        let compacted = |before: u64, after: u64| SessionEvent::Compacted {
+            method: CompactMethod::Summary,
+            summary: "s".into(),
+            first_kept_seq: 1,
+            tokens_before: before,
+            tokens_after: after,
+            files_read: vec![],
+            files_modified: vec![],
+            frames: vec![],
+            archive: String::new(),
+            saved_memories: 0,
+            focus: None,
+            manual: false,
+        };
+        let shaken = |before: u64, after: u64| SessionEvent::Shaken {
+            calls: vec![ToolCallId::new()],
+            tokens_before: before,
+            tokens_after: after,
+        };
+        let numbered = |events: &[(u64, SessionEvent)]| {
+            fold_numbered(
+                SessionId::new(),
+                BotId("b".into()),
+                events.iter().map(|(s, e)| (*s, e)),
+            )
+            .usage
+            .expect("fold always records usage")
+        };
+        let log: Vec<(u64, SessionEvent)> = vec![
+            (
+                1,
+                SessionEvent::UserMessage {
+                    turn: t.clone(),
+                    text: "hi".into(),
+                },
+            ),
+            (2, compacted(1000, 250)),  // saves 750
+            (3, shaken(500, 300)),      // saves 200
+            (4, compacted(2000, 1000)), // saves 1000, most recent pair
+        ];
+        let u = numbered(&log);
+        assert_eq!(u.compaction_saved_total, Some(1950), "both tiers summed");
+        assert_eq!(u.compaction_last_before, Some(2000));
+        assert_eq!(u.compaction_last_after, Some(1000));
+
+        // Rewind past the seq-4 compaction: total/last fall back to the
+        // shaken pair (the most recent remaining tier event).
+        let mut rewound = log;
+        rewound.push((5, SessionEvent::Rewound { to_seq: 3 }));
+        let u = numbered(&rewound);
+        assert_eq!(
+            u.compaction_saved_total,
+            Some(950),
+            "750 + 200, seq 4 excluded"
+        );
+        assert_eq!(
+            u.compaction_last_before,
+            Some(500),
+            "last is the shaken pair"
+        );
+        assert_eq!(u.compaction_last_after, Some(300));
     }
 
     #[test]

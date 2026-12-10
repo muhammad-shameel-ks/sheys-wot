@@ -209,6 +209,17 @@ impl Conn {
                 let models = self.daemon.list_model_infos().await;
                 self.send(ServerMessage::Models { req_id, models }).await
             }
+            Op::GetGoUsage => {
+                let usage = self.daemon.go_usage().await;
+                self.send(ServerMessage::GoUsage {
+                    req_id,
+                    windows: usage.windows,
+                    fetched_at_ms: usage.fetched_at_ms,
+                    error: usage.error,
+                    message: usage.message,
+                })
+                .await
+            }
             Op::Dream { bot } => match self.daemon.dream(&bot).await {
                 Ok(report) => self.send(ServerMessage::Dreamed { req_id, report }).await,
                 Err(e) => self.error(Some(req_id), e.code, e.message).await,
@@ -361,7 +372,8 @@ impl Conn {
 
         let mut sent = match since_seq {
             None => match journal.store().snapshot(&session) {
-                Ok((snapshot, seq)) => {
+                Ok((mut snapshot, seq)) => {
+                    self.daemon.enrich_snapshot_usage(&session, &mut snapshot);
                     if !self
                         .send(ServerMessage::Snapshot {
                             session: snapshot,
