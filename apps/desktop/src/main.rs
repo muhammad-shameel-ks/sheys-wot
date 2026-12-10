@@ -357,6 +357,10 @@ struct Approval {
     /// reads as false — don't offer session trust we cannot verify. The demo
     /// card sets it true; its secondary label hides the button anyway.
     session_approvable: bool,
+    /// Display-only pattern the daemon derived for "For session" (e.g.
+    /// `cargo test`, a write's directory, `POST host`). Absent on the wire
+    /// (older daemon / no pattern) reads as `None` — plain "For session".
+    session_pattern: Option<String>,
     /// Screenshot-style labels for the seeded demo card; real approvals use the
     /// protocol's approve_once / approve_for_session / deny.
     primary: Option<String>,
@@ -2516,6 +2520,7 @@ fn demo_state() -> State {
         summary: "Launch email · \u{201c}Meet Pendel Arc\u{201d}\nWaitlist · Thursday 9:00 AM PT"
             .into(),
         session_approvable: true,
+        session_pattern: None,
         primary: Some("Schedule it".into()),
         secondary: Some("Edit first".into()),
     }];
@@ -3277,6 +3282,7 @@ fn apply_snapshot_inner(
                     tool: get_str(x, "tool"),
                     summary: get_str(x, "summary"),
                     session_approvable: get(x, "session_approvable").as_bool().unwrap_or(false),
+                    session_pattern: get(x, "session_pattern").as_str().map(str::to_owned),
                     primary: None,
                     secondary: None,
                 })
@@ -3554,6 +3560,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                 tool: get_str(a, "tool"),
                 summary: get_str(a, "summary"),
                 session_approvable: get(a, "session_approvable").as_bool().unwrap_or(false),
+                session_pattern: get(a, "session_pattern").as_str().map(str::to_owned),
                 primary: None,
                 secondary: None,
             });
@@ -8219,6 +8226,25 @@ fn current_session_id(s: &State) -> String {
     }
 }
 
+/// Label for the "approve for session" button: plain when the daemon sent
+/// no pattern, otherwise `For session · {pattern}` with the pattern cut to
+/// ~48 chars (char-boundary safe ellipsis) so an exact interpreter command
+/// cannot blow up the card. Display only — the daemon recomputes the key.
+fn session_button_label(pattern: Option<&str>) -> String {
+    match pattern {
+        Some(p) if !p.is_empty() => {
+            const MAX: usize = 48;
+            if p.chars().count() > MAX {
+                let head: String = p.chars().take(MAX).collect();
+                format!("For session · {head}…")
+            } else {
+                format!("For session · {p}")
+            }
+        }
+        _ => "For session".to_owned(),
+    }
+}
+
 fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
     let sid = ses.id.clone();
     let aid = a.id.clone();
@@ -8256,7 +8282,7 @@ fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
             let (sid2, aid2) = (sid.clone(), aid.clone());
             buttons = buttons.child(pill_button(
                 "approval-session".into(),
-                "For session".into(),
+                session_button_label(a.session_pattern.as_deref()),
                 false,
                 move |st: &mut State| {
                     approve(st, &aid2, "approve_for_session", &sid2);
@@ -15646,6 +15672,28 @@ mod tests {
     }
 
     #[test]
+    fn session_button_label_shows_the_pattern_truncated() {
+        assert_eq!(session_button_label(None), "For session");
+        assert_eq!(session_button_label(Some("")), "For session");
+        assert_eq!(
+            session_button_label(Some("cargo test")),
+            "For session · cargo test"
+        );
+        // A long exact-match interpreter command is cut at ~48 chars.
+        let long = "python3 very/long/path/to/some/script.py --with-many-flags and arguments";
+        let label = session_button_label(Some(long));
+        assert!(
+            label.starts_with("For session · python3 very/long/path/to/some/script"),
+            "{label}"
+        );
+        assert!(label.ends_with('…'), "{label}");
+        assert!(
+            label.chars().count() <= "For session · ".chars().count() + 49,
+            "{label}"
+        );
+    }
+
+    #[test]
     fn approval_long_command_wraps_inside_card() {
         fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
             r.elements()
@@ -21423,6 +21471,7 @@ mod tests {
             primary: None,
             secondary: None,
             session_approvable: true,
+            session_pattern: None,
         });
         let mut paused = mk("s-pause", "design-bot", "paused");
         paused.paused_reason = Some("needs_approval: secret".into());
@@ -21557,6 +21606,7 @@ mod tests {
             primary: None,
             secondary: None,
             session_approvable: true,
+            session_pattern: None,
         });
         s.sessions.push(old);
         s.sessions.push(guarded);
