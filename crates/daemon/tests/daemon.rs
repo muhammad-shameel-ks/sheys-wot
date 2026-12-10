@@ -3993,3 +3993,213 @@ async fn workspace_cascade_and_undo_edit_messages_work() {
     assert_eq!(req3_msgs.len(), 2);
     assert_eq!(req3_msgs[1], "edited first prompt");
 }
+
+#[tokio::test]
+async fn wipe_all_data_deletes_everything_and_the_daemon_stays_responsive() {
+    let env = start(vec![
+        say("hello from ada"), // quick-chat turn
+        call(
+            "c1",
+            "memory",
+            json!({"action":"remember","text":"default remembers the launch"}),
+        ),
+        say("noted"), // default memory turn
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    create_bot(&mut c, "bob", "# bob").await;
+    let _ada_ses = session_for(&mut c, "ada", &env.ws).await;
+
+    // A quick chat (own scratch dir under the data dir).
+    let chat_id = match c
+        .request(Op::StartChat {
+            bot: Some(BotId("ada".into())),
+            text: "hi ada".into(),
+            idempotency_key: "chat1".into(),
+            options: TurnOptions::default(),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMessage::SessionCreated { session, .. } => session,
+        other => panic!("{other:?}"),
+    };
+    // Replay from 0: the turn started before we subscribed.
+    subscribe(&mut c, &chat_id, Some(0)).await;
+    drain(&mut c, ApprovalDecision::Deny).await;
+    let scratch = env._dir.0.join("chats").join(&chat_id.0);
+    assert!(scratch.is_dir(), "chat scratch dir seeded");
+
+    // A durable memory for the default wot.
+    let def_ses = session_for(&mut c, "default", &env.ws).await;
+    subscribe(&mut c, &def_ses, None).await;
+    send(
+        &mut c,
+        &def_ses,
+        "remember this",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    let (_, facts, _, _) = memory_of(&mut c, "default", None).await;
+    assert_eq!(facts.len(), 1, "memory seeded");
+
+    // A shared core note, a vault secret, a job with a finished run, a
+    // per-wot MCP config file and a background-task log.
+    c.request(Op::SetMemoryBlock {
+        bot: BotId("ada".into()),
+        block: "user".into(),
+        text: "- shared user note".into(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        env._dir.0.join("shared").join("USER.md").exists(),
+        "shared note seeded"
+    );
+    c.request(Op::SetSecret {
+        bot: BotId("ada".into()),
+        name: "GH_TOKEN".into(),
+        value: SecretValue("ghp_supersecretvalue".into()),
+        description: "test".into(),
+        shared: false,
+        autonomous: false,
+        hosts: vec![],
+    })
+    .await
+    .unwrap();
+    let jobs = match c
+        .request(Op::CreateJob {
+            bot: BotId("ada".into()),
+            name: "echoer".into(),
+            kind: "script".into(),
+            cron: "0 9 * * *".into(),
+            task: "".into(),
+            script: "echo hello-from-job".into(),
+            secrets: vec![],
+        })
+        .await
+        .unwrap()
+    {
+        ServerMessage::Jobs { jobs, .. } => jobs,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(jobs.len(), 1);
+    c.request(Op::RunJob {
+        id: jobs[0].id.clone(),
+    })
+    .await
+    .unwrap();
+    eventually("the job run is recorded", || {
+        env.daemon
+            .journal()
+            .store()
+            .list_runs(None, None, 10)
+            .map(|r| !r.is_empty())
+            .unwrap_or(false)
+    })
+    .await;
+    let mcp_file = env._dir.0.join("mcp").join("ada.json");
+    std::fs::create_dir_all(mcp_file.parent().unwrap()).unwrap();
+    std::fs::write(&mcp_file, "{}").unwrap();
+    let task_log = env._dir.0.join("tasks").join("bg-seeded.log");
+    std::fs::create_dir_all(task_log.parent().unwrap()).unwrap();
+    std::fs::write(&task_log, "output").unwrap();
+
+    // The wipe itself.
+    match c.request(Op::WipeAllData).await.unwrap() {
+        ServerMessage::Ack { .. } => {}
+        other => panic!("{other:?}"),
+    }
+
+    // Only the built-in default wot remains, fresh as on first run.
+    match c.request(Op::ListBots).await.unwrap() {
+        ServerMessage::Bots { bots, .. } => {
+            assert_eq!(bots.len(), 1, "{bots:?}");
+            assert_eq!(bots[0].id.0, "default");
+            assert!(
+                bots[0].agents_md.contains("dependable"),
+                "default persona recreated: {}",
+                bots[0].agents_md
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    match c.request(Op::ListSessions).await.unwrap() {
+        ServerMessage::Sessions { sessions, .. } => assert!(sessions.is_empty(), "{sessions:?}"),
+        other => panic!("{other:?}"),
+    }
+    match c.request(Op::ListJobs { bot: None }).await.unwrap() {
+        ServerMessage::Jobs { jobs, .. } => assert!(jobs.is_empty(), "{jobs:?}"),
+        other => panic!("{other:?}"),
+    }
+    match c
+        .request(Op::ListRuns {
+            job: None,
+            bot: None,
+            limit: None,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMessage::Runs { runs, .. } => assert!(runs.is_empty(), "{runs:?}"),
+        other => panic!("{other:?}"),
+    }
+    match c
+        .request(Op::ListSecrets {
+            bot: BotId("default".into()),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMessage::Secrets { secrets, .. } => assert!(secrets.is_empty(), "{secrets:?}"),
+        other => panic!("{other:?}"),
+    }
+    let (_, facts, _, _) = memory_of(&mut c, "default", None).await;
+    assert!(facts.is_empty(), "memories erased");
+
+    // On disk: bot trees, chat scratch, shared notes, task logs and the
+    // per-wot MCP config are gone; the secret name is out of the vault.
+    assert!(!env._dir.0.join("bots").join("ada").exists());
+    assert!(!env._dir.0.join("bots").join("bob").exists());
+    assert!(
+        env._dir
+            .0
+            .join("bots")
+            .join("default")
+            .join("AGENTS.md")
+            .exists()
+    );
+    assert!(!scratch.exists(), "chat scratch dir deleted");
+    assert_eq!(
+        std::fs::read_dir(env._dir.0.join("shared"))
+            .map(|r| r.count())
+            .unwrap_or(0),
+        0,
+        "shared dir emptied"
+    );
+    assert!(!task_log.exists());
+    assert!(!mcp_file.exists());
+    let vault_json =
+        std::fs::read_to_string(env._dir.0.join("vault").join("vault.json")).unwrap_or_default();
+    assert!(!vault_json.contains("GH_TOKEN"), "vault entries erased");
+
+    // The daemon is still responsive and functional afterwards.
+    let _fresh = session_for(&mut c, "default", &env.ws).await;
+    match c.request(Op::ListBots).await.unwrap() {
+        ServerMessage::Bots { bots, .. } => assert_eq!(bots.len(), 1),
+        other => panic!("{other:?}"),
+    }
+    // A second wipe is a clean no-op (retry semantics).
+    match c.request(Op::WipeAllData).await.unwrap() {
+        ServerMessage::Ack { .. } => {}
+        other => panic!("{other:?}"),
+    }
+    match c.request(Op::ListSessions).await.unwrap() {
+        ServerMessage::Sessions { sessions, .. } => assert!(sessions.is_empty()),
+        other => panic!("{other:?}"),
+    }
+}

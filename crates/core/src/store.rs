@@ -240,6 +240,23 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Debug reset: erase every session, event and run row. The tables
+    /// stay (and the connection stays open), so the daemon keeps serving;
+    /// `VACUUM` reclaims the pages afterwards. Idempotent.
+    pub fn wipe_all(&self) -> Result<()> {
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM events", [])?;
+            tx.execute("DELETE FROM runs", [])?;
+            tx.execute("DELETE FROM sessions", [])?;
+            tx.commit()?;
+        }
+        // Best effort: reclaim space. Fails harmlessly for in-memory DBs.
+        let _ = self.conn().execute_batch("VACUUM");
+        Ok(())
+    }
+
     /// Quick chats that never received a message, with their scratch directories.
     pub fn empty_chats(&self) -> Result<Vec<(SessionId, Option<String>)>> {
         let conn = self.conn();

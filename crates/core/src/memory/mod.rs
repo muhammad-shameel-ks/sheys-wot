@@ -454,6 +454,23 @@ impl MemoryStore {
         self.conn.lock().expect("memory db mutex poisoned")
     }
 
+    /// Debug reset: erase every memory, transcript message and skill
+    /// change/stat. FTS indexes follow their tables via the delete
+    /// triggers; `VACUUM` reclaims the pages. Idempotent.
+    pub fn wipe_all(&self) -> Result<()> {
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM skill_changes", [])?;
+            tx.execute("DELETE FROM skill_stats", [])?;
+            tx.execute("DELETE FROM messages", [])?;
+            tx.execute("DELETE FROM memories", [])?;
+            tx.commit()?;
+        }
+        let _ = self.conn().execute_batch("VACUUM");
+        Ok(())
+    }
+
     pub fn get(&self, bot: &str, id: i64) -> Result<Option<Memory>> {
         Ok(self
             .conn()
