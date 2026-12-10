@@ -144,8 +144,9 @@ enum Item {
         turn: String,
         text: String,
         /// Finished-run meta ("Worked N s") stamped on the run's last
-        /// assistant item from the real `turn_completed` event (M-B1);
-        /// `None` while streaming / for historical snapshot items.
+        /// assistant item: live, from the real `turn_completed` event
+        /// (M-B1); from a snapshot, from the turn's message timestamps
+        /// (M-D1). `None` while streaming / when no ts pair is known.
         worked_s: Option<u64>,
     },
     /// A message another wot sent this wot. The daemon delivers it as a
@@ -156,6 +157,9 @@ enum Item {
         key: String,
         sender: String,
         text: String,
+        /// Stored event ts (snapshot `Message.ts_ms`); `0` when unknown
+        /// (live deltas carry no ts), so the divider omits its time word.
+        ts_ms: i64,
     },
     Tool {
         key: String,
@@ -308,6 +312,12 @@ struct State {
     /// guaranteed—keyed by request id; the parallel-vec index is resolved in the view.
     secret_drafts: Vec<(String, TextEdit)>,
     expanded: HashSet<String>,
+    /// Measured relay-body widths (relay item key → laid-out width in
+    /// window points), fed by the relay body's `on_layout_tx` (M-D2).
+    /// The 3-line clamp budgets against the measured width once
+    /// reported; before the first report it falls back to
+    /// `RELAY_BODY_W`.
+    relay_widths: HashMap<String, f32>,
     search_open: bool,
     search: TextEdit,
     suppress_edit: Option<(String, String)>, // (turn, text) of a locally-applied edit
@@ -684,6 +694,7 @@ fn demo_state() -> State {
         subscribed: HashSet::new(),
         secret_drafts: Vec::new(),
         expanded: HashSet::new(),
+        relay_widths: HashMap::new(),
         search_open: false,
         search: TextEdit::new(""),
         suppress_edit: None,
@@ -967,6 +978,10 @@ fn get_str(v: &serde_json::Value, key: &str) -> String {
     get(v, key).as_str().unwrap_or("").to_string()
 }
 
+fn get_i64(v: &serde_json::Value, key: &str) -> i64 {
+    get(v, key).as_i64().unwrap_or(0)
+}
+
 fn apply_bots(s: &mut State, arr: &[serde_json::Value]) {
     if s.demo {
         s.demo = false;
@@ -1121,6 +1136,10 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
             detail: get_str(n, "detail"),
         });
     };
+    // Snapshot run durations (M-D1): a turn's user-message ts is its
+    // start; each assistant message's ts is its end (the store stamps a
+    // completed turn's last assistant message with the completion ts).
+    let mut turn_starts: HashMap<String, i64> = HashMap::new();
     for (i, m) in messages.iter().enumerate() {
         if let Some(ns) = notice_at.get(&i) {
             for n in ns {
@@ -1129,15 +1148,24 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
         }
         let turn = id_str(get(m, "turn"));
         let text = get_str(m, "text");
+        let ts_ms = get_i64(m, "ts_ms");
         let key = format!("msg/{turn}");
         if get_str(m, "role") == "user" {
-            ses.items.push(user_item(&ses.bot.clone(), key, turn, text));
+            if ts_ms > 0 {
+                turn_starts.entry(turn.clone()).or_insert(ts_ms);
+            }
+            ses.items
+                .push(user_item(&ses.bot.clone(), key, turn, text, ts_ms));
         } else {
+            let worked_s = turn_starts
+                .get(&turn)
+                .copied()
+                .and_then(|start| snapshot_worked_s(start, ts_ms));
             ses.items.push(Item::Assistant {
                 key,
                 turn,
                 text,
-                worked_s: None,
+                worked_s,
             });
         }
     }
@@ -1229,11 +1257,14 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 }
             }
             if !suppressed_hit {
+                // Live events carry no ts today, so a live relay omits its
+                // time word until a snapshot reload stamps it (M-D1).
                 ses.items.push(user_item(
                     &ses.bot.clone(),
                     format!("msg/{turn}"),
                     turn,
                     text,
+                    get_i64(&ev, "ts_ms"),
                 ));
                 ses.status = "running".into();
             }
@@ -2235,13 +2266,14 @@ fn parse_relay(text: &str) -> Option<(String, String)> {
 
 /// Fold a user-role message into the right item shape: a relay from
 /// another wot becomes `Item::Relay`, anything else a plain user item.
-fn user_item(session_bot: &str, key: String, turn: String, text: String) -> Item {
+fn user_item(session_bot: &str, key: String, turn: String, text: String, ts_ms: i64) -> Item {
     if let Some((sender, body)) = parse_relay(&text) {
         if sender != session_bot {
             return Item::Relay {
                 key,
                 sender,
                 text: body,
+                ts_ms,
             };
         }
     }
@@ -2251,6 +2283,29 @@ fn user_item(session_bot: &str, key: String, turn: String, text: String) -> Item
         text,
         reacted: false,
     }
+}
+
+/// Relay divider time word (M-D1, Signature C): `HH:MM` (UTC, like the
+/// jobs page's `fmt_ms`) from the message ts, muted next to "messaged
+/// you". Absent/zero ts omits the word — never faked.
+fn relay_time_label(ts_ms: i64) -> Option<String> {
+    if ts_ms <= 0 {
+        return None;
+    }
+    let tod = (ts_ms.div_euclid(1_000)).rem_euclid(86_400);
+    Some(format!("{:02}:{:02}", tod / 3_600, (tod % 3_600) / 60))
+}
+
+/// Snapshot "Worked N s" (M-D1): whole seconds from turn-start ts to the
+/// assistant message's ts (completion for a finished turn), floored at
+/// 1s like the live meta. `None` unless both timestamps are present and
+/// ordered — a snapshot from an older daemon simply omits the meta. The
+/// live path (`turn_completed` on the poll clock) is unchanged.
+fn snapshot_worked_s(start_ts_ms: i64, end_ts_ms: i64) -> Option<u64> {
+    if start_ts_ms <= 0 || end_ts_ms < start_ts_ms {
+        return None;
+    }
+    Some((((end_ts_ms - start_ts_ms) / 1_000) as u64).max(1))
 }
 
 /// Whole elapsed seconds on the poll clock (floored, never negative).
@@ -2316,9 +2371,10 @@ fn relay_clamp_budget(body_w: f32, char_w: f32) -> usize {
 
 /// The relay text to show plus whether a Show relay/Show less toggle is
 /// needed. Un-expanded text is cut at a word boundary within the budget
-/// and marked with an ellipsis.
-fn relay_body_shown(text: &str, expanded: bool) -> (String, bool) {
-    let budget = relay_clamp_budget(RELAY_BODY_W, 8.8);
+/// and marked with an ellipsis. `body_w` is the relay body's measured
+/// width (M-D2; `RELAY_BODY_W` before the first layout report).
+fn relay_body_shown(text: &str, expanded: bool, body_w: f32) -> (String, bool) {
+    let budget = relay_clamp_budget(body_w, 8.8);
     if text.chars().count() <= budget {
         return (text.to_string(), false);
     }
@@ -3280,17 +3336,27 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
         // side of the sender's own avatar face + neutral name, never a user
         // bubble. The relayed body sits below as a quiet left row, clamped
         // to 3 measured lines unless expanded (`relay/{key}` in `expanded`),
-        // with a REFLOW-layout toggle. No event timestamp exists, so the
-        // notice carries no time.
+        // with a REFLOW-layout toggle. The muted time word rides the
+        // divider only when the message ts is known (M-D1).
         Item::Relay {
             key,
             sender,
             text: txt,
+            ts_ms,
             ..
         } => {
             let toggle = format!("relay/{key}");
             let show_all = s.expanded.contains(&toggle);
-            let (shown, needs_toggle) = relay_body_shown(txt, show_all);
+            // M-D2 measured clamp: budget against the relay body's real
+            // laid-out width once reported; the 600px token measure
+            // before the first report.
+            let body_w = s
+                .relay_widths
+                .get(key)
+                .copied()
+                .filter(|w| *w > 0.0)
+                .unwrap_or(RELAY_BODY_W);
+            let (shown, needs_toggle) = relay_body_shown(txt, show_all, body_w);
             let face = match s.bot(sender) {
                 Some(bot) => avatar(bot, 18.0, idx, false),
                 None => el()
@@ -3301,7 +3367,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                     .border(1.0, c(BORDER2))
                     .shrink(),
             };
-            let sig = row()
+            let mut sig = row()
                 .key(format!("relay-sig/{key}"))
                 .gap(6.0)
                 .center_y()
@@ -3324,6 +3390,18 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                         .min_w(0.0)
                         .truncate(),
                 );
+            if let Some(time) = relay_time_label(*ts_ms) {
+                sig = sig.child(
+                    text(time)
+                        .key(format!("relay-time/{key}"))
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3))
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            }
+            let relay_layout_key = key.clone();
             let mut body_col = col()
                 .key(key.clone())
                 .w_full()
@@ -3362,6 +3440,20 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                                 .key(format!("relay-body/{key}"))
                                 .w_full()
                                 .max_w(RELAY_BODY_W)
+                                // M-D2: report the body's laid-out
+                                // width so the clamp budgets against
+                                // the real measure. Unchanged widths
+                                // (scroll moves included) are live-only.
+                                .on_layout_tx(move |st: &mut State, rect: [f32; 4], tx: &mut Tx| {
+                                    let w = rect[2];
+                                    let old = st.relay_widths.get(&relay_layout_key).copied();
+                                    match old {
+                                        Some(old) if (old - w).abs() <= 0.5 => tx.live_only(),
+                                        _ => {
+                                            st.relay_widths.insert(relay_layout_key.clone(), w);
+                                        }
+                                    }
+                                })
                                 .child(wrap_text(
                                     &format!("relay-wrap/{key}"),
                                     &shown,
@@ -5402,12 +5494,13 @@ mod tests {
         assert_eq!(parse_relay(&format!("From @{}: hi", "a".repeat(33))), None);
         // A relay from the session's own bot stays a plain user item.
         assert!(matches!(
-            user_item("bob", "k".into(), "t".into(), "From @bob: hi".into()),
+            user_item("bob", "k".into(), "t".into(), "From @bob: hi".into(), 0),
             Item::User { .. }
         ));
         assert!(matches!(
-            user_item("default", "k".into(), "t".into(), "From @bob: hi".into()),
-            Item::Relay { sender, text, .. } if sender == "bob" && text == "hi"
+            user_item("default", "k".into(), "t".into(), "From @bob: hi".into(), 42),
+            Item::Relay { sender, text, ts_ms, .. }
+                if sender == "bob" && text == "hi" && ts_ms == 42
         ));
     }
 
@@ -5432,6 +5525,89 @@ mod tests {
     }
 
     #[test]
+    fn relay_time_and_snapshot_worked_come_from_message_ts() {
+        // 1_700_000_000_000 ms = 22:13:20 UTC; absent ts omits the word.
+        assert_eq!(relay_time_label(0), None);
+        assert_eq!(relay_time_label(-1), None);
+        assert_eq!(
+            relay_time_label(1_700_000_000_000).as_deref(),
+            Some("22:13")
+        );
+
+        assert_eq!(snapshot_worked_s(0, 15_000), None);
+        assert_eq!(snapshot_worked_s(1_000, 0), None);
+        assert_eq!(snapshot_worked_s(15_000, 1_000), None);
+        assert_eq!(snapshot_worked_s(1_000, 15_000), Some(14));
+        assert_eq!(snapshot_worked_s(1_000, 1_400), Some(1));
+
+        use serde_json::json;
+        let mut s = demo_state();
+        s.demo = false;
+        let inbox = s.inbox.clone();
+        {
+            let mut q = inbox.lock().unwrap();
+            q.push_back(json!({ "type": "snapshot", "seq": 3, "session": {
+                "id": "s-ts", "bot": "default", "status": "idle",
+                "messages": [
+                    { "turn": "t1", "role": "user", "text": "From @bob: numbers are in", "ts_ms": 1700000000000i64 },
+                    { "turn": "t1", "role": "assistant", "text": "on it", "ts_ms": 1700000014000i64 },
+                    { "turn": "t2", "role": "assistant", "text": "no start known", "ts_ms": 1700000020000i64 }
+                ],
+                "pending_approvals": [], "spend": { "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cost_micro_usd": 0 },
+                "notices": [], "pending_secrets": [], "queue": []
+            }}));
+        }
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, 2.0, &mut tx));
+        let ses = s.session("s-ts").expect("session s-ts");
+        assert!(matches!(
+            &ses.items[0],
+            Item::Relay { sender, ts_ms, .. } if sender == "bob" && *ts_ms == 1700000000000
+        ));
+        assert!(matches!(
+            &ses.items[1],
+            Item::Assistant {
+                worked_s: Some(14),
+                ..
+            }
+        ));
+        // No preceding user ts for t2: meta omitted, never faked.
+        assert!(matches!(
+            &ses.items[2],
+            Item::Assistant { worked_s: None, .. }
+        ));
+    }
+
+    #[test]
+    fn live_turn_worked_still_comes_from_turn_completed() {
+        use serde_json::json;
+        let mut s = demo_state();
+        s.demo = false;
+        let inbox = s.inbox.clone();
+        let mut tx = Tx::default();
+        {
+            let mut q = inbox.lock().unwrap();
+            q.push_back(json!({ "type": "delta", "seq": 6, "session": "demo-launch",
+                     "event": { "type": "assistant_text_delta", "turn": "tl", "text": "hi" } }));
+        }
+        assert!(poll(&mut s, 2.0, &mut tx)); // running transition stamps t=2
+        {
+            let mut q = inbox.lock().unwrap();
+            q.push_back(json!({ "type": "delta", "seq": 7, "session": "demo-launch",
+                     "event": { "type": "turn_completed", "turn": "tl" } }));
+        }
+        assert!(poll(&mut s, 5.0, &mut tx));
+        let ses = s.session("demo-launch").expect("session");
+        assert!(matches!(
+            ses.items.last(),
+            Some(Item::Assistant {
+                worked_s: Some(3),
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn composer_slot_derives_from_draft_and_running() {
         // M-C1: no Mic state — empty draft is Send (rendered disabled),
         // typed draft is Send (armed), running is Stop either way.
@@ -5445,14 +5621,25 @@ mod tests {
     fn relay_clamp_budget_and_body() {
         // 600px measure at ~8.8px/char (15px) ≈ 68 chars/line × 3 lines.
         assert_eq!(relay_clamp_budget(600.0, 8.8), 204);
+        // M-D2: a narrower measured width budgets proportionally less:
+        // 300 / 8.8 = 34 chars/line × 3 lines.
+        assert_eq!(relay_clamp_budget(300.0, 8.8), 102);
         let short = "short relay";
-        assert_eq!(relay_body_shown(short, false), (short.to_string(), false));
+        assert_eq!(
+            relay_body_shown(short, false, 600.0),
+            (short.to_string(), false)
+        );
         let long = "word ".repeat(80); // 400 chars
-        let (shown, needs) = relay_body_shown(&long, false);
+        let (shown, needs) = relay_body_shown(&long, false, 600.0);
         assert!(needs);
         assert!(shown.ends_with('…'));
         assert!(shown.chars().count() <= 205);
-        let (full, needs_full) = relay_body_shown(&long, true);
+        // At a 300px measured width the same text clamps far sooner.
+        let (narrow, needs_narrow) = relay_body_shown(&long, false, 300.0);
+        assert!(needs_narrow);
+        assert!(narrow.chars().count() <= 103);
+        assert!(narrow.chars().count() < shown.chars().count());
+        let (full, needs_full) = relay_body_shown(&long, true, 600.0);
         assert!(needs_full);
         assert_eq!(full, long);
         assert!(has_long_token(

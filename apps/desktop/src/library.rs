@@ -4,6 +4,7 @@
 //! re-list (daemon acks are generic, socket order makes this correct).
 use crate::*;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------- model
@@ -84,6 +85,12 @@ pub struct MemoryState {
     /// resurrect) until the flush sends the op and clears the entry, or
     /// Undo cancels it and no op is ever sent.
     pub pending_forget: Vec<PendingForget>,
+    /// Measured fact-row widths (fact id → laid-out row width in window
+    /// points), fed by each row's `on_layout_tx` (B-D2). The 3-line
+    /// clamp budgets against the measured width once reported; before
+    /// the first report `memory_clamp_width` falls back to the tier
+    /// formula.
+    pub row_widths: HashMap<i64, f32>,
 }
 
 impl Default for MemoryState {
@@ -104,6 +111,7 @@ impl Default for MemoryState {
             load_failed: false,
             query: TextEdit::new(""),
             pending_forget: Vec::new(),
+            row_widths: HashMap::new(),
         }
     }
 }
@@ -589,6 +597,9 @@ fn seed_memory_demo(s: &mut State) {
         let b = s.display_bot();
         s.library.memory.loaded_bot = b;
     }
+    // Demo timestamps are relative to now (jobs_page pattern) so the
+    // fact footer age reads as a real span, not the epoch.
+    let now = now_ms();
     let user_text = "Name: Armand. Timezone: Europe/Paris.\nPrefers morning launches and short, direct updates.";
     let memory_text = "Working on the Pendel Arc launch.\nReviewers care about honest numbers — never round them up.";
     let m = &mut s.library.memory;
@@ -615,7 +626,7 @@ fn seed_memory_demo(s: &mut State) {
             text: "Prefers short, direct updates with the numbers up front.".into(),
             tags: vec!["style".into()],
             importance: 4,
-            updated_at_ms: 1,
+            updated_at_ms: now - 2 * 86_400_000,
             use_count: 7,
             shared: false,
             superseded_by: None,
@@ -629,7 +640,7 @@ fn seed_memory_demo(s: &mut State) {
                 .into(),
             tags: vec!["launch".into()],
             importance: 5,
-            updated_at_ms: 1,
+            updated_at_ms: now - 5 * 3_600_000,
             use_count: 12,
             shared: true,
             superseded_by: None,
@@ -642,7 +653,7 @@ fn seed_memory_demo(s: &mut State) {
             text: "The first launch email draft was too long and had to be cut in half.".into(),
             tags: vec!["launch".into()],
             importance: 2,
-            updated_at_ms: 1,
+            updated_at_ms: now - 12 * 86_400_000,
             use_count: 1,
             shared: false,
             superseded_by: Some(12),
@@ -833,6 +844,38 @@ fn fact_source_label(source: &Option<String>) -> String {
     }
 }
 
+/// Honest footer age from `updated_at_ms` (last-update time, never
+/// creation): short segment in the design's "2 d ago" style, or `None`
+/// for a missing/zero timestamp so nothing is faked. Pure: callers inject
+/// `now_ms` (the render site reads the system clock via `now_ms` below).
+fn fact_updated_label(updated_at_ms: i64, now_ms: i64) -> Option<String> {
+    if updated_at_ms <= 0 {
+        return None;
+    }
+    let ago_ms = now_ms.saturating_sub(updated_at_ms);
+    let label = if ago_ms < 60_000 {
+        "updated just now".to_string()
+    } else if ago_ms < 3_600_000 {
+        format!("updated {} m ago", ago_ms / 60_000)
+    } else if ago_ms < 86_400_000 {
+        format!("updated {} h ago", ago_ms / 3_600_000)
+    } else if ago_ms < 604_800_000 {
+        format!("updated {} d ago", ago_ms / 86_400_000)
+    } else {
+        format!("updated {} w ago", ago_ms / 604_800_000)
+    };
+    Some(label)
+}
+
+/// System clock in epoch ms, read only at render call sites (mirrors the
+/// `now_ms` helpers in jobs_page.rs / secrets_page.rs).
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
 fn change_source_label(ch: &SkillChange) -> String {
     match ch.source.as_deref() {
         Some("dream") => "dream".to_string(),
@@ -846,8 +889,9 @@ fn change_source_label(ch: &SkillChange) -> String {
 
 // ------------------------------------------------------- memory fact rows
 // Memory B (winner, variant_memory.rs which==2) ported to live data:
-// hairline rows, drawn kind chip, neutral stars, press-reveal actions,
-// width-budget 3-line clamp (B17b stand-in, see the clamp fn), Forget->Undo.
+// hairline rows, drawn kind chip, neutral stars, hover/focus group-reveal
+// actions (press-toggle tap fallback), measured-width 3-line clamp
+// (B-D2, see the clamp fns), Forget->Undo.
 
 /// Page column cap mirrored from main.rs (`page-width` col, max_w 980).
 const MEM_PAGE_MAX_W: f32 = 980.0;
@@ -856,19 +900,31 @@ const MEM_PAGE_PX: f32 = 24.0;
 /// Narrower framed tier the clamp budget holds 3 lines at.
 const MEM_NARROW_TIER_W: f32 = 800.0;
 
-/// B17b clamp budget (honest stand-in, not a measured clamp): Rune/State
-/// exposes no measured-width signal (no width/viewport field or measure
-/// callback in the main.rs patterns), so the budget derives from the real
-/// width chain, single-sourced here: main.rs caps the page column at
-/// 980px, this page pads 24px per side, rows are py-only. The narrower
-/// framed tier (800px) is used so 3 lines hold at >=800px wide; below
-/// that, and at 200% text, a truly measured clamp remains build debt.
-fn memory_clamp_budget_chars(font_px: f32) -> usize {
-    let content = (MEM_PAGE_MAX_W - 2.0 * MEM_PAGE_PX).min(MEM_NARROW_TIER_W - 2.0 * MEM_PAGE_PX);
-    ((content / (0.55 * font_px)).floor() as usize) * 3
+/// B17b/B-D2 clamp budget in characters for a row of the given width
+/// at `font_px`: ~0.55*font_px per char average, 3 lines. The width is
+/// the row's real laid-out width; `memory_clamp_width` resolves it
+/// (measured first, tier fallback before the first report).
+fn memory_clamp_budget_chars(row_w: f32, font_px: f32) -> usize {
+    ((row_w.max(0.0) / (0.55 * font_px)).floor() as usize) * 3
 }
 
-/// Manual 3-line clamp stand-in: char-budget cut at a word boundary.
+/// Width the clamp budgets against (B-D2 measured clamp): the row's
+/// measured width once its `on_layout_tx` has reported one, else the
+/// tier formula single-sourced from the real width chain — main.rs
+/// caps the page column at 980px, this page pads 24px per side, rows
+/// are py-only, and the narrower framed tier (800px) holds 3 lines
+/// before the first measure and at >=800px wide.
+fn memory_clamp_width(s: &State, fid: i64) -> f32 {
+    if let Some(&w) = s.library.memory.row_widths.get(&fid) {
+        if w > 0.0 {
+            return w;
+        }
+    }
+    (MEM_PAGE_MAX_W - 2.0 * MEM_PAGE_PX).min(MEM_NARROW_TIER_W - 2.0 * MEM_PAGE_PX)
+}
+
+/// Manual 3-line clamp: char-budget cut at a word boundary (the budget
+/// itself is measured-width-derived, see `memory_clamp_width`).
 fn memory_clamp_chars(source: &str, max_chars: usize) -> String {
     if source.chars().count() <= max_chars {
         return source.to_string();
@@ -1098,16 +1154,34 @@ fn mem_section_label(key: &str, label: &str) -> El {
 
 const MEM_REVEAL_PREFIX: &str = "memreveal:";
 
-/// B12 press-reveal state: while the user has pressed a row, exactly its
-/// `memreveal:` key is present (exclusive, like moving focus between
-/// rows); before any press, the first shown row starts revealed. The kit
-/// has per-button `hover_fill` but no group-hover/focus-within callback
-/// (main.rs patterns carry no hover-state signal into `view`), so true
-/// group hover cannot be wired here and is not faked — pressing the meta
-/// line (`fact-meta/{id}`) or body (`fact-text/{id}`) reveals the row
-/// instead, rendering its share/Forget actions and raised fill in the
-/// real page (B-C4: the revealed state is capturable by tapping a row,
-/// no specimen). Show all/less and Undo stay pinned in both states.
+/// B12 group reveal: the row is a kit hover group (`hover_group` on
+/// `fact/{id}`), so pointer-over-row — or keyboard focus landing inside
+/// it, which lights the group the same way (`:is(:hover,
+/// :has(:focus-visible))`) — fades share/Forget in via `group_opacity`
+/// + `group_motion` (150ms; see `mem_reveal_fade`).
+///
+/// A press-revealed row renders its actions at full opacity instead, no
+/// fade group.
+///
+/// B12 press-reveal state (the tap fallback): while the user has pressed
+/// a row, exactly its `memreveal:` key is present (exclusive, like moving
+/// focus between rows); before any press, the first shown row starts
+/// revealed. Pressing the meta line (`fact-meta/{id}`) or body
+/// (`fact-text/{id}`) toggles it in the real page (B-C4: the revealed
+/// state is capturable by tapping a row, no specimen). Show all/less and
+/// Undo stay pinned in both states.
+fn mem_reveal_fade(action: El, revealed: bool) -> El {
+    if revealed {
+        action
+    } else {
+        // Kit-native group fade (B12): rest transparent, full opacity
+        // while the row's hover group is lit by pointer or focus.
+        // 150ms ease is the kit's own group-fade example curve; opacity
+        // tracks reduce under Reduce Motion in the Rune classes.
+        let fade = Curve::tween(0.15, Easing::EASE_IN_OUT);
+        action.group_opacity(0.0, 1.0).group_motion(fade, fade)
+    }
+}
 fn mem_revealed(s: &State, id: i64, is_first: bool) -> bool {
     let any = s.expanded.iter().any(|k| k.starts_with(MEM_REVEAL_PREFIX));
     if any {
@@ -1252,11 +1326,13 @@ fn memory_segmented(s: &State) -> El {
 }
 
 /// One Memory B fact row over live `MemoryFact` data: meta line (kind
-/// chip · stars · #id · Shared · #tags), body 14px clamped to the width
-/// budget, bottom line (recalled/learned left, actions right). Share and
-/// Forget render only while the row is revealed (press meta/body); Show
-/// all/less stays pinned whenever the row can expand; a forgotten row
-/// keeps its body muted with Forgotten + Undo pinned on the bottom line.
+/// chip · stars · #id · Shared · #tags), body 14px clamped to 3 lines
+/// against the row's measured width (B-D2), bottom line
+/// (recalled/learned left, actions right). Share and Forget fade in on
+/// row hover/focus-within (B12 group reveal; press meta/body keeps the
+/// row pinned revealed as the tap fallback); Show all/less stays pinned
+/// whenever the row can expand; a forgotten row keeps its body muted
+/// with Forgotten + Undo pinned on the bottom line.
 fn fact_row(s: &State, f: &MemoryFact, idx: usize, is_first: bool) -> El {
     let fid = f.id;
     let superseded = f.superseded_by.is_some();
@@ -1267,7 +1343,8 @@ fn fact_row(s: &State, f: &MemoryFact, idx: usize, is_first: bool) -> El {
     let showall_key = format!("memshow:{fid}");
     let expanded_toggled = s.expanded.contains(&showall_key);
     let style = body(14.0, 400.0);
-    let clamped = memory_clamp_chars(&f.text, memory_clamp_budget_chars(14.0));
+    let clamp_w = memory_clamp_width(s, fid);
+    let clamped = memory_clamp_chars(&f.text, memory_clamp_budget_chars(clamp_w, 14.0));
     let is_clamped = clamped.chars().count() < f.text.chars().count();
     let shown = if expanded_toggled || !is_clamped {
         f.text.clone()
@@ -1290,8 +1367,9 @@ fn fact_row(s: &State, f: &MemoryFact, idx: usize, is_first: bool) -> El {
     };
     let sep = |key: String| seg(key, " \u{b7} ".to_string(), meta_dim, 400.0);
 
-    // Pressing the meta line toggles this row's revealed state (the
-    // press stand-in for hover/focus-within; see `mem_revealed`).
+    // Pressing the meta line toggles this row's pinned revealed state
+    // (the tap fallback under the hover/focus group reveal; see
+    // `mem_revealed`).
     let mut meta = row()
         .key(format!("fact-meta/{fid}"))
         .w_full()
@@ -1414,83 +1492,94 @@ fn fact_row(s: &State, f: &MemoryFact, idx: usize, is_first: bool) -> El {
         } else {
             source
         });
+        if let Some(updated) = fact_updated_label(f.updated_at_ms, now_ms()) {
+            left_parts.push(updated);
+        }
         if let Some(by) = f.superseded_by {
             left_parts.push(format!("replaced by #{by}"));
         }
         let mut actions = row().key(format!("fact-actions/{fid}")).gap(8.0).center_y();
-        if revealed && !superseded {
-            // Share/Forget exist only while revealed — absent (never
-            // dimmed) when hidden. Share sends `move_memory` now and
-            // re-lists; Forget only marks the row pending (B-B1) — the
+        if !superseded {
+            // Share/Forget always render (B12): unrevealed rows fade
+            // them to transparent through the row's hover group (see
+            // `mem_reveal_fade`); a press-revealed row keeps them at
+            // full opacity. Share sends `move_memory` now and re-lists;
+            // Forget only marks the row pending (B-B1) — the
             // `forget_memory` op is deferred behind the undo window and
             // sent by `flush_expired_pending_forgets` at expiry.
             let was_shared = f.shared;
             actions = actions
-                .child(mem_action(
-                    format!("fact-share/{fid}"),
-                    if was_shared {
-                        "Make private"
-                    } else {
-                        "Make shared"
-                    },
-                    c(TEXT2),
-                    false,
-                    move |st: &mut State| {
-                        let bot = st.library.memory.loaded_bot.clone();
-                        if bot.is_empty() {
-                            return;
-                        }
-                        if st.connected {
-                            let _ = send_op(
-                                st,
-                                serde_json::json!({
-                                    "type": "move_memory", "bot": bot, "id": fid,
-                                    "shared": !was_shared,
-                                }),
-                            );
-                        } else if let Some(x) =
-                            st.library.memory.facts.iter_mut().find(|x| x.id == fid)
-                        {
-                            x.shared = !was_shared;
-                        }
-                        st.library.memory.status = if was_shared {
-                            format!("#{fid} is now private.")
+                .child(mem_reveal_fade(
+                    mem_action(
+                        format!("fact-share/{fid}"),
+                        if was_shared {
+                            "Make private"
                         } else {
-                            format!("#{fid} is now shared with every wot.")
-                        };
-                        refresh_memory(st);
-                    },
+                            "Make shared"
+                        },
+                        c(TEXT2),
+                        false,
+                        move |st: &mut State| {
+                            let bot = st.library.memory.loaded_bot.clone();
+                            if bot.is_empty() {
+                                return;
+                            }
+                            if st.connected {
+                                let _ = send_op(
+                                    st,
+                                    serde_json::json!({
+                                        "type": "move_memory", "bot": bot, "id": fid,
+                                        "shared": !was_shared,
+                                    }),
+                                );
+                            } else if let Some(x) =
+                                st.library.memory.facts.iter_mut().find(|x| x.id == fid)
+                            {
+                                x.shared = !was_shared;
+                            }
+                            st.library.memory.status = if was_shared {
+                                format!("#{fid} is now private.")
+                            } else {
+                                format!("#{fid} is now shared with every wot.")
+                            };
+                            refresh_memory(st);
+                        },
+                    ),
+                    revealed,
                 ))
                 .child(el().key(format!("fact-share-gap/{fid}")).w(8.0))
-                .child(mem_action(
-                    format!("fact-forget/{fid}"),
-                    "Forget",
-                    c(TEXT3),
-                    false,
-                    move |st: &mut State| {
-                        // B-B1: defer the op. Mark pending only — no
-                        // `forget_memory` is sent here, so Undo cancels a
-                        // real pending entry. The snapshot is taken from
-                        // the loaded rows at press time.
-                        let bot = st.library.memory.loaded_bot.clone();
-                        let snapshot = st
-                            .library
-                            .memory
-                            .facts
-                            .iter()
-                            .find(|x| x.id == fid)
-                            .cloned();
-                        if let Some(fact) = snapshot {
-                            mark_forget(
-                                &mut st.library.memory.pending_forget,
-                                fact,
-                                bot,
-                                Instant::now(),
-                            );
-                        }
-                        st.library.memory.status =
-                            format!("Will forget #{fid} \u{2014} Undo keeps it.");
-                    },
+                .child(mem_reveal_fade(
+                    mem_action(
+                        format!("fact-forget/{fid}"),
+                        "Forget",
+                        c(TEXT3),
+                        false,
+                        move |st: &mut State| {
+                            // B-B1: defer the op. Mark pending only — no
+                            // `forget_memory` is sent here, so Undo cancels a
+                            // real pending entry. The snapshot is taken from
+                            // the loaded rows at press time.
+                            let bot = st.library.memory.loaded_bot.clone();
+                            let snapshot = st
+                                .library
+                                .memory
+                                .facts
+                                .iter()
+                                .find(|x| x.id == fid)
+                                .cloned();
+                            if let Some(fact) = snapshot {
+                                mark_forget(
+                                    &mut st.library.memory.pending_forget,
+                                    fact,
+                                    bot,
+                                    Instant::now(),
+                                );
+                            }
+                            st.library.memory.status =
+                                format!("Will forget #{fid} \u{2014} Undo keeps it.");
+                        },
+                    ),
+                    revealed,
                 ));
         }
         if is_clamped || expanded_toggled {
@@ -1519,14 +1608,32 @@ fn fact_row(s: &State, f: &MemoryFact, idx: usize, is_first: bool) -> El {
             .child(actions);
     }
 
-    // The body press toggles reveal too (same exclusive toggle as the
-    // meta press); bottom-line buttons keep their own presses. REFLOW
-    // so Show all/less height changes animate instead of jumping.
+    // The body press toggles the pinned reveal too (same exclusive
+    // toggle as the meta press; tap fallback under the hover/focus
+    // group reveal); bottom-line buttons keep their own presses.
+    // REFLOW so Show all/less height changes animate instead of jumping.
     let mut row_el = col()
         .key(format!("fact/{fid}"))
         .w_full()
         .py(12.0)
         .gap(8.0)
+        // B12: pointer over the row — or keyboard focus landing inside
+        // it — lights this hover group, fading share/Forget in (see
+        // `mem_reveal_fade`). Paint-only tracking; takes no presses.
+        .hover_group()
+        // B-D2: report the row's laid-out width so the clamp budgets
+        // against the real row width. Unchanged widths (scroll moves
+        // included) are live-only: no view re-run, no clamp churn.
+        .on_layout_tx(move |st: &mut State, rect: [f32; 4], tx: &mut Tx| {
+            let w = rect[2];
+            let old = st.library.memory.row_widths.get(&fid).copied();
+            match old {
+                Some(old) if (old - w).abs() <= 0.5 => tx.live_only(),
+                _ => {
+                    st.library.memory.row_widths.insert(fid, w);
+                }
+            }
+        })
         .motion(motion::REFLOW)
         .transition(enter_snap())
         .enter_in_instant()
@@ -2840,8 +2947,12 @@ mod tests {
 
     #[test]
     fn memory_clamp_budget_and_cut() {
-        // (800 - 48) / (0.55 * 14) = 97 chars/line, x 3 lines.
-        assert_eq!(memory_clamp_budget_chars(14.0), 291);
+        // Tier width (800 - 48) / (0.55 * 14) = 97 chars/line, x 3 lines.
+        assert_eq!(memory_clamp_budget_chars(752.0, 14.0), 291);
+        // A narrower measured row budgets fewer chars per line (B-D2):
+        // 400 / 7.7 = 51 chars/line, x 3 lines.
+        assert_eq!(memory_clamp_budget_chars(400.0, 14.0), 153);
+        assert!(memory_clamp_budget_chars(400.0, 14.0) < 291);
         assert_eq!(memory_clamp_chars("short fact", 291), "short fact");
         let long = "word ".repeat(200);
         let cut = memory_clamp_chars(long.trim(), 291);
@@ -2852,6 +2963,19 @@ mod tests {
         let cut_token = memory_clamp_chars(&token, 291);
         assert_eq!(cut_token.chars().count(), 292);
         assert!(cut_token.starts_with(&"x".repeat(291)));
+    }
+
+    #[test]
+    fn memory_clamp_width_prefers_measured_then_tier() {
+        // B-D2: before any layout report the tier formula applies
+        // (min(980, 800) - 48 = 752); a reported measured width wins.
+        let mut s = crate::demo_state();
+        assert_eq!(memory_clamp_width(&s, 42), 752.0);
+        s.library.memory.row_widths.insert(42, 400.0);
+        assert_eq!(memory_clamp_width(&s, 42), 400.0);
+        // A zero report is no report: fall back to the tier.
+        s.library.memory.row_widths.insert(42, 0.0);
+        assert_eq!(memory_clamp_width(&s, 42), 752.0);
     }
 
     #[test]
@@ -3076,6 +3200,59 @@ mod tests {
         // Idle again: a second tick changes nothing.
         tick_memory(&mut s);
         assert_eq!(s.library.memory.status, "Forgot #7.");
+    }
+
+    #[test]
+    fn fact_updated_label_thresholds() {
+        let now: i64 = 1_700_000_000_000;
+        let label = |updated_at_ms: i64| fact_updated_label(updated_at_ms, now);
+        // Missing/zero (and negative) never fakes an age.
+        assert_eq!(label(0), None);
+        assert_eq!(label(-1), None);
+        // Future/clock-skew and under a minute read as just now.
+        assert_eq!(label(now).as_deref(), Some("updated just now"));
+        assert_eq!(label(now - 30_000).as_deref(), Some("updated just now"));
+        assert_eq!(label(now + 60_000).as_deref(), Some("updated just now"));
+        // Minutes, floored, up to 59 m.
+        assert_eq!(label(now - 60_000).as_deref(), Some("updated 1 m ago"));
+        assert_eq!(label(now - 5 * 60_000).as_deref(), Some("updated 5 m ago"));
+        assert_eq!(
+            label(now - (59 * 60_000 + 59_000)).as_deref(),
+            Some("updated 59 m ago")
+        );
+        // Hours, floored, up to 23 h.
+        assert_eq!(label(now - 3_600_000).as_deref(), Some("updated 1 h ago"));
+        assert_eq!(
+            label(now - 23 * 3_600_000).as_deref(),
+            Some("updated 23 h ago")
+        );
+        // Days in the design's "2 d ago" style, up to 6 d.
+        assert_eq!(label(now - 86_400_000).as_deref(), Some("updated 1 d ago"));
+        assert_eq!(
+            label(now - 2 * 86_400_000).as_deref(),
+            Some("updated 2 d ago")
+        );
+        assert_eq!(
+            label(now - 6 * 86_400_000).as_deref(),
+            Some("updated 6 d ago")
+        );
+        // Weeks from 7 d on, floored.
+        assert_eq!(
+            label(now - 7 * 86_400_000).as_deref(),
+            Some("updated 1 w ago")
+        );
+        assert_eq!(
+            label(now - 13 * 86_400_000).as_deref(),
+            Some("updated 1 w ago")
+        );
+        assert_eq!(
+            label(now - 14 * 86_400_000).as_deref(),
+            Some("updated 2 w ago")
+        );
+        assert_eq!(
+            label(now - 30 * 86_400_000).as_deref(),
+            Some("updated 4 w ago")
+        );
     }
 
     #[test]

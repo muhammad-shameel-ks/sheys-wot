@@ -337,6 +337,15 @@ pub struct Message {
     pub turn: TurnId,
     pub role: Role,
     pub text: String,
+    /// Wall-clock ms (the store's `events.ts_ms`) for this message: a user
+    /// message's own event ts; an assistant message's turn-completed ts
+    /// when its turn completed (earlier segments of that turn keep their
+    /// last delta's ts), so `assistant.ts_ms - user.ts_ms` for the same
+    /// turn is the run's worked time. `0` when unknown or the turn never
+    /// completed (snapshots written by older daemons carry no timestamp).
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub ts_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -572,4 +581,28 @@ pub enum SessionEvent {
         #[ts(type = "number")]
         to_seq: u64,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_without_ts_ms_parses_as_zero_and_roundtrips_with_ts() {
+        // Old snapshots (before Message.ts_ms) must still parse, with ts 0.
+        let old: Message =
+            serde_json::from_str(r#"{"turn":"t1","role":"user","text":"hi"}"#).unwrap();
+        assert_eq!(old.ts_ms, 0);
+
+        let stamped = Message {
+            turn: old.turn.clone(),
+            role: Role::Assistant,
+            text: "hello".into(),
+            ts_ms: 1_700_000_000_000,
+        };
+        let json = serde_json::to_string(&stamped).unwrap();
+        assert!(json.contains(r#""ts_ms":1700000000000"#), "json: {json}");
+        let back: Message = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, stamped);
+    }
 }
