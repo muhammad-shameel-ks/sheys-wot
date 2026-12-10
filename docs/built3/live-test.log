@@ -1,0 +1,29 @@
+rune-script-window main
+[wot-desktop] connected to wotd 0.1.0 via /tmp/wot-built-test.sock
+[wot-desktop] <- ack
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
+[wot-desktop] <- ack
+[wot-desktop] <- snapshot
+[wot-desktop] <- ack
+[wot-desktop] <- snapshot
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
+[wot-desktop] <- memory
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
+[wot-desktop] <- skills
+[wot-desktop] <- mcp
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
+[wot-desktop] <- jobs
+[wot-desktop] <- runs
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
+[wot-desktop] <- secrets
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
+rune-mark end 16 16.005
+rune-script-done 16 16.005
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
