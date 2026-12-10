@@ -346,6 +346,12 @@ pub struct Message {
     #[serde(default)]
     #[ts(type = "number")]
     pub ts_ms: i64,
+    /// Emoji the wot reacted to this message with, in the order they
+    /// were added (no duplicates). Empty for assistant messages and
+    /// for snapshots written by older daemons. Meaningful on user
+    /// messages.
+    #[serde(default)]
+    pub reactions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -489,6 +495,14 @@ pub enum SessionEvent {
         id: String,
         sent: bool,
     },
+    /// The wot reacted to the user message of `turn` with a single
+    /// emoji. Informational: clients fold it onto that message's
+    /// `reactions` (see `Message::reactions`); the prompt rebuild
+    /// ignores it.
+    MessageReacted {
+        turn: TurnId,
+        emoji: String,
+    },
     /// Old tool outputs were replaced by short stubs to free context (no model call). Prompt
     /// rebuilds apply the same stubs, so the history stays byte-identical afterwards.
     Shaken {
@@ -594,15 +608,30 @@ mod tests {
             serde_json::from_str(r#"{"turn":"t1","role":"user","text":"hi"}"#).unwrap();
         assert_eq!(old.ts_ms, 0);
 
+        assert!(old.reactions.is_empty(), "old JSON has no reactions field");
+
         let stamped = Message {
             turn: old.turn.clone(),
             role: Role::Assistant,
             text: "hello".into(),
             ts_ms: 1_700_000_000_000,
+            reactions: vec!["👍".into()],
         };
         let json = serde_json::to_string(&stamped).unwrap();
         assert!(json.contains(r#""ts_ms":1700000000000"#), "json: {json}");
         let back: Message = serde_json::from_str(&json).unwrap();
         assert_eq!(back, stamped);
+    }
+
+    #[test]
+    fn message_reacted_roundtrips() {
+        let ev = SessionEvent::MessageReacted {
+            turn: TurnId::new(),
+            emoji: "❤️".into(),
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains(r#""type":"message_reacted""#), "json: {json}");
+        let back: SessionEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ev);
     }
 }

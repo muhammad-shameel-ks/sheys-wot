@@ -8,6 +8,7 @@ pub mod hashline;
 pub mod http;
 pub mod job;
 pub mod memory;
+pub mod react;
 pub mod safe_bash;
 pub mod secret;
 pub mod skill;
@@ -148,6 +149,7 @@ impl ToolRegistry {
                 Box::new(fs::WriteTool),
                 Box::new(fs::EditTool),
                 Box::new(bash::BashTool),
+                Box::new(react::ReactTool),
             ],
         }
     }
