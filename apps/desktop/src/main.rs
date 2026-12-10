@@ -7557,6 +7557,11 @@ fn close_centre_menu(s: &mut State) {
 /// already focused so typing searches at once) or close and hand
 /// typing back to the composer.
 fn toggle_centre_menu(s: &mut State) {
+    // Defence in depth: the pill is interactive only in a draft (a
+    // started session's bot is fixed), so a stray press there is a no-op.
+    if !matches!(s.sel, Sel::Draft) {
+        return;
+    }
     if s.expanded.contains(CENTRE_BOT_MENU_KEY) {
         close_centre_menu(s);
         s.draft.focused = true;
@@ -7633,10 +7638,11 @@ fn centre_menu_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Centre-pill menu selection. In draft it sets the bot the next chat
-/// starts with. In a started session the session's bot is fixed, so
-/// picking the current bot only closes the menu, while picking another
-/// bot starts a NEW draft chat preselected with it (the `new_chat`
-/// transition, never a mutation of the current session).
+/// starts with. In a started session the session's bot is fixed and
+/// the pill is static, so selection there is unreachable — and if it
+/// somehow fires it is a no-op beyond closing the menu: it never
+/// creates a draft or repoints the next chat (switching bots is the
+/// sidebar's job, via `open_bot`).
 fn select_centre_bot(s: &mut State, bot_id: &str) {
     close_centre_menu(s);
     // The search field held focus while the menu was open; typing
@@ -7645,22 +7651,7 @@ fn select_centre_bot(s: &mut State, bot_id: &str) {
     if matches!(s.sel, Sel::Draft) {
         s.draft_bot = bot_id.to_string();
         s.selected_bot = bot_id.to_string();
-        return;
     }
-    if s.display_bot() == bot_id {
-        return;
-    }
-    s.draft_bot = bot_id.to_string();
-    s.selected_bot = bot_id.to_string();
-    s.sel = Sel::Draft;
-    s.editing = None;
-    close_panels(s);
-    // Session switch: a one-shot model/effort never carries over.
-    s.draft_model = None;
-    s.draft_effort = None;
-    s.popup_sel = None;
-    s.popup_dismissed = None;
-    s.recall_back = None;
 }
 
 /// Toggle `key` in `s.expanded`; returns the new open state.
@@ -10075,15 +10066,19 @@ fn usage_go_unavailable_row(line: &str) -> El {
 }
 
 /// Floating centre pill (the only bot identity in active chat): the
-/// display bot's own 20px face, name 13/600 and a drawn chevron in a
-/// SURFACE2 hairline pill (radius full, px10, subtle shadow). Press
-/// toggles a 240px menu under the pill: a focused search field on top
-/// (typing filters at once; Enter opens the selection, arrows move
-/// it — `centre_menu_on_key`), then the matching bots (24px
-/// own-accent face, name, muted status; current row raised SURFACE2,
-/// keyboard-selected row ringed). Selection goes through
-/// `select_centre_bot`: draft sets the next chat's bot; in a session
-/// another bot starts a new draft chat.
+/// display bot's own 20px face and name 13/600 in a SURFACE2 hairline
+/// pill (radius full, px10, subtle shadow). Only a draft is
+/// interactive — the bot a new chat starts with can still be picked,
+/// so there the pill carries a drawn chevron and a press toggles a
+/// 240px menu under it: a focused search field on top (typing filters
+/// at once; Enter opens the selection, arrows move it —
+/// `centre_menu_on_key`), then the matching bots (24px own-accent
+/// face, name, muted status; current row raised SURFACE2,
+/// keyboard-selected row ringed), via `select_centre_bot`. In a
+/// started session the bot is fixed, so the same pill is static:
+/// no chevron, no button role, no press — avatar and name only,
+/// whatever the session kind (persistent, chat, sub/job all alike,
+/// keyed off `Sel`, not `kind`).
 /// Returns None when there are no bots to pick.
 fn centre_bot_pill(s: &State) -> Option<El> {
     let cur_id = s.display_bot();
@@ -10093,10 +10088,10 @@ fn centre_bot_pill(s: &State) -> Option<El> {
         .enumerate()
         .find(|(_, b)| b.id == cur_id)
         .or_else(|| s.bots.iter().enumerate().next())?;
-    let open = s.expanded.contains(CENTRE_BOT_MENU_KEY);
-    let pill = el()
+    let interactive = matches!(s.sel, Sel::Draft);
+    let open = interactive && s.expanded.contains(CENTRE_BOT_MENU_KEY);
+    let mut pill = el()
         .key("centre-bot-pill")
-        .role("button")
         .label(prettify(&cur.id))
         .h(32.0)
         .px(10.0)
@@ -10106,20 +10101,24 @@ fn centre_bot_pill(s: &State) -> Option<El> {
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .shadow(2.0, 8.0, c("#00000055"))
-        .hover_fill(c(BUBBLE_BOT))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
-        .preserve_focus_on_press(true)
-        .on_press(move |st: &mut State| toggle_centre_menu(st))
         .child(avatar(cur, 20.0, cur_idx, cur.status == "running"))
         .child(
             text(prettify(&cur.id))
                 .font(body(13.0, 600.0))
                 .color(c(TEXT))
                 .shrink(),
-        )
-        .child(centre_chevron("centre-bot-chevron", open));
+        );
+    if interactive {
+        pill = pill
+            .role("button")
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .preserve_focus_on_press(true)
+            .on_press(move |st: &mut State| toggle_centre_menu(st))
+            .child(centre_chevron("centre-bot-chevron", open));
+    }
     // The pill hugs its content and the menu card sits under it in-flow.
     let mut wrap = col().key("centre-bot-switcher").center().child(pill);
     if open {
@@ -13741,31 +13740,30 @@ mod tests {
             pos("centre-bot-pill") > pos("header") && pos("centre-bot-pill") > pos("stream-wrap"),
             "pill paints above header and transcript"
         );
-        // Still pressable at its (raised) centre: opens the centre menu,
-        // which hangs below the pill without covering the overflow
-        // button or clipping at the window top.
-        let overflow = rect_of(&r, "overflow-btn");
-        let (x, y) = r.find("centre-bot-pill").expect("pill pressable");
+        // Started session: the pill is static. A press at its aligned
+        // centre opens nothing — no chevron, menu or items, ever.
+        assert!(
+            r.find("centre-bot-chevron").is_none(),
+            "no chevron on a started session's pill"
+        );
+        let (x, y) = (pill[0] + pill[2] / 2.0, pill_cy);
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
         assert!(
-            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
-            "pill press at aligned centre opens the menu"
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "press at the aligned centre opens no menu in a session"
         );
-        for _ in 0..90 {
-            r.frame(1.0 / 60.0);
-        }
-        let menu = rect_of(&r, "centre-bot-menu");
-        let pill_bottom = pill[1] + pill[3];
+        assert!(r.find("centre-bot-menu").is_none(), "no menu card");
         assert!(
-            menu[1] >= pill_bottom - 1.0 && (menu[1] - (pill_bottom + 6.0)).abs() <= 1.0,
-            "menu hangs just under the pill: menu {menu:?} pill bottom {pill_bottom}"
+            r.find("centre-bot-item/launch-bot").is_none(),
+            "no menu items"
         );
-        assert!(menu[1] >= 0.0, "menu not clipped at window top: {menu:?}");
         assert!(
-            menu[0] + menu[2] <= overflow[0] || menu[1] >= overflow[1] + overflow[3],
-            "menu does not cover overflow button: menu {menu:?} overflow {overflow:?}"
+            r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("centre-bot-pill") && !e.exiting),
+            "static pill still present after the press"
         );
     }
 
@@ -14143,36 +14141,156 @@ mod tests {
     }
 
     #[test]
-    fn centre_pill_session_selection_starts_new_draft() {
-        // Session bot is fixed once started: selecting the current bot
-        // only closes the menu; another bot starts a new draft chat
-        // preselected with it and leaves the session untouched.
+    fn centre_pill_session_selection_is_noop() {
+        // Session bot is fixed once started and the pill is static
+        // there: selecting any bot (current or another) stays in the
+        // session and repoints nothing — no draft is created.
         let mut s = demo_state();
         assert!(matches!(s.sel, Sel::Session(_)), "demo starts in a session");
+        let sel_before = s.sel.clone();
         s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
         select_centre_bot(&mut s, "launch-bot");
-        assert!(
-            matches!(s.sel, Sel::Session(_)),
-            "same bot keeps the session"
-        );
+        assert_eq!(s.sel, sel_before, "same bot keeps the session");
         assert!(
             !s.expanded.contains(CENTRE_BOT_MENU_KEY),
             "same-bot press just closes the menu"
         );
         s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
         select_centre_bot(&mut s, "data-bot");
-        assert_eq!(s.sel, Sel::Draft, "other bot starts a new draft chat");
-        assert_eq!(s.draft_bot, "data-bot");
-        assert_eq!(s.selected_bot, "data-bot");
+        assert_eq!(s.sel, sel_before, "other bot stays in the session");
+        assert_eq!(s.draft_bot, "launch-bot", "next-chat bot unmoved");
+        assert_eq!(s.selected_bot, "launch-bot", "selected bot unmoved");
+        assert!(
+            !s.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "other-bot press just closes the menu"
+        );
         assert!(
             s.session("demo-launch")
                 .is_some_and(|x| x.bot == "launch-bot"),
             "the started session keeps its bot"
         );
+        // Toggle is likewise a no-op outside a draft.
+        toggle_centre_menu(&mut s);
+        assert!(
+            !s.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "pill toggle cannot open the menu in a session"
+        );
         // In draft, selection just repoints the next chat's bot.
-        select_centre_bot(&mut s, "media-bot");
+        s.sel = Sel::Draft;
+        select_centre_bot(&mut s, "data-bot");
         assert_eq!(s.sel, Sel::Draft);
+        assert_eq!(s.draft_bot, "data-bot");
+        assert_eq!(s.selected_bot, "data-bot");
+        select_centre_bot(&mut s, "media-bot");
         assert_eq!(s.draft_bot, "media-bot");
+    }
+
+    #[test]
+    fn centre_pill_interactive_only_in_draft() {
+        // Presence is read off the element tree (not `r.find`, which
+        // only sees pressable elements — a static pill has no press).
+        fn present(r: &Runtime<State>, key: &str) -> bool {
+            r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        }
+        fn any_item(r: &Runtime<State>) -> bool {
+            r.elements().iter().any(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("centre-bot-item/"))
+            })
+        }
+        fn runtime_for(sel: Sel, with_sub: bool) -> Runtime<State> {
+            let mut st = demo_state();
+            if with_sub {
+                let mut sub = st.session("demo-launch").expect("seed session").clone();
+                sub.id = "demo-sub-1".into();
+                sub.kind = Some("sub".into());
+                st.sessions.push(sub);
+            }
+            st.sel = sel;
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut r = Runtime::new(st, view, (1280.0, 800.0), env);
+            r.poll = Some(poll);
+            r.frame(0.0);
+            for _ in 0..5 {
+                r.frame(1.0 / 60.0);
+            }
+            r
+        }
+        // Draft: chevron present, press opens the menu with its items.
+        let mut r = runtime_for(Sel::Draft, false);
+        assert!(present(&r, "centre-bot-pill"), "draft pill present");
+        assert!(
+            present(&r, "centre-bot-chevron"),
+            "draft pill carries the dropdown chevron"
+        );
+        assert!(!present(&r, "centre-bot-menu"), "menu closed at start");
+        let (x, y) = r.find("centre-bot-pill").expect("draft pill pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "draft pill press opens the menu"
+        );
+        assert!(present(&r, "centre-bot-menu"), "draft menu mounted");
+        assert!(any_item(&r), "draft menu items mounted");
+        // Started sessions — persistent (kind None), started chat and
+        // sub alike: static pill, and a press at its centre opens
+        // nothing (no chevron, menu or items before or after).
+        for (label, id, with_sub) in [
+            ("persistent kind=None", "demo-launch", false),
+            ("started kind=chat", "demo-chat-1", false),
+            ("kind=sub", "demo-sub-1", true),
+        ] {
+            let mut r = runtime_for(Sel::Session(id.into()), with_sub);
+            assert!(
+                present(&r, "centre-bot-pill"),
+                "{label}: static pill present"
+            );
+            assert!(
+                !present(&r, "centre-bot-chevron"),
+                "{label}: no chevron"
+            );
+            assert!(!present(&r, "centre-bot-menu"), "{label}: no menu");
+            assert!(!any_item(&r), "{label}: no menu items");
+            let pill = r
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("centre-bot-pill") && !e.exiting)
+                .map(|e| e.rect)
+                .expect("pill rect");
+            let (x, y) = (pill[0] + pill[2] / 2.0, pill[1] + pill[3] / 2.0);
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+            assert!(
+                !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+                "{label}: press opens no menu"
+            );
+            assert!(
+                present(&r, "centre-bot-pill"),
+                "{label}: pill still present after press"
+            );
+            assert!(
+                !present(&r, "centre-bot-chevron"),
+                "{label}: still no chevron after press"
+            );
+            assert!(
+                !present(&r, "centre-bot-menu"),
+                "{label}: still no menu after press"
+            );
+            assert!(
+                !any_item(&r),
+                "{label}: still no menu items after press"
+            );
+        }
     }
 
     #[test]
