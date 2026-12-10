@@ -646,6 +646,7 @@ impl Daemon {
             | Op::McpAuth { .. }
             | Op::McpAuthCallback { .. }
             | Op::McpSignOut { .. }
+            | Op::ListModels
             | Op::Dream { .. } => Err(OpError::new(ErrorCode::BadRequest, "not valid here")),
         }
     }
@@ -841,6 +842,49 @@ impl Daemon {
                 undigested: s.undigested,
             },
         })
+    }
+
+    /// The provider's model list with per-model effort ladders, for
+    /// `Op::ListModels`. Resolves Go credentials exactly as the chat
+    /// backend does; on a missing key or any fetch error it logs (never the
+    /// key) and returns an empty list so clients fall back gracefully.
+    pub async fn list_model_infos(&self) -> Vec<wot_protocol::ModelInfo> {
+        let store = CredentialStore::default_location();
+        let key = match credentials::resolve(&store, OPENCODE_GO, OPENCODE_KEY_ENV) {
+            Ok(Some(k)) => k,
+            Ok(None) => {
+                eprintln!("wotd: list_models: no OpenCode Go key configured");
+                return Vec::new();
+            }
+            Err(e) => {
+                eprintln!("wotd: list_models: reading credentials: {e}");
+                return Vec::new();
+            }
+        };
+        let fetched = tokio::time::timeout(
+            Duration::from_secs(10),
+            opencode::list_models_detailed(&opencode::go_root(), &key.key),
+        )
+        .await;
+        match fetched {
+            Ok(Ok(models)) => models
+                .into_iter()
+                .map(|m| wot_protocol::ModelInfo {
+                    id: m.id,
+                    efforts: m.efforts,
+                    reasoning: m.reasoning,
+                    context: m.context,
+                })
+                .collect(),
+            Ok(Err(e)) => {
+                eprintln!("wotd: list_models: fetch failed: {e}");
+                Vec::new()
+            }
+            Err(_) => {
+                eprintln!("wotd: list_models: fetch timed out after 10s");
+                Vec::new()
+            }
+        }
     }
 
     /// Run one consolidation pass for `bot` (at most one at a time per wot).
@@ -1387,9 +1431,13 @@ impl Daemon {
         cfg.max_run_tokens = guard.max_run_tokens;
         cfg.effort = match options.effort {
             Some(EffortChoice::Auto) => None,
+            Some(EffortChoice::None) => Some(Effort::None),
+            Some(EffortChoice::Minimal) => Some(Effort::Minimal),
             Some(EffortChoice::Low) => Some(Effort::Low),
             Some(EffortChoice::Medium) => Some(Effort::Medium),
             Some(EffortChoice::High) => Some(Effort::High),
+            Some(EffortChoice::XHigh) => Some(Effort::XHigh),
+            Some(EffortChoice::Max) => Some(Effort::Max),
             None => settings.default_effort,
         };
         if !cfg.unattended {
