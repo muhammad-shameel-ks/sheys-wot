@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 
 use rune::tok::motion;
 use rune::{
-    Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, LoopSpec, ScrollSpec, Sequence, TextEdit,
-    TextStyle, Transition, Tx, Waker, col, color, el, row, text, text_input,
+    Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, Key, KeyEvent, LoopSpec, ScrollSpec,
+    Sequence, TextEdit, TextStyle, Transition, Tx, Waker, col, color, el, row, text, text_input,
 };
 
 mod jobs_page;
@@ -281,6 +281,19 @@ struct State {
     draft_bot: String,
     sel: Sel,
     draft: TextEdit,
+    /// Composer popup (@mention / slash): arrow-chosen flat row index;
+    /// `None` until arrows move, so plain Enter still sends.
+    popup_sel: Option<usize>,
+    /// Dismiss key (`"m:<query>"` / `"c:<query>"`) for the Esc-closed
+    /// composer popup; a changed query reopens it.
+    popup_dismissed: Option<String>,
+    /// One-shot model chosen in the `/models` picker; attached as
+    /// `TurnOptions.models` to the next send only, then cleared.
+    draft_model: Option<String>,
+    /// `/undo` / Up-arrow recall walk: `Some(back)` = how many user
+    /// messages back from the most recent (0 = last). Reset on send,
+    /// session switch, and any typed text.
+    recall_back: Option<usize>,
     edit_draft: TextEdit,
     editing: Option<String>, // item key being edited (current session)
     conn_label: String,
@@ -677,6 +690,10 @@ fn demo_state() -> State {
         draft_bot: "launch-bot".into(),
         sel: Sel::Session("demo-launch".into()),
         draft: TextEdit::new(""),
+        popup_sel: None,
+        popup_dismissed: None,
+        draft_model: None,
+        recall_back: None,
         edit_draft: TextEdit::new(""),
         editing: None,
         conn_label: "Demo · wotd not reachable yet".into(),
@@ -814,6 +831,18 @@ fn io_loop(
     waker: Waker,
     reconnect: Arc<AtomicBool>,
 ) {
+    io_loop_at(socket_path(), inbox, writer_slot, waker, reconnect);
+}
+
+/// `io_loop` dialing `path` (split out so tests can point it at a
+/// throwaway socket without mutating process env).
+fn io_loop_at(
+    path: std::path::PathBuf,
+    inbox: Arc<Mutex<VecDeque<serde_json::Value>>>,
+    writer_slot: Arc<Mutex<Option<UnixStream>>>,
+    waker: Waker,
+    reconnect: Arc<AtomicBool>,
+) {
     loop {
         // A Retry press landed while connected (or just before this
         // attempt) is consumed here: the dial below already happens now.
@@ -823,7 +852,7 @@ fn io_loop(
             &waker,
             serde_json::json!({ "type": "_daemon", "state": "connecting" }),
         );
-        let stream = match UnixStream::connect(socket_path()) {
+        let stream = match UnixStream::connect(&path) {
             Ok(s) => s,
             Err(_) => {
                 push_inbox(
@@ -854,6 +883,10 @@ fn io_loop(
                 if let Ok(mut w) = writer_slot.lock() {
                     *w = None;
                 }
+                // EOF/error before Hello: back off like every other
+                // redial path instead of busy-looping against a peer
+                // that accepts and closes.
+                sleep_or_reconnect(&reconnect, Duration::from_secs(1));
                 continue;
             }
             Ok(_) => {}
@@ -889,7 +922,7 @@ fn io_loop(
         if dbg_on() {
             eprintln!(
                 "[wot-desktop] connected to wotd {version} via {}",
-                socket_path().display()
+                path.display()
             );
         }
         push_inbox(
@@ -1743,6 +1776,8 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // (SB-C2). Both run before the view, so an expired Undo window
     // resolves at its deadline even with no further interaction.
     library::tick_memory(s);
+    // Slash popup skills load (once per display bot; no-op otherwise).
+    ensure_composer_skills(s);
     if flush_expired_chat_deletes(s, t) {
         changed = true;
     }
@@ -1789,6 +1824,11 @@ fn open_bot(s: &mut State, bot_id: &str) {
     s.draft_bot = bot_id.to_string();
     s.editing = None;
     s.page = Page::Chat;
+    s.expanded.remove(CENTRE_BOT_MENU_KEY);
+    close_panels(s);
+    s.popup_sel = None;
+    s.popup_dismissed = None;
+    s.recall_back = None;
     // Newest ordinary (non-chat, non-peer) session for this wot, else draft.
     let main = s
         .sessions
@@ -1826,6 +1866,11 @@ fn new_chat(s: &mut State) {
     s.sel = Sel::Draft;
     s.editing = None;
     s.page = Page::Chat;
+    s.expanded.remove(CENTRE_BOT_MENU_KEY);
+    close_panels(s);
+    s.popup_sel = None;
+    s.popup_dismissed = None;
+    s.recall_back = None;
 }
 
 /// Open any session by id (chat or a sub/job run transcript from the Jobs page),
@@ -1847,6 +1892,11 @@ fn open_session_by_id(s: &mut State, id: &str) {
     s.sel = Sel::Session(id.to_string());
     s.page = Page::Chat;
     s.editing = None;
+    s.expanded.remove(CENTRE_BOT_MENU_KEY);
+    close_panels(s);
+    s.popup_sel = None;
+    s.popup_dismissed = None;
+    s.recall_back = None;
     if let Some(b) = s.session(id).map(|x| x.bot.clone()) {
         if !b.is_empty() {
             s.selected_bot = b;
@@ -1860,9 +1910,71 @@ const DEMO_REPLIES: [&str; 3] = [
     "Here's what people are saying so far: the subject line is getting quoted, reviewers are posting the cards, and nobody's found a typo yet. I'll keep @Social Bot watching the thread.",
 ];
 
+/// `/compact [focus]` as the web client parses it (`index.html`):
+/// whole text is the command; focus is the trimmed remainder.
+fn parse_compact_command(text: &str) -> Option<Option<String>> {
+    let rest = text.strip_prefix("/compact")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let focus = rest.trim();
+    Some(if focus.is_empty() {
+        None
+    } else {
+        Some(focus.to_string())
+    })
+}
+
 fn send_current(s: &mut State, tx: &mut Tx) {
     let text = s.draft.text.trim().to_string();
     if text.is_empty() {
+        return;
+    }
+    // Exact-text panel/recall commands, never chat messages: opening
+    // a panel clears the command text (a closed panel leaves an
+    // empty composer); /undo recall replaces it with the recalled
+    // text (or errors honestly and keeps it).
+    match text.as_str() {
+        "/models" => {
+            s.draft.clear();
+            open_panel(s, MODELS_PANEL_KEY);
+            return;
+        }
+        "/usage" => {
+            s.draft.clear();
+            open_panel(s, USAGE_PANEL_KEY);
+            return;
+        }
+        "/undo" => {
+            recall_last_user(s, false);
+            return;
+        }
+        _ => {}
+    }
+    // Slash command, not a chat message (web contract): /compact acts
+    // on the current session; with no session yet it errors honestly
+    // and keeps the draft (nothing to compact).
+    if let Some(focus) = parse_compact_command(&text) {
+        match s.sel.clone() {
+            Sel::Session(sid) => {
+                if !s.demo {
+                    let _ = send_op(
+                        s,
+                        serde_json::json!({
+                            "type": "compact", "session": sid, "focus": focus,
+                        }),
+                    );
+                }
+                s.draft.clear();
+                close_panels(s);
+                s.popup_sel = None;
+                s.popup_dismissed = None;
+                s.recall_back = None;
+            }
+            Sel::Draft => {
+                s.error_note = "Nothing to compact yet.".into();
+            }
+        }
         return;
     }
     match s.sel.clone() {
@@ -1895,7 +2007,7 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                     req,
                     serde_json::json!({
                         "type": "start_chat", "bot": s.draft_bot, "text": text,
-                        "idempotency_key": uid(), "options": {}
+                        "idempotency_key": uid(), "options": turn_options_json(s)
                     }),
                 );
             }
@@ -1919,12 +2031,19 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                     s,
                     serde_json::json!({
                         "type": "send_message", "session": sid, "text": text,
-                        "idempotency_key": uid(), "options": {}
+                        "idempotency_key": uid(), "options": turn_options_json(s)
                     }),
                 );
             }
         }
     }
+    // One-shot model is consumed by this send; panels/popup/recall
+    // state never survives a send.
+    s.draft_model = None;
+    close_panels(s);
+    s.popup_sel = None;
+    s.popup_dismissed = None;
+    s.recall_back = None;
     s.draft.clear();
     tx.scroll_to_bottom("messages");
 }
@@ -2180,37 +2299,49 @@ fn undo_chat_delete(s: &mut State, sid: &str) -> bool {
 /// Poll-tick flush for deferred chat deletes (SB-C2): every entry past
 /// its deadline becomes the real delete (daemon op + local removal);
 /// entries whose session vanished some other way are pruned silently.
-/// Returns true when any row was actually deleted, so `poll` can mark
-/// the frame changed / animated like any other fold.
+/// The op is sent BEFORE the pending entry is dropped: only a
+/// successful send (demo counts as sent — there is no daemon) removes
+/// the pending entry and the row. A failed send keeps the entry —
+/// its deadline is already past, so the next tick retries, mirroring
+/// the memory-forget flush requeue in `library.rs`. Returns true when
+/// any expired entry was processed this tick (flushed, or kept for
+/// retry), so `poll` can mark the frame changed / animated like any
+/// other fold.
 fn flush_expired_chat_deletes(s: &mut State, now: f64) -> bool {
     s.pending_delete_chats
         .retain(|id, _| s.sessions.iter().any(|x| &x.id == id));
     let expired = expired_chat_deletes(&s.pending_delete_chats, now);
     let mut flushed = false;
     for sid in expired {
-        s.pending_delete_chats.remove(&sid);
-        delete_chat(s, &sid);
+        if delete_chat(s, &sid) {
+            s.pending_delete_chats.remove(&sid);
+        }
         flushed = true;
     }
     flushed
 }
 
 /// The real chat delete, reached only from the SB-C2 flush: send the
-/// daemon op (unless demo) and drop the session locally.
-fn delete_chat(s: &mut State, sid: &str) {
-    if s.confirm_delete.as_deref() == Some(sid) {
-        s.confirm_delete = None;
-    }
-    if !s.demo {
-        let _ = send_op(
+/// daemon op (unless demo) and, only once it is sent, drop the
+/// session locally. Returns false when the op could not be sent, so
+/// the caller keeps the pending delete for the next tick's retry.
+fn delete_chat(s: &mut State, sid: &str) -> bool {
+    if !s.demo
+        && !send_op(
             s,
             serde_json::json!({ "type": "delete_chat", "session": sid }),
-        );
+        )
+    {
+        return false;
+    }
+    if s.confirm_delete.as_deref() == Some(sid) {
+        s.confirm_delete = None;
     }
     s.sessions.retain(|x| x.id != sid);
     if s.sel == Sel::Session(sid.to_string()) {
         s.sel = Sel::Draft;
     }
+    true
 }
 
 // ---------------------------------------------------------------- view helpers
@@ -2323,12 +2454,12 @@ fn thinking_label(verb: &str, run_started_t: Option<f64>, now: f64) -> String {
     }
 }
 
-/// True when `items[idx]` opens a wot reply run (M-B1): an assistant
-/// item whose preceding non-tool item is not itself an assistant item.
-/// Tool rows inside a turn do not restart the run, so the face + name
-/// cluster renders once per run and following assistant items align
-/// under the body indent without repeating it.
-fn assistant_run_leader(items: &[Item], idx: usize) -> bool {
+/// True when `items[idx]` opens a wot reply run: an assistant item
+/// whose preceding non-tool item is not itself an assistant item.
+/// Tool rows inside a turn do not restart the run. Grouping only —
+/// it bounds the run whose closing "Worked N s" meta (and tool count)
+/// renders at the run's last assistant item; no leader face renders.
+fn assistant_run_start(items: &[Item], idx: usize) -> bool {
     if !matches!(items.get(idx), Some(Item::Assistant { .. })) {
         return false;
     }
@@ -2344,7 +2475,7 @@ fn assistant_run_leader(items: &[Item], idx: usize) -> bool {
     true
 }
 
-/// True when `items[idx]` closes a wot reply run (M-B1): an assistant
+/// True when `items[idx]` closes a wot reply run: an assistant
 /// item with no later assistant item before the next non-tool break.
 /// The finished "Worked N s" meta line renders only here.
 fn assistant_run_last(items: &[Item], idx: usize) -> bool {
@@ -2401,11 +2532,44 @@ fn has_long_token(text: &str) -> bool {
     text.split_whitespace().any(|w| w.chars().count() > 28)
 }
 
+/// Inline @mention chip for chat bodies: SURFACE2 pill, bold TEXT
+/// `@name`, mini own-accent avatar when the bot is known (unknown
+/// @words get the same pill without an avatar). One flex item.
+fn mention_chip(key: String, bots: &[Bot], mention: &str) -> El {
+    let mut chip = el()
+        .key(key)
+        .h(20.0)
+        .px(6.0)
+        .gap(4.0)
+        .center_y()
+        .radius(10.0)
+        .fill(c(SURFACE2))
+        .shrink();
+    if let Some(bi) = mention_token_bot(bots, &mention[1..]) {
+        chip = chip.child(avatar(&bots[bi], 14.0, bi, false));
+    }
+    chip.child(
+        text(mention.to_string())
+            .font(body(13.0, 700.0))
+            .color(c(TEXT))
+            .shrink(),
+    )
+}
+
 /// Word-span wrapping text with long-token chunking (ported from the
 /// Memory B `wrap_text` pattern): words over 28 chars are emitted
 /// as consecutive 28-char spans, so even a 60-char unbroken token wraps
 /// mid-token instead of running past the box. Paragraphs split on `\n`.
-fn wrap_text(key: &str, source: &str, color: Color, style: rune::TextStyle) -> El {
+/// With `bots` (chat bodies only), `@name` words render as mention
+/// chips in the same flex-wrap flow; `None` keeps plain spans (tool
+/// output and other non-chat surfaces).
+fn wrap_text(
+    key: &str,
+    source: &str,
+    color: Color,
+    style: rune::TextStyle,
+    bots: Option<&[Bot]>,
+) -> El {
     let mut out = col().key(key.to_string()).w_full().gap(8.0);
     for (pi, para) in source.split('\n').enumerate() {
         let mut row = row()
@@ -2416,13 +2580,30 @@ fn wrap_text(key: &str, source: &str, color: Color, style: rune::TextStyle) -> E
         if para.is_empty() {
             row = row.child(text(" ".to_string()).font(style).color(color).shrink());
         }
-        for word in para.split_inclusive(' ') {
+        for (wi, word) in para.split_inclusive(' ').enumerate() {
             let trailing_space = word.ends_with(' ');
             let core = word.trim_end_matches(' ');
             if core.is_empty() {
                 continue;
             }
             if core.chars().count() <= 28 {
+                if let Some(bots) = bots {
+                    if let Some((mention, suffix)) = split_mention_word(core) {
+                        row = row.child(mention_chip(
+                            format!("{key}-mention-{pi}-{wi}"),
+                            bots,
+                            &mention,
+                        ));
+                        if !suffix.is_empty() {
+                            row = row.child(text(suffix).font(style).color(color).shrink());
+                        }
+                        if trailing_space {
+                            row =
+                                row.child(text(" ".to_string()).font(style).color(color).shrink());
+                        }
+                        continue;
+                    }
+                }
                 row = row.child(text(word.to_string()).font(style).color(color).shrink());
                 continue;
             }
@@ -2929,70 +3110,20 @@ fn slot_glyph(key: &str, kind: &str, color: Color) -> El {
     }
 }
 
-/// Hero float beats (Sidebar SB21 / Messages A): a gentle repeating
-/// translate-y bob, −4px → +4px → −4px over 2.4s.
-static FLOAT_BEATS: [Beat; 3] = [
-    Beat::new(0.0).translate(0.0, -4.0),
-    Beat::new(1.2).translate(0.0, 4.0).easing(Easing::EASE_OUT),
-    Beat::new(2.4).translate(0.0, -4.0).easing(Easing::EASE_OUT),
-];
-
-/// Centred floating-bot empty state (Messages A / Sidebar SB21): the
-/// display bot's 56px face floating on the ±4px sequence over the
-/// `avatar()` breathe/blink loops, ground shadow scaling beneath it
-/// (paced `.fps(30)`), name 15/600, one muted guide line.
+/// Empty-transcript centre identity: just the floating centre pill,
+/// centred in the empty area (the caller spaces it vertically). No
+/// hero face, name line or guide — the pill carries the bot's name.
 fn empty_bot_view(s: &State) -> El {
-    let bot_id = s.display_bot();
-    let bot_name = prettify(&bot_id);
-    let running = s.cur().is_some_and(|x| x.status == "running");
-    let face = match s.bot(&bot_id) {
-        Some(bot) => avatar(bot, 56.0, 0, running),
-        None => el()
-            .key("empty-face-fallback")
-            .size(56.0, 56.0)
-            .radius(28.0)
-            .fill(c(SURFACE2))
-            .shrink(),
-    };
-    col()
-        .key("empty-bot")
-        .w_full()
-        .center()
-        .child(
-            el().key("empty-face-float")
-                .size(56.0, 56.0)
-                .center()
-                .shrink()
-                .sequence(Sequence::new(&FLOAT_BEATS).repeating())
-                .child(face),
-        )
-        .child(
-            el().key("empty-shadow")
-                .size(40.0, 7.0)
-                .mt(2.0)
-                .radius(3.5)
-                .fill(c(SURFACE2))
-                .shrink()
-                .looping(LoopSpec::scale(2.4, 0.0, 0.84, 1.06).fps(30.0)),
-        )
-        .child(
-            text(bot_name.clone())
-                .key("empty-name")
-                .mt(7.0)
-                .font(body(15.0, 600.0))
+    let bot_name = prettify(&s.display_bot());
+    match centre_bot_pill(s) {
+        Some(pill) => row().key("empty-centre").w_full().center().child(pill),
+        None => row().key("empty-centre").w_full().center().child(
+            text(bot_name)
+                .font(body(13.0, 600.0))
                 .color(c(TEXT))
                 .shrink(),
-        )
-        .child(
-            text(format!("Message {bot_name} to start"))
-                .key("empty-guide")
-                .mt(4.0)
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
+        ),
+    }
 }
 
 fn hairline_el(key: &str, colour: &str) -> El {
@@ -3189,6 +3320,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                     txt,
                     c(APP_BG),
                     body(15.0, 400.0),
+                    Some(&s.bots),
                 ));
                 // Hover affordance is press-based here (no per-element hover state in
                 // the view): a small ghost "Edit" pill under the bubble opens the morph.
@@ -3223,11 +3355,9 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .justify_end()
                 .child(wrap)
         }
-        // Bubble-free wot reply run (M-B1, design §3): no bubble fill.
-        // The 20px face + neutral name render once at the run leader;
-        // following assistant items in the run align under the body
-        // indent (face 20 + gap 8) with no repeated face. The finished
-        // "Worked N s" meta closes the run.
+        // Bubble-free wot reply run (design §3): no bubble fill and no
+        // leader face/name — identity is the floating centre pill. The
+        // finished "Worked N s" meta closes the run.
         Item::Assistant {
             key,
             text: txt,
@@ -3236,7 +3366,9 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
         } => {
             let streaming = ses.streaming_turn.as_deref()
                 == Some(item.key().strip_prefix("msg/").unwrap_or(""));
-            let leader = assistant_run_leader(&ses.items, idx);
+            // No per-run leader face/name: bot identity is the floating
+            // centre pill, so assistant items render bubble-free text
+            // only (plus the closing Worked meta below).
             let mut inner = col()
                 .key(key.clone())
                 .w_full()
@@ -3245,44 +3377,21 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .enter_in_instant()
                 .enter_delay((idx % 5) as f32 * 0.03)
                 .opacity(if ses.status == "paused" { 0.65 } else { 1.0 });
-            if leader {
-                let face = match s.bot(&ses.bot) {
-                    Some(bot) => avatar(bot, 20.0, idx, ses.status == "running"),
-                    None => el()
-                        .key(format!("sender-face-fallback/{key}"))
-                        .size(20.0, 20.0)
-                        .radius(10.0)
-                        .fill(c(SURFACE2))
-                        .border(1.0, c(BORDER2))
-                        .shrink(),
-                };
-                inner = inner.child(
-                    row()
-                        .key(format!("sender/{key}"))
-                        .gap(8.0)
-                        .center_y()
-                        .child(face)
-                        .child(
-                            text(prettify(&ses.bot))
-                                .font(body(13.0, 600.0))
-                                .color(c(TEXT))
-                                .shrink()
-                                .min_w(0.0)
-                                .truncate(),
-                        ),
-                );
-            }
             let mut body_col = col()
                 .key(format!("abody/{key}"))
-                .ml(28.0)
-                .mt(if leader { 4.0 } else { 0.0 })
                 .w_full()
                 .max_w(640.0)
                 // Word-span markdown normally; a message carrying a >28-char
                 // unbroken token goes through the chunked wrapper so the
                 // token breaks inside the measure instead of past its edge.
-                .child(if has_long_token(txt) {
-                    wrap_text(&format!("wrap/{key}"), txt, c(TEXT), body(15.0, 400.0))
+                .child(if has_long_token(txt) || has_mention_token(txt) {
+                    wrap_text(
+                        &format!("wrap/{key}"),
+                        txt,
+                        c(TEXT),
+                        body(15.0, 400.0),
+                        Some(&s.bots),
+                    )
                 } else {
                     markdown::render_markdown(txt)
                 });
@@ -3306,7 +3415,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                         if matches!(&ses.items[i], Item::Tool { .. }) {
                             tools += 1;
                         }
-                        if i == 0 || assistant_run_leader(&ses.items, i) {
+                        if i == 0 || assistant_run_start(&ses.items, i) {
                             break;
                         }
                         i -= 1;
@@ -3319,7 +3428,6 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                     inner = inner.child(
                         text(meta)
                             .key(format!("worked/{key}"))
-                            .ml(28.0)
                             .mt(6.0)
                             .font(body(13.0, 400.0))
                             .color(c(TEXT3)),
@@ -3459,6 +3567,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                                     &shown,
                                     c(TEXT2),
                                     body(15.0, 400.0),
+                                    Some(&s.bots),
                                 )),
                         ),
                 );
@@ -3612,6 +3721,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                         output,
                         c(TEXT3),
                         body(13.0, 400.0).mono(),
+                        None,
                     )
                     .mt(7.0),
                 );
@@ -4145,6 +4255,1352 @@ fn overflow_menu(persona_bot: &str) -> El {
         );
     }
     menu
+}
+
+/// Expanded-set key for the floating centre-pill bot menu (closed by
+/// default; cleared on every draft/session switch — `open_bot`,
+/// `new_chat`, `open_session_by_id`).
+const CENTRE_BOT_MENU_KEY: &str = "centre-bot-menu-open";
+
+/// Centre-pill menu selection. In draft it sets the bot the next chat
+/// starts with. In a started session the session's bot is fixed, so
+/// picking the current bot only closes the menu, while picking another
+/// bot starts a NEW draft chat preselected with it (the `new_chat`
+/// transition, never a mutation of the current session).
+fn select_centre_bot(s: &mut State, bot_id: &str) {
+    s.expanded.remove(CENTRE_BOT_MENU_KEY);
+    if matches!(s.sel, Sel::Draft) {
+        s.draft_bot = bot_id.to_string();
+        s.selected_bot = bot_id.to_string();
+        return;
+    }
+    if s.display_bot() == bot_id {
+        return;
+    }
+    s.draft_bot = bot_id.to_string();
+    s.selected_bot = bot_id.to_string();
+    s.sel = Sel::Draft;
+    s.editing = None;
+    close_panels(s);
+    s.popup_sel = None;
+    s.popup_dismissed = None;
+    s.recall_back = None;
+}
+
+/// Toggle `key` in `s.expanded`; returns the new open state.
+fn toggle_expanded_key(s: &mut State, key: &str) -> bool {
+    if s.expanded.remove(key) {
+        false
+    } else {
+        s.expanded.insert(key.to_string());
+        true
+    }
+}
+
+/// Small drawn down-chevron in a 16px slot (settings-dropdown
+/// geometry); the slot rotates PI on SNAP when open.
+fn centre_chevron(key: &str, open: bool) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .rotate(if open { std::f32::consts::PI } else { 0.0 })
+        .motion(motion::SNAP)
+        .child(
+            el().key(format!("{key}/arm-l"))
+                .absolute(0.0, 5.0)
+                .size(9.0, 2.0)
+                .radius(1.0)
+                .fill(c(TEXT3))
+                .rotate(0.785),
+        )
+        .child(
+            el().key(format!("{key}/arm-r"))
+                .absolute(7.0, 5.0)
+                .size(9.0, 2.0)
+                .radius(1.0)
+                .fill(c(TEXT3))
+                .rotate(-0.785),
+        )
+}
+
+/// Which composer trigger the final token opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TriggerKind {
+    Mention,
+    Command,
+}
+
+/// Trailing composer trigger: the final whitespace-delimited token
+/// starts with `@` (mention) or `/` (command) at text start or after
+/// whitespace — never mid-word (`a@b`, `and/or`). A bare `@`/`/`
+/// (empty query) triggers too. Returns (byte index of the trigger
+/// char, query after it, kind).
+fn composer_trigger(text: &str) -> Option<(usize, String, TriggerKind)> {
+    let mut start = 0usize;
+    for (i, c) in text.char_indices() {
+        if c.is_whitespace() {
+            start = i + c.len_utf8();
+        }
+    }
+    let token = &text[start..];
+    token
+        .strip_prefix('@')
+        .map(|q| (start, q.to_string(), TriggerKind::Mention))
+        .or_else(|| {
+            token
+                .strip_prefix('/')
+                .map(|q| (start, q.to_string(), TriggerKind::Command))
+        })
+}
+
+fn trigger_key(query: &str, kind: TriggerKind) -> String {
+    format!(
+        "{}:{query}",
+        if kind == TriggerKind::Mention {
+            "m"
+        } else {
+            "c"
+        }
+    )
+}
+
+/// Lowercased, whitespace-free comparison form (`Launch Bot` → `launchbot`).
+fn mention_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Prefix match (case-insensitive, per item any of its name forms),
+/// falling back to substring when no prefix hits; empty query = all.
+fn filter_by_query(forms: &[Vec<String>], query: &str) -> Vec<usize> {
+    let q = mention_key(query);
+    if q.is_empty() {
+        return (0..forms.len()).collect();
+    }
+    let mut hits: Vec<usize> = forms
+        .iter()
+        .enumerate()
+        .filter(|(_, fs)| fs.iter().any(|f| mention_key(f).starts_with(&q)))
+        .map(|(i, _)| i)
+        .collect();
+    if hits.is_empty() {
+        hits = forms
+            .iter()
+            .enumerate()
+            .filter(|(_, fs)| fs.iter().any(|f| mention_key(f).contains(&q)))
+            .map(|(i, _)| i)
+            .collect();
+    }
+    hits
+}
+
+/// Known-bot lookup for a mention token (exact, case-insensitive, on
+/// the bot id or its spaceless display name).
+fn mention_token_bot(bots: &[Bot], token: &str) -> Option<usize> {
+    let key = mention_key(token);
+    if key.is_empty() {
+        return None;
+    }
+    bots.iter()
+        .position(|b| mention_key(&b.id) == key || mention_key(&prettify(&b.id)) == key)
+}
+
+/// Split a raw word into its `@name` core and trailing punctuation
+/// suffix (`@jarvis,` → `@jarvis` + `,`). None when not a mention word.
+fn split_mention_word(word: &str) -> Option<(String, String)> {
+    let rest = word.strip_prefix('@')?;
+    let name_len = rest.trim_end_matches(['.', ',', '!', '?', ';', ':']).len();
+    let name = &rest[..name_len];
+    if name.is_empty() {
+        return None;
+    }
+    Some((format!("@{name}"), rest[name_len..].to_string()))
+}
+
+fn has_mention_token(text: &str) -> bool {
+    text.split_whitespace()
+        .any(|w| split_mention_word(w).is_some())
+}
+
+/// Replace from byte `at` (the trigger char) to end-of-text with
+/// `replacement` (insertions carry their trailing space).
+fn apply_trigger_insert(text: &str, at: usize, replacement: &str) -> String {
+    let mut out = String::with_capacity(at + replacement.len());
+    out.push_str(&text[..at]);
+    out.push_str(replacement);
+    out
+}
+
+/// What a slash row does on activation. Every command here is real
+/// in the shipped clients (or wired by this build): `/compact` text
+/// is executed by `send_current`'s parse, `/models`/`/usage` open
+/// panels, `/undo` recalls locally. No invented commands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlashAction {
+    /// Insert `/name ` text completion (send-path executes it).
+    Insert,
+    OpenModels,
+    OpenUsage,
+    Recall,
+}
+
+struct SlashCommand {
+    name: &'static str,
+    desc: &'static str,
+    args: &'static str,
+    action: SlashAction,
+}
+
+const SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand {
+        name: "compact",
+        desc: "Compact this chat's context",
+        args: "[focus]",
+        action: SlashAction::Insert,
+    },
+    SlashCommand {
+        name: "models",
+        desc: "Pick the model for your next message",
+        args: "",
+        action: SlashAction::OpenModels,
+    },
+    SlashCommand {
+        name: "usage",
+        desc: "Show session usage",
+        args: "",
+        action: SlashAction::OpenUsage,
+    },
+    SlashCommand {
+        name: "undo",
+        desc: "Recall your last message to edit and resend",
+        args: "",
+        action: SlashAction::Recall,
+    },
+];
+
+const MODELS_PANEL_KEY: &str = "models-panel-open";
+const USAGE_PANEL_KEY: &str = "usage-panel-open";
+
+/// Open exactly one composer panel (models/usage), reset popup state.
+fn open_panel(s: &mut State, key: &str) {
+    s.expanded.remove(MODELS_PANEL_KEY);
+    s.expanded.remove(USAGE_PANEL_KEY);
+    s.expanded.insert(key.to_string());
+    s.popup_sel = None;
+    s.popup_dismissed = None;
+}
+
+fn close_panels(s: &mut State) {
+    s.expanded.remove(MODELS_PANEL_KEY);
+    s.expanded.remove(USAGE_PANEL_KEY);
+}
+
+fn panel_is_open(s: &State) -> bool {
+    s.expanded.contains(MODELS_PANEL_KEY) || s.expanded.contains(USAGE_PANEL_KEY)
+}
+
+/// Effective saved-default model (settings text, else the built-in
+/// kimi-k3 fallback the settings page documents).
+fn effective_default_model(s: &State) -> String {
+    let t = s.settings.default_model.text.trim();
+    if t.is_empty() {
+        "kimi-k3".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// Picker rows: the effective default first, then the daemon model
+/// list (`State.models`) when it ever arrives, else the settings
+/// page's two known fallbacks. Deduped, trimmed.
+fn model_picker_options(s: &State) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |m: &str, out: &mut Vec<String>| {
+        let m = m.trim();
+        if !m.is_empty() && !out.iter().any(|x| x == m) {
+            out.push(m.to_string());
+        }
+    };
+    push(&effective_default_model(s), &mut out);
+    if s.models.is_empty() {
+        for m in ["kimi-k3", "deepseek-v4.1-flash"] {
+            push(m, &mut out);
+        }
+    } else {
+        for m in &s.models {
+            push(m, &mut out);
+        }
+    }
+    out
+}
+
+/// Picker selection transition: set/clear the one-shot draft model
+/// and close the picker (the wire attach happens in `send_current`).
+fn select_draft_model(s: &mut State, model: Option<String>) {
+    s.draft_model = model;
+    close_panels(s);
+}
+
+/// `TurnOptions` for the next send: `{models:[chosen]}` when an
+/// explicit one-shot model is picked, else `{}` (saved default).
+fn turn_options_json(s: &State) -> serde_json::Value {
+    match &s.draft_model {
+        Some(m) => serde_json::json!({ "models": [m] }),
+        None => serde_json::json!({}),
+    }
+}
+
+/// The `back`-th most recent user message text (0 = last), for
+/// `/undo` recall. Relay items are user-role deliveries, not the
+/// user's own sends, so they are not recallable.
+fn recall_target(items: &[Item], back: usize) -> Option<String> {
+    items
+        .iter()
+        .rev()
+        .filter_map(|it| match it {
+            Item::User { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .nth(back)
+}
+
+/// Recalled text into the composer: empty draft fills exactly,
+/// otherwise appends as a new paragraph preserving the draft.
+fn recall_merge(draft: &str, recalled: &str) -> String {
+    if draft.trim().is_empty() {
+        recalled.to_string()
+    } else {
+        format!("{draft}\n{recalled}")
+    }
+}
+
+/// `/undo` semantics: LOCAL recall into the composer only — the
+/// sent message stays in the transcript and on the daemon (the
+/// event log is append-only; no fake unsend, `EditMessage` op is
+/// deliberately not wired here). With `strip_trigger` the trailing
+/// `/undo…` token is removed first and the recalled text appends;
+/// without it (exact `/undo` send intercept) the draft becomes the
+/// recalled text. No user message yet: honest status, draft kept.
+fn recall_last_user(s: &mut State, strip_trigger: bool) {
+    let Some(text) = s.cur().and_then(|x| recall_target(&x.items, 0)) else {
+        s.error_note = "No message to recall yet".into();
+        return;
+    };
+    let merged = if strip_trigger {
+        let base = match composer_trigger(&s.draft.text) {
+            Some((at, _, _)) => apply_trigger_insert(&s.draft.text, at, ""),
+            None => s.draft.text.clone(),
+        };
+        recall_merge(&base, &text)
+    } else {
+        text.clone()
+    };
+    s.draft.replace_text(merged);
+    let len = s.draft.text.len();
+    s.draft.set_caret(len);
+    s.draft.focused = true;
+    s.recall_back = Some(0);
+    s.popup_sel = None;
+    s.popup_dismissed = None;
+}
+
+/// Usage counts derived ONLY from folded transcript items: tool
+/// calls by first label token (`skill`, `mcp__<server>__<tool>`),
+/// user/assistant message counts. No token fields exist in the
+/// desktop fold today, so context/session tokens stay `None`.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct UsageStats {
+    tool_calls: usize,
+    skill_calls: usize,
+    mcp_calls: usize,
+    mcp_servers: Vec<String>,
+    user_msgs: usize,
+    assistant_msgs: usize,
+    context_tokens: Option<u64>,
+}
+
+fn mcp_server_of(tool: &str) -> Option<&str> {
+    let srv = tool.strip_prefix("mcp__")?.split("__").next()?;
+    if srv.is_empty() { None } else { Some(srv) }
+}
+
+fn usage_stats(items: &[Item]) -> UsageStats {
+    let mut st = UsageStats::default();
+    for it in items {
+        match it {
+            Item::User { .. } | Item::Relay { .. } => st.user_msgs += 1,
+            Item::Assistant { .. } => st.assistant_msgs += 1,
+            Item::Tool { label, .. } => {
+                st.tool_calls += 1;
+                let tool = label.split_whitespace().next().unwrap_or("");
+                if tool == "skill" {
+                    st.skill_calls += 1;
+                }
+                if let Some(srv) = mcp_server_of(tool) {
+                    st.mcp_calls += 1;
+                    if !st.mcp_servers.iter().any(|x| x == srv) {
+                        st.mcp_servers.push(srv.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    st
+}
+
+fn usage_progress(used: u64, window: u64) -> Option<f32> {
+    if window == 0 {
+        None
+    } else {
+        Some((used as f32 / window as f32).clamp(0.0, 1.0))
+    }
+}
+
+/// Parse a settings token-count text field (comma-grouped ok).
+fn settings_token_value(text: &str) -> Option<u64> {
+    let t: String = text.chars().filter(|c| *c != ',').collect();
+    t.trim().parse::<u64>().ok().filter(|n| *n > 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupItem {
+    Bot(usize),
+    Command(usize),
+    Skill(usize),
+}
+
+struct PopupOpen {
+    query: String,
+    kind: TriggerKind,
+    items: Vec<PopupItem>,
+}
+
+struct SkillSection {
+    matched: Vec<usize>,
+    note: Option<String>,
+}
+
+/// Slash-mode skills section for the display bot: filtered skill
+/// indices (only once loaded for this bot) plus an honest note row
+/// when nothing is loaded yet.
+fn slash_skill_section(s: &State, query: &str) -> SkillSection {
+    let skills = &s.library.skills.skills;
+    let loaded = s.library.skills.loaded_bot == s.display_bot();
+    let matched = if loaded {
+        let forms: Vec<Vec<String>> = skills.iter().map(|k| vec![k.name.clone()]).collect();
+        filter_by_query(&forms, query)
+    } else {
+        Vec::new()
+    };
+    let note = if matched.is_empty() && skills.is_empty() {
+        if s.demo {
+            Some("Skills appear after opening Skills".to_string())
+        } else if !s.connected {
+            Some("Skills unavailable offline".to_string())
+        } else {
+            Some("Loading skills\u{2026}".to_string())
+        }
+    } else {
+        None
+    };
+    SkillSection { matched, note }
+}
+
+/// The composer popup currently derivable from `s.draft` (mode from
+/// the trailing trigger token; Esc-dismissed query/dt stays closed).
+fn popup_open(s: &State) -> Option<PopupOpen> {
+    if panel_is_open(s) {
+        return None;
+    }
+    let (_at, query, kind) = composer_trigger(&s.draft.text)?;
+    if s.popup_dismissed.as_deref() == Some(trigger_key(&query, kind).as_str()) {
+        return None;
+    }
+    let items = match kind {
+        TriggerKind::Mention => {
+            let forms: Vec<Vec<String>> = s
+                .bots
+                .iter()
+                .map(|b| vec![b.id.clone(), prettify(&b.id)])
+                .collect();
+            filter_by_query(&forms, &query)
+                .into_iter()
+                .map(PopupItem::Bot)
+                .collect()
+        }
+        TriggerKind::Command => {
+            let forms: Vec<Vec<String>> = SLASH_COMMANDS
+                .iter()
+                .map(|c| vec![c.name.to_string()])
+                .collect();
+            let mut v: Vec<PopupItem> = filter_by_query(&forms, &query)
+                .into_iter()
+                .map(PopupItem::Command)
+                .collect();
+            let section = slash_skill_section(s, &query);
+            v.extend(section.matched.iter().take(8).map(|&i| PopupItem::Skill(i)));
+            v
+        }
+    };
+    if items.is_empty() {
+        // Slash mode still shows its loading note with no rows yet.
+        let show_note =
+            kind == TriggerKind::Command && slash_skill_section(s, &query).note.is_some();
+        if !show_note {
+            return None;
+        }
+    }
+    Some(PopupOpen { query, kind, items })
+}
+
+/// Remove the trailing trigger token (`/mo`, `@ja`) from the draft,
+/// caret to the new end; popup state reset.
+fn clear_trigger_text(s: &mut State) {
+    if let Some((at, _, _)) = composer_trigger(&s.draft.text) {
+        let new = apply_trigger_insert(&s.draft.text, at, "");
+        s.draft.replace_text(new);
+        let len = s.draft.text.len();
+        s.draft.set_caret(len);
+    }
+    s.popup_sel = None;
+    s.popup_dismissed = None;
+}
+
+/// Activate a slash command row by its real action: `/compact`
+/// inserts text for the send-path parse; `/models`/`/usage` open
+/// their panels (trigger token cleared); `/undo` recalls locally.
+fn activate_slash_command(s: &mut State, ci: usize) {
+    match SLASH_COMMANDS[ci].action {
+        SlashAction::Insert => {
+            let Some((at, _, _)) = composer_trigger(&s.draft.text) else {
+                return;
+            };
+            let new =
+                apply_trigger_insert(&s.draft.text, at, &format!("/{} ", SLASH_COMMANDS[ci].name));
+            s.draft.replace_text(new);
+            let len = s.draft.text.len();
+            s.draft.set_caret(len);
+            s.popup_sel = None;
+            s.popup_dismissed = None;
+        }
+        SlashAction::OpenModels => {
+            clear_trigger_text(s);
+            open_panel(s, MODELS_PANEL_KEY);
+        }
+        SlashAction::OpenUsage => {
+            clear_trigger_text(s);
+            open_panel(s, USAGE_PANEL_KEY);
+        }
+        SlashAction::Recall => recall_last_user(s, true),
+    }
+}
+
+/// Insert a popup row's completion at the trigger span, caret to the
+/// new end (same `TextEdit`, so composer focus survives), popup reset.
+fn accept_popup_item(s: &mut State, item: PopupItem) {
+    if let PopupItem::Command(ci) = item {
+        activate_slash_command(s, ci);
+        return;
+    }
+    let Some((at, _, _)) = composer_trigger(&s.draft.text) else {
+        return;
+    };
+    let replacement = match item {
+        PopupItem::Bot(bi) => format!("@{} ", s.bots[bi].id),
+        PopupItem::Command(_) => unreachable!("handled above"),
+        // No pre-existing in-chat skill syntax in desktop/web/AGENTS —
+        // slash-command convention (`/name `) is the new lock (design §3).
+        PopupItem::Skill(si) => format!("/{} ", s.library.skills.skills[si].name),
+    };
+    let new = apply_trigger_insert(&s.draft.text, at, &replacement);
+    s.draft.replace_text(new);
+    let len = s.draft.text.len();
+    s.draft.set_caret(len);
+    s.popup_sel = None;
+    s.popup_dismissed = None;
+}
+
+/// Tiny drawn undo arrow (shaft + head bars) for the `/undo` row.
+fn undo_icon(key: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(ni_bar(
+            &format!("{key}-shaft"),
+            4.0,
+            7.0,
+            9.0,
+            2.0,
+            1.0,
+            0.0,
+            TEXT3,
+        ))
+        .child(ni_bar(
+            &format!("{key}-head-a"),
+            0.0,
+            4.0,
+            7.0,
+            2.0,
+            1.0,
+            -0.785,
+            TEXT3,
+        ))
+        .child(ni_bar(
+            &format!("{key}-head-b"),
+            0.0,
+            9.0,
+            7.0,
+            2.0,
+            1.0,
+            0.785,
+            TEXT3,
+        ))
+}
+
+/// Slash mode needs this bot's skills: once per bot switch, point the
+/// library cache at the display bot and fetch `list_skills` (the same
+/// request `skills_on_open` makes; replies fold via `handle_skills`).
+fn ensure_composer_skills(s: &mut State) {
+    let Some((_, _, TriggerKind::Command)) = composer_trigger(&s.draft.text) else {
+        return;
+    };
+    let bot = s.display_bot();
+    if s.library.skills.loaded_bot != bot {
+        s.library.skills.loaded_bot = bot;
+        library::refresh_skills(s);
+    }
+}
+
+/// Composer key interceptor (kit `text_input.on_key`): with the popup
+/// open, Up/Down move the selection, Enter accepts ONLY an
+/// arrow-made selection (plain Enter still sends via `on_submit`),
+/// Tab accepts selection-or-first, Esc dismisses for this query.
+/// Everything else passes through untouched. Returns true = consumed.
+fn composer_on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    ensure_composer_skills(s);
+    // Panels own Esc while open; other keys type through normally.
+    if panel_is_open(s) {
+        if matches!(ev.key, Key::Escape) {
+            close_panels(s);
+            return true;
+        }
+        return false;
+    }
+    // Shell history: Up on an empty composer (or mid-recall) walks
+    // older user messages; Down is left to the caret. Typing resets.
+    if matches!(ev.key, Key::Text(_)) {
+        s.recall_back = None;
+    }
+    if matches!(ev.key, Key::Up)
+        && (s.recall_back.is_some() || s.draft.text.is_empty() || s.draft.focus == 0)
+    {
+        if let Some(ses) = s.cur() {
+            let back = s.recall_back.map(|b| b + 1).unwrap_or(0);
+            if let Some(text) = recall_target(&ses.items, back) {
+                s.recall_back = Some(back);
+                s.draft.replace_text(text);
+                let len = s.draft.text.len();
+                s.draft.set_caret(len);
+                return true;
+            }
+        }
+    }
+    let Some(open) = popup_open(s) else {
+        return false;
+    };
+    let n = open.items.len();
+    match &ev.key {
+        Key::Down if n > 0 => {
+            let next = match s.popup_sel.filter(|i| *i < n) {
+                None => 0,
+                Some(i) => (i + 1) % n,
+            };
+            s.popup_sel = Some(next);
+            true
+        }
+        Key::Up if n > 0 => {
+            let next = match s.popup_sel.filter(|i| *i < n) {
+                None => n - 1,
+                Some(i) => (i + n - 1) % n,
+            };
+            s.popup_sel = Some(next);
+            true
+        }
+        Key::Enter => match s.popup_sel.filter(|i| *i < n) {
+            Some(i) => {
+                accept_popup_item(s, open.items[i]);
+                true
+            }
+            None => false,
+        },
+        Key::Tab if n > 0 => {
+            let i = s.popup_sel.filter(|i| *i < n).unwrap_or(0);
+            accept_popup_item(s, open.items[i]);
+            true
+        }
+        Key::Escape => {
+            s.popup_dismissed = Some(trigger_key(&open.query, open.kind));
+            s.popup_sel = None;
+            true
+        }
+        Key::Text(_) => {
+            s.popup_sel = None;
+            false
+        }
+        _ => false,
+    }
+}
+
+/// One @mention popup row: 20px own-accent face, semibold name,
+/// muted status word right; arrow-selected row raised SURFACE2.
+fn mention_popup_row(s: &State, bi: usize, selected: bool) -> El {
+    let b = &s.bots[bi];
+    let mut r = el()
+        .key(format!("mention-item/{}", b.id))
+        .role("button")
+        .label(prettify(&b.id))
+        .w_full()
+        .h(36.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .hover_fill(c(BUBBLE_BOT))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .preserve_focus_on_press(true)
+        .on_press(move |st: &mut State| accept_popup_item(st, PopupItem::Bot(bi)))
+        .child(avatar(b, 20.0, bi, b.status == "running"))
+        .child(
+            text(prettify(&b.id))
+                .font(body(13.0, 600.0))
+                .color(c(TEXT))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    if !b.status.is_empty() {
+        r = r.child(
+            text(b.status.clone())
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .shrink(),
+        );
+    }
+    if selected {
+        r = r.fill(c(SURFACE2));
+    }
+    r
+}
+
+/// The composer popup card (max-w 320, POP/`enter_snap`), centred
+/// over the composer bar. `@` mode lists matching bots; `/` mode
+/// lists Commands then Skills sections with the same row anatomy.
+fn composer_popup(s: &State) -> Option<El> {
+    let open = popup_open(s)?;
+    let sel = s.popup_sel.filter(|i| *i < open.items.len());
+    let mut card = col()
+        .key(if open.kind == TriggerKind::Mention {
+            "mention-popup"
+        } else {
+            "slash-popup"
+        })
+        .w(320.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(12.0)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .motion(motion::POP);
+    let mut flat = 0usize;
+    match open.kind {
+        TriggerKind::Mention => {
+            for item in &open.items {
+                let PopupItem::Bot(bi) = *item else { continue };
+                card = card.child(mention_popup_row(s, bi, sel == Some(flat)));
+                flat += 1;
+            }
+        }
+        TriggerKind::Command => {
+            let has_cmd = open
+                .items
+                .iter()
+                .any(|i| matches!(i, PopupItem::Command(_)));
+            if has_cmd {
+                card = card.child(
+                    text("Commands".to_string())
+                        .ml(8.0)
+                        .mt(2.0)
+                        .mb(2.0)
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT3)),
+                );
+            }
+            for item in &open.items {
+                let PopupItem::Command(ci) = *item else {
+                    continue;
+                };
+                let cmd = &SLASH_COMMANDS[ci];
+                let mut r = el()
+                    .key(format!("slash-cmd/{}", cmd.name))
+                    .role("button")
+                    .label(format!("/{}", cmd.name))
+                    .w_full()
+                    .h(36.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(8.0)
+                    .hover_fill(c(BUBBLE_BOT))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .preserve_focus_on_press(true)
+                    .on_press(move |st: &mut State| accept_popup_item(st, PopupItem::Command(ci)));
+                if cmd.action == SlashAction::Recall {
+                    r = r.child(undo_icon(&format!("slash-undo-icon/{}", cmd.name)));
+                }
+                r = r
+                    .child(
+                        text(format!("/{}", cmd.name))
+                            .font(body(13.0, 600.0))
+                            .color(c(TEXT))
+                            .shrink(),
+                    )
+                    .child(
+                        text(cmd.desc.to_string())
+                            .ml(8.0)
+                            .font(body(13.0, 400.0))
+                            .color(c(TEXT3))
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    );
+                if !cmd.args.is_empty() {
+                    r = r.child(
+                        text(cmd.args.to_string())
+                            .ml(8.0)
+                            .font(body(13.0, 400.0))
+                            .color(c(TEXT3))
+                            .shrink(),
+                    );
+                }
+                if sel == Some(flat) {
+                    r = r.fill(c(SURFACE2));
+                }
+                card = card.child(r);
+                flat += 1;
+            }
+            let section = slash_skill_section(s, &open.query);
+            let has_skill_rows = open.items.iter().any(|i| matches!(i, PopupItem::Skill(_)));
+            if has_skill_rows || section.note.is_some() {
+                card = card.child(
+                    text("Skills".to_string())
+                        .ml(8.0)
+                        .mt(6.0)
+                        .mb(2.0)
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT3)),
+                );
+            }
+            for item in &open.items {
+                let PopupItem::Skill(si) = *item else {
+                    continue;
+                };
+                let sk = &s.library.skills.skills[si];
+                let mut r = el()
+                    .key(format!("slash-skill/{}", sk.name))
+                    .role("button")
+                    .label(sk.name.clone())
+                    .w_full()
+                    .h(44.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(8.0)
+                    .hover_fill(c(BUBBLE_BOT))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .preserve_focus_on_press(true)
+                    .on_press(move |st: &mut State| accept_popup_item(st, PopupItem::Skill(si)))
+                    .child(nav_icon(
+                        NavIcon::Skills,
+                        &format!("slash-skill-icon/{}", sk.name),
+                        TEXT3,
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .child(
+                                text(sk.name.clone())
+                                    .font(body(13.0, 600.0))
+                                    .color(c(TEXT))
+                                    .truncate(),
+                            )
+                            .child(
+                                text(sk.description.clone())
+                                    .font(body(13.0, 400.0))
+                                    .color(c(TEXT3))
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        text(sk.scope.clone())
+                            .font(body(13.0, 400.0))
+                            .color(c(TEXT3))
+                            .shrink(),
+                    );
+                if sel == Some(flat) {
+                    r = r.fill(c(SURFACE2));
+                }
+                card = card.child(r);
+                flat += 1;
+            }
+            if section.matched.len() > 8 {
+                card = card.child(
+                    text(format!("+{} more", section.matched.len() - 8))
+                        .key("slash-more")
+                        .ml(8.0)
+                        .mt(2.0)
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3)),
+                );
+            }
+            if let Some(note) = &section.note {
+                card = card.child(
+                    text(note.clone())
+                        .key("slash-skills-note")
+                        .ml(8.0)
+                        .mt(2.0)
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3)),
+                );
+            }
+        }
+    }
+    Some(
+        row()
+            .key("composer-popup-row")
+            .w_full()
+            .center()
+            .child(card),
+    )
+}
+
+/// Panel close button (drawn × in a 28px hit slot).
+fn panel_close_btn(key: &str, icon_key: &str, panel_key: &'static str) -> El {
+    el().key(key.to_string())
+        .role("button")
+        .label("Close".to_string())
+        .size(28.0, 28.0)
+        .center()
+        .radius(14.0)
+        .hover_fill(c(SURFACE2))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .preserve_focus_on_press(true)
+        .on_press(move |st: &mut State| {
+            st.expanded.remove(panel_key);
+        })
+        .shrink()
+        .child(delete_icon(icon_key, TEXT3))
+}
+
+/// `/models` picker panel (w360 above the composer): header + ×,
+/// optional "Use default" row, model rows (selected = raised +
+/// check, settings default carries a Default badge), footer hint.
+/// Selection applies to the NEXT message only via
+/// `TurnOptions.models` (see `turn_options_json`).
+fn models_panel(s: &State) -> Option<El> {
+    if !s.expanded.contains(MODELS_PANEL_KEY) {
+        return None;
+    }
+    let eff = effective_default_model(s);
+    let chosen = s.draft_model.clone().unwrap_or_else(|| eff.clone());
+    let mut card = col()
+        .key("models-panel")
+        .w(360.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(12.0)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .motion(motion::POP)
+        .child(
+            row()
+                .key("models-header")
+                .w_full()
+                .px(8.0)
+                .center_y()
+                .child(
+                    text("Model".to_string())
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT))
+                        .grow(1.0),
+                )
+                .child(panel_close_btn(
+                    "models-close",
+                    "models-close-icon",
+                    MODELS_PANEL_KEY,
+                )),
+        );
+    if s.draft_model.is_some() && chosen != eff {
+        card = card.child(
+            el().key("model-use-default")
+                .role("button")
+                .label("Use default".to_string())
+                .w_full()
+                .h(36.0)
+                .px(8.0)
+                .center_y()
+                .radius(8.0)
+                .hover_fill(c(BUBBLE_BOT))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .preserve_focus_on_press(true)
+                .on_press(|st: &mut State| select_draft_model(st, None))
+                .child(
+                    text("Use default".to_string())
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text(eff.clone())
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3))
+                        .shrink(),
+                ),
+        );
+    }
+    for m in model_picker_options(s) {
+        let selected = m == chosen;
+        let mc = m.clone();
+        let mut r = el()
+            .key(format!("model-item/{m}"))
+            .role("button")
+            .label(m.clone())
+            .w_full()
+            .h(36.0)
+            .px(8.0)
+            .center_y()
+            .radius(8.0)
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .preserve_focus_on_press(true)
+            .on_press(move |st: &mut State| select_draft_model(st, Some(mc.clone())))
+            .child(
+                text(m.clone())
+                    .font(body(13.0, 600.0))
+                    .color(c(TEXT))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        if m == eff {
+            r = r.child(
+                el().key(format!("model-default-badge/{m}"))
+                    .h(20.0)
+                    .px(6.0)
+                    .center()
+                    .radius(10.0)
+                    .fill(c(SURFACE2))
+                    .border(1.0, c(BORDER2))
+                    .shrink()
+                    .child(
+                        text("Default".to_string())
+                            .font(body(13.0, 400.0))
+                            .color(c(TEXT2)),
+                    ),
+            );
+        }
+        if selected {
+            r = r.fill(c(SURFACE2)).child(
+                text("\u{2713}".to_string())
+                    .ml(8.0)
+                    .font(body(13.0, 700.0))
+                    .color(c(TEXT))
+                    .shrink(),
+            );
+        }
+        card = card.child(r);
+    }
+    card = card.child(
+        text("Applies to your next message".to_string())
+            .ml(8.0)
+            .mt(4.0)
+            .font(body(13.0, 400.0))
+            .color(c(TEXT3)),
+    );
+    Some(row().key("models-panel-row").w_full().center().child(card))
+}
+
+/// `/usage` panel (w420 above the composer): rows derived ONLY from
+/// folded session items + loaded settings fields; anything the
+/// desktop fold does not carry renders `—`, never an estimate.
+fn usage_panel(s: &State) -> Option<El> {
+    if !s.expanded.contains(USAGE_PANEL_KEY) {
+        return None;
+    }
+    let stats = s.cur().map(|x| usage_stats(&x.items)).unwrap_or_default();
+    let window = settings_token_value(&s.settings.compaction_window.text);
+    let guard = settings_token_value(&s.settings.guard_max_run_tokens.text);
+    let dash = "\u{2014}";
+    let context_val = match (stats.context_tokens, window) {
+        (Some(u), Some(w)) => format!("{u} / {w}"),
+        (Some(u), None) => u.to_string(),
+        _ => dash.to_string(),
+    };
+    let mcp_val = if stats.mcp_calls == 0 {
+        "0".to_string()
+    } else {
+        let shown: Vec<&str> = stats
+            .mcp_servers
+            .iter()
+            .take(2)
+            .map(|x| x.as_str())
+            .collect();
+        let mut v = format!("{} calls \u{00b7} {}", stats.mcp_calls, shown.join(", "));
+        if stats.mcp_servers.len() > 2 {
+            v.push_str(&format!(" +{}", stats.mcp_servers.len() - 2));
+        }
+        v
+    };
+    let rows: [(NavIcon, &str, String); 8] = [
+        (NavIcon::Memory, "Context", context_val),
+        (NavIcon::Jobs, "Session tokens", dash.to_string()),
+        (
+            NavIcon::Skills,
+            "Skills used",
+            format!("{} calls", stats.skill_calls),
+        ),
+        (NavIcon::Mcp, "MCP used", mcp_val),
+        (
+            NavIcon::Overflow,
+            "Tool calls",
+            stats.tool_calls.to_string(),
+        ),
+        (
+            NavIcon::Persona,
+            "Messages",
+            format!("{} + {}", stats.user_msgs, stats.assistant_msgs),
+        ),
+        (NavIcon::Chevron, "Next compaction", dash.to_string()),
+        (
+            NavIcon::Secrets,
+            "Guard cap",
+            guard
+                .map(|g| format!("{g} tokens"))
+                .unwrap_or_else(|| dash.to_string()),
+        ),
+    ];
+    let mut card = col()
+        .key("usage-panel")
+        .w(420.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(12.0)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .motion(motion::POP)
+        .child(
+            row()
+                .key("usage-header")
+                .w_full()
+                .px(8.0)
+                .center_y()
+                .child(
+                    text("Usage".to_string())
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT))
+                        .grow(1.0),
+                )
+                .child(panel_close_btn(
+                    "usage-close",
+                    "usage-close-icon",
+                    USAGE_PANEL_KEY,
+                )),
+        );
+    for (i, (icon, label, value)) in rows.iter().enumerate() {
+        if i > 0 {
+            card = card.child(hairline_el(&format!("usage-div-{i}"), BORDER));
+        }
+        let r = row()
+            .key(format!("usage-row-{label}"))
+            .w_full()
+            .h(36.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .child(nav_icon(*icon, &format!("usage-icon-{label}"), TEXT3))
+            .child(
+                text(label.to_string())
+                    .font(body(13.0, 500.0))
+                    .color(c(TEXT))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                text(value.clone())
+                    .font(body(13.0, 600.0))
+                    .color(c(TEXT))
+                    .shrink(),
+            );
+        card = card.child(r);
+        if *label == "Context" {
+            if let (Some(u), Some(w)) = (stats.context_tokens, window) {
+                if let Some(frac) = usage_progress(u, w) {
+                    card = card.child(
+                        el().key("usage-context-bar")
+                            .w_full()
+                            .h(4.0)
+                            .ml(32.0)
+                            .mr(8.0)
+                            .radius(2.0)
+                            .fill(c(SURFACE2))
+                            .child(
+                                el().key("usage-context-fill")
+                                    .w(200.0 * frac)
+                                    .h(4.0)
+                                    .radius(2.0)
+                                    .fill(c(TEXT3)),
+                            ),
+                    );
+                }
+            }
+        }
+    }
+    Some(row().key("usage-panel-row").w_full().center().child(card))
+}
+
+/// Floating centre pill (the only bot identity in active chat): the
+/// display bot's own 20px face, name 13/600 and a drawn chevron in a
+/// SURFACE2 hairline pill (radius full, px10, subtle shadow). Press
+/// toggles a 240px menu under the pill listing every bot (24px
+/// own-accent face, name, muted status; selected row raised SURFACE2).
+/// Selection goes through `select_centre_bot`: draft sets the next
+/// chat's bot; in a session another bot starts a new draft chat.
+/// Returns None when there are no bots to pick.
+fn centre_bot_pill(s: &State) -> Option<El> {
+    let cur_id = s.display_bot();
+    let (cur_idx, cur) = s
+        .bots
+        .iter()
+        .enumerate()
+        .find(|(_, b)| b.id == cur_id)
+        .or_else(|| s.bots.iter().enumerate().next())?;
+    let open = s.expanded.contains(CENTRE_BOT_MENU_KEY);
+    let toggle_key = CENTRE_BOT_MENU_KEY.to_string();
+    let pill = el()
+        .key("centre-bot-pill")
+        .role("button")
+        .label(prettify(&cur.id))
+        .h(32.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(16.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .shadow(2.0, 8.0, c("#00000055"))
+        .hover_fill(c(BUBBLE_BOT))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .preserve_focus_on_press(true)
+        .on_press(move |st: &mut State| {
+            toggle_expanded_key(st, &toggle_key);
+        })
+        .child(avatar(cur, 20.0, cur_idx, cur.status == "running"))
+        .child(
+            text(prettify(&cur.id))
+                .font(body(13.0, 600.0))
+                .color(c(TEXT))
+                .shrink(),
+        )
+        .child(centre_chevron("centre-bot-chevron", open));
+    // The pill hugs its content and the menu card sits under it in-flow.
+    let mut wrap = col().key("centre-bot-switcher").center().child(pill);
+    if open {
+        let mut menu = col()
+            .key("centre-bot-menu")
+            .w(240.0)
+            .mt(6.0)
+            .px(6.0)
+            .py(6.0)
+            .radius(12.0)
+            .fill(c(SURFACE))
+            .border(1.0, c(BORDER2))
+            .shadow(2.0, 8.0, c("#00000055"))
+            .transition(enter_snap())
+            .motion(motion::POP);
+        for (idx, b) in s.bots.iter().enumerate() {
+            let bid = b.id.clone();
+            let selected = cur_id == b.id;
+            let mut row_el = el()
+                .key(format!("centre-bot-item/{}", b.id))
+                .role("button")
+                .label(prettify(&b.id))
+                .w_full()
+                .h(40.0)
+                .px(8.0)
+                .radius(8.0)
+                .center_y()
+                .hover_fill(c(BUBBLE_BOT))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .preserve_focus_on_press(true)
+                .on_press(move |st: &mut State| select_centre_bot(st, &bid))
+                .child(avatar(b, 24.0, idx, b.status == "running"))
+                .child(
+                    text(prettify(&b.id))
+                        .ml(8.0)
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            if !b.status.is_empty() {
+                row_el = row_el.child(
+                    text(b.status.clone())
+                        .ml(8.0)
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3))
+                        .shrink(),
+                );
+            }
+            if selected {
+                row_el = row_el.fill(c(SURFACE2));
+            }
+            menu = menu.child(row_el);
+        }
+        wrap = wrap.child(menu);
+    }
+    Some(wrap)
 }
 
 fn page_view(s: &State) -> El {
@@ -4687,11 +6143,13 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .unwrap_or(TEXT3);
     let ses = s.cur();
 
-    // Chat header (Sidebar/Messages winners): the wot's own 28px face,
-    // name, and status word at left; the single trailing `…` button at
-    // right opens the overflow menu (Memory / Skills / MCP / Persona).
-    // The old permanent header pills are gone. On other pages the header
-    // just carries the page title.
+    // Chat header (Sidebar/Messages winners, centre-only identity):
+    // NO avatar blob here in any chat view — bot identity lives only
+    // in the floating centre pill over the transcript.
+    // Name + status at the left content edge; the single trailing `…`
+    // button at right opens the overflow menu (Memory / Skills / MCP /
+    // Persona). The old permanent header pills are gone. On other
+    // pages the header just carries the page title.
     let header_left: El = if s.page == Page::Chat {
         let status = ses
             .map(|x| x.status.clone())
@@ -4701,23 +6159,12 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             Some(f) => f.to_uppercase().collect::<String>() + status.get(1..).unwrap_or(""),
             None => status.clone(),
         };
-        let face = match bot {
-            Some(b) => avatar(b, 28.0, 0, status == "running"),
-            None => el()
-                .key("header-face-fallback")
-                .size(28.0, 28.0)
-                .radius(14.0)
-                .fill(c(SURFACE2))
-                .shrink(),
-        };
         row()
             .key("header-left")
             .grow(1.0)
             .shrink()
             .min_w(0.0)
-            .gap(10.0)
             .center_y()
-            .child(face)
             .child(
                 col()
                     .key("header-text")
@@ -4845,98 +6292,6 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(c(APP_BG));
 
-    // Draft bot switcher (UI contract: the wot is chosen for the *next* chat only).
-    // Built here but appended below the header (SB-C1): the h56 header
-    // row is always the topmost main element with its window drag, and
-    // the chips sit under it (mt 8, px 24 aligned with the header).
-    let mut draft_chips: Option<El> = None;
-    if s.page == Page::Chat && matches!(s.sel, Sel::Draft) {
-        let mut chips = row()
-            .key("draft-chips")
-            .w_full()
-            .px(24.0)
-            .mt(8.0)
-            .pb(4.0)
-            .gap(8.0)
-            .center_y();
-        for b in &s.bots {
-            let bid = b.id.clone();
-            let active = s.draft_bot == b.id;
-            let mut chip = el()
-                .key(format!("draft-chip/{}", b.id))
-                .role("button")
-                .label(prettify(&b.id))
-                .h(30.0)
-                .px(12.0)
-                .gap(7.0)
-                .center()
-                .radius(15.0)
-                .border(1.0, if active { c("#f5f5f5") } else { c(BORDER2) })
-                .fill(if active { c("#f5f5f5") } else { c("#171717") })
-                .press_scale(0.96)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .on_press(move |st: &mut State| {
-                    st.draft_bot = bid.clone();
-                    st.selected_bot = bid.clone();
-                })
-                .child(
-                    el().size(7.0, 7.0)
-                        .radius(3.5)
-                        .fill(c(ACCENTS[b.accent % ACCENTS.len()].0)),
-                )
-                .child(
-                    text(prettify(&b.id))
-                        .font(body(13.0, 600.0))
-                        .color(if active { c("#111111") } else { c(TEXT) }),
-                );
-            if active {
-                chip = chip.child(
-                    el().key("chip-sel-bg")
-                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .radius(15.0)
-                        .matched("draft-chip-selection")
-                        .matched_motion(motion::MORPH)
-                        .opacity(0.0),
-                );
-            }
-            chips = chips.child(chip);
-        }
-        let db = s.default_bot();
-        if s.draft_bot != db {
-            let target = s.draft_bot.clone();
-            chips = chips.child(
-                el().key("make-default-btn")
-                    .role("button")
-                    .label("Make default")
-                    .h(30.0)
-                    .px(12.0)
-                    .center()
-                    .radius(15.0)
-                    .press_scale(0.96)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .on_press(move |st: &mut State| {
-                        if st.demo {
-                            for b in st.bots.iter_mut() {
-                                b.is_default = b.id == target;
-                            }
-                        } else {
-                            let _ = send_op(
-                                st,
-                                serde_json::json!({ "type": "set_default_bot", "bot": target }),
-                            );
-                        }
-                    })
-                    .child(
-                        text("Make default".to_string())
-                            .font(body(13.0, 500.0))
-                            .color(c(MENTION)),
-                    ),
-            );
-        }
-        draft_chips = Some(chips);
-    }
-
     // ---- stream
     let mut stream_inner = col()
         .key("stream-inner")
@@ -5033,9 +6388,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             );
         }
     }
-    // Empty transcript (draft or a session with nothing in it): the
-    // centred floating bot replaces the scroller, vertically centred
-    // between header and composer like the winner pane.
+    // Empty transcript (draft or a session with nothing in it): no
+    // scroller and no hero — the floating centre pill sits vertically
+    // centred between header and composer.
     let show_empty = s.page == Page::Chat
         && ses.is_none_or(|x| {
             x.items.is_empty()
@@ -5064,13 +6419,37 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .scroll_edge_fade(16.0)
             .child(stream_inner)
     };
+    // Active transcript: the centre pill floats over the top of the
+    // messages (pinned out of flow inside the stream wrap, centred
+    // horizontally) — the chat's only bot identity besides the header
+    // name/status text. Empty transcripts centre the same pill in-flow.
+    let stream = if s.page == Page::Chat && !show_empty {
+        match centre_bot_pill(s) {
+            Some(pill) => col()
+                .key("stream-wrap")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .child(stream)
+                .child(
+                    row()
+                        .key("centre-pill-overlay")
+                        .w_full()
+                        .center()
+                        .pin(Some(0.0), Some(10.0), Some(0.0), None)
+                        .child(pill),
+                ),
+            None => stream,
+        }
+    } else {
+        stream
+    };
     if s.page == Page::Chat {
         // Header first (SB-C1): the draggable h56 header tops the main
-        // column in every mode; draft chips (below) never render above it.
+        // column in every mode; bot identity floats in the centre of
+        // the transcript below, never in the header.
         main = main.child(header).child(menu_slot);
-        if let Some(chips) = draft_chips {
-            main = main.child(chips);
-        }
         main = main.child(stream);
     } else if s.page == Page::Settings {
         // Settings owns its shell (200px rail + internally scrolling pane +
@@ -5236,8 +6615,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .h(44.0)
         .px(8.0)
         .on_edit(|st: &mut State| &mut st.draft)
+        .on_key(composer_on_key)
         .on_submit(send_current);
-    let composer = row()
+    let mut composer = row()
         .key("composer-bar")
         .w_full()
         .max_w(720.0)
@@ -5249,24 +6629,56 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .fill(c(SURFACE))
         .border(1.0, c(BORDER2))
         .focus_within_ring(1.5, 2.0, c(TEXT))
-        .child(field)
-        .child(slot);
-    if s.page == Page::Chat {
-        main = main.child(
-            col()
-                .key("composer-zone")
-                .w_full()
-                .px(24.0)
-                .pb(16.0)
-                .pt(8.0)
+        .child(field);
+    if let Some(m) = &s.draft_model {
+        composer = composer.child(
+            el().key("composer-model-label")
+                .role("button")
+                .label(m.clone())
+                .h(28.0)
+                .px(8.0)
+                .center()
+                .radius(14.0)
+                .hover_fill(c(SURFACE2))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .preserve_focus_on_press(true)
+                .on_press(|st: &mut State| open_panel(st, MODELS_PANEL_KEY))
+                .shrink()
                 .child(
-                    row()
-                        .key("composer-centre")
-                        .w_full()
-                        .center()
-                        .child(composer),
+                    text(m.clone())
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3))
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
                 ),
         );
+    }
+    let composer = composer.child(slot);
+    if s.page == Page::Chat {
+        let mut zone = col()
+            .key("composer-zone")
+            .w_full()
+            .px(24.0)
+            .pb(16.0)
+            .pt(8.0);
+        if let Some(panel) = models_panel(s).or_else(|| usage_panel(s)) {
+            zone = zone
+                .child(panel)
+                .child(el().key("composer-popup-gap").h(8.0));
+        } else if let Some(pop) = composer_popup(s) {
+            zone = zone.child(pop).child(el().key("composer-popup-gap").h(8.0));
+        }
+        zone = zone.child(
+            row()
+                .key("composer-centre")
+                .w_full()
+                .center()
+                .child(composer),
+        );
+        main = main.child(zone);
     }
 
     // Root: sidebar | divider | main (+ wot-admin modal overlay when open).
@@ -5649,7 +7061,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_empty_state_shows_floating_bot() {
+    fn draft_empty_state_shows_centre_pill() {
         let mut r = rt();
         r.frame(0.0);
         // Drive through the real button: direct state pokes do not dirty
@@ -5659,14 +7071,17 @@ mod tests {
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
         assert!(
-            r.find("empty-bot").is_some(),
-            "draft transcript centres the floating bot"
+            r.find("centre-bot-pill").is_some(),
+            "draft transcript centres the floating pill"
         );
-        assert!(r.find("empty-face-float").is_some());
+        assert!(
+            r.find("empty-face-float").is_none(),
+            "no 56px hero in the empty draft"
+        );
     }
 
     #[test]
-    fn assistant_run_grouping_faces_once_per_run() {
+    fn assistant_run_grouping_bounds_worked_meta() {
         let a = |k: &str| Item::Assistant {
             key: k.into(),
             turn: k.into(),
@@ -5690,12 +7105,12 @@ mod tests {
         // user, a1, tool, a2, a3, user, a4 — one run spans a1..a3
         // (the tool row inside the turn does not restart it).
         let items = vec![u("u1"), a("a1"), t, a("a2"), a("a3"), u("u2"), a("a4")];
-        assert!(assistant_run_leader(&items, 1));
-        assert!(!assistant_run_leader(&items, 3));
-        assert!(!assistant_run_leader(&items, 4));
-        assert!(assistant_run_leader(&items, 6));
-        assert!(!assistant_run_leader(&items, 0));
-        assert!(!assistant_run_leader(&items, 2));
+        assert!(assistant_run_start(&items, 1));
+        assert!(!assistant_run_start(&items, 3));
+        assert!(!assistant_run_start(&items, 4));
+        assert!(assistant_run_start(&items, 6));
+        assert!(!assistant_run_start(&items, 0));
+        assert!(!assistant_run_start(&items, 2));
         assert!(!assistant_run_last(&items, 1));
         assert!(!assistant_run_last(&items, 3));
         assert!(assistant_run_last(&items, 4));
@@ -5805,5 +7220,412 @@ mod tests {
         r.state = st;
         r.frame(1.0 / 60.0);
         assert!(r.state.cur().unwrap().approvals.is_empty());
+    }
+
+    #[test]
+    fn io_loop_eof_before_hello_backs_off() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::AtomicUsize;
+        let sock =
+            std::env::temp_dir().join(format!("wot-desktop-io-probe-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepts = std::sync::Arc::new(AtomicUsize::new(0));
+        let acc = accepts.clone();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        std::thread::spawn(move || {
+            while !stop2.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        acc.fetch_add(1, Ordering::SeqCst);
+                        drop(s);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let inbox = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let writer = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let reconnect = std::sync::Arc::new(AtomicBool::new(false));
+        std::thread::spawn(move || {
+            io_loop_at(sock, inbox, writer, std::sync::Arc::new(|| {}), reconnect);
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        stop.store(true, Ordering::SeqCst);
+        let n = accepts.load(Ordering::SeqCst);
+        assert!(
+            n < 20,
+            "io_loop redialled {n} times in 1.5s against accept-and-close server (busy loop, no backoff)"
+        );
+    }
+
+    #[test]
+    fn chat_delete_flush_offline_keeps_pending_until_sent() {
+        let mut s = demo_state();
+        s.demo = false;
+        s.connected = false;
+        assert!(s.session("demo-launch").is_some());
+        defer_chat_delete(&mut s, "demo-launch", 0.0);
+        assert!(flush_expired_chat_deletes(&mut s, 99.0));
+        // send_op had no writer (offline), so the delete op was not
+        // sent: the pending entry must survive for the next tick's
+        // retry (memory flush requeues the same way) instead of the
+        // row being dropped locally with the op never sent.
+        assert!(
+            s.pending_delete_chats.contains_key("demo-launch"),
+            "pending delete discarded although delete_chat op could not be sent (offline)"
+        );
+    }
+
+    #[test]
+    fn centre_bot_menu_toggles_closes_on_new_chat_and_renders() {
+        let mut s = demo_state();
+        assert!(
+            !s.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "closed by default"
+        );
+        assert!(toggle_expanded_key(&mut s, CENTRE_BOT_MENU_KEY));
+        assert!(s.expanded.contains(CENTRE_BOT_MENU_KEY));
+        assert!(!toggle_expanded_key(&mut s, CENTRE_BOT_MENU_KEY));
+        toggle_expanded_key(&mut s, CENTRE_BOT_MENU_KEY);
+        new_chat(&mut s);
+        assert!(
+            !s.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "a new draft starts with the menu closed"
+        );
+        // Rendered in draft state: the pill, and its menu only when open.
+        let mut st = demo_state();
+        st.sel = Sel::Draft;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut r = Runtime::new(st, view, (1280.0, 800.0), env);
+        r.poll = Some(poll);
+        r.frame(0.0);
+        assert!(r.find("centre-bot-pill").is_some(), "centre dropdown pill");
+        assert!(
+            r.find("centre-bot-item/launch-bot").is_none(),
+            "menu items absent while closed"
+        );
+        // Press the pill: menu opens; press an item: draft bot switches
+        // and the menu closes.
+        let (x, y) = r.find("centre-bot-pill").expect("pill pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "pill press opens the menu"
+        );
+        let (x, y) = r
+            .find("centre-bot-item/data-bot")
+            .expect("data-bot menu item");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.draft_bot, "data-bot");
+        assert_eq!(r.state.selected_bot, "data-bot");
+        assert!(
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "item press closes the menu"
+        );
+    }
+
+    #[test]
+    fn centre_pill_session_selection_starts_new_draft() {
+        // Session bot is fixed once started: selecting the current bot
+        // only closes the menu; another bot starts a new draft chat
+        // preselected with it and leaves the session untouched.
+        let mut s = demo_state();
+        assert!(matches!(s.sel, Sel::Session(_)), "demo starts in a session");
+        s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
+        select_centre_bot(&mut s, "launch-bot");
+        assert!(
+            matches!(s.sel, Sel::Session(_)),
+            "same bot keeps the session"
+        );
+        assert!(
+            !s.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "same-bot press just closes the menu"
+        );
+        s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
+        select_centre_bot(&mut s, "data-bot");
+        assert_eq!(s.sel, Sel::Draft, "other bot starts a new draft chat");
+        assert_eq!(s.draft_bot, "data-bot");
+        assert_eq!(s.selected_bot, "data-bot");
+        assert!(
+            s.session("demo-launch")
+                .is_some_and(|x| x.bot == "launch-bot"),
+            "the started session keeps its bot"
+        );
+        // In draft, selection just repoints the next chat's bot.
+        select_centre_bot(&mut s, "media-bot");
+        assert_eq!(s.sel, Sel::Draft);
+        assert_eq!(s.draft_bot, "media-bot");
+    }
+
+    #[test]
+    fn composer_trigger_parses_mention_and_slash_distinctly() {
+        assert_eq!(
+            composer_trigger("@"),
+            Some((0, String::new(), TriggerKind::Mention))
+        );
+        assert_eq!(
+            composer_trigger("hi @ja"),
+            Some((3, "ja".to_string(), TriggerKind::Mention))
+        );
+        assert_eq!(
+            composer_trigger("/mo"),
+            Some((0, "mo".to_string(), TriggerKind::Command))
+        );
+        assert_eq!(
+            composer_trigger("run /comp"),
+            Some((4, "comp".to_string(), TriggerKind::Command))
+        );
+        assert_eq!(composer_trigger("run /compact fo"), None);
+        // Mid-word triggers never fire; a completed token (space after) is done.
+        assert_eq!(composer_trigger("a@b"), None);
+        assert_eq!(composer_trigger("and/or"), None);
+        assert_eq!(composer_trigger("mail me@x"), None);
+        assert_eq!(composer_trigger("@jarvis done"), None);
+        assert_eq!(composer_trigger("plain text"), None);
+    }
+
+    #[test]
+    fn popup_filter_prefix_then_substring_and_insert_formats() {
+        let forms: Vec<Vec<String>> = vec![
+            vec!["launch-bot".into(), "Launch Bot".into()],
+            vec!["data-bot".into(), "Data Bot".into()],
+            vec!["media-bot".into(), "Media Bot".into()],
+        ];
+        assert_eq!(filter_by_query(&forms, ""), vec![0, 1, 2]);
+        assert_eq!(filter_by_query(&forms, "LAU"), vec![0]);
+        assert_eq!(filter_by_query(&forms, "aunchb"), vec![0]);
+        assert_eq!(filter_by_query(&forms, "bot"), vec![0, 1, 2]);
+        assert_eq!(filter_by_query(&forms, "zzz"), Vec::<usize>::new());
+        // Insertion formats: mention, command, and the new skill convention.
+        assert_eq!(
+            apply_trigger_insert("hi @ja", 3, "@data-bot "),
+            "hi @data-bot "
+        );
+        assert_eq!(apply_trigger_insert("/mo", 0, "/models "), "/models ");
+        assert_eq!(
+            apply_trigger_insert("x /lau", 2, "/launch-email "),
+            "x /launch-email "
+        );
+    }
+
+    #[test]
+    fn mention_classification_and_word_split() {
+        let s = demo_state();
+        assert_eq!(
+            mention_token_bot(&s.bots, "launch-bot"),
+            s.bots.iter().position(|b| b.id == "launch-bot")
+        );
+        assert_eq!(
+            mention_token_bot(&s.bots, "LAUNCHBOT"),
+            s.bots.iter().position(|b| b.id == "launch-bot")
+        );
+        assert_eq!(mention_token_bot(&s.bots, "jarvis"), None);
+        assert_eq!(mention_token_bot(&s.bots, ""), None);
+        assert_eq!(
+            split_mention_word("@data-bot,"),
+            Some(("@data-bot".to_string(), ",".to_string()))
+        );
+        assert_eq!(split_mention_word("plain"), None);
+        assert_eq!(split_mention_word("@"), None);
+        assert!(has_mention_token("ping @data-bot please"));
+        assert!(!has_mention_token("no mentions here"));
+    }
+
+    #[test]
+    fn compact_command_parse() {
+        assert_eq!(parse_compact_command("/compact"), Some(None));
+        assert_eq!(
+            parse_compact_command("/compact focus on X"),
+            Some(Some("focus on X".to_string()))
+        );
+        assert_eq!(parse_compact_command("/compactx"), None);
+        assert_eq!(parse_compact_command("say /compact hi"), None);
+    }
+
+    #[test]
+    fn recall_target_merge_and_last_user_selection() {
+        let s = demo_state();
+        let ses = s.session("demo-launch").unwrap();
+        assert_eq!(
+            recall_target(&ses.items, 0).as_deref(),
+            Some("amazing, what are people saying so far?")
+        );
+        assert_eq!(
+            recall_target(&ses.items, 1).as_deref(),
+            Some("love the subject line. schedule it")
+        );
+        assert_eq!(recall_target(&ses.items, 99), None);
+        assert_eq!(recall_target(&[], 0), None);
+        assert_eq!(recall_merge("", "again"), "again");
+        assert_eq!(recall_merge("draft", "again"), "draft\nagain");
+        // /undo via state: last user text lands in the composer.
+        let mut st = demo_state();
+        recall_last_user(&mut st, false);
+        assert_eq!(st.draft.text, "amazing, what are people saying so far?");
+        assert_eq!(st.recall_back, Some(0));
+    }
+
+    #[test]
+    fn usage_stats_aggregate_items() {
+        let tool = |label: &str| Item::Tool {
+            key: format!("tool/{label}"),
+            call: label.to_string(),
+            label: label.to_string(),
+            ok: None,
+            output: String::new(),
+            guardian: None,
+        };
+        let items = vec![
+            Item::User {
+                key: "u1".into(),
+                turn: "t1".into(),
+                text: "hi".into(),
+                reacted: false,
+            },
+            Item::Assistant {
+                key: "a1".into(),
+                turn: "t1".into(),
+                text: "yo".into(),
+                worked_s: None,
+            },
+            tool("skill load launch-email"),
+            tool("skill run weekly"),
+            tool("mcp__github__search_code q"),
+            tool("mcp__github__get_file"),
+            tool("mcp__figma__use_figma"),
+            tool("bash ls"),
+            Item::Relay {
+                key: "r1".into(),
+                sender: "data-bot".into(),
+                text: "numbers".into(),
+                ts_ms: 0,
+            },
+        ];
+        let st = usage_stats(&items);
+        assert_eq!(st.tool_calls, 6);
+        assert_eq!(st.skill_calls, 2);
+        assert_eq!(st.mcp_calls, 3);
+        assert_eq!(
+            st.mcp_servers,
+            vec!["github".to_string(), "figma".to_string()]
+        );
+        assert_eq!(st.user_msgs, 2);
+        assert_eq!(st.assistant_msgs, 1);
+        assert_eq!(
+            st.context_tokens, None,
+            "no token fields in the desktop fold"
+        );
+        assert_eq!(usage_progress(50, 100), Some(0.5));
+        assert_eq!(usage_progress(50, 0), None);
+        assert_eq!(settings_token_value("1,000"), Some(1000));
+        assert_eq!(settings_token_value(""), None);
+    }
+
+    #[test]
+    fn model_picker_options_and_selection_transition() {
+        let mut s = demo_state();
+        assert_eq!(effective_default_model(&s), "kimi-k3");
+        assert_eq!(
+            model_picker_options(&s),
+            vec!["kimi-k3".to_string(), "deepseek-v4.1-flash".to_string()]
+        );
+        assert_eq!(s.draft_model, None);
+        s.expanded.insert(MODELS_PANEL_KEY.to_string());
+        select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
+        assert_eq!(s.draft_model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert!(
+            !s.expanded.contains(MODELS_PANEL_KEY),
+            "select closes picker"
+        );
+        assert_eq!(
+            turn_options_json(&s),
+            serde_json::json!({ "models": ["deepseek-v4.1-flash"] }),
+            "one-shot model rides TurnOptions"
+        );
+        select_draft_model(&mut s, None);
+        assert_eq!(s.draft_model, None);
+        assert_eq!(turn_options_json(&s), serde_json::json!({}));
+    }
+
+    #[test]
+    fn slash_models_row_opens_panel_and_clears_trigger() {
+        let mut s = demo_state();
+        s.draft.replace_text("/mo");
+        let open = popup_open(&s).expect("slash popup open");
+        assert_eq!(open.kind, TriggerKind::Command);
+        let ci = open
+            .items
+            .iter()
+            .find_map(|i| match i {
+                PopupItem::Command(ci) if SLASH_COMMANDS[*ci].name == "models" => Some(*ci),
+                _ => None,
+            })
+            .expect("models row");
+        accept_popup_item(&mut s, PopupItem::Command(ci));
+        assert!(s.expanded.contains(MODELS_PANEL_KEY), "models panel open");
+        assert_eq!(s.draft.text, "", "trigger text cleared");
+        assert!(popup_open(&s).is_none(), "panel and popup never both open");
+    }
+
+    #[test]
+    fn popup_and_panel_taps_keep_composer_focus() {
+        // A tap on a popup/panel row must not blur the composer: keys
+        // typed afterwards (scripted or real) go to the text field, so
+        // the next `/…`/`@…` popup can open without re-clicking it.
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.draft = TextEdit::new("/mo");
+            s.draft.focused = true;
+        });
+        r.frame(1.0 / 60.0);
+        assert!(
+            popup_open(&r.state).is_some(),
+            "slash popup open in the session composer"
+        );
+        // Let the popup's enter transition settle so its tap point is final.
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        let (x, y) = r.find("slash-cmd/models").expect("models slash row");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.expanded.contains(MODELS_PANEL_KEY), "panel open");
+        assert!(r.state.draft.focused, "slash-row tap keeps composer focus");
+        let (x, y) = r.find("model-item/kimi-k3").expect("kimi-k3 row");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.draft_model.as_deref(), Some("kimi-k3"));
+        assert!(
+            !r.state.expanded.contains(MODELS_PANEL_KEY),
+            "selecting a model closes the panel"
+        );
+        assert!(r.state.draft.focused, "model-row tap keeps composer focus");
+        for ch in ["/", "u", "s", "a", "g", "e"] {
+            r.key(rune::KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: rune::Mods::default(),
+            });
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.draft.text, "/usage", "keys reach the composer");
+        assert!(popup_open(&r.state).is_some(), "next slash popup opens");
     }
 }
