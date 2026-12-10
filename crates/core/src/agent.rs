@@ -2130,6 +2130,19 @@ impl Agent {
             let decision = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
+                    // Resolve the card in the log before reporting the
+                    // cancellation: without this the fold keeps the
+                    // approval pending forever (stuck card + sidebar
+                    // Needs-approval dot) even though the turn is gone
+                    // and the queued-next message already ran.
+                    self.append_logged(
+                        session,
+                        log,
+                        SessionEvent::ApprovalResolved {
+                            approval: pending.id.clone(),
+                            approved: false,
+                        },
+                    )?;
                     self.append_logged(session, log, finished(false, "cancelled".into()))?;
                     return Ok(CallFlow::Cancelled);
                 }
@@ -3107,6 +3120,84 @@ mod tests {
             })
             .expect("the card was shown directly");
         assert!(!approvable && pattern.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_pending_approval_resolves_it_in_the_log() {
+        // Regression: cancelling a turn that is waiting on an approval
+        // card (Stop, or "send immediately" on a queued message) used
+        // to append only the cancelled tool result — the folded
+        // pending_approvals kept the card forever (stuck UI card +
+        // sidebar Needs-approval dot, and answering it went nowhere).
+        struct NeverApprover;
+        impl Approver for NeverApprover {
+            fn decide<'a>(&'a self, _: &'a PendingApproval) -> BoxFuture<'a, ApprovalDecision> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let h = harness(
+            vec![call("c1", "bash", json!({"command": "rm a"})), say("done")],
+            Arc::new(NeverApprover),
+            |_| {},
+        );
+        let token = CancellationToken::new();
+        let mut run = Box::pin(h.agent.run_turn(&h.session, "x", "k", &token));
+        let outcome = loop {
+            tokio::select! {
+                out = &mut run => break out.unwrap(),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                    let pending = h
+                        .journal
+                        .store()
+                        .snapshot(&h.session)
+                        .unwrap()
+                        .0
+                        .pending_approvals;
+                    if !pending.is_empty() {
+                        token.cancel();
+                    }
+                }
+            }
+        };
+        assert_eq!(outcome, TurnOutcome::Cancelled);
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        let pos = |pred: &dyn Fn(&SessionEvent) -> bool| {
+            events
+                .iter()
+                .position(|(_, e)| pred(e))
+                .expect("event present")
+        };
+        let requested = pos(&|e| matches!(e, SessionEvent::ApprovalRequested { .. }));
+        let resolved = pos(&|e| {
+            matches!(
+                e,
+                SessionEvent::ApprovalResolved {
+                    approved: false,
+                    ..
+                }
+            )
+        });
+        let finished = pos(&|e| {
+            matches!(
+                e,
+                SessionEvent::ToolCallFinished { output, .. } if output.contains("cancelled")
+            )
+        });
+        assert!(
+            requested < resolved && resolved < finished,
+            "approval must resolve (denied) before the cancelled finish: \
+             requested={requested} resolved={resolved} finished={finished}"
+        );
+        assert!(
+            h.journal
+                .store()
+                .snapshot(&h.session)
+                .unwrap()
+                .0
+                .pending_approvals
+                .is_empty(),
+            "no orphaned pending approval after cancel"
+        );
     }
 
     #[tokio::test]
