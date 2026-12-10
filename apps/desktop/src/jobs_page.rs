@@ -814,13 +814,19 @@ fn rail_close_btn(key: &str) -> El {
         .child(delete_icon(&format!("{key}-x"), TEXT2))
 }
 
-/// Rail-header gear: a real handler — it navigates to the Jobs page (the
-/// management surface for this wot's jobs/table/create). The rail stays
-/// docked beside it.
-fn rail_gear_btn(key: &str) -> El {
+/// Rail-header gear: toggles between the Jobs page and closing the rail.
+/// From any other page it navigates to Jobs (the management surface for
+/// this wot's jobs/table/create) and the rail stays docked beside it;
+/// pressed again while already on Jobs it closes the rail (staying on
+/// Jobs). The a11y label names the action for the current page.
+fn rail_gear_btn(key: &str, on_jobs: bool) -> El {
     el().key(key.to_string())
         .role("button")
-        .label("Manage routines in Jobs".to_string())
+        .label(if on_jobs {
+            "Close routines".to_string()
+        } else {
+            "Open Jobs".to_string()
+        })
         .size(32.0, 32.0)
         .center()
         .radius(16.0)
@@ -832,7 +838,11 @@ fn rail_gear_btn(key: &str) -> El {
         .motion(motion::SNAP)
         .shrink()
         .on_press(|st: &mut State| {
-            st.page = Page::Jobs;
+            if st.page == Page::Jobs {
+                st.jobs.rail_open = false;
+            } else {
+                st.page = Page::Jobs;
+            }
         })
         .child(settings_gear(&format!("{key}-icon"), TEXT2))
 }
@@ -1720,7 +1730,7 @@ pub fn rail_panel(s: &State) -> El {
                         .truncate(),
                     ),
             )
-            .child(rail_gear_btn("jobs-rail-gear"))
+            .child(rail_gear_btn("jobs-rail-gear", s.page == Page::Jobs))
             .child(rail_close_btn("jobs-rail-close")),
     };
     let content = match level {
