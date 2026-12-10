@@ -14,4 +14,14 @@ summary: string,
  * management, anything carrying a secret): clients must not offer it.
  * Defaults false so approvals logged by older daemons parse uninferred.
  */
-session_approvable: boolean, };
+session_approvable: boolean, 
+/**
+ * Display-only label for what "For session" would cover, derived
+ * server-side from (tool, args) at decision time (e.g. `cargo test`,
+ * a write's parent directory, `POST api.example.com`, an exact
+ * interpreter command). Clients must never send it back or trust it
+ * for matching — the daemon recomputes the pattern key itself.
+ * `None` when the call is not session-approvable or no pattern can be
+ * derived; older daemons' approvals parse as `None`.
+ */
+session_pattern?: string | null, };
