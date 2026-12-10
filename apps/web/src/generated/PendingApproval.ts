@@ -7,4 +7,11 @@ export type PendingApproval = { id: ApprovalId, turn: TurnId, call: ToolCallId, 
 /**
  * Human-readable summary of what will happen (command line, file diff, ...).
  */
-summary: string, };
+summary: string, 
+/**
+ * Whether "approve for this session" may cover later calls of this tool.
+ * False for calls the server never honors for the session (MCP-server
+ * management, anything carrying a secret): clients must not offer it.
+ * Defaults false so approvals logged by older daemons parse uninferred.
+ */
+session_approvable: boolean, };

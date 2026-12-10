@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use wot_core::journal::{Committed, Journal};
 use wot_protocol::{
-    ClientMessage, ErrorCode, Op, PROTOCOL_VERSION, ReqId, ServerMessage, SessionId,
+    ClientMessage, ErrorCode, Op, PROTOCOL_VERSION, ReqId, ServerMessage, SessionEvent, SessionId,
 };
 
 use crate::daemon::{Daemon, Reply};
@@ -371,22 +371,44 @@ impl Conn {
         }
 
         let mut sent = match since_seq {
-            None => match journal.store().snapshot(&session) {
-                Ok((mut snapshot, seq)) => {
-                    self.daemon.enrich_snapshot_usage(&session, &mut snapshot);
-                    if !self
-                        .send(ServerMessage::Snapshot {
-                            session: snapshot,
-                            seq,
-                        })
-                        .await
-                    {
-                        return false;
+            None => {
+                // Loading + folding the whole log (and enriching usage from
+                // it) is blocking CPU/IO work; keep it off the async runtime.
+                // The live subscription above is already registered, so
+                // nothing falls in the gap while this runs.
+                let daemon = self.daemon.clone();
+                let journal = journal.clone();
+                let session_in = session.clone();
+                let loaded = tokio::task::spawn_blocking(move || {
+                    let (mut snapshot, seq, events) = journal
+                        .store()
+                        .snapshot_with_events(&session_in)
+                        .map_err(|e| e.to_string())?;
+                    daemon.enrich_snapshot_usage(&session_in, &mut snapshot, &events);
+                    Ok::<_, String>((snapshot, seq))
+                })
+                .await;
+                match loaded {
+                    Ok(Ok((snapshot, seq))) => {
+                        if !self
+                            .send(ServerMessage::Snapshot {
+                                session: snapshot,
+                                seq,
+                            })
+                            .await
+                        {
+                            return false;
+                        }
+                        seq
                     }
-                    seq
+                    Ok(Err(e)) => return self.error(None, ErrorCode::Internal, e).await,
+                    Err(e) => {
+                        return self
+                            .error(None, ErrorCode::Internal, format!("snapshot failed: {e}"))
+                            .await;
+                    }
                 }
-                Err(e) => return self.error(None, ErrorCode::Internal, e.to_string()).await,
-            },
+            }
             Some(n) => n,
         };
         if since_seq.is_some() {
@@ -410,6 +432,27 @@ impl Conn {
     }
 }
 
+/// Prepare an event for clients: snap-compaction frames are megabytes of
+/// base64 PNG the chat folds never render (the web UI keeps only a page
+/// count, the desktop likewise), and `archive` is model-replay material.
+/// Empty each frame in place so the count — and therefore the "N pages"
+/// text clients show — is preserved, and clear the archive; every other
+/// field (method, tokens, summary) is untouched. The stored log keeps
+/// the full payload for history rebuilds; this only shapes the copy a
+/// client receives. Snapshots need no stripping: they carry folded
+/// messages/notices, never raw events.
+fn strip_compaction_payloads(event: &mut SessionEvent) {
+    if let SessionEvent::Compacted {
+        frames, archive, ..
+    } = event
+    {
+        for frame in frames.iter_mut() {
+            frame.clear();
+        }
+        archive.clear();
+    }
+}
+
 /// Send every logged event after `after`; returns the last sequence sent.
 async fn replay(
     journal: &Journal,
@@ -422,7 +465,8 @@ async fn replay(
         .events_since(session, after)
         .map_err(|_| ())?;
     let mut last = after;
-    for (seq, event) in events {
+    for (seq, mut event) in events {
+        strip_compaction_payloads(&mut event);
         let msg = ServerMessage::Delta {
             seq,
             session: session.clone(),
@@ -447,10 +491,12 @@ async fn forward(
         match live.recv().await {
             Ok(c) if c.session != session || c.seq <= last => {}
             Ok(c) if c.seq == last + 1 => {
+                let mut event = c.event;
+                strip_compaction_payloads(&mut event);
                 let msg = ServerMessage::Delta {
                     seq: c.seq,
                     session: c.session,
-                    event: c.event,
+                    event,
                 };
                 if out.send(msg).await.is_err() {
                     return;
@@ -466,5 +512,70 @@ async fn forward(
             }
             Err(broadcast::error::RecvError::Closed) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wot_protocol::{CompactMethod, TurnId};
+
+    fn compacted(frames: Vec<String>) -> SessionEvent {
+        SessionEvent::Compacted {
+            method: CompactMethod::Snap,
+            summary: "reading guide".into(),
+            first_kept_seq: 7,
+            tokens_before: 90_000,
+            tokens_after: 20_000,
+            files_read: vec!["a.rs".into()],
+            files_modified: vec![],
+            frames,
+            archive: "full archive text".repeat(1_000),
+            saved_memories: 3,
+            focus: Some("keep the plan".into()),
+            manual: true,
+        }
+    }
+
+    #[test]
+    fn client_projection_strips_snap_payloads_but_keeps_the_count() {
+        let mut event = compacted(vec!["A".repeat(200_000), "B".repeat(100_000)]);
+        let before = serde_json::to_string(&event).unwrap();
+        strip_compaction_payloads(&mut event);
+        let after = serde_json::to_string(&event).unwrap();
+        assert!(
+            after.len() * 20 < before.len(),
+            "stripped payload should be a fraction of the original ({} -> {})",
+            before.len(),
+            after.len()
+        );
+        match &event {
+            SessionEvent::Compacted {
+                method,
+                summary,
+                tokens_before,
+                tokens_after,
+                frames,
+                archive,
+                ..
+            } => {
+                assert_eq!(*method, CompactMethod::Snap);
+                assert_eq!(summary, "reading guide");
+                assert_eq!((*tokens_before, *tokens_after), (90_000, 20_000));
+                assert_eq!(frames.len(), 2, "page count survives for clients");
+                assert!(frames.iter().all(|f| f.is_empty()));
+                assert!(archive.is_empty());
+            }
+            other => panic!("expected compacted, got {other:?}"),
+        }
+
+        // Non-compaction events pass through untouched.
+        let plain = SessionEvent::AssistantTextDelta {
+            turn: TurnId::new(),
+            text: "hello".into(),
+        };
+        let mut copy = plain.clone();
+        strip_compaction_payloads(&mut copy);
+        assert_eq!(copy, plain);
     }
 }

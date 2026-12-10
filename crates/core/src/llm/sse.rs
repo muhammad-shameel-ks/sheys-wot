@@ -10,9 +10,12 @@ impl SseParser {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some((end, sep_len)) = find_boundary(&self.buf) {
-            let block: Vec<u8> = self.buf.drain(..end + sep_len).collect();
-            let text = String::from_utf8_lossy(&block[..end]);
+        // Walk a cursor over the whole buffer and drop the consumed prefix
+        // once, instead of shifting the remainder per completed event.
+        let mut start = 0usize;
+        while let Some((rel_end, sep_len)) = find_boundary(&self.buf[start..]) {
+            let end = start + rel_end;
+            let text = String::from_utf8_lossy(&self.buf[start..end]);
             let mut data: Vec<&str> = Vec::new();
             for line in text.lines() {
                 if let Some(rest) = line.strip_prefix("data:") {
@@ -22,6 +25,10 @@ impl SseParser {
             if !data.is_empty() {
                 out.push(data.join("\n"));
             }
+            start = end + sep_len;
+        }
+        if start > 0 {
+            self.buf.drain(..start);
         }
         out
     }
@@ -56,5 +63,15 @@ mod tests {
         let mut p = SseParser::default();
         let out = p.push(b": keepalive\n\nevent: x\ndata: a\ndata: b\n\n");
         assert_eq!(out, vec!["a\nb"]);
+    }
+
+    #[test]
+    fn many_events_one_chunk_and_split_boundaries() {
+        let mut p = SseParser::default();
+        let chunk = b"data: one\n\ndata: two\r\n\r\ndata: three\n\ndata: par";
+        assert_eq!(p.push(chunk), vec!["one", "two", "three"]);
+        assert_eq!(p.push(b"tial\n\ndata: four\r\n\r"), vec!["partial"]);
+        assert_eq!(p.push(b"\ndata: five\n\n"), vec!["four", "five"]);
+        assert!(p.push(b"").is_empty());
     }
 }
