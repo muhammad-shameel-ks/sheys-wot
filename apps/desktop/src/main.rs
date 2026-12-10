@@ -20,6 +20,7 @@
 // are built default-then-filled from snapshot JSON — both read clearer un-collapsed.
 #![allow(clippy::collapsible_if, clippy::field_reassign_with_default)]
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -29,9 +30,9 @@ use std::time::{Duration, Instant};
 
 use rune::tok::motion;
 use rune::{
-    Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, Key, KeyEvent, LoopSpec, Mark, MarkRange,
-    PillStyle, Pixels, ScrollFade, ScrollSpec, Sequence, Span, TextEdit, TextStyle, Transition, Tx,
-    Waker, auto_grow, col, color, el, row, text, text_input,
+    Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, GrowthSpec, Key, KeyEvent, LoopSpec, Mark,
+    MarkRange, PillStyle, Pixels, PointerEvent, ScrollFade, ScrollSpec, Sequence, Span, TextEdit, TextStyle,
+    Transition, Tx, Waker, auto_grow, col, color, el, row, text, text_input,
 };
 
 mod jobs_page;
@@ -182,6 +183,12 @@ struct Bot {
     /// Persona text from BotInfo (`agents_md`); empty in the demo seed until
     /// filled by the wot-admin agent's defaults. Used by Persona edit.
     agents_md: String,
+    /// Saved-default model from BotInfo (`model_role_default`): the
+    /// daemon's `model_or_fallback()` (saved `default_model`, else the
+    /// built-in fallback), broadcast on every `list_bots`. Empty in the
+    /// demo seed / old daemons. First source for the picker's effective
+    /// default model (see `effective_default_model`).
+    model_role_default: String,
 }
 
 #[derive(Clone, Debug)]
@@ -345,6 +352,11 @@ struct Approval {
     call: String,
     tool: String,
     summary: String,
+    /// Whether the daemon honors "For session" for this call (MCP management
+    /// and secret-carrying calls: never). Absent on the wire (older daemon)
+    /// reads as false — don't offer session trust we cannot verify. The demo
+    /// card sets it true; its secondary label hides the button anyway.
+    session_approvable: bool,
     /// Screenshot-style labels for the seeded demo card; real approvals use the
     /// protocol's approve_once / approve_for_session / deny.
     primary: Option<String>,
@@ -370,6 +382,11 @@ struct Session {
     id: String,
     bot: String,
     kind: Option<String>,
+    /// The wot that opened this session by @-mention (daemon `peer`): a
+    /// legacy peer session. New bot-to-bot deliveries land in the target's
+    /// main session (`peer: None`), but an awaiting-approval peer is still
+    /// opened from the bot row so its card can be answered.
+    peer: Option<String>,
     title: Option<String>,
     status: String,
     seq: u64,
@@ -391,6 +408,13 @@ struct Session {
     /// which rebuild/clear the maps).
     turn_index: HashMap<String, usize>,
     tool_index: HashMap<String, usize>,
+    /// Client transcript window: index into `items` of the first row
+    /// the view builds. `apply_snapshot` snaps it to the last user
+    /// boundary at/before `len − TRANSCRIPT_WINDOW_ITEMS` (0 = full),
+    /// so a long chat builds only the tail; `expand_earlier` walks it
+    /// backwards in steps. Payload/parse are unchanged — the full
+    /// `items` vec stays in memory, only rendering is windowed.
+    visible_from: usize,
     approvals: Vec<Approval>,
     secrets: Vec<SecretReq>,
     queue: Vec<QueuedMsg>,
@@ -546,6 +570,14 @@ struct State {
     go_loading: bool,
     go_fetched_once: bool,
     sessions: Vec<Session>,
+    /// Sidebar Chats order (session ids): `kind = chat` sessions filtered
+    /// by the sidebar search text, most-recently-active first. Recomputed
+    /// by `refresh_chat_order` in poll (the build closures of the virtual
+    /// row list receive `&State` and cannot capture view locals, so the
+    /// order lives here); `chat_order_gen` bumps only when the recomputed
+    /// order differs, as the list's `virtual_rows_version`.
+    chat_order: Vec<String>,
+    chat_order_gen: u64,
     selected_bot: String,
     draft_bot: String,
     sel: Sel,
@@ -671,6 +703,12 @@ struct State {
     /// cell mutates outside state tracking, so nothing else rebuilds
     /// the view when the reader scrolls up or lands at the bottom.
     jump_latest_visible: bool,
+    /// Auto-expand latch for the transcript window: set when a
+    /// manual scroll-to-top auto-expands (`maybe_auto_expand_earlier`),
+    /// cleared once the reported offset leaves the near-top band (or
+    /// the session changes). Stops successive polls expanding step
+    /// after step before the anchor glide's programmatic reports land.
+    earlier_auto_latched: bool,
     /// Last reported transcript scroll position (offset/max/source),
     /// fed by its `on_scroll_offset` observer (the only scroller
     /// observer that cannot touch state, hence the shared cell). The
@@ -791,6 +829,39 @@ fn sort_chats_by_recency(chats: &mut Vec<&Session>) {
             .cmp(&a.updated_at_ms)
             .then_with(|| b.id.cmp(&a.id))
     });
+}
+
+/// Recompute the sidebar Chats order (`State::chat_order`): chats only,
+/// filtered by the sidebar search text, most-recently-active first.
+/// Runs in poll after the folds (and after the deferred-delete flush),
+/// so session/search changes made by handlers or folds land here even
+/// when nothing else flagged the frame changed. Bumps
+/// `chat_order_gen` — the virtual list's `virtual_rows_version` — only
+/// when the resulting order actually changed; a same-order refresh
+/// (e.g. a title edit, or search text that narrows to the same set)
+/// leaves the version alone so layout skips the key scan. Returns
+/// whether the order changed.
+fn refresh_chat_order(s: &mut State) -> bool {
+    let q = s.search.text.trim().to_lowercase();
+    let mut chats: Vec<&Session> = s
+        .sessions
+        .iter()
+        .filter(|x| x.kind.as_deref() == Some("chat"))
+        .filter(|x| q.is_empty() || x.title.as_deref().unwrap_or("").to_lowercase().contains(&q))
+        .collect();
+    sort_chats_by_recency(&mut chats);
+    let unchanged = chats.len() == s.chat_order.len()
+        && chats
+            .iter()
+            .zip(&s.chat_order)
+            .all(|(chat, id)| chat.id == *id);
+    if unchanged {
+        return false;
+    }
+    let order: Vec<String> = chats.iter().map(|chat| chat.id.clone()).collect();
+    s.chat_order = order;
+    s.chat_order_gen = s.chat_order_gen.wrapping_add(1);
+    true
 }
 
 fn now_ms() -> i64 {
@@ -1057,6 +1128,8 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
         .size(size, size);
     if animate && expr == Expr::Reading {
         eyes = eyes.sequence(Sequence::new(&EYE_SCAN_BEATS).fps(30.0).repeating());
+    } else if expr == Expr::Search {
+        eyes = eyes.sequence(prop_loop(&EYE_SEARCH_BEATS));
     }
     let eyes = eyes.child(eye(0, cx - spread)).child(eye(1, cx + spread));
     let mut face = el()
@@ -1101,8 +1174,11 @@ enum Expr {
     Editing,
     /// bash and unknown tools.
     Command,
-    /// `http`, web fetch/search (the open web).
+    /// `http`, web fetch (one page off the open web): the globe.
     Web,
+    /// `websearch` (querying the web for results): a magnifier sweeps
+    /// over result lines that light up as it passes.
+    Search,
     /// `mcp__*` tools (a connected MCP server): the Library's plug.
     Mcp,
     /// `delegate`, `job`, `task` (sub-agents and background work).
@@ -1129,6 +1205,7 @@ impl Expr {
             Expr::Editing => "editing",
             Expr::Command => "command",
             Expr::Web => "web",
+            Expr::Search => "search",
             Expr::Mcp => "mcp",
             Expr::Delegate => "delegate",
             Expr::Secret => "secret",
@@ -1161,7 +1238,8 @@ fn tool_expr(label: &str) -> Expr {
         "memory" if memory_label_saves(label) => Expr::MemorySave,
         "memory" => Expr::MemoryRecall,
         "skill" => Expr::Skill,
-        "http" | "fetch" | "web_fetch" | "web_search" | "webfetch" | "websearch" => Expr::Web,
+        "websearch" | "web_search" | "websearch_tool" => Expr::Search,
+        "http" | "fetch" | "web_fetch" | "webfetch" => Expr::Web,
         _ if name.starts_with("mcp__") => Expr::Mcp,
         "delegate" | "job" | "task" | "subagent" | "agent" => Expr::Delegate,
         "secret" => Expr::Secret,
@@ -1175,8 +1253,9 @@ fn tool_expr(label: &str) -> Expr {
 /// pending row is usually still queued; and a row left unfinished by an
 /// older stopped/failed run must never drive a later run's face or verb.
 fn running_tool_label(ses: &Session) -> Option<&str> {
-    let start = latest_run_start(&ses.items)?;
-    ses.items[start..].iter().find_map(|it| match it {
+    let window = window_items(ses);
+    let start = latest_run_start(window)?;
+    window[start..].iter().find_map(|it| match it {
         Item::Tool {
             ok: None, label, ..
         } => Some(label.as_str()),
@@ -1192,7 +1271,9 @@ fn executing_tool_index(ses: &Session) -> Option<usize> {
     if ses.status != "running" {
         return None;
     }
-    let start = latest_run_start(&ses.items)?;
+    // Absolute index (callers compare against absolute group ranges),
+    // derived over the rendered window.
+    let start = window_from(ses) + latest_run_start(window_items(ses))?;
     (start..ses.items.len()).find(|&i| matches!(ses.items[i], Item::Tool { ok: None, .. }))
 }
 
@@ -1202,7 +1283,7 @@ fn executing_tool_index(ses: &Session) -> Option<usize> {
 fn tool_pending_live(ses: &Session, idx: usize) -> bool {
     ses.status == "running"
         && matches!(ses.items.get(idx), Some(Item::Tool { ok: None, .. }))
-        && latest_run_start(&ses.items).is_some_and(|r| idx >= r)
+        && latest_run_start(window_items(ses)).is_some_and(|r| idx >= window_from(ses) + r)
 }
 
 /// What a running session is doing: its running tool, else streaming
@@ -1280,6 +1361,8 @@ fn eye_pose(expr: Expr, running: bool, i: usize, k: f32) -> (f32, f32, f32, f32)
         Expr::Command => (1.15, 0.55, 0.8 * k, 0.0),
         // Wide, watching the globe.
         Expr::Web => (1.12, 1.12, 2.0 * k, -0.8 * k),
+        // Peering up-right into the lens; the eye group follows its sweep.
+        Expr::Search => (1.18, 1.0, 1.8 * k, -1.2 * k),
         // Down-right at the plug going in.
         Expr::Mcp => (1.05, 0.95, 1.8 * k, 1.0 * k),
         // A sideways look, handing work off.
@@ -1308,6 +1391,39 @@ static EYE_SCAN_BEATS: [Beat; 4] = [
     Beat::new(0.7).translate(-2.2, 0.0),
     Beat::new(1.4).translate(2.2, 0.0),
     Beat::new(2.1),
+];
+/// Web search: the magnifier sweeps left over the top result, dips to
+/// the lower lines, and returns (one 1.6 s loop, rest pose first so
+/// Reduce Motion holds the lens over the results).
+static PROP_LENS_SWEEP_BEATS: [Beat; 5] = [
+    Beat::new(0.0),
+    Beat::new(0.45)
+        .translate(-4.5, 1.0)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(0.9)
+        .translate(-2.0, 4.2)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(1.35).easing(Easing::EASE_IN_OUT),
+    Beat::new(1.6),
+];
+/// The eyes follow the lens (same 1.6 s period, a smaller echo).
+static EYE_SEARCH_BEATS: [Beat; 5] = [
+    Beat::new(0.0),
+    Beat::new(0.45)
+        .translate(-1.8, 0.4)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(0.9)
+        .translate(-0.8, 1.6)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(1.35).easing(Easing::EASE_IN_OUT),
+    Beat::new(1.6),
+];
+/// A result line lighting up as the lens passes it (staggered per line).
+static PROP_HIT_BEATS: [Beat; 4] = [
+    Beat::new(0.0).opacity(0.45),
+    Beat::new(0.2).opacity(1.0).scale(1.06),
+    Beat::new(0.6).opacity(0.45),
+    Beat::new(1.6).opacity(0.45),
 ];
 static PROP_BOB_BEATS: [Beat; 3] = [
     Beat::new(0.0),
@@ -1734,6 +1850,45 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                     .radius(0.6 * u)
                     .fill(paper),
             ),
+        Expr::Search => {
+            // Result lines under a sweeping magnifier: the lens (ring +
+            // handle, static tilt) translates over the lines and each
+            // line lights up as it passes. No ripple, no globe: http's
+            // one-page fetch keeps those.
+            let mut wrap = group("search-wrap");
+            for (i, (y, w, delay)) in [(2.4f32, 9.0f32, 0.35f64), (6.0, 7.0, 0.7), (9.6, 8.0, 1.0)]
+                .into_iter()
+                .enumerate()
+            {
+                wrap = wrap.child(
+                    part(&format!("hit-{i}"), 0.5, y, w, 1.8)
+                        .radius(0.9 * u)
+                        .fill(paper)
+                        .sequence(prop_loop(&PROP_HIT_BEATS).delay(delay)),
+                );
+            }
+            wrap.child(
+                group("lens")
+                    .sequence(prop_loop(&PROP_LENS_SWEEP_BEATS))
+                    .child(
+                        part("glass", 6.5, 1.0, 8.0, 8.0)
+                            .radius(4.0 * u)
+                            .fill(accent)
+                            .opacity(0.35),
+                    )
+                    .child(
+                        part("rim", 6.5, 1.0, 8.0, 8.0)
+                            .radius(4.0 * u)
+                            .border(1.7 * u, paper),
+                    )
+                    .child(
+                        part("handle", 13.0, 7.0, 2.2, 6.0)
+                            .radius(1.1 * u)
+                            .fill(paper)
+                            .rotate(-std::f32::consts::FRAC_PI_4),
+                    ),
+            )
+        }
         Expr::Mcp => group("mcp-wrap")
             .child(
                 part("spark", 5.6, 0.0, 4.8, 1.3)
@@ -2095,6 +2250,7 @@ fn demo_state() -> State {
             agents_md: format!(
                 "# {id}\n\nA dependable teammate. Keep replies clear, direct, and check your work before sharing it."
             ),
+            model_role_default: String::new(),
         }
     };
     let bots = vec![
@@ -2143,6 +2299,7 @@ fn demo_state() -> State {
         tool: "Schedule launch email".into(),
         summary: "Launch email · \u{201c}Meet Pendel Arc\u{201d}\nWaitlist · Thursday 9:00 AM PT"
             .into(),
+        session_approvable: true,
         primary: Some("Schedule it".into()),
         secondary: Some("Edit first".into()),
     }];
@@ -2181,6 +2338,8 @@ fn demo_state() -> State {
         go_loading: false,
         go_fetched_once: false,
         sessions: vec![launch, demo_chat],
+        chat_order: Vec::new(),
+        chat_order_gen: 0,
         selected_bot: "launch-bot".into(),
         draft_bot: "launch-bot".into(),
         sel: Sel::Session("demo-launch".into()),
@@ -2221,6 +2380,7 @@ fn demo_state() -> State {
         tail_far_prev: None,
         jump_latest_pending: false,
         jump_latest_visible: false,
+        earlier_auto_latched: false,
         scroll_pos: Arc::new(Mutex::new(rune::ScrollPos::default())),
         search_open: false,
         search: TextEdit::new(""),
@@ -2246,6 +2406,9 @@ fn demo_state() -> State {
         fill_assistant_scans(&mut ses.items);
         ses.rebuild_item_index();
     }
+    // Seed the sidebar Chats order so the very first frame (before poll)
+    // already virtualizes over the demo chat.
+    refresh_chat_order(&mut state);
     state
 }
 
@@ -2611,6 +2774,17 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
                 accent,
                 shape,
                 agents_md: get_str(b, "agents_md"),
+                model_role_default: {
+                    let role = get_str(b, "model_role_default");
+                    if role.trim().is_empty() {
+                        // Old daemon omitted the field: keep the last
+                        // known value instead of flickering to fallback.
+                        prev.map(|p| p.model_role_default.clone())
+                            .unwrap_or_default()
+                    } else {
+                        role
+                    }
+                },
             }
         })
         .collect();
@@ -2647,6 +2821,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
             continue; // runs are not chats
         }
         let bot = get_str(sum, "bot");
+        let peer = get(sum, "peer").as_str().map(|x| x.to_string());
         let title = get(sum, "title").as_str().map(|x| x.to_string());
         let status = get_str(sum, "status");
         let updated_at_ms = get_i64(sum, "updated_at_ms");
@@ -2658,6 +2833,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
                 }
                 ses.bot = bot;
                 ses.kind = kind;
+                ses.peer = peer;
                 ses.title = title;
                 let new_status = if ses.status.is_empty() {
                     status.clone()
@@ -2680,6 +2856,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
                 ses.id = id.clone();
                 ses.bot = bot;
                 ses.kind = kind;
+                ses.peer = peer;
                 ses.title = title;
                 ses.status = status;
                 ses.updated_at_ms = updated_at_ms;
@@ -2749,6 +2926,7 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
                 id: x.id.clone(),
                 bot: x.bot.clone(),
                 kind: x.kind.clone(),
+                peer: x.peer.clone(),
                 title: x.title.clone(),
                 status: x.status.clone(),
                 updated_at_ms: x.updated_at_ms,
@@ -2850,6 +3028,10 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
             push_notice(&mut ses, n, messages.len());
         }
     }
+    // Transcript window (client-only lazy render): a snapshot rebuild
+    // re-snaps to the tail window; live appends after it never move the
+    // start, and `expand_earlier` walks it back on demand.
+    ses.visible_from = transcript_window_start(&ses.items, TRANSCRIPT_WINDOW_ITEMS);
     ses.approvals = get(snap, "pending_approvals")
         .as_array()
         .map(|a| {
@@ -2859,6 +3041,7 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
                     call: id_str(get(x, "call")),
                     tool: get_str(x, "tool"),
                     summary: get_str(x, "summary"),
+                    session_approvable: get(x, "session_approvable").as_bool().unwrap_or(false),
                     primary: None,
                     secondary: None,
                 })
@@ -3103,6 +3286,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                 call: id_str(get(a, "call")),
                 tool: get_str(a, "tool"),
                 summary: get_str(a, "summary"),
+                session_approvable: get(a, "session_approvable").as_bool().unwrap_or(false),
                 primary: None,
                 secondary: None,
             });
@@ -3405,6 +3589,59 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
     changed
 }
 
+/// Post-wipe local reset (the ack of a tracked `wipe_all` op): drop every
+/// session and roster entry this client holds, land on the fresh built-in
+/// Default wot's empty chat home, and clear the page caches so they
+/// refetch clean. The daemon already recreated Default; `list_all`
+/// confirms the roster/sessions we now show.
+pub(crate) fn reset_after_wipe(s: &mut State) {
+    s.settings.wipe_open = false;
+    s.settings.wipe_text = TextEdit::new("");
+    s.settings.wipe_busy = false;
+    s.settings.status = "Everything deleted. Fresh start.".to_string();
+    s.settings.status_error = false;
+    s.sessions.clear();
+    s.subscribed.clear();
+    s.pending.clear();
+    s.pending_delete_chats.clear();
+    s.confirm_delete = None;
+    s.secret_drafts.clear();
+    s.suppress_edit = None;
+    s.send_anchor = None;
+    s.editing = None;
+    s.popup_sel = None;
+    s.popup_dismissed = None;
+    s.recall_back = None;
+    s.draft_model = None;
+    s.draft_effort = None;
+    s.demo_reply = None;
+    let (accent, shape) = appearance("default");
+    s.bots = vec![Bot {
+        id: "default".to_string(),
+        preview: String::new(),
+        status: "idle".to_string(),
+        is_default: true,
+        accent,
+        shape,
+        agents_md: String::new(),
+        model_role_default: String::new(),
+    }];
+    s.selected_bot = "default".to_string();
+    s.draft_bot = "default".to_string();
+    s.sel = Sel::Draft;
+    s.page = Page::Chat;
+    s.last_page = Page::Chat;
+    s.last_page_bot = "default".to_string();
+    s.library = library::LibraryState::default();
+    s.mcp = mcp_page::McpState::default();
+    s.jobs = jobs_page::JobsState::default();
+    s.secrets_admin = secrets_page::SecretsState::default();
+    s.wot_admin = wot_admin::WotAdminState::default();
+    s.demo = false;
+    s.error_note = "Everything deleted. Fresh start.".to_string();
+    list_all(s);
+}
+
 fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
     let t = get_str(msg, "type");
     match t.as_str() {
@@ -3603,6 +3840,16 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
         }
         "error" => {
             s.error_note = get_str(msg, "message");
+            // A failed wipe must unbusy the danger zone and say so where
+            // the user is looking (the Settings footer, not just chat).
+            let req = get_str(msg, "req_id");
+            if let Some((kind, _)) = s.pending.remove(&req)
+                && kind == "wipe_all"
+            {
+                s.settings.wipe_busy = false;
+                s.settings.status = format!("Couldn't delete everything: {}", s.error_note.clone());
+                s.settings.status_error = true;
+            }
             true
         }
         "memory" | "dreamed" => library::handle_memory(s, msg),
@@ -3612,7 +3859,18 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
         "runs" => jobs_page::handle_runs(s, msg),
         "secrets" => secrets_page::handle_secrets(s, msg),
         "global_prompt" => wot_admin::handle_global(s, msg),
-        "ack" => false,
+        "ack" => {
+            // Only a tracked wipe ack changes anything (reset local state);
+            // every other ack stays a quiet no-op, as before.
+            let req = get_str(msg, "req_id");
+            match s.pending.remove(&req) {
+                Some((kind, _)) if kind == "wipe_all" => {
+                    reset_after_wipe(s);
+                    true
+                }
+                _ => false,
+            }
+        }
         // Unknown/future message kinds may still mount animated elements;
         // report changed so the poll rescue below animates their entrances
         // (animation audit §6 P0-2).
@@ -3731,6 +3989,12 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    // Transcript-window auto-expand: a manual scroll into the near-top
+    // band loads the next earlier step (latched + programmatic-gated
+    // inside; see `maybe_auto_expand_earlier`).
+    if maybe_auto_expand_earlier(s, tx) {
+        changed = true;
+    }
     // Idle ticks with &mut State, every cycle (cheap expiry checks
     // inside): Memory pending-forget flush (B-C1/OQ1 — library owns the
     // logic, this is only the call) and deferred chat-delete flush
@@ -3782,6 +4046,12 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         s.last_page_bot = bot_now;
         changed = true;
     }
+    // Sidebar Chats order, recomputed after every fold/flush above (and
+    // after handler-side search edits / send stamps): a changed order
+    // rekeys the virtual row list in place and flags this frame.
+    if refresh_chat_order(s) {
+        changed = true;
+    }
     if changed || !drained.is_empty() {
         // Daemon commits are unprompted: entrances would land instantly without
         // this. Animation audit §6 P0-2: rescue every drained fold that could
@@ -3793,6 +4063,38 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
 }
 
 // ---------------------------------------------------------------- actions
+
+/// A session is waiting on the user: a pending approval card, the
+/// awaiting-approval status, or paused for approval (mirrors
+/// `bot_activity`'s needs-approval cases).
+fn session_needs_approval(ses: &Session) -> bool {
+    !ses.approvals.is_empty()
+        || ses.status == "awaiting_approval"
+        || (ses.status == "paused"
+            && ses
+                .paused_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("needs_approval")))
+}
+
+/// The newest session of `bot_id` waiting on an approval — including a
+/// legacy peer session a bot-to-bot turn left hanging — if any. Sub/job
+/// runs are excluded: they surface under their job, not the bot row.
+fn awaiting_approval_session(s: &State, bot_id: &str) -> Option<String> {
+    s.sessions
+        .iter()
+        .filter(|x| {
+            x.bot == bot_id
+                && !matches!(x.kind.as_deref(), Some("sub" | "job"))
+                && session_needs_approval(x)
+        })
+        .max_by(|a, b| {
+            a.updated_at_ms
+                .cmp(&b.updated_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|x| x.id.clone())
+}
 
 fn open_bot(s: &mut State, bot_id: &str) {
     s.selected_bot = bot_id.to_string();
@@ -3807,17 +4109,25 @@ fn open_bot(s: &mut State, bot_id: &str) {
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
-    // Newest ordinary (non-chat, non-peer) session for this wot, else draft.
-    let main = s
-        .sessions
-        .iter()
-        .filter(|x| {
-            x.bot == bot_id
-                && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job"))
-                && !x.id.starts_with("demo-chat")
-        })
-        .map(|x| x.id.clone())
-        .next();
+    // A session waiting on approval wins (including a legacy peer session:
+    // that is where its card is); otherwise the newest ordinary main
+    // session for this wot (non-chat, non-peer), else draft.
+    let main = awaiting_approval_session(s, bot_id).or_else(|| {
+        s.sessions
+            .iter()
+            .filter(|x| {
+                x.bot == bot_id
+                    && x.peer.is_none()
+                    && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job"))
+                    && !x.id.starts_with("demo-chat")
+            })
+            .max_by(|a, b| {
+                a.updated_at_ms
+                    .cmp(&b.updated_at_ms)
+                    .then_with(|| a.id.cmp(&b.id))
+            })
+            .map(|x| x.id.clone())
+    });
     // Demo launch session is the main session for launch-bot in the seed.
     let main = main.or_else(|| {
         if bot_id == "launch-bot" {
@@ -4216,6 +4526,7 @@ fn messages_viewport_layout(st: &mut State, rect: [f32; 4], tx: &mut Tx) {
         // dispatches a mount's first report before this layout handler,
         // and resetting it would erase that report's prev value.
         st.spacer_deflated = false;
+        st.earlier_auto_latched = false;
         st.messages_viewport_h = Some(h);
         if measured_viewport_h(Some(h)).is_some() {
             tx.scroll_key_to(BOTTOM_SPACER_KEY, h);
@@ -4288,6 +4599,240 @@ fn try_send_anchor(s: &mut State, tx: &mut Tx) {
         tx.scroll_key_to(format!("urow/{key}"), SEND_ANCHOR_GAP);
         s.send_anchor = None;
     }
+}
+
+// ---------------------------------------------------------------- transcript window
+//
+// Client-only lazy rendering: `Session.visible_from` bounds the slice the
+// view builds. The daemon payload and the parsed `items` vec are unchanged;
+// only the built `El` subtree is capped, so a long chat mounts ~one window
+// (plus chrome) instead of every row's markdown spans.
+
+/// Items kept in the initial tail window (and per expand step).
+const TRANSCRIPT_WINDOW_ITEMS: usize = 60;
+/// One `expand_earlier` step, in items before the user-boundary snap.
+const LOAD_EARLIER_STEP_ITEMS: usize = 60;
+/// Re-anchor gap after an expansion: the previously-first row lands this
+/// far below the viewport top — the sentinel button's own height, so the
+/// row the reader was looking at stays put when earlier rows insert above.
+const LOAD_EARLIER_ANCHOR_GAP: f32 = 32.0;
+/// Near-top band (reported scroll offset) that auto-expands the window on
+/// manual scroll. Kept inside the sentinel pill's own height band so the
+/// pill stays pressable while the reader is merely approaching the top;
+/// only arriving essentially at the very top auto-expands.
+const LOAD_EARLIER_NEAR_TOP_OFFSET: f32 = 16.0;
+
+/// Snap `target` down to the greatest user-item index at/before it, or 0
+/// when no user item sits there (the full transcript then renders).
+fn snap_window_to_user(items: &[Item], target: usize) -> usize {
+    if target == 0 || items.is_empty() {
+        return 0;
+    }
+    let upper = target.min(items.len() - 1);
+    (0..=upper)
+        .rev()
+        .find(|&i| matches!(items[i], Item::User { .. }))
+        .unwrap_or(0)
+}
+
+/// Initial window start for a transcript of `items.len()`: the last user
+/// boundary at/before `len − keep` (snapping down keeps the turn that
+/// straddles the cut whole, so the window holds at least `keep` items
+/// unless no user boundary exists, or the transcript already fits).
+fn transcript_window_start(items: &[Item], keep: usize) -> usize {
+    if items.len() <= keep {
+        return 0;
+    }
+    snap_window_to_user(items, items.len() - keep)
+}
+
+/// Next window start after expanding backwards `step` items from `from`:
+/// the previous user boundary at/before `from − step`, or 0 at the top.
+/// Always < `from` when `from > 0` and `step > 0`; 0 is a fixed point.
+fn expanded_window_start(items: &[Item], from: usize, step: usize) -> usize {
+    let from = from.min(items.len());
+    if from == 0 || step == 0 {
+        return from;
+    }
+    snap_window_to_user(items, from - step.min(from))
+}
+
+/// Clamped window start for a session (a stale `visible_from` past the
+/// end — items rebuilt shorter — reads as the empty/full boundary).
+fn window_from(ses: &Session) -> usize {
+    ses.visible_from.min(ses.items.len())
+}
+
+/// The slice the transcript view builds for `ses`.
+fn window_items(ses: &Session) -> &[Item] {
+    &ses.items[window_from(ses)..]
+}
+
+/// Window-relative index of absolute `idx` (enter-delay stagger, run
+/// scans); saturates for an index before the window.
+fn window_rel_idx(ses: &Session, idx: usize) -> usize {
+    idx.saturating_sub(window_from(ses))
+}
+
+/// Element key of the row `message_view`/`tool_group_view` builds for an
+/// item — the anchor target for the row currently first in the window.
+fn item_row_key(item: &Item) -> String {
+    match item {
+        Item::Date(d) => format!("date/{d}"),
+        Item::User { key, .. } => format!("urow/{key}"),
+        Item::Assistant { key, .. } => format!("arow/{key}"),
+        Item::Relay { key, .. } => key.clone(),
+        Item::Tool { key, .. } => key.clone(),
+        Item::Notice { key, .. } => format!("nrow/{key}"),
+    }
+}
+
+/// Whether the reported scroll offset sits at the bottom landing: the
+/// padded guard position `max − spacer − 16` (the stream column's bottom
+/// padding), with the jump-button's 1.5 pt epsilon. A deflated spacer
+/// (height 0) and a transcript that fits the viewport (`max` 0) both read
+/// as at-bottom.
+fn scroll_at_bottom(s: &State) -> bool {
+    let spacer_h = if s.spacer_deflated && s.send_anchor.is_none() {
+        0.0
+    } else {
+        bottom_spacer_height(s.messages_viewport_h)
+    };
+    let pos = s.scroll_pos.lock().map(|g| *g).unwrap_or_default();
+    pos.offset[1] >= pos.max[1] - spacer_h - 16.0 - 1.5
+}
+
+/// Whether a send anchor is armed for the session currently shown (an
+/// unbound anchor applies everywhere; one bound to another session does
+/// not block this transcript's expands).
+fn send_anchor_pending_for_current(s: &State) -> bool {
+    let Some((_, bound, _)) = &s.send_anchor else {
+        return false;
+    };
+    match bound {
+        None => true,
+        Some(id) => s.cur().is_some_and(|x| &x.id == id),
+    }
+}
+
+/// Expand the current session's transcript window one step backwards and
+/// re-anchor in the same `Tx`, so the reader's place does not jump when
+/// earlier rows insert above it. While a send anchor for this session is
+/// pending the expansion yields entirely (that glide owns the viewport).
+/// When pinned at the bottom the re-anchor targets the bottom spacer's
+/// guard landing instead of the first-old row: the guard landing has
+/// already detached stick-bottom, so an insertion above would otherwise
+/// leave the numeric offset unchanged while the latest rows slide a
+/// window-height below the viewport.
+fn expand_earlier(s: &mut State, tx: &mut Tx) {
+    let pinned = scroll_at_bottom(s);
+    let yield_to_send_anchor = send_anchor_pending_for_current(s);
+    let first_old_key = {
+        let Some(ses) = s.cur_mut() else {
+            return;
+        };
+        let from = window_from(ses);
+        if from == 0 {
+            return;
+        }
+        let first_old_key = item_row_key(&ses.items[from]);
+        let new_from = expanded_window_start(&ses.items, from, LOAD_EARLIER_STEP_ITEMS);
+        if new_from == from {
+            return;
+        }
+        ses.visible_from = new_from;
+        first_old_key
+    };
+    if yield_to_send_anchor {
+        return;
+    }
+    if pinned {
+        let guard_vh =
+            measured_viewport_h(s.messages_viewport_h).unwrap_or(BOTTOM_SPACER_FALLBACK_VIEWPORT_H);
+        tx.scroll_key_to(BOTTOM_SPACER_KEY, guard_vh);
+    } else {
+        tx.scroll_key_to(first_old_key, LOAD_EARLIER_ANCHOR_GAP);
+    }
+}
+
+/// Auto-expand trigger, run from `poll`: a manual scroll into the
+/// near-top band expands one window step (re-anchored by
+/// `expand_earlier`). Programmatic motion (anchor glides, stick landings)
+/// never fires it, the bottom landing never fires it, and the latch holds
+/// it to one step per arrival at the top — the anchor glide reports
+/// programmatic offsets, and the latch clears only once the reported
+/// offset leaves the band. Returns true when the window moved.
+fn maybe_auto_expand_earlier(s: &mut State, tx: &mut Tx) -> bool {
+    if s.page != Page::Chat {
+        return false;
+    }
+    let Some(cur_id) = s.cur().map(|x| x.id.clone()) else {
+        return false;
+    };
+    let Some(ses) = s.cur() else {
+        return false;
+    };
+    if window_from(ses) == 0 {
+        s.earlier_auto_latched = false;
+        return false;
+    }
+    // The shared scroll-pos cell is only this session's once its scroller
+    // has laid out; before that it may still carry the previous session.
+    if s.messages_scroller_session.as_deref() != Some(cur_id.as_str()) {
+        return false;
+    }
+    let pos = s.scroll_pos.lock().map(|g| *g).unwrap_or_default();
+    if pos.offset[1] > LOAD_EARLIER_NEAR_TOP_OFFSET {
+        s.earlier_auto_latched = false;
+        return false;
+    }
+    if s.earlier_auto_latched || scroll_was_programmatic(s) || send_anchor_pending_for_current(s) {
+        return false;
+    }
+    if scroll_at_bottom(s) {
+        return false;
+    }
+    let before = ses.visible_from;
+    expand_earlier(s, tx);
+    let moved = s.cur().is_some_and(|x| x.visible_from != before);
+    if moved {
+        s.earlier_auto_latched = true;
+    }
+    moved
+}
+
+/// Quiet sentinel at the top of a windowed transcript: one 32 px pill that
+/// expands the window a step. Auto-expand covers scroll-to-top; the pill
+/// is the discoverable/precise path (and the test handle).
+fn load_earlier_view(sid: &str) -> El {
+    // Left-aligned in the transcript column, never centred: at the top of
+    // the transcript a centred pill would sit under the floating centre
+    // bot pill overlay and could not be pressed.
+    row()
+        .key(format!("load-earlier-row/{sid}"))
+        .w_full()
+        .justify_start()
+        .child(
+            el().key(format!("load-earlier/{sid}"))
+                .role("button")
+                .label("Load earlier messages".to_string())
+                .h(LOAD_EARLIER_ANCHOR_GAP)
+                .px(14.0)
+                .center()
+                .radius(16.0)
+                .fill(c("#1a1a1a"))
+                .border(1.0, c(BORDER3))
+                .hover_fill(c(SURFACE2))
+                .press_scale(0.97)
+                .motion(motion::SNAP)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .on_press(move |st: &mut State, tx: &mut Tx| expand_earlier(st, tx))
+                .child(
+                    text("Load earlier messages".to_string())
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT2)),
+                ),
+        )
 }
 
 /// Stop the current session's running turn (composer Stop slot).
@@ -4913,7 +5458,7 @@ fn action_button(
 /// (real clipboard via `Tx::copy_then`), Like / Dislike toggles and the
 /// muted relative time when the message ts is known.
 fn message_actions_view(s: &State, ses: &Session) -> Option<El> {
-    let texts = latest_run_texts(&ses.items);
+    let texts = latest_run_texts(window_items(ses));
     let (last_key, _) = texts.last()?.clone();
     let copy_text = texts
         .iter()
@@ -5307,6 +5852,8 @@ fn tool_step_phrase(label: &str) -> String {
             }
         }
         "memory" => "Checking memory".to_string(),
+        // Never the query itself: searches can carry private text.
+        "websearch" | "web_search" | "websearch_tool" => "Searching the web".to_string(),
         "http" | "fetch" => {
             let host = arg_string_field(args, &["url", "host", "endpoint"])
                 .and_then(|url| host_of_url(&url))
@@ -5431,6 +5978,7 @@ fn tool_intent_phrase(label: &str) -> String {
             "Searching your files".to_string()
         }
         "delegate" => "Handing work to a sub-agent".to_string(),
+        "websearch" | "web_search" | "websearch_tool" => "Searching the web".to_string(),
         "job" => "Running a scheduled job".to_string(),
         "task" | "background" => "Running in the background".to_string(),
         "secret" | "secret_request" | "request_secret" => "Using a secret".to_string(),
@@ -5737,9 +6285,9 @@ enum NavIcon {
     Search,
     Plus,
     Overflow,
-    Chevron,
     /// Monitor/screen: the docked "{Bot}'s computer" rail toggle.
     Monitor,
+    Gear,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6061,29 +6609,6 @@ fn nav_icon(kind: NavIcon, key: &str, colour: &str) -> El {
                     colour,
                 ));
         }
-        NavIcon::Chevron => {
-            s = s
-                .child(ni_bar(
-                    &format!("{key}-up"),
-                    4.5,
-                    2.0,
-                    2.0,
-                    7.0,
-                    1.0,
-                    -std::f32::consts::FRAC_PI_4,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-lo"),
-                    4.5,
-                    7.0,
-                    2.0,
-                    7.0,
-                    1.0,
-                    std::f32::consts::FRAC_PI_4,
-                    colour,
-                ));
-        }
         // Monitor: screen outline (top/left/right/bottom bars), stand neck
         // and base — the reference's "{Bot}'s computer" affordance.
         NavIcon::Monitor => {
@@ -6148,6 +6673,36 @@ fn nav_icon(kind: NavIcon, key: &str, colour: &str) -> El {
                     0.0,
                     colour,
                 ));
+        }
+        // Gear: the `settings_gear` teeth/disc drawing on its native
+        // 16 px grid (scale 1, centred in the 16 px slot), so menu
+        // rows keep the 16 px icon slot the other nav icons use.
+        NavIcon::Gear => {
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                let cx = 8.0 + 5.25 * a.sin();
+                let cy = 8.0 - 5.25 * a.cos();
+                s = s.child(ni_bar(
+                    &format!("{key}-tooth{k}"),
+                    cx - 1.75,
+                    cy - 2.25,
+                    3.5,
+                    4.5,
+                    0.8,
+                    a,
+                    colour,
+                ));
+            }
+            s = s.child(ni_bar(
+                &format!("{key}-disc"),
+                2.5,
+                2.5,
+                11.0,
+                11.0,
+                5.5,
+                0.0,
+                colour,
+            ));
         }
     }
     s
@@ -6563,7 +7118,7 @@ fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex:
         .motion(motion::REFLOW)
         .transition(enter_snap())
         .enter_in_instant()
-        .enter_delay((idx % 5) as f32 * 0.03)
+        .enter_delay((window_rel_idx(ses, idx) % 5) as f32 * 0.03)
         .child(header);
     if expanded {
         let tool_name = tool_name_of(label);
@@ -6896,7 +7451,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .motion(motion::MORPH)
                 .transition(enter_rise())
                 .enter_in_instant()
-                .enter_delay((idx % 5) as f32 * 0.03);
+                .enter_delay((window_rel_idx(ses, idx) % 5) as f32 * 0.03);
             let mut wrap = el().key("usermsg-wrap");
             if editing {
                 let field = text_input(&s.edit_draft, body(15.0, 400.0))
@@ -7020,7 +7575,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .motion(motion::REFLOW)
                 .transition(enter_rise())
                 .enter_in_instant()
-                .enter_delay((idx % 5) as f32 * 0.03)
+                .enter_delay((window_rel_idx(ses, idx) % 5) as f32 * 0.03)
                 .opacity(if ses.status == "paused" { 0.65 } else { 1.0 });
             let (long_tok, mention_tok) = assistant_flags(txt, scan);
             let mut body_col = col()
@@ -7066,15 +7621,20 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             }
             inner = inner.child(body_col);
             if let Some(worked) = worked_s {
-                if assistant_run_last(&ses.items, idx) {
+                // Run scans run over the rendered window (absolute `idx`
+                // translated), so a window starting mid-transcript closes
+                // runs exactly as the full slice would at its tail.
+                let window = window_items(ses);
+                let rel = idx.checked_sub(window_from(ses));
+                if rel.is_some_and(|r| assistant_run_last(window, r)) {
                     // Tool count inside this run, for the meta tail.
                     let mut tools = 0usize;
-                    let mut i = idx;
+                    let mut i = rel.unwrap();
                     loop {
-                        if matches!(&ses.items[i], Item::Tool { .. }) {
+                        if matches!(&window[i], Item::Tool { .. }) {
                             tools += 1;
                         }
-                        if i == 0 || assistant_run_start(&ses.items, i) {
+                        if i == 0 || assistant_run_start(window, i) {
                             break;
                         }
                         i -= 1;
@@ -7176,7 +7736,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .motion(motion::REFLOW)
                 .transition(enter_rise())
                 .enter_in_instant()
-                .enter_delay((idx % 5) as f32 * 0.03)
+                .enter_delay((window_rel_idx(ses, idx) % 5) as f32 * 0.03)
                 .child(
                     row()
                         .key(format!("relay-divider/{key}"))
@@ -7392,15 +7952,19 @@ fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
             },
         ));
     } else {
-        let (sid2, aid2) = (sid.clone(), aid.clone());
-        buttons = buttons.child(pill_button(
-            "approval-session".into(),
-            "For session".into(),
-            false,
-            move |st: &mut State| {
-                approve(st, &aid2, "approve_for_session", &sid2);
-            },
-        ));
+        // Only offer "For session" when the daemon will honor it; for
+        // non-session-approvable calls (MCP management, secrets) it is ignored.
+        if a.session_approvable {
+            let (sid2, aid2) = (sid.clone(), aid.clone());
+            buttons = buttons.child(pill_button(
+                "approval-session".into(),
+                "For session".into(),
+                false,
+                move |st: &mut State| {
+                    approve(st, &aid2, "approve_for_session", &sid2);
+                },
+            ));
+        }
         let (sid3, aid3) = (sid.clone(), aid.clone());
         buttons = buttons.child(pill_button(
             "approval-deny".into(),
@@ -7565,6 +8129,9 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
 fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
     let selected = s.display_bot() == bot.id && matches!(s.sel, Sel::Session(_));
     let id = bot.id.clone();
+    // Needs-approval row: the click goes straight to the awaiting session
+    // (a main, or a legacy peer) where the card can be answered.
+    let awaiting = awaiting_approval_session(s, &bot.id);
     let mut row_el = el()
         .key(format!("botrow/{}", bot.id))
         .role("button")
@@ -7580,7 +8147,10 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         .motion(motion::SNAP)
         .transition(enter_snap())
         .enter_delay(idx as f32 * 0.04)
-        .on_press(move |st: &mut State| open_bot(st, &id));
+        .on_press(move |st: &mut State| match &awaiting {
+            Some(sid) => open_session_by_id(st, sid),
+            None => open_bot(st, &id),
+        });
     if selected {
         row_el = row_el.fill(c(SURFACE2));
     }
@@ -7750,10 +8320,9 @@ fn library_icon_row(s: &State) -> El {
     r
 }
 
-/// Footer gear: a 28 px box (the profile avatar's size) with a 20 px
-/// gear centred in it, so the Settings row carries the same leading
-/// visual mass as the profile row. Tooth/disc gear drawn on a 16 px grid,
-/// scaled by 20/16.
+/// Rail gear (Jobs rail): a 28 px box with a 20 px gear centred in
+/// it. Tooth/disc gear drawn on a 16 px grid, scaled by 20/16. The
+/// 16 px menu-slot version is `NavIcon::Gear`.
 fn settings_gear(key: &str, colour: &str) -> El {
     const BOX: f32 = 28.0;
     const K: f32 = 20.0 / 16.0;
@@ -7787,59 +8356,61 @@ fn settings_gear(key: &str, colour: &str) -> El {
     ))
 }
 
-/// Pinned Settings row (Sidebar winner): drawn gear + label + trailing
-/// chevron; active state is the neutral raised fill, never a coloured dot.
-fn settings_row(s: &State) -> El {
-    let active = s.page == Page::Settings;
-    let mut r = el()
-        .key("settings-row")
-        .role("button")
-        .label("Settings".to_string())
-        .w_full()
-        .h(34.0)
-        .px(10.0)
-        .radius(10.0)
-        .center_y()
-        .hover_fill(c(SURFACE))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP)
-        .on_press(move |st: &mut State| {
-            st.page = Page::Settings;
-        });
-    if active {
-        r = r.fill(c(SURFACE2));
-    }
-    let colour = if active { TEXT } else { TEXT3 };
-    // Alignment law (sidebar px16 + row px10): the gear sits in a 28 px
-    // box, the same box as the profile avatar, so both rows share the
-    // left edge x26 AND the optical centre x40; the label starts on the
-    // wot name column x64 (26 + 28 box + 10 gap), like the profile row.
-    r.child(settings_gear("settings-icon", colour))
-        .child(
-            text("Settings".to_string())
-                .key("settings-label")
-                .ml(10.0)
-                .font(body(13.0, if active { 600.0 } else { 500.0 }))
-                .color(if active { c(TEXT) } else { c(TEXT2) })
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(nav_icon(NavIcon::Chevron, "settings-chevron", TEXT3))
+/// Expanded-set key for the chat-header overflow (`…`) menu. The
+/// relocated profile menu reuses this key (and `dismiss_keys_outside`
+/// below) rather than open-coding another literal.
+pub(crate) const HEADER_MENU_KEY: &str = "header-menu-open";
+
+/// Non-blocking outside-press dismissal for a popup card, on the
+/// kit's `El::on_any_press` observer (runs before the press's target
+/// actions and cannot cancel them, so a bot-row switch or composer
+/// focus under the press still happens): a press outside the card
+/// (`p.x`/`p.y` are card-local, `p.w`/`p.h` its size) and outside the
+/// caller's `exempt` trigger region runs `close`. Presses inside the
+/// card never close — item presses act and close themselves. The
+/// trigger region must be exempt: observers run before the trigger's
+/// own `on_press` toggle, so dismissing there would close-then-reopen.
+fn dismiss_outside<F, C>(el: El, exempt: F, close: C) -> El
+where
+    F: Fn(PointerEvent) -> bool + 'static,
+    C: Fn(&mut State) + 'static,
+{
+    el.on_any_press(move |s: &mut State, _btn, p, _tx| {
+        if p.x >= 0.0 && p.y >= 0.0 && p.x <= p.w && p.y <= p.h {
+            return;
+        }
+        if exempt(p) {
+            return;
+        }
+        close(s);
+    })
+}
+
+/// `dismiss_outside` for the common case: closing drops `keys` from
+/// `expanded`.
+fn dismiss_keys_outside<F>(el: El, exempt: F, keys: Vec<String>) -> El
+where
+    F: Fn(PointerEvent) -> bool + 'static,
+{
+    dismiss_outside(el, exempt, move |s: &mut State| {
+        for k in &keys {
+            s.expanded.remove(k);
+        }
+    })
 }
 
 /// Chat-header overflow menu (winner): one card of icon+label rows
-/// (Memory, Skills, MCP, Persona) separated by hairlines, POP-entering
-/// when the `…` button toggles it. Every press closes the menu and acts:
-/// pages navigate, Persona opens the existing wot-admin modal flow.
+/// (Memory, Skills, MCP, Persona, Settings) separated by hairlines,
+/// POP-entering when the `…` button toggles it. Every press closes
+/// the menu and acts: pages navigate, Persona opens the existing
+/// wot-admin modal flow.
 fn overflow_menu(persona_bot: &str) -> El {
-    let items: [(&str, NavIcon, Option<Page>); 4] = [
+    let items: [(&str, NavIcon, Option<Page>); 5] = [
         ("Memory", NavIcon::Memory, Some(Page::Memory)),
         ("Skills", NavIcon::Skills, Some(Page::Skills)),
         ("MCP", NavIcon::Mcp, Some(Page::Mcp)),
         ("Persona", NavIcon::Persona, None),
+        ("Settings", NavIcon::Gear, Some(Page::Settings)),
     ];
     let mut menu = col()
         .key("header-menu")
@@ -7872,7 +8443,7 @@ fn overflow_menu(persona_bot: &str) -> El {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .on_press(move |st: &mut State| {
-                    st.expanded.remove("header-menu-open");
+                    st.expanded.remove(HEADER_MENU_KEY);
                     match page {
                         Some(p) => st.page = p,
                         None => wot_admin::open_edit(st, &persona_bot),
@@ -7891,8 +8462,78 @@ fn overflow_menu(persona_bot: &str) -> El {
                 ),
         );
     }
-    menu
+    // Outside press closes (non-blocking: the press below still acts).
+    // The `…` trigger sits above the card's right edge (card right =
+    // button right, card top 64 vs button y12..44): exempt that strip
+    // so the button's own toggle is the only closer there.
+    dismiss_keys_outside(
+        menu,
+        |p: PointerEvent| p.x >= p.w - 32.0 && p.y < 0.0,
+        vec![HEADER_MENU_KEY.to_string()],
+    )
 }
+
+/// Profile popup: the overflow card's styling with a single Settings
+/// row, POP-entering above the profile row when the row toggles it.
+/// Pressing Settings closes both header menus (the profile menu and
+/// the overflow menu, mutually exclusive with this one) and navigates.
+fn profile_menu() -> El {
+    let card = col()
+        .key("profile-menu")
+        .w(220.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(12.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .motion(motion::POP)
+        .enter_in_instant()
+        .child(
+            el().key("profile-menu-Settings")
+                .role("button")
+                .label("Settings".to_string())
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .radius(8.0)
+                .center_y()
+                .hover_fill(c(BUBBLE_BOT))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(move |st: &mut State| {
+                    st.expanded.remove(PROFILE_MENU_KEY);
+                    st.expanded.remove(HEADER_MENU_KEY);
+                    st.page = Page::Settings;
+                })
+                .child(nav_icon(NavIcon::Gear, "profile-menu-icon-Settings", TEXT3))
+                .child(
+                    text("Settings".to_string())
+                        .ml(8.0)
+                        .font(body(13.0, 500.0))
+                        .color(c(TEXT2))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
+    // Outside press closes (non-blocking). The trigger — the profile
+    // row — sits BELOW the card (the card floats above it), so exempt
+    // the row band under the card; the row's own toggle stays the only
+    // closer there.
+    dismiss_keys_outside(
+        card,
+        |p: PointerEvent| p.y > p.h && p.y < p.h + 64.0 && p.x >= 0.0 && p.x <= p.w + 16.0,
+        vec![PROFILE_MENU_KEY.to_string()],
+    )
+}
+
+/// Expanded-set keys for the header overflow menu and the profile
+/// popup. The two menus are mutually exclusive: opening either one
+/// removes the other's key (and a menu item press removes its own).
+const PROFILE_MENU_KEY: &str = "profile-menu-open";
 
 /// Expanded-set key for the floating centre-pill bot menu (closed by
 /// default; cleared on every draft/session switch — `open_bot`,
@@ -7915,6 +8556,11 @@ fn close_centre_menu(s: &mut State) {
 /// already focused so typing searches at once) or close and hand
 /// typing back to the composer.
 fn toggle_centre_menu(s: &mut State) {
+    // Defence in depth: the pill is interactive only in a draft (a
+    // started session's bot is fixed), so a stray press there is a no-op.
+    if !matches!(s.sel, Sel::Draft) {
+        return;
+    }
     if s.expanded.contains(CENTRE_BOT_MENU_KEY) {
         close_centre_menu(s);
         s.draft.focused = true;
@@ -7991,10 +8637,11 @@ fn centre_menu_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Centre-pill menu selection. In draft it sets the bot the next chat
-/// starts with. In a started session the session's bot is fixed, so
-/// picking the current bot only closes the menu, while picking another
-/// bot starts a NEW draft chat preselected with it (the `new_chat`
-/// transition, never a mutation of the current session).
+/// starts with. In a started session the session's bot is fixed and
+/// the pill is static, so selection there is unreachable — and if it
+/// somehow fires it is a no-op beyond closing the menu: it never
+/// creates a draft or repoints the next chat (switching bots is the
+/// sidebar's job, via `open_bot`).
 fn select_centre_bot(s: &mut State, bot_id: &str) {
     close_centre_menu(s);
     // The search field held focus while the menu was open; typing
@@ -8003,22 +8650,7 @@ fn select_centre_bot(s: &mut State, bot_id: &str) {
     if matches!(s.sel, Sel::Draft) {
         s.draft_bot = bot_id.to_string();
         s.selected_bot = bot_id.to_string();
-        return;
     }
-    if s.display_bot() == bot_id {
-        return;
-    }
-    s.draft_bot = bot_id.to_string();
-    s.selected_bot = bot_id.to_string();
-    s.sel = Sel::Draft;
-    s.editing = None;
-    close_panels(s);
-    // Session switch: a one-shot model/effort never carries over.
-    s.draft_model = None;
-    s.draft_effort = None;
-    s.popup_sel = None;
-    s.popup_dismissed = None;
-    s.recall_back = None;
 }
 
 /// Toggle `key` in `s.expanded`; returns the new open state.
@@ -8283,6 +8915,10 @@ fn open_panel(s: &mut State, key: &str) {
     if key == MODELS_PANEL_KEY {
         reset_model_search(s);
         s.model_query.focused = true;
+        // Load the saved defaults first (the picker must not depend on
+        // Settings having been opened), sanitizing the saved/one-shot
+        // effort for the effective model.
+        settings_page::reload_saved_defaults(s);
         request_models(s);
     }
     if key == USAGE_PANEL_KEY {
@@ -8300,9 +8936,34 @@ fn panel_is_open(s: &State) -> bool {
     s.expanded.contains(MODELS_PANEL_KEY) || s.expanded.contains(USAGE_PANEL_KEY)
 }
 
-/// Effective saved-default model (settings text, else the built-in
-/// kimi-k3 fallback the settings page documents).
+/// The daemon-broadcast default model (`BotInfo.model_role_default`):
+/// the default bot's value, else the `default_bot()` bot's, else the
+/// first non-empty. `None` when no bot carries one (demo seed / old
+/// daemon / not yet listed).
+fn daemon_default_model(s: &State) -> Option<String> {
+    let pick = |b: &Bot| {
+        let t = b.model_role_default.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    s.bots
+        .iter()
+        .find(|b| b.is_default)
+        .and_then(pick)
+        .or_else(|| s.bot(&s.default_bot()).and_then(pick))
+        .or_else(|| s.bots.iter().find_map(pick))
+}
+
+/// Effective saved-default model, in precedence order: the daemon's
+/// `BotInfo.model_role_default` (always the saved truth, refreshed on
+/// every `list_bots` poll), then the locally loaded settings text,
+/// else the built-in kimi-k3 fallback the settings page documents.
+/// Picker chosen/first/Default-badge all derive from this, so a chat
+/// opened before Settings ever was shows the saved model, not the
+/// fallback.
 fn effective_default_model(s: &State) -> String {
+    if let Some(m) = daemon_default_model(s) {
+        return m;
+    }
     let t = s.settings.default_model.text.trim();
     if t.is_empty() {
         "kimi-k3".to_string()
@@ -9073,6 +9734,45 @@ fn composer_preview_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
 }
 
+/// App-root Esc fallback (kit `on_key_preview` on the root ancestor;
+/// previews run outermost-first, so this handler sees Esc before the
+/// innermost ones and must defer to them): while a more specific
+/// popup is open on the Chat page (models/usage panel, centre-bot
+/// menu, composer popup) it returns false and the innermost handler
+/// keeps its scoped meaning (models step-2 Esc=Back, centre search
+/// Esc closes, popup Esc dismisses). Otherwise it closes the topmost
+/// open header-menu / settings dropdown — page-aware priority: the
+/// visible page's popup first (settings dropdowns on Settings, the
+/// header menu elsewhere). Returns true = consumed.
+fn root_preview_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if !matches!(ev.key, Key::Escape) {
+        return false;
+    }
+    if s.page == Page::Chat
+        && (panel_is_open(s) || s.expanded.contains(CENTRE_BOT_MENU_KEY) || popup_open(s).is_some())
+    {
+        return false;
+    }
+    let settings_keys = [
+        settings_page::MODEL_MENU_OPEN,
+        settings_page::WOT_MENU_OPEN,
+        settings_page::EFFORT_MENU_OPEN,
+    ];
+    if s.page == Page::Settings {
+        if settings_keys.iter().any(|k| s.expanded.remove(*k)) {
+            return true;
+        }
+        return s.expanded.remove(HEADER_MENU_KEY) || s.expanded.remove(PROFILE_MENU_KEY);
+    }
+    if s.expanded.remove(PROFILE_MENU_KEY) {
+        return true;
+    }
+    if s.expanded.remove(HEADER_MENU_KEY) {
+        return true;
+    }
+    settings_keys.iter().any(|k| s.expanded.remove(*k))
+}
+
 /// Composer key interceptor (kit `text_input.on_key`): with the popup
 /// open, Up/Down move the selection, Enter accepts ONLY an
 /// arrow-made selection (plain Enter still sends via `on_submit`),
@@ -9429,6 +10129,19 @@ fn composer_popup(s: &State) -> Option<El> {
             }
         }
     }
+    // Outside press dismisses for this query (the Esc semantics,
+    // `popup_dismissed`), non-blocking. The composer field band below
+    // the card (8px gap + bar) is exempt: clicking into the field to
+    // place the caret keeps the popup, unlike a transcript press.
+    let dismissed = trigger_key(&open.query, open.kind);
+    let card = dismiss_outside(
+        card,
+        |p: PointerEvent| p.y > p.h && p.y <= p.h + 64.0 && p.x >= -200.0 && p.x <= p.w + 200.0,
+        move |st: &mut State| {
+            st.popup_dismissed = Some(dismissed.clone());
+            st.popup_sel = None;
+        },
+    );
     Some(
         row()
             .key("composer-popup-row")
@@ -9872,6 +10585,19 @@ fn models_panel(s: &State) -> Option<El> {
             .shrink()
             .min_w(0.0)
             .truncate(),
+    );
+    // Outside press closes both panels (non-blocking). The composer
+    // model label below the card is the trigger: the card is centred
+    // over the 720px composer, and the label's band is the composer's
+    // right portion (centre+60..centre+360, 8px gap + bar centre) —
+    // exempt so the label's own toggle press closes (see its
+    // `on_press`); presses on the field/left of the bar still close.
+    let card = dismiss_outside(
+        card,
+        |p: PointerEvent| {
+            p.y > p.h && p.y <= p.h + 56.0 && p.x >= p.w / 2.0 + 60.0 && p.x <= p.w / 2.0 + 360.0
+        },
+        close_panels,
     );
     Some(row().key("models-panel-row").w_full().center().child(card))
 }
@@ -10401,6 +11127,17 @@ fn usage_panel(s: &State) -> Option<El> {
     } else {
         card = card.child(usage_go_unavailable_row("Go usage unavailable"));
     }
+    // Outside press closes both panels (non-blocking), same exempt
+    // composer-model-label band below the card as `/models` (the card
+    // is centred over the composer); a label press then opens `/models`
+    // via its toggle, which closes this panel in `open_panel`.
+    let card = dismiss_outside(
+        card,
+        |p: PointerEvent| {
+            p.y > p.h && p.y <= p.h + 56.0 && p.x >= p.w / 2.0 + 60.0 && p.x <= p.w / 2.0 + 360.0
+        },
+        close_panels,
+    );
     Some(
         row().key("usage-panel-row").w_full().center().child(
             row()
@@ -10433,15 +11170,19 @@ fn usage_go_unavailable_row(line: &str) -> El {
 }
 
 /// Floating centre pill (the only bot identity in active chat): the
-/// display bot's own 20px face, name 13/600 and a drawn chevron in a
-/// SURFACE2 hairline pill (radius full, px10, subtle shadow). Press
-/// toggles a 240px menu under the pill: a focused search field on top
-/// (typing filters at once; Enter opens the selection, arrows move
-/// it — `centre_menu_on_key`), then the matching bots (24px
-/// own-accent face, name, muted status; current row raised SURFACE2,
-/// keyboard-selected row ringed). Selection goes through
-/// `select_centre_bot`: draft sets the next chat's bot; in a session
-/// another bot starts a new draft chat.
+/// display bot's own 20px face and name 13/600 in a SURFACE2 hairline
+/// pill (radius full, px10, subtle shadow). Only a draft is
+/// interactive — the bot a new chat starts with can still be picked,
+/// so there the pill carries a drawn chevron and a press toggles a
+/// 240px menu under it: a focused search field on top (typing filters
+/// at once; Enter opens the selection, arrows move it —
+/// `centre_menu_on_key`), then the matching bots (24px own-accent
+/// face, name, muted status; current row raised SURFACE2,
+/// keyboard-selected row ringed), via `select_centre_bot`. In a
+/// started session the bot is fixed, so the same pill is static:
+/// no chevron, no button role, no press — avatar and name only,
+/// whatever the session kind (persistent, chat, sub/job all alike,
+/// keyed off `Sel`, not `kind`).
 /// Returns None when there are no bots to pick.
 fn centre_bot_pill(s: &State) -> Option<El> {
     let cur_id = s.display_bot();
@@ -10451,10 +11192,10 @@ fn centre_bot_pill(s: &State) -> Option<El> {
         .enumerate()
         .find(|(_, b)| b.id == cur_id)
         .or_else(|| s.bots.iter().enumerate().next())?;
-    let open = s.expanded.contains(CENTRE_BOT_MENU_KEY);
-    let pill = el()
+    let interactive = matches!(s.sel, Sel::Draft);
+    let open = interactive && s.expanded.contains(CENTRE_BOT_MENU_KEY);
+    let mut pill = el()
         .key("centre-bot-pill")
-        .role("button")
         .label(prettify(&cur.id))
         .h(32.0)
         .px(10.0)
@@ -10464,20 +11205,24 @@ fn centre_bot_pill(s: &State) -> Option<El> {
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .shadow(2.0, 8.0, c("#00000055"))
-        .hover_fill(c(BUBBLE_BOT))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
-        .preserve_focus_on_press(true)
-        .on_press(move |st: &mut State| toggle_centre_menu(st))
         .child(avatar(cur, 20.0, cur_idx, cur.status == "running"))
         .child(
             text(prettify(&cur.id))
                 .font(body(13.0, 600.0))
                 .color(c(TEXT))
                 .shrink(),
-        )
-        .child(centre_chevron("centre-bot-chevron", open));
+        );
+    if interactive {
+        pill = pill
+            .role("button")
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .preserve_focus_on_press(true)
+            .on_press(move |st: &mut State| toggle_centre_menu(st))
+            .child(centre_chevron("centre-bot-chevron", open));
+    }
     // The pill hugs its content and the menu card sits under it in-flow.
     let mut wrap = col().key("centre-bot-switcher").center().child(pill);
     if open {
@@ -10590,7 +11335,18 @@ fn centre_bot_pill(s: &State) -> Option<El> {
             }
             menu = menu.child(row_el);
         }
-        wrap = wrap.child(menu);
+        // Outside press closes (non-blocking). The pill trigger sits
+        // 6px above the card (32px pill + 6px margin): exempt the
+        // y<0 band so the pill's own toggle closes instead of the
+        // observer close-then-reopening.
+        wrap = wrap.child(dismiss_outside(
+            menu,
+            |p: PointerEvent| p.y < 0.0 && p.y >= -38.0,
+            |st: &mut State| {
+                close_centre_menu(st);
+                st.draft.focused = true;
+            },
+        ));
     }
     Some(wrap)
 }
@@ -10607,6 +11363,186 @@ fn page_view(s: &State) -> El {
     }
 }
 
+/// One sidebar Chats row, built by the `virtual_rows` list in `view`
+/// for index `i` of `State::chat_order` (kept current by
+/// `refresh_chat_order` in poll). Handlers key by session id, never
+/// by index, so a row kept across a reorder still acts on its own
+/// chat. The pending-deferred-delete branch renders the Undo strip
+/// in the row's place (same 34pt height).
+fn chat_sidebar_row(s: &State, i: usize) -> El {
+    let Some(chat_id) = s.chat_order.get(i) else {
+        return el().w_full().h(34.0);
+    };
+    let Some(chat) = s.session(chat_id) else {
+        return el().key(format!("chat/{chat_id}")).w_full().h(34.0);
+    };
+    // Pending deferred delete (SB-C2): the row is hidden and an
+    // Undo strip stands in its place until the poll tick flushes
+    // the real delete. Undo drops the pending entry locally —
+    // no daemon op was sent, so the row simply comes back.
+    if s.pending_delete_chats.contains_key(&chat.id) {
+        let sid_undo = chat.id.clone();
+        return row()
+            .key(format!("chat-undo/{}", chat.id))
+            .w_full()
+            .h(34.0)
+            .px(10.0)
+            .radius(10.0)
+            .center_y()
+            .fill(c(SURFACE))
+            .transition(enter_snap())
+            .motion(motion::SNAP)
+            .child(
+                text("Chat deleted".to_string())
+                    .ml(8.0)
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT2))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                el().key(format!("chat-undo-btn/{}", chat.id))
+                    .role("button")
+                    .label("Undo chat delete".to_string())
+                    .h(24.0)
+                    .px(10.0)
+                    .center()
+                    .radius(12.0)
+                    .fill(c(SURFACE2))
+                    .border(1.0, c(BORDER2))
+                    .hover_fill(c(BUBBLE_BOT))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .on_press(move |st: &mut State| {
+                        undo_chat_delete(st, &sid_undo);
+                    })
+                    .shrink()
+                    .child(
+                        text("Undo".to_string())
+                            .font(body(13.0, 500.0))
+                            .color(c(TEXT)),
+                    ),
+            );
+    }
+    let cid = chat.id.clone();
+    let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
+    let tag = format!("@{}", chat.bot);
+    let selected = matches!(&s.sel, Sel::Session(id) if id == &chat.id);
+    // Lead with the chat wot's blob face at the 20px sender-cluster
+    // size (plain Idle face via `avatar`, roster index for the
+    // breathe/blink stagger); with no such wot in the roster, an
+    // 8px neutral dot centred in a 20px slot keeps the title x
+    // identical across known/unknown rows.
+    let leading = match s.bot(&chat.bot) {
+        Some(bot) => {
+            let roster_idx = s.bots.iter().position(|b| b.id == bot.id).unwrap_or(0);
+            avatar(bot, 20.0, roster_idx, bot.status == "running")
+        }
+        None => el().size(20.0, 20.0).center().shrink().child(
+            el().key("chat-dot")
+                .size(8.0, 8.0)
+                .radius(4.0)
+                .fill(c(BORDER3))
+                .shrink(),
+        ),
+    };
+    let mut r = el()
+        .key(format!("chat/{}", chat.id))
+        .role("button")
+        .label(title.clone())
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .radius(10.0)
+        .center_y()
+        .hover_fill(c(SURFACE))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .transition(enter_snap())
+        .on_press(move |st: &mut State| {
+            // Selecting a different chat disarms any delete confirm.
+            if st.confirm_delete.as_deref() != Some(cid.as_str()) {
+                st.confirm_delete = None;
+            }
+            st.sel = Sel::Session(cid.clone());
+            st.page = Page::Chat;
+            st.selected_bot = st.session(&cid).map(|x| x.bot.clone()).unwrap_or_default();
+        });
+    // Delete-confirm arm for this row (SB-B2), read before `r`
+    // captures anything: the armed slot widens to "Sure?".
+    let armed = s.confirm_delete.as_deref() == Some(chat.id.as_str());
+    if selected {
+        // Delete sits out of flow at the row's right edge; the
+        // row's right padding grows to absorb it (28px for the
+        // x slot, 60px for the armed "Sure?" pill) so the tag
+        // pins before it and the title truncates last.
+        r = r.fill(c(SURFACE2)).pr(if armed { 60.0 } else { 28.0 });
+    }
+    // Inner gap is 8px on selected rows too (SB-B4): the delete
+    // slot is absorbed by right padding only, never by the
+    // icon-to-label gap.
+    let inner_gap = 8.0;
+    r = r
+        .child(leading)
+        .child(
+            text(title)
+                .ml(inner_gap)
+                .font(body(13.0, if selected { 600.0 } else { 500.0 }))
+                .color(if selected { c(TEXT) } else { c(TEXT2) })
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(tag)
+                .ml(inner_gap)
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .shrink(),
+        );
+    if selected {
+        // Two-step delete (SB-B2), deferred (SB-C2): first press
+        // arms this slot ("Sure?" pill, destructive red); only a
+        // second press while armed hides the row as a pending
+        // delete with Undo — the daemon op waits for the window.
+        let sid_del = chat.id.clone();
+        let mut del = el()
+            .key(format!("chat-del/{}", chat.id))
+            .role("button")
+            .label(if armed {
+                "Delete chat — press again to confirm".to_string()
+            } else {
+                "Delete chat".to_string()
+            })
+            .absolute(if armed { 172.0 } else { 204.0 }, 5.0)
+            .size(if armed { 56.0 } else { 24.0 }, 24.0)
+            .center()
+            .radius(12.0)
+            .hover_fill(if armed { c(RED) } else { c(BUBBLE_BOT) })
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .on_press(move |st: &mut State| press_chat_delete(st, &sid_del))
+            .shrink();
+        del = if armed {
+            del.fill(c(RED)).child(
+                text("Sure?".to_string())
+                    .font(body(13.0, 600.0))
+                    .color(c(APP_BG)),
+            )
+        } else {
+            del.child(delete_icon(&format!("chat-del-icon/{}", chat.id), TEXT3))
+        };
+        r = r.child(del);
+    }
+    r
+}
+
 fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let q = s.search.text.trim().to_lowercase();
     let visible: Vec<&Bot> = s
@@ -10614,15 +11550,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .iter()
         .filter(|b| q.is_empty() || b.id.contains(&q))
         .collect();
-    let mut chats: Vec<&Session> = s
-        .sessions
-        .iter()
-        .filter(|x| x.kind.as_deref() == Some("chat"))
-        .filter(|x| q.is_empty() || x.title.as_deref().unwrap_or("").to_lowercase().contains(&q))
-        .collect();
-    // Sidebar Chats are most-recently-active first (bot rows keep roster
-    // order — this sort feeds only the Chats section).
-    sort_chats_by_recency(&mut chats);
+    // Sidebar Chats order (search-filtered, most-recently-active first)
+    // is `s.chat_order`, refreshed by poll — the virtual rows below index
+    // it through `&State`, so the view never sorts or filters here.
 
     // ---- sidebar: three hard zones (Sidebar winner). Fixed top, the
     // sole scrolling middle (`min_h(0)`, no edge fade — a hard clip on a
@@ -10767,7 +11697,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // The "Chats" label always renders (SB-B3); with no chats a
     // one-line guide keeps first-run users off a bare void.
     middle = middle.child(section_label("chats-label", "Chats"));
-    if chats.is_empty() {
+    if s.chat_order.is_empty() {
         middle = middle.child(
             text("No chats yet".to_string())
                 .key("chats-empty")
@@ -10777,176 +11707,38 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .color(c(TEXT3)),
         );
     } else {
-        for chat in &chats {
-            // Pending deferred delete (SB-C2): the row is hidden and an
-            // Undo strip stands in its place until the poll tick flushes
-            // the real delete. Undo drops the pending entry locally —
-            // no daemon op was sent, so the row simply comes back.
-            if s.pending_delete_chats.contains_key(&chat.id) {
-                let sid_undo = chat.id.clone();
-                middle = middle.child(
-                    row()
-                        .key(format!("chat-undo/{}", chat.id))
-                        .w_full()
-                        .h(34.0)
-                        .px(10.0)
-                        .radius(10.0)
-                        .center_y()
-                        .fill(c(SURFACE))
-                        .transition(enter_snap())
-                        .motion(motion::SNAP)
-                        .child(
-                            text("Chat deleted".to_string())
-                                .ml(8.0)
-                                .font(body(13.0, 400.0))
-                                .color(c(TEXT2))
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        .child(
-                            el().key(format!("chat-undo-btn/{}", chat.id))
-                                .role("button")
-                                .label("Undo chat delete".to_string())
-                                .h(24.0)
-                                .px(10.0)
-                                .center()
-                                .radius(12.0)
-                                .fill(c(SURFACE2))
-                                .border(1.0, c(BORDER2))
-                                .hover_fill(c(BUBBLE_BOT))
-                                .press_scale(0.97)
-                                .token_press_motion(motion::INSTANT, motion::SNAP)
-                                .motion(motion::SNAP)
-                                .on_press(move |st: &mut State| {
-                                    undo_chat_delete(st, &sid_undo);
-                                })
-                                .shrink()
-                                .child(
-                                    text("Undo".to_string())
-                                        .font(body(13.0, 500.0))
-                                        .color(c(TEXT)),
-                                ),
-                        ),
-                );
-                continue;
-            }
-            let cid = chat.id.clone();
-            let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
-            let tag = format!("@{}", chat.bot);
-            let selected = matches!(&s.sel, Sel::Session(id) if id == &chat.id);
-            // Lead with the chat wot's blob face at the 20px sender-cluster
-            // size (plain Idle face via `avatar`, roster index for the
-            // breathe/blink stagger); with no such wot in the roster, an
-            // 8px neutral dot centred in a 20px slot keeps the title x
-            // identical across known/unknown rows.
-            let leading = match s.bot(&chat.bot) {
-                Some(bot) => {
-                    let roster_idx = s.bots.iter().position(|b| b.id == bot.id).unwrap_or(0);
-                    avatar(bot, 20.0, roster_idx, bot.status == "running")
-                }
-                None => el().size(20.0, 20.0).center().shrink().child(
-                    el().key("chat-dot")
-                        .size(8.0, 8.0)
-                        .radius(4.0)
-                        .fill(c(BORDER3))
-                        .shrink(),
-                ),
-            };
-            let mut r = el()
-                .key(format!("chat/{}", chat.id))
-                .role("button")
-                .label(title.clone())
-                .w_full()
-                .h(34.0)
-                .px(10.0)
-                .radius(10.0)
-                .center_y()
-                .hover_fill(c(SURFACE))
-                .press_scale(0.97)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .transition(enter_snap())
-                .on_press(move |st: &mut State| {
-                    // Selecting a different chat disarms any delete confirm.
-                    if st.confirm_delete.as_deref() != Some(cid.as_str()) {
-                        st.confirm_delete = None;
-                    }
-                    st.sel = Sel::Session(cid.clone());
-                    st.page = Page::Chat;
-                    st.selected_bot = st.session(&cid).map(|x| x.bot.clone()).unwrap_or_default();
-                });
-            // Delete-confirm arm for this row (SB-B2), read before `r`
-            // captures anything: the armed slot widens to "Sure?".
-            let armed = s.confirm_delete.as_deref() == Some(chat.id.as_str());
-            if selected {
-                // Delete sits out of flow at the row's right edge; the
-                // row's right padding grows to absorb it (28px for the
-                // x slot, 60px for the armed "Sure?" pill) so the tag
-                // pins before it and the title truncates last.
-                r = r.fill(c(SURFACE2)).pr(if armed { 60.0 } else { 28.0 });
-            }
-            // Inner gap is 8px on selected rows too (SB-B4): the delete
-            // slot is absorbed by right padding only, never by the
-            // icon-to-label gap.
-            let inner_gap = 8.0;
-            r = r
-                .child(leading)
-                .child(
-                    text(title)
-                        .ml(inner_gap)
-                        .font(body(13.0, if selected { 600.0 } else { 500.0 }))
-                        .color(if selected { c(TEXT) } else { c(TEXT2) })
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(
-                    text(tag)
-                        .ml(inner_gap)
-                        .font(body(13.0, 400.0))
-                        .color(c(TEXT3))
-                        .shrink(),
-                );
-            if selected {
-                // Two-step delete (SB-B2), deferred (SB-C2): first press
-                // arms this slot ("Sure?" pill, destructive red); only a
-                // second press while armed hides the row as a pending
-                // delete with Undo — the daemon op waits for the window.
-                let sid_del = chat.id.clone();
-                let mut del = el()
-                    .key(format!("chat-del/{}", chat.id))
-                    .role("button")
-                    .label(if armed {
-                        "Delete chat — press again to confirm".to_string()
-                    } else {
-                        "Delete chat".to_string()
-                    })
-                    .absolute(if armed { 172.0 } else { 204.0 }, 5.0)
-                    .size(if armed { 56.0 } else { 24.0 }, 24.0)
-                    .center()
-                    .radius(12.0)
-                    .hover_fill(if armed { c(RED) } else { c(BUBBLE_BOT) })
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .on_press(move |st: &mut State| press_chat_delete(st, &sid_del))
-                    .shrink();
-                del = if armed {
-                    del.fill(c(RED)).child(
-                        text("Sure?".to_string())
-                            .font(body(13.0, 600.0))
-                            .color(c(APP_BG)),
-                    )
-                } else {
-                    del.child(delete_icon(&format!("chat-del-icon/{}", chat.id), TEXT3))
-                };
-                r = r.child(del);
-            }
-            middle = middle.child(r);
-        }
+        // Virtualized Chats: only the viewport (plus overscan) rows
+        // are built, so thousands of chats cost what the visible
+        // screenful costs. `chat_order_gen` bumps only when poll's
+        // recompute changes the order/search result, letting layout
+        // skip the per-row key scan on steady frames. Recency bumps
+        // rekey in place — Rune anchoring keeps the reader's row
+        // put — and only a selection change reveals (below).
+        let selected_key = match &s.sel {
+            Sel::Session(id) if s.chat_order.contains(id) => Some(format!("chat/{id}")),
+            _ => None,
+        };
+        let chat_list = col()
+            .key("chat-list")
+            .w_full()
+            .gap(2.0)
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.chat_order.len(),
+                // Row height; the list's 2pt gap is added by the extent
+                // index on top of the estimate for unmounted rows.
+                34.0,
+                |s: &State, i| match s.chat_order.get(i) {
+                    Some(id) => Cow::Owned(format!("chat/{id}")),
+                    None => Cow::Owned(format!("chat/missing-{i}")),
+                },
+                chat_sidebar_row,
+            )
+            .virtual_rows_version(s.chat_order_gen)
+            .virtual_overscan(1.0, 0.5)
+            .reveal_selected(true)
+            .virtual_selected_row(selected_key.as_deref());
+        middle = middle.child(chat_list);
     }
     side = side.child(
         col()
@@ -10959,12 +11751,19 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            // Hold the first visible row in place when content above it
+            // changes (a chat bump reordering the virtual list, bot rows
+            // filtering): the virtual list anchors inserts/removals on
+            // its own, and this covers the reorders it deliberately
+            // slides instead. Inert at the very top, so a bumped chat
+            // still lands visibly at the top there.
+            .scroll_anchor()
             .child(middle),
     );
     // Pinned footer (solid fill, painted after the scroller): hairline,
-    // Library icon row, Settings row, then the user/profile row. Daemon
-    // status lives only as the profile row's sublabel (dot + word, with
-    // a tiny Retry only while disconnected) — there is no banner box.
+    // Library icon row, then the user/profile row. Daemon status lives
+    // only as the profile row's sublabel (dot + word, with a tiny
+    // Retry only while disconnected) — there is no banner box.
     // It can never scroll away.
     let mut footer = col()
         .key("sidebar-footer")
@@ -10985,6 +11784,8 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     };
     let daemon_line = daemon_status_line(s.connected, &s.daemon_version, &s.conn_label);
     let daemon_dot = if s.connected { GREEN_OK } else { AMBER };
+    let profile_open = s.expanded.contains(PROFILE_MENU_KEY);
+    let user_name_label = user_name.clone();
     // Name line carries the tiny Retry at its right end (only while
     // disconnected): keeping it off the status line lets the full
     // "Daemon not reachable" word fit under the name at this width.
@@ -11029,12 +11830,23 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 ),
         );
     }
-    let user_row = row()
+    // Whole profile row is the button: toggling its popup. Opening
+    // removes the overflow menu's key (the two menus are mutually
+    // exclusive). The nested daemon Retry keeps its own press — a
+    // nested button inside a row button wins, as chat-delete does.
+    let mut user_row = row()
         .key("user-row")
+        .role("button")
+        .label(user_name_label)
         .w_full()
         .mt(6.0)
         .px(10.0)
         .center_y()
+        .on_press(move |st: &mut State| {
+            if toggle_expanded_key(st, PROFILE_MENU_KEY) {
+                st.expanded.remove(HEADER_MENU_KEY);
+            }
+        })
         .child(
             el().key("user-avatar")
                 .size(28.0, 28.0)
@@ -11077,7 +11889,12 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                         ),
                 ),
         );
-    footer = footer.child(settings_row(s).mt(8.0)).child(user_row);
+    if profile_open {
+        // Out-of-flow above the profile row: the popup never pushes
+        // footer (or any other) layout.
+        user_row = user_row.child(profile_menu().absolute(0.0, -50.0));
+    }
+    footer = footer.child(user_row);
     side = side.child(footer);
 
     // ---- main
@@ -11097,7 +11914,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // chat view — header-left is intentionally empty on Chat; bot
     // identity lives only in the floating centre pill over the
     // transcript. The single trailing `…` button at right opens the
-    // overflow menu (Memory / Skills / MCP / Persona). The old
+    // overflow menu (Memory / Skills / MCP / Persona / Settings). The old
     // permanent header pills are gone. On other pages the header
     // just carries the page title.
     let header_left: El = if matches!(s.page, Page::Chat | Page::Settings | Page::Memory) {
@@ -11127,7 +11944,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     };
 
     let mut right_head = row().key("head-right").gap(8.0).center_y();
-    let menu_open = s.expanded.contains("header-menu-open");
+    let menu_open = s.expanded.contains(HEADER_MENU_KEY);
     let mut menu_slot = el().key("header-menu-slot").w_full().h(0.0);
     // Docked routines rail toggle: the monitor icon at the chat header's
     // right (reference "{Bot}'s computer"), also present on the Jobs page.
@@ -11184,7 +12001,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     },
                 ));
             }
-            let menu_toggle = "header-menu-open".to_string();
+            let menu_toggle = HEADER_MENU_KEY.to_string();
             right_head = right_head.child(
                 el().key("overflow-btn")
                     .role("button")
@@ -11200,6 +12017,8 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     .motion(motion::SNAP)
                     .on_press(move |st: &mut State| {
                         if !st.expanded.remove(&menu_toggle) {
+                            // Opening the ⋯ menu closes the profile popup.
+                            st.expanded.remove(PROFILE_MENU_KEY);
                             st.expanded.insert(menu_toggle.clone());
                         }
                     })
@@ -11271,20 +12090,29 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .map(|approval| approval.call.clone())
             .filter(|call| !call.is_empty())
             .collect();
-        let ranges = tool_activity_ranges(&x.items, &approval_calls);
+        // Transcript window: only `items[visible_from..]` builds rows.
+        // Ranges/avatar scans run over that slice (window-relative);
+        // group/step views still receive absolute indices into `x.items`.
+        let vis = window_from(x);
+        let window = &x.items[vis..];
+        let ranges = tool_activity_ranges(window, &approval_calls);
         let range_by_start: HashMap<usize, (usize, usize)> =
             ranges.iter().map(|range| (range.0, *range)).collect();
         // Latest working avatar (design §3): the wot's face once, before
         // the latest run (or before the thinking row while nothing has
         // answered yet). Older runs carry no face.
-        let run_start = latest_run_start(&x.items);
+        let run_start = latest_run_start(window);
         let working = x.status == "running";
         // The face acts out the session's real activity (Expr).
         let face_expr = session_expr(x);
         let chat_bot = s.bot(&x.bot);
-        let mut idx = 0usize;
-        while idx < x.items.len() {
-            if Some(idx) == run_start {
+        if vis > 0 {
+            stream_inner = stream_inner.child(load_earlier_view(&x.id));
+        }
+        let mut rel = 0usize;
+        while rel < window.len() {
+            let idx = vis + rel;
+            if Some(rel) == run_start {
                 stream_inner = stream_inner.child(latest_avatar_view(
                     chat_bot,
                     working,
@@ -11293,9 +12121,10 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     accent_hex,
                 ));
             }
-            if let Some(&(start, end)) = range_by_start.get(&idx) {
-                stream_inner = stream_inner.child(tool_group_view(s, x, start, end, accent_hex));
-                idx = end;
+            if let Some(&(start, end)) = range_by_start.get(&rel) {
+                stream_inner =
+                    stream_inner.child(tool_group_view(s, x, vis + start, vis + end, accent_hex));
+                rel = end;
                 continue;
             }
             let pending_approval = matches!(
@@ -11305,7 +12134,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             if !pending_approval {
                 stream_inner = stream_inner.child(message_view(s, x, &x.items[idx], idx));
             }
-            idx += 1;
+            rel += 1;
         }
         // Quiet action row under the latest finished run only.
         if run_start.is_some() && !working && x.status != "paused" {
@@ -11927,7 +12756,18 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .preserve_focus_on_press(true)
-                .on_press(|st: &mut State| open_panel(st, MODELS_PANEL_KEY))
+                // Toggle (not open-only): the panel's outside-press
+                // observer exempts this label band, so pressing the
+                // label while `/models` is open closes it here instead
+                // of close-then-reopen; while `/usage` is open this
+                // opens `/models` (`open_panel` closes usage).
+                .on_press(|st: &mut State| {
+                    if st.expanded.contains(MODELS_PANEL_KEY) {
+                        close_panels(st);
+                    } else {
+                        open_panel(st, MODELS_PANEL_KEY);
+                    }
+                })
                 .shrink()
                 .child(
                     text(label_text)
@@ -11987,6 +12827,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .key("root")
         .w_full()
         .h_full()
+        .on_key_preview(root_preview_key)
         .fill(c(APP_BG))
         .child(side)
         .child(el().key("divider").w(1.0).h_full().fill(c(BORDER)))
@@ -12080,6 +12921,12 @@ fn main() {
             ("blob-http", |s: &mut State| {
                 expressions_scene_set(s, Some("http {\"url\":\"https://x.dev\"}"), 0)
             }),
+            // Web search vs http (docs/built-blob-websearch/): the
+            // chat face runs `websearch`; sidebar set 1 keeps data-bot
+            // on http's globe for contrast.
+            ("blob-websearch", |s: &mut State| {
+                expressions_scene_set(s, Some("websearch {\"query\":\"rust gui\"}"), 1)
+            }),
             ("blob-mcp", |s: &mut State| {
                 expressions_scene_set(s, Some("mcp__github__list_issues {}"), 0)
             }),
@@ -12158,6 +13005,16 @@ fn main() {
                 }
             }),
             ("settings", |s: &mut State| s.page = Page::Settings),
+            // Danger-zone proof frame (docs/built-wipe/settings-danger.png):
+            // General tab, confirm panel open with the word typed (armed).
+            // last_page bookkeeping stops poll's on-open reset from closing it.
+            ("settings-danger", |s: &mut State| {
+                s.page = Page::Settings;
+                s.settings.wipe_open = true;
+                s.settings.wipe_text = TextEdit::new("DELETE");
+                s.last_page = Page::Settings;
+                s.last_page_bot = s.display_bot();
+            }),
             ("memory", |s: &mut State| s.page = Page::Memory),
             // Memory variant M3 (master-detail) proof frames
             // (docs/built-memory/m3-*.png): main = first fact selected,
@@ -12199,7 +13056,12 @@ fn main() {
             // (docs/built8/overflow-popup.png): pinned popup proof.
             ("overflow-popup", |s: &mut State| {
                 s.sel = Sel::Session("demo-launch".into());
-                s.expanded.insert("header-menu-open".into());
+                s.expanded.insert(HEADER_MENU_KEY.into());
+            }),
+            // Profile popup open above the footer profile row
+            // (docs/built-settings-relocation/): Settings inside it.
+            ("profile-menu", |s: &mut State| {
+                s.expanded.insert(PROFILE_MENU_KEY.into());
             }),
         ],
         setup: Some(setup),
@@ -12351,6 +13213,151 @@ mod tests {
     }
 
     #[test]
+    fn confirm_wipe_sends_once_and_its_ack_resets_local_state() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        let mut s = demo_state();
+        assert!(!s.sessions.is_empty(), "demo seed has sessions to clear");
+        let (mine, peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        *s.writer.lock().unwrap() = Some(mine);
+        s.settings.wipe_open = true;
+        s.settings.wipe_text = TextEdit::new("DELETE");
+        s.page = Page::Settings;
+        settings_page::confirm_wipe(&mut s);
+        assert!(s.settings.wipe_busy, "confirm marks the wipe in flight");
+        assert_eq!(s.pending.len(), 1);
+        let req_id = s.pending.keys().next().unwrap().clone();
+        assert_eq!(s.pending[&req_id].0, "wipe_all");
+
+        // Exactly one wire line, carrying the wipe op under our req_id.
+        let mut reader = BufReader::new(peer);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(sent["op"]["type"], "wipe_all_data", "{sent}");
+        assert_eq!(sent["req_id"], req_id, "{sent}");
+
+        // A second press while busy sends nothing more.
+        let seq = s.req_seq;
+        settings_page::confirm_wipe(&mut s);
+        assert_eq!(s.req_seq, seq, "busy confirm must not resend");
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let mut extra = String::new();
+        assert!(
+            matches!(reader.read_line(&mut extra), Ok(0) | Err(_)),
+            "no second send: {extra:?}"
+        );
+
+        // The ack folds into a fresh default-wot chat home.
+        assert!(apply_message(
+            &mut s,
+            &serde_json::json!({ "type": "ack", "req_id": req_id })
+        ));
+        assert!(s.sessions.is_empty(), "sessions cleared");
+        assert!(matches!(s.sel, Sel::Draft));
+        assert_eq!(s.page, Page::Chat);
+        assert_eq!(s.bots.len(), 1);
+        assert_eq!(s.bots[0].id, "default");
+        assert!(s.bots[0].is_default);
+        assert_eq!(s.selected_bot, "default");
+        assert_eq!(s.draft_bot, "default");
+        assert!(!s.settings.wipe_busy && !s.settings.wipe_open);
+        assert_eq!(s.settings.wipe_text.text, "");
+        assert!(
+            s.error_note.contains("Everything deleted. Fresh start."),
+            "{}",
+            s.error_note
+        );
+        assert!(s.pending.is_empty(), "wipe tracking consumed");
+    }
+
+    #[test]
+    fn wipe_error_reply_unbusies_the_danger_zone() {
+        let mut s = demo_state();
+        s.pending
+            .insert("rq1".into(), ("wipe_all".to_string(), String::new()));
+        s.settings.wipe_busy = true;
+        s.settings.wipe_open = true;
+        assert!(apply_message(
+            &mut s,
+            &serde_json::json!({ "type": "error", "req_id": "rq1", "code": "internal", "message": "disk error" })
+        ));
+        assert!(!s.settings.wipe_busy, "a failed wipe must not stick busy");
+        assert!(
+            s.settings.status.contains("disk error"),
+            "footer status: {}",
+            s.settings.status
+        );
+        assert!(s.settings.status_error);
+        assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn settings_general_renders_the_danger_zone_with_its_scope_copy() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("settings-danger-zone").is_some(),
+            "danger card renders on General"
+        );
+        let title = element_text(&r, "settings-danger-title").unwrap_or_default();
+        assert!(title.contains("Debug: delete everything"), "title: {title}");
+        // The scope copy renders as wrapping rich text (no plain `.text`
+        // for the harness to read); its wording is pinned by the pure
+        // `wipe_copy_states_the_full_scope_and_what_is_kept` test, so here
+        // presence of both lines is the render assertion.
+        assert!(
+            r.find("settings-danger-deleted").is_some(),
+            "deleted-scope copy renders"
+        );
+        assert!(
+            r.find("settings-danger-kept").is_some(),
+            "kept-scope copy renders"
+        );
+        assert!(
+            settings_page::WIPE_DELETED_COPY.contains("vault secret")
+                && settings_page::WIPE_KEPT_COPY.contains("sign-in"),
+            "scope constants wired into the card"
+        );
+        assert!(
+            r.find("settings-wipe-open").is_some(),
+            "opener button present while the panel is closed"
+        );
+        assert!(
+            r.find("settings-wipe-confirm").is_none(),
+            "no confirm button before the panel opens"
+        );
+
+        // Opening the panel reveals the typed-confirm field and both
+        // actions (the confirm enable gate itself is unit-tested via
+        // `wipe_confirm_ready` / `confirm_wipe`).
+        r.update(|s, _| {
+            s.settings.wipe_open = true;
+        });
+        for _ in 0..5 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("settings-wipe-text").is_some(), "confirm field");
+        assert!(r.find("settings-wipe-confirm").is_some(), "confirm button");
+        assert!(r.find("settings-wipe-cancel").is_some(), "cancel button");
+        assert!(
+            r.find("settings-wipe-explain").is_some(),
+            "destructive explanation renders"
+        );
+    }
+
+    #[test]
     fn longest_effort_ladder_fits_basics_card() {
         fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
             r.elements()
@@ -12422,6 +13429,194 @@ mod tests {
         assert!(
             track[0] >= card[0] - 0.5 && track[0] + track[2] <= card[0] + card[2] + 0.5,
             "effort segments {track:?} fit basics card {card:?}"
+        );
+    }
+
+    #[test]
+    fn general_section_renders_editable_default_model_and_wot() {
+        // Regression ("Settings > General: I cannot change the default
+        // model or the default wot"): General used to render plain-text
+        // values only. It must render the same enabled dropdown pills
+        // as Basics — model pick is Save-gated and resets an effort the
+        // new model doesn't offer; wot pill opens its menu.
+        fn entry(id: &str, efforts: &[&str]) -> ModelEntry {
+            ModelEntry {
+                id: id.to_string(),
+                efforts: efforts.iter().map(|s| s.to_string()).collect(),
+                reasoning: true,
+                context: Some(1_000_000),
+                has_metadata: true,
+            }
+        }
+        fn settle(r: &mut Runtime<State>) {
+            for _ in 0..30 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} present"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        // Enter Settings on Basics first, let the on-open load settle,
+        // then set the fields (the load would overwrite them from disk).
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+            s.expanded.insert("settings-rail/sel/Basics".to_string());
+        });
+        settle(&mut r);
+        r.update(|s, _| {
+            s.models = vec![
+                entry("deepseek-v4.1-flash", &["low", "high", "max"]),
+                entry("kimi-k3", &[]),
+            ];
+            s.settings.default_model.text = "kimi-k3".to_string();
+            s.settings.default_effort = Some("medium".to_string());
+        });
+        settle(&mut r);
+        // Switch rail to General (also fires request_models there).
+        tap(&mut r, "settings-rail-general");
+        settle(&mut r);
+        assert!(
+            r.find("settings-val-model").is_some(),
+            "General renders the model pill"
+        );
+        assert!(
+            r.find("settings-val-wot").is_some(),
+            "General renders the wot pill"
+        );
+        // Enabled model pill: tapping opens its menu (current model
+        // first, Flash second).
+        tap(&mut r, "settings-val-model");
+        settle(&mut r);
+        assert!(
+            r.find("settings-model-menu/opt-1").is_some(),
+            "model menu opens on General"
+        );
+        tap(&mut r, "settings-model-menu/opt-1");
+        settle(&mut r);
+        assert_eq!(
+            r.state.settings.default_model.text, "deepseek-v4.1-flash",
+            "picking on General sets the (unsaved) default model"
+        );
+        assert_eq!(
+            r.state.settings.default_effort, None,
+            "medium resets to Auto for DeepSeek Flash"
+        );
+        // Enabled wot pill: tapping opens its menu.
+        tap(&mut r, "settings-val-wot");
+        settle(&mut r);
+        assert!(
+            r.find("settings-wot-menu/opt-0").is_some(),
+            "wot menu opens on General"
+        );
+    }
+
+    #[test]
+    fn rail_selection_pill_flies_behind_basics_label() {
+        // Regression ("Basic text disappears"): the rail sel-pill's matched
+        // flight lifted above the whole window, painting over the Basics
+        // icon+label for ~1s. `matched_in_place` keeps the flight in the
+        // destination's paint order, behind the label row painted after it.
+        use rune::render::{KIND_GLYPH, KIND_RECT};
+        fn basics_label_rect(r: &Runtime<State>) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| {
+                    !e.exiting
+                        && e.text.as_deref() == Some("Basics")
+                        && e.path.contains("settings-rail-basics")
+                })
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("Basics rail label present"))
+        }
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        // Open Settings on General (no rail/sel entry -> General default)
+        // and let the on-open load settle.
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        // (a) The Basics label is in the tree before the click.
+        let _ = basics_label_rect(&r);
+        let basics_item = rect_of(&r, "settings-rail-basics");
+        let (x, y) = r
+            .find("settings-rail-basics")
+            .expect("basics rail pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        // One step into the flight.
+        r.frame(1.0 / 60.0);
+        // (a) ... and still present mid-flight.
+        let label = basics_label_rect(&r);
+        // The destination pill's presented rect is still en route (not
+        // landed on Basics), so the instance below is the flying pill,
+        // not the static hover rect already sitting at the destination.
+        let pill = r
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some("sel-pill")
+                    && e.path.ends_with("settings-rail-basics/sel-pill")
+            })
+            .unwrap_or_else(|| panic!("rail sel-pill present mid-flight"))
+            .rect;
+        assert!(
+            pill[1] < basics_item[1] - 1.0,
+            "pill still flying toward Basics: pill {pill:?} basics item {basics_item:?}"
+        );
+        // (b) Instance render order: the flying BUBBLE_BOT rect emits
+        // before the first Basics glyph. Instances are device px.
+        let scale = r.env.scale;
+        let want = 0x2a as f32 / 255.0; // BUBBLE_BOT #2a2a2a
+        let pill_idx = r
+            .instances
+            .iter()
+            .position(|q| {
+                if q.params[1] != KIND_RECT {
+                    return false;
+                }
+                let a = q.fill[3].max(1e-4);
+                (q.fill[0] / a - want).abs() < 0.05
+                    && (q.fill[1] / a - want).abs() < 0.05
+                    && (q.fill[2] / a - want).abs() < 0.05
+                    && (q.rect[0] - pill[0] * scale).abs() < 2.0
+                    && (q.rect[1] - pill[1] * scale).abs() < 2.0
+                    && (q.rect[2] - pill[2] * scale).abs() < 2.0
+                    && (q.rect[3] - pill[3] * scale).abs() < 2.0
+            })
+            .unwrap_or_else(|| panic!("flying pill rect emitted at presented {pill:?}"));
+        let glyph_idx = r
+            .instances
+            .iter()
+            .position(|q| {
+                q.params[1] == KIND_GLYPH
+                    && q.rect[0] < (label[0] + label[2]) * scale
+                    && q.rect[0] + q.rect[2] > label[0] * scale
+                    && q.rect[1] < (label[1] + label[3]) * scale
+                    && q.rect[1] + q.rect[3] > label[1] * scale
+            })
+            .expect("Basics glyphs emitted mid-flight");
+        assert!(
+            pill_idx < glyph_idx,
+            "in-place pill ({pill_idx}) must emit before Basics glyphs ({glyph_idx})"
         );
     }
 
@@ -13222,6 +14417,14 @@ mod tests {
         assert_eq!(tool_step_phrase("http"), "Using the web");
         assert_eq!(
             tool_step_phrase(&label(
+                "websearch",
+                serde_json::json!({"query": "secret launch plans"})
+            )),
+            "Searching the web"
+        );
+        assert_eq!(tool_step_phrase("websearch"), "Searching the web");
+        assert_eq!(
+            tool_step_phrase(&label(
                 "mcp__github__search_code",
                 serde_json::json!({"q": "x"})
             )),
@@ -13427,6 +14630,14 @@ mod tests {
             (
                 label("secret", serde_json::json!({"action": "request"})),
                 "Using a secret",
+            ),
+            // websearch: fixed phrase, the query never appears.
+            (
+                label(
+                    "websearch",
+                    serde_json::json!({"query": "secret launch plans"}),
+                ),
+                "Searching the web",
             ),
             // unknown fallback: humanised tool name only, never the args.
             ("frobnicate now".to_string(), "Using frobnicate"),
@@ -13837,26 +15048,18 @@ mod tests {
             r.find("daemon-retry").is_some(),
             "disconnected demo shows the tiny profile-row Retry"
         );
-        // Leading edges (centre minus half the element): wot avatar 28,
-        // Settings gear box 28, profile avatar 28 — all on x26, so the
-        // gear and avatar optical centres coincide too.
+        // Settings is no longer a pinned footer row (it lives in the
+        // profile popup and the header overflow menu now).
+        assert!(r.find("settings-row").is_none(), "no Settings footer row");
+        // Leading edges (centre minus half the element): wot avatar 28
+        // and profile avatar 28 both sit on x26.
         let (wx, _) = r.find("avatar/launch-bot/28").expect("wot avatar");
-        let (sx, _) = r.find("settings-icon").expect("settings gear");
         let (px, _) = r.find("user-avatar").expect("profile avatar");
         let wot_left = wx - 14.0;
-        let settings_left = sx - 14.0;
         let profile_left = px - 14.0;
-        assert!(
-            (settings_left - wot_left).abs() < 3.0,
-            "settings gear left {settings_left} vs wot avatar left {wot_left}"
-        );
         assert!(
             (profile_left - wot_left).abs() < 3.0,
             "profile avatar left {profile_left} vs wot avatar left {wot_left}"
-        );
-        assert!(
-            (sx - px).abs() < 0.5,
-            "settings gear centre {sx} vs profile avatar centre {px}"
         );
         // Connected (fresh runtime: a direct state poke does not dirty
         // the live tree): still no banner, and no Retry button at all.
@@ -14028,6 +15231,43 @@ mod tests {
         r.state = st;
         r.frame(1.0 / 60.0);
         assert!(r.state.cur().unwrap().approvals.is_empty());
+    }
+
+    #[test]
+    fn for_session_button_only_when_session_approvable() {
+        fn set_approvable(s: &mut State, approvable: bool) {
+            if let Some(ses) = s.session_mut("demo-launch")
+                && let Some(a) = ses.approvals.first_mut()
+            {
+                // Real (non-demo) card: protocol decisions, no demo labels.
+                a.primary = None;
+                a.secondary = None;
+                a.session_approvable = approvable;
+            }
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        assert!(r.find("approval/demo-approval").is_some(), "approval card");
+        // Not session-approvable (MCP management, secret-carrying calls): the
+        // daemon would ignore "For session", so the card must not offer it.
+        r.update(|s, _| set_approvable(s, false));
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.find("approval-primary").is_some(),
+            "approve once still offered"
+        );
+        assert!(r.find("approval-deny").is_some(), "deny still offered");
+        assert!(
+            r.find("approval-session").is_none(),
+            "For session must be absent for non-approvable calls"
+        );
+        // Session-approvable: the button is there.
+        r.update(|s, _| set_approvable(s, true));
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.find("approval-session").is_some(),
+            "For session offered for approvable calls"
+        );
     }
 
     #[test]
@@ -14278,31 +15518,30 @@ mod tests {
             pos("centre-bot-pill") > pos("header") && pos("centre-bot-pill") > pos("stream-wrap"),
             "pill paints above header and transcript"
         );
-        // Still pressable at its (raised) centre: opens the centre menu,
-        // which hangs below the pill without covering the overflow
-        // button or clipping at the window top.
-        let overflow = rect_of(&r, "overflow-btn");
-        let (x, y) = r.find("centre-bot-pill").expect("pill pressable");
+        // Started session: the pill is static. A press at its aligned
+        // centre opens nothing — no chevron, menu or items, ever.
+        assert!(
+            r.find("centre-bot-chevron").is_none(),
+            "no chevron on a started session's pill"
+        );
+        let (x, y) = (pill[0] + pill[2] / 2.0, pill_cy);
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
         assert!(
-            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
-            "pill press at aligned centre opens the menu"
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "press at the aligned centre opens no menu in a session"
         );
-        for _ in 0..90 {
-            r.frame(1.0 / 60.0);
-        }
-        let menu = rect_of(&r, "centre-bot-menu");
-        let pill_bottom = pill[1] + pill[3];
+        assert!(r.find("centre-bot-menu").is_none(), "no menu card");
         assert!(
-            menu[1] >= pill_bottom - 1.0 && (menu[1] - (pill_bottom + 6.0)).abs() <= 1.0,
-            "menu hangs just under the pill: menu {menu:?} pill bottom {pill_bottom}"
+            r.find("centre-bot-item/launch-bot").is_none(),
+            "no menu items"
         );
-        assert!(menu[1] >= 0.0, "menu not clipped at window top: {menu:?}");
         assert!(
-            menu[0] + menu[2] <= overflow[0] || menu[1] >= overflow[1] + overflow[3],
-            "menu does not cover overflow button: menu {menu:?} overflow {overflow:?}"
+            r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("centre-bot-pill") && !e.exiting),
+            "static pill still present after the press"
         );
     }
 
@@ -14680,36 +15919,156 @@ mod tests {
     }
 
     #[test]
-    fn centre_pill_session_selection_starts_new_draft() {
-        // Session bot is fixed once started: selecting the current bot
-        // only closes the menu; another bot starts a new draft chat
-        // preselected with it and leaves the session untouched.
+    fn centre_pill_session_selection_is_noop() {
+        // Session bot is fixed once started and the pill is static
+        // there: selecting any bot (current or another) stays in the
+        // session and repoints nothing — no draft is created.
         let mut s = demo_state();
         assert!(matches!(s.sel, Sel::Session(_)), "demo starts in a session");
+        let sel_before = s.sel.clone();
         s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
         select_centre_bot(&mut s, "launch-bot");
-        assert!(
-            matches!(s.sel, Sel::Session(_)),
-            "same bot keeps the session"
-        );
+        assert_eq!(s.sel, sel_before, "same bot keeps the session");
         assert!(
             !s.expanded.contains(CENTRE_BOT_MENU_KEY),
             "same-bot press just closes the menu"
         );
         s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
         select_centre_bot(&mut s, "data-bot");
-        assert_eq!(s.sel, Sel::Draft, "other bot starts a new draft chat");
-        assert_eq!(s.draft_bot, "data-bot");
-        assert_eq!(s.selected_bot, "data-bot");
+        assert_eq!(s.sel, sel_before, "other bot stays in the session");
+        assert_eq!(s.draft_bot, "launch-bot", "next-chat bot unmoved");
+        assert_eq!(s.selected_bot, "launch-bot", "selected bot unmoved");
+        assert!(
+            !s.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "other-bot press just closes the menu"
+        );
         assert!(
             s.session("demo-launch")
                 .is_some_and(|x| x.bot == "launch-bot"),
             "the started session keeps its bot"
         );
+        // Toggle is likewise a no-op outside a draft.
+        toggle_centre_menu(&mut s);
+        assert!(
+            !s.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "pill toggle cannot open the menu in a session"
+        );
         // In draft, selection just repoints the next chat's bot.
-        select_centre_bot(&mut s, "media-bot");
+        s.sel = Sel::Draft;
+        select_centre_bot(&mut s, "data-bot");
         assert_eq!(s.sel, Sel::Draft);
+        assert_eq!(s.draft_bot, "data-bot");
+        assert_eq!(s.selected_bot, "data-bot");
+        select_centre_bot(&mut s, "media-bot");
         assert_eq!(s.draft_bot, "media-bot");
+    }
+
+    #[test]
+    fn centre_pill_interactive_only_in_draft() {
+        // Presence is read off the element tree (not `r.find`, which
+        // only sees pressable elements — a static pill has no press).
+        fn present(r: &Runtime<State>, key: &str) -> bool {
+            r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        }
+        fn any_item(r: &Runtime<State>) -> bool {
+            r.elements().iter().any(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("centre-bot-item/"))
+            })
+        }
+        fn runtime_for(sel: Sel, with_sub: bool) -> Runtime<State> {
+            let mut st = demo_state();
+            if with_sub {
+                let mut sub = st.session("demo-launch").expect("seed session").clone();
+                sub.id = "demo-sub-1".into();
+                sub.kind = Some("sub".into());
+                st.sessions.push(sub);
+            }
+            st.sel = sel;
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut r = Runtime::new(st, view, (1280.0, 800.0), env);
+            r.poll = Some(poll);
+            r.frame(0.0);
+            for _ in 0..5 {
+                r.frame(1.0 / 60.0);
+            }
+            r
+        }
+        // Draft: chevron present, press opens the menu with its items.
+        let mut r = runtime_for(Sel::Draft, false);
+        assert!(present(&r, "centre-bot-pill"), "draft pill present");
+        assert!(
+            present(&r, "centre-bot-chevron"),
+            "draft pill carries the dropdown chevron"
+        );
+        assert!(!present(&r, "centre-bot-menu"), "menu closed at start");
+        let (x, y) = r.find("centre-bot-pill").expect("draft pill pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "draft pill press opens the menu"
+        );
+        assert!(present(&r, "centre-bot-menu"), "draft menu mounted");
+        assert!(any_item(&r), "draft menu items mounted");
+        // Started sessions — persistent (kind None), started chat and
+        // sub alike: static pill, and a press at its centre opens
+        // nothing (no chevron, menu or items before or after).
+        for (label, id, with_sub) in [
+            ("persistent kind=None", "demo-launch", false),
+            ("started kind=chat", "demo-chat-1", false),
+            ("kind=sub", "demo-sub-1", true),
+        ] {
+            let mut r = runtime_for(Sel::Session(id.into()), with_sub);
+            assert!(
+                present(&r, "centre-bot-pill"),
+                "{label}: static pill present"
+            );
+            assert!(
+                !present(&r, "centre-bot-chevron"),
+                "{label}: no chevron"
+            );
+            assert!(!present(&r, "centre-bot-menu"), "{label}: no menu");
+            assert!(!any_item(&r), "{label}: no menu items");
+            let pill = r
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("centre-bot-pill") && !e.exiting)
+                .map(|e| e.rect)
+                .expect("pill rect");
+            let (x, y) = (pill[0] + pill[2] / 2.0, pill[1] + pill[3] / 2.0);
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+            assert!(
+                !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+                "{label}: press opens no menu"
+            );
+            assert!(
+                present(&r, "centre-bot-pill"),
+                "{label}: pill still present after press"
+            );
+            assert!(
+                !present(&r, "centre-bot-chevron"),
+                "{label}: still no chevron after press"
+            );
+            assert!(
+                !present(&r, "centre-bot-menu"),
+                "{label}: still no menu after press"
+            );
+            assert!(
+                !any_item(&r),
+                "{label}: still no menu items after press"
+            );
+        }
     }
 
     #[test]
@@ -14820,6 +16179,532 @@ mod tests {
         );
         assert!(r.find("header-menu").is_none(), "menu card gone");
         assert!(r.find("header-menu-row").is_none(), "pinned row gone");
+
+        // Settings is the last overflow item: back on Chat, reopen and
+        // press it — the generic item handler navigates and closes.
+        r.update(|s, _| s.page = Page::Chat);
+        r.frame(1.0 / 60.0);
+        let (x, y) = r.find("overflow-btn").expect("overflow button again");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains("header-menu-open"),
+            "overflow reopened"
+        );
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        let (x, y) = r.find("header-menu-Settings").expect("Settings menu item");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.page, Page::Settings, "Settings item navigates");
+        assert!(
+            !r.state.expanded.contains("header-menu-open"),
+            "Settings press closes the menu"
+        );
+        assert!(r.find("header-menu").is_none(), "menu card gone");
+    }
+
+    #[test]
+    fn profile_menu_opens_above_profile_row_and_navigates_to_settings() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        fn press(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile menu closed at rest"
+        );
+        assert!(r.find("profile-menu").is_none(), "no popup card at rest");
+        assert!(r.find("settings-row").is_none(), "no Settings footer row");
+        let footer_before = rect_of(&r, "sidebar-footer");
+        let library_before = rect_of(&r, "library-icons");
+        let user_before = rect_of(&r, "user-row");
+
+        // The nested Retry keeps its own press (chat-delete precedent
+        // for a button inside a row button): it reconnects, and does
+        // not toggle the profile popup around it.
+        press(&mut r, "daemon-retry");
+        assert!(
+            r.state.reconnect.load(std::sync::atomic::Ordering::SeqCst),
+            "Retry press ran request_reconnect"
+        );
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "Retry press does not toggle the profile menu"
+        );
+        assert!(r.find("profile-menu").is_none(), "no popup after Retry");
+
+        // Profile press opens the popup; a second press toggles it shut.
+        press(&mut r, "user-row");
+        assert!(
+            r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile press opens the popup"
+        );
+        assert!(r.find("profile-menu").is_some(), "popup card mounted");
+        assert!(
+            r.find("profile-menu-Settings").is_some(),
+            "Settings item mounted in the popup"
+        );
+        assert!(
+            r.find("profile-menu-icon-Settings").is_some(),
+            "Settings item carries the 16px gear icon"
+        );
+        press(&mut r, "user-row");
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "second profile press toggles the popup shut"
+        );
+        assert!(r.find("profile-menu").is_none(), "popup card gone");
+
+        // Reopen and settle: the card sits above the profile row with
+        // the footer rows exactly where they were (zero layout shift).
+        press(&mut r, "user-row");
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        let card = rect_of(&r, "profile-menu");
+        assert!(
+            card[1] < user_before[1],
+            "popup card above the profile row: {card:?} vs {user_before:?}"
+        );
+        assert!(
+            card[1] + card[3] <= user_before[1] + 1.0,
+            "popup card bottom clears the profile row top: {card:?}"
+        );
+        assert!((card[2] - 220.0).abs() < 1.0, "popup width 220: {card:?}");
+        assert_eq!(
+            rect_of(&r, "sidebar-footer"),
+            footer_before,
+            "footer unmoved with the popup open"
+        );
+        assert_eq!(
+            rect_of(&r, "library-icons"),
+            library_before,
+            "Library row unmoved with the popup open"
+        );
+        assert_eq!(
+            rect_of(&r, "user-row"),
+            user_before,
+            "profile row unmoved with the popup open"
+        );
+
+        // Mutual exclusion, both directions: opening the ⋯ menu
+        // closes the profile popup, and vice versa.
+        press(&mut r, "overflow-btn");
+        assert!(
+            r.state.expanded.contains("header-menu-open"),
+            "overflow press opens its menu"
+        );
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "opening the overflow menu closes the profile popup"
+        );
+        assert!(r.find("profile-menu").is_none(), "profile card gone");
+        press(&mut r, "user-row");
+        assert!(
+            r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile press reopens the popup"
+        );
+        assert!(
+            !r.state.expanded.contains("header-menu-open"),
+            "opening the profile popup closes the overflow menu"
+        );
+        assert!(r.find("header-menu").is_none(), "overflow card gone");
+
+        // The Settings item navigates and closes both menu keys.
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        press(&mut r, "profile-menu-Settings");
+        assert_eq!(r.state.page, Page::Settings, "Settings item navigates");
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "Settings press closes the profile popup"
+        );
+        assert!(
+            !r.state.expanded.contains("header-menu-open"),
+            "Settings press leaves the overflow menu closed"
+        );
+        assert!(r.find("profile-menu").is_none(), "popup card gone");
+    }
+
+    #[test]
+    fn profile_menu_closes_on_outside_press_and_root_escape() {
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        tap(&mut r, "user-row");
+        assert!(
+            r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile press opens the popup"
+        );
+        // Outside press on a sidebar bot row: the popup dismisses AND
+        // the row's own action still runs (non-blocking observer).
+        tap(&mut r, "botrow/data-bot");
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "outside press dismisses the profile popup"
+        );
+        assert!(r.find("profile-menu").is_none(), "popup card gone");
+        assert_eq!(r.state.draft_bot, "data-bot", "target below still acted");
+        // Root Escape fallback closes it too (composer focused, so the
+        // key reaches the root preview hook).
+        tap(&mut r, "user-row");
+        assert!(
+            r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile press reopens the popup"
+        );
+        r.update(|_s, tx| tx.focus("composer", false));
+        r.frame(1.0 / 60.0);
+        composer_key(&mut r, Key::Escape);
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "root Escape closes the profile popup"
+        );
+        assert!(r.find("profile-menu").is_none(), "popup card gone");
+    }
+
+    #[test]
+    fn overflow_outside_press_dismisses_nonblocking_and_trigger_toggles() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        tap(&mut r, "overflow-btn");
+        assert!(
+            r.state.expanded.contains(HEADER_MENU_KEY),
+            "overflow press opens the menu"
+        );
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        // Press on the card's own padding: still open.
+        let card = rect_of(&r, "header-menu");
+        r.pointer_down(card[0] + 3.0, card[1] + 3.0);
+        r.pointer_up(card[0] + 3.0, card[1] + 3.0);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(HEADER_MENU_KEY),
+            "press inside the card keeps it open"
+        );
+        // Trigger press while open closes (no close-then-reopen), and
+        // pressing it again reopens.
+        tap(&mut r, "overflow-btn");
+        assert!(
+            !r.state.expanded.contains(HEADER_MENU_KEY),
+            "trigger press while open closes"
+        );
+        assert!(r.find("header-menu").is_none(), "card gone");
+        tap(&mut r, "overflow-btn");
+        assert!(
+            r.state.expanded.contains(HEADER_MENU_KEY),
+            "trigger press while closed reopens"
+        );
+        // Outside press on a sidebar bot row: the menu dismisses AND
+        // the row's own action still runs (non-blocking observer).
+        tap(&mut r, "botrow/data-bot");
+        assert!(
+            !r.state.expanded.contains(HEADER_MENU_KEY),
+            "outside press dismisses the menu"
+        );
+        assert!(
+            r.find("header-menu").is_none(),
+            "card gone after outside press"
+        );
+        assert_eq!(r.state.draft_bot, "data-bot", "target below still acted");
+    }
+
+    #[test]
+    fn root_escape_closes_header_menu_with_composer_focused() {
+        let mut r = rt();
+        r.frame(0.0);
+        focus_composer_via_pointer(&mut r);
+        let (x, y) = r.find("overflow-btn").expect("overflow button");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(HEADER_MENU_KEY),
+            "menu open before Escape"
+        );
+        // Return focus to the composer without a pointer press (an
+        // outside press would dismiss the menu first).
+        r.update(|_s, tx| tx.focus("composer", false));
+        r.frame(1.0 / 60.0);
+        composer_key(&mut r, Key::Escape);
+        assert!(
+            !r.state.expanded.contains(HEADER_MENU_KEY),
+            "root Escape fallback closes the header menu"
+        );
+        assert!(r.find("header-menu").is_none(), "card gone");
+        assert_eq!(
+            r.state.cur().unwrap().status,
+            "running",
+            "Escape was consumed by the menu, not the stop/recall fallback"
+        );
+    }
+
+    #[test]
+    fn centre_menu_outside_trigger_and_escape_in_draft() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        centre_menu_open_draft(&mut r);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        // Card padding press: still open.
+        let card = rect_of(&r, "centre-bot-menu");
+        r.pointer_down(card[0] + 3.0, card[1] + 3.0);
+        r.pointer_up(card[0] + 3.0, card[1] + 3.0);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "press inside the card keeps it open"
+        );
+        // Outside press (empty header strip): closes.
+        r.pointer_down(600.0, 28.0);
+        r.pointer_up(600.0, 28.0);
+        r.frame(1.0 / 60.0);
+        assert!(
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "outside press closes the centre menu"
+        );
+        // Trigger press while open closes without reopening; again reopens.
+        tap(&mut r, "centre-bot-pill");
+        assert!(
+            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "pill press reopens"
+        );
+        tap(&mut r, "centre-bot-pill");
+        assert!(
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "pill press while open closes (no reopen)"
+        );
+        // Esc in the search field still closes (innermost handler).
+        tap(&mut r, "centre-bot-pill");
+        centre_key(&mut r, Key::Escape);
+        assert!(
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "search-field Escape closes"
+        );
+        assert!(r.state.draft.focused, "composer regains focus");
+    }
+
+    #[test]
+    fn settings_dropdown_outside_trigger_and_escape() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+            s.expanded.insert("settings-rail/sel/Basics".to_string());
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        r.update(|s, _| {
+            s.settings.default_model.text = "kimi-k3".to_string();
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        tap(&mut r, "settings-val-model");
+        assert!(
+            r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
+            "pill press opens the model dropdown"
+        );
+        assert!(r.find("settings-model-menu").is_some(), "menu card mounted");
+        // Card padding press: still open.
+        let card = rect_of(&r, "settings-model-menu");
+        r.pointer_down(card[0] + 3.0, card[1] + 3.0);
+        r.pointer_up(card[0] + 3.0, card[1] + 3.0);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
+            "press inside the card keeps it open"
+        );
+        // Pill press while open closes (exempt band + toggle, no reopen).
+        tap(&mut r, "settings-val-model");
+        assert!(
+            !r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
+            "pill press while open closes"
+        );
+        // Root Esc fallback closes it: the handler itself (the
+        // runtime dispatch through a focused ancestor is proven by
+        // `root_escape_closes_header_menu_with_composer_focused`;
+        // the settings pill does not take kit focus on tap here).
+        tap(&mut r, "settings-val-model");
+        assert!(
+            r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
+            "dropdown reopened"
+        );
+        let mut tx = Tx::default();
+        let consumed = root_preview_key(
+            &mut r.state,
+            &rune::KeyEvent {
+                key: Key::Escape,
+                mods: rune::Mods::default(),
+            },
+            &mut tx,
+        );
+        assert!(consumed, "root Esc consumes for a settings dropdown");
+        assert!(
+            !r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
+            "root Escape closes the settings dropdown"
+        );
+        // Outside press on a sidebar bot row dismisses and still acts.
+        tap(&mut r, "settings-val-model");
+        tap(&mut r, "botrow/data-bot");
+        assert!(
+            !r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
+            "outside press dismisses the dropdown"
+        );
+        assert_eq!(r.state.draft_bot, "data-bot", "target below still acted");
+    }
+
+    #[test]
+    fn models_panel_label_toggle_and_outside_press_and_usage_outside() {
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        fn settle(r: &mut Runtime<State>) {
+            for _ in 0..30 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.draft_model = Some("kimi-k3".to_string());
+            open_panel(s, MODELS_PANEL_KEY);
+        });
+        settle(&mut r);
+        assert!(panel_is_open(&r.state), "models panel open");
+        assert!(
+            r.find("composer-model-label").is_some(),
+            "model label rendered"
+        );
+        // Label press while open closes via its toggle (observer
+        // exempts the label band — no close-then-reopen).
+        tap(&mut r, "composer-model-label");
+        settle(&mut r);
+        assert!(!panel_is_open(&r.state), "label press while open closes");
+        tap(&mut r, "composer-model-label");
+        settle(&mut r);
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "label press while closed reopens"
+        );
+        // Outside press on a sidebar bot row dismisses and still acts.
+        tap(&mut r, "botrow/data-bot");
+        assert!(!panel_is_open(&r.state), "outside press closes the panel");
+        assert_eq!(r.state.draft_bot, "data-bot", "target below still acted");
+        // Usage panel: same observer treatment.
+        r.update(|s, _| open_panel(s, USAGE_PANEL_KEY));
+        settle(&mut r);
+        assert!(
+            r.state.expanded.contains(USAGE_PANEL_KEY),
+            "usage panel open"
+        );
+        r.pointer_down(600.0, 28.0);
+        r.pointer_up(600.0, 28.0);
+        r.frame(1.0 / 60.0);
+        assert!(!panel_is_open(&r.state), "outside press closes usage panel");
+    }
+
+    #[test]
+    fn composer_popup_outside_press_dismisses_field_band_exempt() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        composer_type(&mut r, "/");
+        assert!(popup_open(&r.state).is_some(), "slash popup open");
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("slash-popup").is_some(), "popup card mounted");
+        // Pressing into the composer field (field band below the
+        // card) keeps the popup.
+        let (x, y) = r.find("composer").expect("composer field");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            popup_open(&r.state).is_some(),
+            "field press keeps the popup open"
+        );
+        // Outside press dismisses for this query (Esc semantics).
+        r.pointer_down(600.0, 28.0);
+        r.pointer_up(600.0, 28.0);
+        r.frame(1.0 / 60.0);
+        assert!(popup_open(&r.state).is_none(), "outside press dismisses");
+        assert_eq!(
+            r.state.popup_dismissed.as_deref(),
+            Some("c:"),
+            "dismissed for the current trigger query"
+        );
+        assert_eq!(r.state.draft.text, "/", "draft text untouched");
     }
 
     /// Open the centre-bot menu in draft state via a real pill press.
@@ -16057,6 +17942,90 @@ mod tests {
     }
 
     #[test]
+    fn picker_default_comes_from_botinfo_when_settings_never_loaded() {
+        // Regression ("New chat → /models shows Kimi K3 as default even
+        // though Settings shows DeepSeek"): the daemon broadcasts the
+        // saved model in BotInfo.model_role_default on every list_bots,
+        // but the desktop Bot used to discard it, so the picker fell
+        // back to kimi-k3 until Settings was opened. With EMPTY local
+        // settings text, the BotInfo value must drive effective/chosen/
+        // first (and thereby the Default badge, which compares to
+        // effective in `models_panel`).
+        let mut s = demo_state();
+        assert!(s.settings.default_model.text.is_empty());
+        apply_bots(
+            &mut s,
+            &[serde_json::json!({
+                "id": "default",
+                "model_role_default": "deepseek-v4.1-flash",
+                "agents_md": "",
+                "is_default": true
+            })],
+        );
+        assert_eq!(
+            effective_default_model(&s),
+            "deepseek-v4.1-flash",
+            "BotInfo wins over empty settings text"
+        );
+        assert_eq!(picker_chosen_model(&s), "deepseek-v4.1-flash");
+        assert_eq!(
+            model_picker_options(&s)[0],
+            "deepseek-v4.1-flash",
+            "picker lists the effective default first"
+        );
+        // BotInfo still wins over a (stale/unloaded) settings text.
+        s.settings.default_model.text = "kimi-k3".to_string();
+        assert_eq!(effective_default_model(&s), "deepseek-v4.1-flash");
+        // Without a BotInfo value, the settings text is the fallback…
+        let mut s2 = demo_state();
+        s2.settings.default_model.text = "glm-5.4".to_string();
+        assert_eq!(effective_default_model(&s2), "glm-5.4");
+        // …and with neither, the built-in kimi-k3.
+        let s3 = demo_state();
+        assert_eq!(effective_default_model(&s3), "kimi-k3");
+    }
+
+    #[test]
+    fn opening_picker_before_settings_reloads_and_sanitizes_effort() {
+        // `open_panel` reloads the saved defaults before asking for
+        // models, so the armed picker effort is sanitized against the
+        // effective (Flash, via BotInfo) model even though Settings was
+        // never opened: xhigh drops to Auto, high is kept. BotInfo
+        // precedence makes this independent of the on-disk file the
+        // reload reads.
+        let mut s = demo_state();
+        apply_bots(
+            &mut s,
+            &[serde_json::json!({
+                "id": "default",
+                "model_role_default": "deepseek-v4.1-flash",
+                "agents_md": "",
+                "is_default": true
+            })],
+        );
+        s.models = vec![ModelEntry {
+            id: "deepseek-v4.1-flash".to_string(),
+            efforts: vec!["low".to_string(), "high".to_string(), "max".to_string()],
+            reasoning: true,
+            context: Some(1_000_000),
+            has_metadata: true,
+        }];
+        s.draft_effort = Some("xhigh".to_string());
+        open_panel(&mut s, MODELS_PANEL_KEY);
+        assert_eq!(
+            s.draft_effort, None,
+            "xhigh not offered by Flash resets to Auto on picker open"
+        );
+        s.draft_effort = Some("high".to_string());
+        open_panel(&mut s, MODELS_PANEL_KEY);
+        assert_eq!(
+            s.draft_effort.as_deref(),
+            Some("high"),
+            "supported high kept on picker open"
+        );
+    }
+
+    #[test]
     fn send_clears_one_shot_model_and_effort() {
         let mut s = demo_state();
         s.draft = TextEdit::new("hello there");
@@ -16434,9 +18403,10 @@ mod tests {
             r.frame(1.0 / 60.0);
             r.frame(1.0 / 60.0);
         }
-        // Picker order: effective default (kimi-k3) first, then the
-        // daemon list deduped: [kimi-k3, deepseek-v4.1-flash,
-        // deepseek-v4-pro]; flash thinking = [Auto, Low, High, Max].
+        // Picker order: effective default first, then the daemon list
+        // deduped (the effective default is the saved/BotInfo model,
+        // so Flash's index varies — assertions compute it); flash
+        // thinking = [Auto, Low, High, Max].
         let mut r = rt();
         r.frame(0.0);
         r.update(|s, _| {
@@ -16497,7 +18467,13 @@ mod tests {
             Some("deepseek-v4.1-flash"),
             "Back keeps the provisional model"
         );
-        assert_eq!(r.state.model_sel, Some(1), "picked row highlighted");
+        assert_eq!(
+            r.state.model_sel,
+            model_picker_options(&r.state)
+                .iter()
+                .position(|m| m == "deepseek-v4.1-flash"),
+            "picked row highlighted (its index follows the effective default)"
+        );
         assert!(r.state.model_query.focused, "search regains focus");
         settle(&mut r);
         assert!(
@@ -16515,7 +18491,13 @@ mod tests {
         settle(&mut r);
         tap(&mut r, "model-back");
         assert_eq!(r.state.model_step, ModelPickerStep::Models, "Back button");
-        assert_eq!(r.state.model_sel, Some(1), "picked row highlighted");
+        assert_eq!(
+            r.state.model_sel,
+            model_picker_options(&r.state)
+                .iter()
+                .position(|m| m == "deepseek-v4.1-flash"),
+            "picked row highlighted (its index follows the effective default)"
+        );
         // Re-advance and click Auto: closes, effort absent, composer focused.
         composer_key(&mut r, Key::Enter);
         assert_eq!(r.state.model_step, ModelPickerStep::Thinking);
@@ -17301,6 +19283,136 @@ mod tests {
     }
 
     #[test]
+    fn transcript_window_start_snaps_down_to_user_boundary() {
+        // Alternating user/assistant, 100 items: target 40 is a user item.
+        let alternating: Vec<Item> = (0..100)
+            .map(|i| {
+                if i % 2 == 0 {
+                    t_user(&format!("msg/u{i}"))
+                } else {
+                    t_asst(&format!("msg/a{i}"), "x")
+                }
+            })
+            .collect();
+        assert_eq!(transcript_window_start(&alternating, 60), 40);
+        // Target 40 is an assistant item: snap down to the user at 38 so
+        // the straddling turn stays whole (window holds 62 items).
+        let sparse: Vec<Item> = (0..100)
+            .map(|i| {
+                if [0usize, 38, 90].contains(&i) {
+                    t_user(&format!("msg/u{i}"))
+                } else {
+                    t_asst(&format!("msg/a{i}"), "x")
+                }
+            })
+            .collect();
+        assert_eq!(transcript_window_start(&sparse, 60), 38);
+        // No user items at all: full transcript renders.
+        let no_user: Vec<Item> = (0..100)
+            .map(|i| t_asst(&format!("msg/a{i}"), "x"))
+            .collect();
+        assert_eq!(transcript_window_start(&no_user, 60), 0);
+        // Already fits (exactly `keep`, fewer, empty): full.
+        assert_eq!(transcript_window_start(&alternating[..60], 60), 0);
+        assert_eq!(transcript_window_start(&alternating[..59], 60), 0);
+        assert_eq!(transcript_window_start(&[], 60), 0);
+    }
+
+    #[test]
+    fn expanded_window_start_steps_to_zero_and_stops() {
+        let alternating: Vec<Item> = (0..500)
+            .map(|i| {
+                if i % 2 == 0 {
+                    t_user(&format!("msg/u{i}"))
+                } else {
+                    t_asst(&format!("msg/a{i}"), "x")
+                }
+            })
+            .collect();
+        let mut from = transcript_window_start(&alternating, 60);
+        assert_eq!(from, 440);
+        while from > 0 {
+            let next = expanded_window_start(&alternating, from, 60);
+            assert!(next < from, "expand always progresses: {from} -> {next}");
+            from = next;
+        }
+        assert_eq!(from, 0);
+        assert_eq!(
+            expanded_window_start(&alternating, 0, 60),
+            0,
+            "0 is a fixed point"
+        );
+        assert_eq!(
+            expanded_window_start(&alternating, 40, 0),
+            40,
+            "a zero step never moves"
+        );
+        // Snap: from 100 the target 40 is an assistant item -> user at 38.
+        let sparse: Vec<Item> = (0..200)
+            .map(|i| {
+                if [0usize, 38, 90].contains(&i) {
+                    t_user(&format!("msg/u{i}"))
+                } else {
+                    t_asst(&format!("msg/a{i}"), "x")
+                }
+            })
+            .collect();
+        assert_eq!(expanded_window_start(&sparse, 100, 60), 38);
+        // No user at/before the target: expand reaches the top (0).
+        let late_user: Vec<Item> = (0..200)
+            .map(|i| {
+                if i == 90 {
+                    t_user("msg/u90")
+                } else {
+                    t_asst(&format!("msg/a{i}"), "x")
+                }
+            })
+            .collect();
+        assert_eq!(expanded_window_start(&late_user, 100, 60), 0);
+    }
+
+    #[test]
+    fn snapshot_fold_sets_the_transcript_window() {
+        use serde_json::json;
+        let mut s = demo_state();
+        let messages: Vec<serde_json::Value> = (0..250)
+            .flat_map(|i| {
+                [
+                    json!({"turn": format!("t{i}"), "role": "user", "text": "q"}),
+                    json!({"turn": format!("t{i}"), "role": "assistant", "text": "a"}),
+                ]
+            })
+            .collect();
+        apply_snapshot(
+            &mut s,
+            &json!({ "id": "demo-launch", "bot": "launch-bot", "status": "idle",
+                "messages": messages, "pending_approvals": [], "notices": [],
+                "pending_secrets": [], "queue": [] }),
+        );
+        let ses = s.session("demo-launch").expect("session");
+        assert_eq!(ses.items.len(), 500);
+        assert_eq!(
+            ses.visible_from, 440,
+            "snapshot snaps to the last user boundary at/before len-60"
+        );
+        assert!(
+            matches!(ses.items[ses.visible_from], Item::User { .. }),
+            "window starts on a user row"
+        );
+        // A short re-snapshot resets to the full transcript.
+        apply_snapshot(
+            &mut s,
+            &json!({ "id": "demo-launch", "bot": "launch-bot", "status": "idle",
+                "messages": [
+                    { "turn": "t1", "role": "user", "text": "hi" },
+                    { "turn": "t1", "role": "assistant", "text": "hello" }
+                ],
+                "pending_approvals": [], "notices": [], "pending_secrets": [], "queue": [] }),
+        );
+        assert_eq!(s.session("demo-launch").expect("session").visible_from, 0);
+    }
+
+    #[test]
     fn bottom_spacer_height_tiers() {
         // Measured viewport: spacer is viewport − the 56 px anchor gap.
         assert_eq!(bottom_spacer_height(Some(800.0)), 744.0);
@@ -17423,6 +19535,23 @@ mod tests {
         keyed_rect(r, BOTTOM_SPACER_KEY).expect("bottom spacer stays mounted")[3]
     }
 
+    /// Load a transcript of `pairs` exchanges into demo-launch behind the
+    /// client window (as `apply_snapshot` would leave it) and settle pinned.
+    fn load_windowed_a(r: &mut Runtime<State>, pairs: usize) {
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.items = long_transcript("a", pairs);
+                ses.visible_from = transcript_window_start(&ses.items, TRANSCRIPT_WINDOW_ITEMS);
+                ses.approvals.clear();
+                ses.secrets.clear();
+                ses.status = "idle".into();
+                ses.streaming_turn = None;
+            }
+            s.sel = Sel::Session("demo-launch".into());
+        });
+        scroll_frames(r);
+    }
+
     /// Load the long transcript into demo-launch and settle pinned.
     fn load_long_a(r: &mut Runtime<State>) {
         r.update(|s, _| {
@@ -17436,6 +19565,242 @@ mod tests {
             s.sel = Sel::Session("demo-launch".into());
         });
         scroll_frames(r);
+    }
+
+    #[test]
+    fn windowed_transcript_renders_sentinel_and_only_window_rows() {
+        let mut r = rt();
+        load_windowed_a(&mut r, 250); // 500 items; window starts at user u220
+        assert_eq!(
+            r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from,
+            440
+        );
+        assert!(
+            has_key(&r, "load-earlier/demo-launch"),
+            "sentinel pill mounted above the window"
+        );
+        assert!(has_key(&r, "urow/msg/a-u220"), "first window row mounted");
+        assert!(
+            !has_key(&r, "urow/msg/a-u219"),
+            "row just above the window is not built"
+        );
+        assert!(
+            !has_key(&r, "urow/msg/a-u0"),
+            "old rows are not built in the windowed view"
+        );
+        assert!(has_key(&r, "msg/a-a249"), "latest reply still mounted");
+
+        // One expand step (the sentinel pill's `on_press` calls this same
+        // `expand_earlier` with its Tx): the window walks back 60 items.
+        r.update(expand_earlier);
+        scroll_frames(&mut r);
+        assert_eq!(
+            r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from,
+            380
+        );
+        assert!(has_key(&r, "urow/msg/a-u219"), "earlier row now built");
+        assert!(has_key(&r, "urow/msg/a-u190"), "new first row built");
+        assert!(!has_key(&r, "urow/msg/a-u189"), "still above the window");
+        assert!(
+            has_key(&r, "load-earlier/demo-launch"),
+            "sentinel remains while earlier rows remain"
+        );
+
+        // Expanding to the top removes the sentinel and builds row zero.
+        for _ in 0..12 {
+            if r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from
+                == 0
+            {
+                break;
+            }
+            r.update(expand_earlier);
+            scroll_frames(&mut r);
+        }
+        assert_eq!(
+            r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from,
+            0
+        );
+        assert!(
+            !has_key(&r, "load-earlier/demo-launch"),
+            "sentinel absent at full transcript"
+        );
+        assert!(has_key(&r, "urow/msg/a-u0"), "first row built at full");
+    }
+
+    #[test]
+    fn expand_earlier_anchors_first_old_row_when_scrolled_up() {
+        let mut r = rt();
+        load_windowed_a(&mut r, 60); // 120 items; window starts at user u30
+        let key = "messages/demo-launch";
+        settle_frames(&mut r, 30);
+        assert_eq!(
+            r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from,
+            60
+        );
+        // Scroll up mid-transcript: stick detached, not at the bottom.
+        wheel_settled(&mut r, key, 400.0, 2);
+        let (mid, _) = scroll_y(&r, key);
+        let guard = guard_landing(&r, key);
+        assert!(
+            mid < guard - 100.0,
+            "scrolled up before expand: mid {mid}, guard {guard}"
+        );
+        let first_old = "urow/msg/a-u30";
+        assert!(has_key(&r, first_old), "first window row mounted");
+
+        r.update(expand_earlier);
+        // Bounded settle for the anchor glide: the previously-first row
+        // lands exactly the sentinel gap below the viewport top.
+        let mut landed = false;
+        for _ in 0..600 {
+            r.frame(1.0 / 60.0);
+            if let (Some(vp), Some(row)) = (keyed_rect(&r, key), keyed_rect(&r, first_old)) {
+                if (row[1] - (vp[1] + LOAD_EARLIER_ANCHOR_GAP)).abs() < 1.5 {
+                    landed = true;
+                    break;
+                }
+            }
+        }
+        assert!(landed, "anchor glide landed the first-old row");
+        let vp = keyed_rect(&r, key).expect("viewport");
+        let row = keyed_rect(&r, first_old).expect("first-old row");
+        assert!(
+            (row[1] - (vp[1] + LOAD_EARLIER_ANCHOR_GAP)).abs() < 1.5,
+            "first-old row preserved at viewport top + gap: row {row:?}, viewport {vp:?}"
+        );
+        assert_eq!(
+            r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from,
+            0,
+            "one 60-step from 60 reaches the top"
+        );
+    }
+
+    #[test]
+    fn expand_earlier_at_pinned_bottom_does_not_yank_viewport() {
+        let mut r = rt();
+        load_windowed_a(&mut r, 60);
+        let key = "messages/demo-launch";
+        settle_frames(&mut r, 30);
+        let (off0, _) = scroll_y(&r, key);
+        let guard0 = guard_landing(&r, key);
+        assert!(
+            (off0 - guard0).abs() < 4.0,
+            "pinned at the guard landing before expand: off {off0}, guard {guard0}"
+        );
+
+        r.update(expand_earlier);
+        scroll_frames(&mut r);
+        settle_frames(&mut r, 60);
+        assert_eq!(
+            r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from,
+            0
+        );
+        let (off1, _) = scroll_y(&r, key);
+        let guard1 = guard_landing(&r, key);
+        assert!(
+            (off1 - guard1).abs() < 4.0,
+            "expansion at the bottom followed stick-bottom, no anchor yank: off {off1}, guard {guard1}"
+        );
+        let vp = keyed_rect(&r, key).expect("viewport");
+        let last = keyed_rect(&r, "msg/a-a59").expect("latest reply");
+        assert!(
+            last[1] >= vp[1] - 1.0 && last[1] + last[3] <= vp[1] + vp[3] + 1.0,
+            "latest reply still in viewport after pinned expand: last {last:?}, viewport {vp:?}"
+        );
+        let first_old = keyed_rect(&r, "urow/msg/a-u30").expect("formerly-first row");
+        assert!(
+            first_old[1] + first_old[3] <= vp[1] + 1.0,
+            "formerly-first row stayed above the viewport (not anchored to top): row {first_old:?}, viewport {vp:?}"
+        );
+    }
+
+    #[test]
+    fn manual_scroll_to_top_auto_expands_window() {
+        let mut r = rt();
+        load_windowed_a(&mut r, 120); // 240 items; window starts at user u90
+        let key = "messages/demo-launch";
+        settle_frames(&mut r, 30);
+        let initial = r
+            .state
+            .session("demo-launch")
+            .expect("session")
+            .visible_from;
+        assert_eq!(initial, 180);
+        // Wheel up toward the top (bounded): the manual near-top trigger
+        // must expand at least one step without any pill press.
+        let mut expanded = false;
+        for _ in 0..60 {
+            wheel_settled(&mut r, key, 400.0, 1);
+            let now = r
+                .state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from;
+            if now < initial {
+                expanded = true;
+                break;
+            }
+        }
+        assert!(expanded, "scrolling to the top auto-expanded the window");
+        let now = r
+            .state
+            .session("demo-launch")
+            .expect("session")
+            .visible_from;
+        assert_eq!(now, 120, "exactly one latched step per arrival at top");
+    }
+
+    #[test]
+    fn windowed_element_count_stays_flat_as_transcript_grows() {
+        fn counts(pairs: usize) -> (usize, usize) {
+            let mut r = rt();
+            load_windowed_a(&mut r, pairs);
+            let elements = r.elements();
+            let urows = elements
+                .iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("urow/msg/a-u"))
+                })
+                .count();
+            (elements.len(), urows)
+        }
+        let (small_total, small_urows) = counts(250); // 500 items
+        let (big_total, big_urows) = counts(1000); // 2000 items
+        assert_eq!(small_urows, 30, "500-item session builds one window");
+        assert_eq!(big_urows, 30, "2000-item session builds the same window");
+        assert!(
+            (big_total as i64 - small_total as i64).abs() < 300,
+            "built element count stays ~constant as the transcript grows: \
+             500 items -> {small_total} elements, 2000 items -> {big_total}"
+        );
+        assert!(
+            big_total < 4_000,
+            "2000-item session builds a window, not the transcript: {big_total} elements"
+        );
     }
 
     #[test]
@@ -18242,6 +20607,53 @@ mod tests {
     }
 
     #[test]
+    fn open_bot_prefers_awaiting_approval_then_newest_main() {
+        use serde_json::json;
+        let mut s = demo_state();
+        s.demo = false;
+        let v = json!([
+            { "id": "main-old", "bot": "data-bot", "status": "idle", "updated_at_ms": 100 },
+            { "id": "main-new", "bot": "data-bot", "status": "idle", "peer": null, "updated_at_ms": 300 },
+            { "id": "peer-legacy", "bot": "data-bot", "status": "awaiting_approval", "peer": "launch-bot", "updated_at_ms": 200 },
+            { "id": "chat-newest", "bot": "data-bot", "status": "idle", "kind": "chat", "updated_at_ms": 900 },
+            { "id": "run-newest", "bot": "data-bot", "status": "awaiting_approval", "kind": "sub", "updated_at_ms": 1000 },
+        ]);
+        apply_sessions(&mut s, v.as_array().expect("sessions array"));
+        // `peer` folds in from the summary; mains have none.
+        assert_eq!(
+            s.session("peer-legacy").unwrap().peer.as_deref(),
+            Some("launch-bot")
+        );
+        assert_eq!(s.session("main-new").unwrap().peer, None);
+        // Runs are not chats: the sub session was not folded in at all.
+        assert!(s.session("run-newest").is_none());
+
+        // Awaiting approval wins — even a legacy peer session, even over a
+        // newer main and the newest chat.
+        open_bot(&mut s, "data-bot");
+        assert_eq!(s.sel, Sel::Session("peer-legacy".into()));
+
+        // Paused-for-approval counts as awaiting too.
+        {
+            let ses = s.session_mut("peer-legacy").unwrap();
+            ses.status = "paused".into();
+            ses.paused_reason = Some("needs_approval".into());
+        }
+        open_bot(&mut s, "data-bot");
+        assert_eq!(s.sel, Sel::Session("peer-legacy".into()));
+
+        // Once answered, the newest non-peer main wins (not the peer, not
+        // the newer chat).
+        {
+            let ses = s.session_mut("peer-legacy").unwrap();
+            ses.status = "idle".into();
+            ses.paused_reason = None;
+        }
+        open_bot(&mut s, "data-bot");
+        assert_eq!(s.sel, Sel::Session("main-new".into()));
+    }
+
+    #[test]
     fn sending_in_bottom_chat_bumps_it_to_top_of_chats() {
         fn row_y(r: &Runtime<State>, key: &str) -> f32 {
             r.elements()
@@ -18286,6 +20698,271 @@ mod tests {
             sent_y < newer_y,
             "sent chat bumps to the top of Chats: sent {sent_y}, newer {newer_y}"
         );
+    }
+
+    /// Seed `n` chats (`seed-chat-00000` newest … last oldest) plus the
+    /// demo launch session, selected, so no chat starts selected (which
+    /// would reveal-scroll the list on first mount).
+    fn seed_chats(r: &mut Runtime<State>, n: usize) {
+        r.update(|s, _| {
+            s.sessions.retain(|x| x.id == "demo-launch");
+            for i in 0..n {
+                let mut ses = Session::default();
+                ses.id = format!("seed-chat-{i:05}");
+                ses.bot = "launch-bot".into();
+                ses.kind = Some("chat".into());
+                ses.title = Some(format!("Seed chat {i}"));
+                ses.status = "idle".into();
+                ses.updated_at_ms = 10_000_000 - (i as i64) * 1_000;
+                s.sessions.push(ses);
+            }
+            s.sel = Sel::Session("demo-launch".into());
+        });
+    }
+
+    fn mounted_chat_rows(r: &Runtime<State>) -> usize {
+        r.elements()
+            .iter()
+            .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("chat/")))
+            .count()
+    }
+
+    #[test]
+    fn sidebar_chats_virtualize_to_the_viewport() {
+        let mut counts = Vec::new();
+        for n in [2_000usize, 5_000] {
+            let mut r = rt();
+            seed_chats(&mut r, n);
+            settle_frames(&mut r, 120);
+            let mounted = mounted_chat_rows(&r);
+            assert!(
+                mounted > 0 && mounted <= 150,
+                "{n} chats mount {mounted} rows (viewport + overscan only)"
+            );
+            assert!(has_key(&r, "chat/seed-chat-00000"), "top row mounted");
+            assert!(
+                !has_key(&r, &format!("chat/seed-chat-{:05}", n / 2)),
+                "mid-list row is not built"
+            );
+            counts.push(mounted);
+        }
+        assert!(
+            (counts[0] as i64 - counts[1] as i64).abs() <= 8,
+            "mounted rows are invariant in the seed size: {counts:?}"
+        );
+    }
+
+    #[test]
+    fn bumping_an_offscreen_chat_does_not_move_the_sidebar_anchor() {
+        let mut r = rt();
+        seed_chats(&mut r, 500);
+        settle_frames(&mut r, 60);
+        r.update(|_, tx| tx.scroll_to_instant("sidebar-scroll", 0.0, 6_000.0));
+        settle_frames(&mut r, 60);
+        let scroller = keyed_rect(&r, "sidebar-scroll").expect("sidebar scroller");
+        let mut rows: Vec<(String, [f32; 4])> = r
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("chat/")))
+            .map(|e| (e.key.expect("chat row key"), e.rect))
+            .collect();
+        rows.sort_by(|a, b| a.1[1].partial_cmp(&b.1[1]).expect("row y order"));
+        let (anchor_key, anchor_rect) = rows
+            .iter()
+            .find(|(_, rect)| rect[1] >= scroller[1] && rect[1] < scroller[1] + scroller[3])
+            .expect("a chat row fully in the viewport to anchor on")
+            .clone();
+        let anchor_y = anchor_rect[1];
+        // Bump the bottom chat to the top: a prepend above the anchor.
+        let bottom_id = r.state.chat_order.last().expect("chats seeded").clone();
+        r.update(|s, _| {
+            s.session_mut(&bottom_id)
+                .expect("bottom chat")
+                .updated_at_ms = 99_000_000;
+        });
+        settle_frames(&mut r, 90);
+        assert_eq!(r.state.chat_order[0], bottom_id, "bump reached the top");
+        let after_y = keyed_rect(&r, &anchor_key).expect("anchor row still mounted")[1];
+        assert!(
+            (after_y - anchor_y).abs() < 1.0,
+            "anchor {anchor_key} held its y across the prepend: {anchor_y} -> {after_y}"
+        );
+        // A brand-new chat inserted at the top (count grows) must hold
+        // the anchor too — neither mechanism may compensate twice.
+        r.update(|s, _| {
+            let mut ses = Session::default();
+            ses.id = "seed-chat-new".into();
+            ses.bot = "launch-bot".into();
+            ses.kind = Some("chat".into());
+            ses.title = Some("Brand new".into());
+            ses.status = "idle".into();
+            ses.updated_at_ms = 100_000_000;
+            s.sessions.push(ses);
+        });
+        settle_frames(&mut r, 90);
+        assert_eq!(r.state.chat_order[0], "seed-chat-new");
+        let after_insert_y = keyed_rect(&r, &anchor_key).expect("anchor row still mounted")[1];
+        assert!(
+            (after_insert_y - anchor_y).abs() < 1.0,
+            "anchor {anchor_key} held its y across the insert: {anchor_y} -> {after_insert_y}"
+        );
+    }
+
+    #[test]
+    fn selecting_a_deep_chat_reveals_its_sidebar_row() {
+        let mut r = rt();
+        seed_chats(&mut r, 2_000);
+        settle_frames(&mut r, 60);
+        assert!(
+            !has_key(&r, "chat/seed-chat-01500"),
+            "deep row starts unmounted"
+        );
+        r.update(|s, _| s.sel = Sel::Session("seed-chat-01500".into()));
+        let mut shown = false;
+        for _ in 0..300 {
+            r.frame(1.0 / 60.0);
+            if let (Some(rect), Some(sc)) = (
+                keyed_rect(&r, "chat/seed-chat-01500"),
+                keyed_rect(&r, "sidebar-scroll"),
+            ) && rect[1] >= sc[1] - 0.5
+                && rect[1] + rect[3] <= sc[1] + sc[3] + 0.5
+            {
+                shown = true;
+                break;
+            }
+        }
+        assert!(shown, "selected deep chat row revealed and mounted");
+    }
+
+    #[test]
+    fn sidebar_search_narrows_the_virtual_chats() {
+        let mut r = rt();
+        seed_chats(&mut r, 300);
+        settle_frames(&mut r, 30);
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("seed-chat-00123") {
+                ses.title = Some("needle in a haystack".into());
+            }
+            s.search_open = true;
+            s.search = TextEdit::new("needle");
+        });
+        settle_frames(&mut r, 60);
+        assert_eq!(
+            r.state.chat_order,
+            vec!["seed-chat-00123".to_string()],
+            "search narrows the order poll feeds the virtual list"
+        );
+        assert_eq!(mounted_chat_rows(&r), 1, "only the match mounts");
+        assert!(has_key(&r, "chat/seed-chat-00123"));
+        let gen_before = r.state.chat_order_gen;
+        r.update(|s, _| s.search = TextEdit::new(""));
+        settle_frames(&mut r, 60);
+        assert_eq!(r.state.chat_order.len(), 300, "clearing restores all chats");
+        assert!(
+            r.state.chat_order_gen > gen_before,
+            "gen bumps again when the narrowed order reverts"
+        );
+    }
+
+    #[test]
+    fn clicking_a_reordered_chat_row_opens_that_chat() {
+        let mut r = rt();
+        seed_chats(&mut r, 12);
+        settle_frames(&mut r, 30);
+        let bottom_id = r.state.chat_order.last().expect("chats seeded").clone();
+        r.update(|s, _| {
+            s.session_mut(&bottom_id)
+                .expect("bottom chat")
+                .updated_at_ms = 99_000_000;
+        });
+        settle_frames(&mut r, 60);
+        assert_eq!(r.state.chat_order[0], bottom_id, "bump reached the top");
+        let (x, y) = r
+            .find(&format!("chat/{bottom_id}"))
+            .expect("bumped row mounted at the top");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert_eq!(
+            r.state.sel,
+            Sel::Session(bottom_id),
+            "click opens the chat the row now shows, not its old index"
+        );
+    }
+
+    #[test]
+    fn pending_delete_mounts_the_undo_strip_in_the_virtual_list() {
+        let mut r = rt();
+        seed_chats(&mut r, 12);
+        settle_frames(&mut r, 30);
+        let target = r.state.chat_order[1].clone();
+        r.update(|s, _| {
+            s.pending_delete_chats.insert(target.clone(), 1.0e9);
+        });
+        settle_frames(&mut r, 30);
+        let btn_key = format!("chat-undo-btn/{target}");
+        let (x, y) = r
+            .find(&btn_key)
+            .unwrap_or_else(|| panic!("undo strip mounted for {target}"));
+        assert!(
+            !has_key(&r, &format!("chat-del/{target}")),
+            "no delete button while pending"
+        );
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            !r.state.pending_delete_chats.contains_key(&target),
+            "undo press cancels the pending delete"
+        );
+        settle_frames(&mut r, 30);
+        assert!(
+            r.find(&btn_key).is_none(),
+            "undo strip gone once the row is restored"
+        );
+    }
+
+    #[test]
+    fn sidebar_chats_empty_state_stays_outside_the_virtual_list() {
+        let mut r = rt();
+        r.update(|s, _| {
+            s.sessions.retain(|x| x.kind.as_deref() != Some("chat"));
+        });
+        settle_frames(&mut r, 30);
+        assert!(r.state.chat_order.is_empty());
+        assert!(has_key(&r, "chats-label"), "Chats header always renders");
+        assert!(has_key(&r, "chats-empty"), "empty guide renders");
+        assert_eq!(mounted_chat_rows(&r), 0, "no chat rows mount");
+    }
+
+    #[test]
+    fn chat_order_gen_bumps_only_when_the_order_changes() {
+        let mut s = demo_state();
+        let gen_before = s.chat_order_gen;
+        assert!(!refresh_chat_order(&mut s), "steady state: no change");
+        assert_eq!(s.chat_order_gen, gen_before);
+        // Search text that matches the same set keeps the order (and gen).
+        s.search = TextEdit::new("Launch");
+        assert!(
+            !refresh_chat_order(&mut s),
+            "same resulting order: no bump (demo chat title matches)"
+        );
+        assert_eq!(s.chat_order_gen, gen_before);
+        // A recency bump reorders: bump + gen advance.
+        s.search = TextEdit::new("");
+        s.sessions.push({
+            let mut ses = Session::default();
+            ses.id = "chat-bumped".into();
+            ses.bot = "launch-bot".into();
+            ses.kind = Some("chat".into());
+            ses.title = Some("Bumped".into());
+            ses.status = "idle".into();
+            ses.updated_at_ms = i64::MAX - 1;
+            ses
+        });
+        assert!(refresh_chat_order(&mut s), "new top chat: order changed");
+        assert_eq!(s.chat_order_gen, gen_before + 1);
+        assert_eq!(s.chat_order[0], "chat-bumped");
     }
 
     #[test]
@@ -18355,6 +21032,10 @@ mod tests {
             ("bash {\"command\":\"ls\"}", Expr::Command),
             ("frobnicate {}", Expr::Command),
             ("http {\"url\":\"https://x.dev\"}", Expr::Web),
+            ("fetch {\"url\":\"https://x.dev\"}", Expr::Web),
+            ("websearch {\"query\":\"rust\"}", Expr::Search),
+            ("web_search {\"query\":\"rust\"}", Expr::Search),
+            ("search {\"pattern\":\"x\"}", Expr::Reading),
             ("mcp__gh__issues {}", Expr::Mcp),
             ("delegate {\"task\":\"x\"}", Expr::Delegate),
             ("job {\"action\":\"list\"}", Expr::Delegate),
@@ -18731,7 +21412,12 @@ mod tests {
     /// swells, edit's page hops, read's eyes sweep, reply dots type.
     #[test]
     fn chat_face_differs_and_moves_per_running_tool_kind() {
-        let cases: [(Option<&str>, &str, &str); 10] = [
+        let cases: [(Option<&str>, &str, &str); 11] = [
+            (
+                Some("websearch {\"query\":\"x\"}"),
+                "search",
+                "avatar-prop/launch-bot/search/lens",
+            ),
             (
                 Some("mcp__github__list_issues {}"),
                 "mcp",
@@ -18823,6 +21509,76 @@ mod tests {
         }
     }
 
+    /// Web search has its own face, distinct from http's globe, and only
+    /// while the `websearch` call is the one EXECUTING: queued behind
+    /// another call, finished, or left over from a stopped run it is not.
+    #[test]
+    fn websearch_face_only_while_executing_and_distinct_from_http() {
+        let user = |k: &str| Item::User {
+            key: k.into(),
+            turn: k.into(),
+            text: "go".into(),
+            reactions: Vec::new(),
+        };
+        let search = "websearch {\"query\":\"rust gui\"}";
+        let mut ses = Session::default();
+        ses.bot = "b".into();
+        ses.status = "running".into();
+        ses.items = vec![user("msg/u1"), t_tool("tool/s", search, None)];
+        assert_eq!(session_expr(&ses), Expr::Search);
+        assert_eq!(activity_expr("running", &[&ses]), Expr::Search);
+        // http executing: the globe, not the magnifier.
+        ses.items = vec![
+            user("msg/u1"),
+            t_tool("tool/h", "http {\"url\":\"https://x.dev\"}", None),
+        ];
+        assert_eq!(session_expr(&ses), Expr::Web);
+        assert_ne!(Expr::Web.slug(), Expr::Search.slug());
+        // Queued behind an executing http call: still the globe.
+        ses.items.push(t_tool("tool/s", search, None));
+        assert_eq!(session_expr(&ses), Expr::Web);
+        // Finished search: no longer drives the face.
+        ses.items = vec![user("msg/u1"), t_tool("tool/s", search, Some(true))];
+        assert_eq!(session_expr(&ses), Expr::Thinking);
+        // Stale row from an older run: the new run thinks.
+        ses.items = vec![
+            user("msg/u1"),
+            t_tool("tool/s", search, None),
+            user("msg/u2"),
+        ];
+        assert_eq!(session_expr(&ses), Expr::Thinking);
+        // Stopped / idle session: settles to idle.
+        ses.items = vec![user("msg/u1"), t_tool("tool/s", search, None)];
+        ses.status = "idle".into();
+        assert_eq!(session_expr(&ses), Expr::Idle);
+        assert_eq!(activity_expr("idle", &[&ses]), Expr::Idle);
+
+        // Rendered: the search face mounts lens + result lines, no globe,
+        // and the lines light up while the lens sweeps.
+        let mut r = chat_running(Some(search), false);
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/search/lens").is_some());
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/web/ripple").is_none());
+        let a = latest_face_el(&r, "avatar-prop/launch-bot/search/hit-0").unwrap();
+        let mut lit = false;
+        for _ in 0..20 {
+            r.frame(1.0 / 30.0);
+            let b = latest_face_el(&r, "avatar-prop/launch-bot/search/hit-0").unwrap();
+            lit |= (a.1 - b.1).abs() > 0.2;
+        }
+        assert!(lit, "result line never lit up: {a:?}");
+        let r = chat_running(Some("http {\"url\":\"https://x.dev\"}"), false);
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/web/ripple").is_some());
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/search/lens").is_none());
+        // Finishing the search run settles the face: no search prop left.
+        let mut r = chat_running(Some(search), false);
+        finish_live_run(&mut r);
+        for _ in 0..30 {
+            r.frame(1.0 / 30.0);
+        }
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/search/lens").is_none());
+        assert_eq!(session_expr(r.state.cur().unwrap()), Expr::Idle);
+    }
+
     /// Reduce Motion: the prop and halo hold their calm first beat (two
     /// samples identical), and a finished run shows no settle burst.
     #[test]
@@ -18834,6 +21590,15 @@ mod tests {
                 "edit {\"path\":\"a\"}",
                 "avatar-prop/launch-bot/editing/page",
             ),
+            (
+                "websearch {\"query\":\"x\"}",
+                "avatar-prop/launch-bot/search/lens",
+            ),
+            (
+                "websearch {\"query\":\"x\"}",
+                "avatar-prop/launch-bot/search/hit-1",
+            ),
+            ("websearch {\"query\":\"x\"}", "eyes/launch-bot"),
         ] {
             let mut r = chat_running(Some(label), true);
             let a = latest_face_el(&r, mover).expect("prop mounted under RM");

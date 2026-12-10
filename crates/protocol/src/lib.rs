@@ -87,4 +87,14 @@ mod tests {
         let json = serde_json::to_value(Op::ListSessions).unwrap();
         assert_eq!(json, serde_json::json!({ "type": "list_sessions" }));
     }
+
+    #[test]
+    fn wipe_all_data_roundtrips() {
+        roundtrip(&Op::WipeAllData);
+        let json = serde_json::to_value(Op::WipeAllData).unwrap();
+        assert_eq!(json, serde_json::json!({ "type": "wipe_all_data" }));
+        roundtrip(&ServerMessage::Ack {
+            req_id: ReqId::new(),
+        });
+    }
 }
