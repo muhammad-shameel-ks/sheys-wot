@@ -124,6 +124,13 @@ pub trait Tool: Send + Sync {
     fn risk(&self, _args: &Value, _workspace: &Path) -> Risk {
         Risk::Other
     }
+
+    /// Like [`Tool::risk`], but the caller also knows whether the session has
+    /// global access (quick chats), which frees reads outside the workspace.
+    /// Tools that care (bash) override this; the rest inherit `risk`.
+    fn risk_for(&self, args: &Value, workspace: &Path, _global_access: bool) -> Risk {
+        self.risk(args, workspace)
+    }
     /// Whether this call is safe to run concurrently with other parallel-safe calls in the same
     /// batch (no shared mutable side effects and no interactive user prompt).
     fn is_parallel_safe(&self, _args: &Value, _workspace: &Path) -> bool {
