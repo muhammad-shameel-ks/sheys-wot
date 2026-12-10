@@ -132,6 +132,7 @@ impl Client {
                 | ServerMessage::Mcp { req_id: r, .. }
                 | ServerMessage::McpAuth { req_id: r, .. }
                 | ServerMessage::Jobs { req_id: r, .. }
+                | ServerMessage::Models { req_id: r, .. }
                 | ServerMessage::Runs { req_id: r, .. }
                     if *r == req_id =>
                 {

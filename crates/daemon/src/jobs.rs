@@ -196,9 +196,13 @@ impl Daemon {
         let options = TurnOptions {
             models: r.spec.model.clone().into_iter().collect(),
             effort: match r.spec.effort.as_deref() {
+                Some("none") => Some(wot_protocol::EffortChoice::None),
+                Some("minimal") => Some(wot_protocol::EffortChoice::Minimal),
                 Some("low") => Some(wot_protocol::EffortChoice::Low),
                 Some("medium") => Some(wot_protocol::EffortChoice::Medium),
                 Some("high") => Some(wot_protocol::EffortChoice::High),
+                Some("xhigh") => Some(wot_protocol::EffortChoice::XHigh),
+                Some("max") => Some(wot_protocol::EffortChoice::Max),
                 Some("auto") => Some(wot_protocol::EffortChoice::Auto),
                 _ => None,
             },
