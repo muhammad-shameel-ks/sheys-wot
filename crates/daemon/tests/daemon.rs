@@ -898,8 +898,10 @@ async fn auto_mode_skips_edits_but_still_asks_for_other_commands() {
         call("c1", "write", json!({"path": "a", "content": "1"})),
         // `touch` writes inside the workspace: free in auto (WorkspaceWrite tier).
         call("c2", "bash", json!({"command": "touch b"})),
-        // Deletion stays Other: still asks, even in auto.
+        // Deletion stays Other: in auto the guardian reviews it first, and
+        // an unsure guardian still asks.
         call("c3", "bash", json!({"command": "rm a"})),
+        say(r#"{"verdict":"ask","reason":"not covered by the instructions"}"#),
         call("c4", "bash", json!({"command": "ls"})),
         say("done"),
     ])
@@ -3841,6 +3843,9 @@ async fn a_chat_can_work_outside_its_directory_but_auto_mode_still_asks_there() 
             "write",
             json!({"path": outside.to_string_lossy(), "content": "b"}),
         ),
+        // Auto mode: the outside-workspace write (Other) is guardian-reviewed
+        // first; an unsure guardian falls back to the approval card.
+        say(r#"{"verdict":"ask","reason":"not covered by the instructions"}"#),
         say("done"),
     ])
     .await;

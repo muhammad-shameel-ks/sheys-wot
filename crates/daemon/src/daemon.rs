@@ -152,6 +152,45 @@ type JobsCache = Option<(Option<(SystemTime, u64)>, Arc<Vec<wot_core::jobs::Job>
 /// Parsed `settings.json` plus the file key (mtime + length) it was read at.
 type SettingsCache = Option<(Option<(SystemTime, u64)>, Settings)>;
 
+/// Bound on the subscribe-snapshot cache (see `SnapshotCache`).
+const SNAPSHOT_CACHE_MAX: usize = 64;
+
+/// A folded snapshot and the parsed log it came from, shared between
+/// the cache and one subscribe's enrichment.
+type CachedSnapshot = Arc<(SessionSnapshot, Vec<(u64, SessionEvent)>)>;
+
+/// Folded snapshots (with the parsed log they came from) keyed by
+/// `(session, seq)`, for the subscribe path: a repeated subscribe at
+/// the same seq — a desktop reconnect, a second client — reuses the
+/// fold instead of re-parsing and re-folding the whole log. Appends
+/// bump `seq`, so a stale entry simply never matches again (no explicit
+/// invalidation). Eviction is by insertion order (hits do not refresh
+/// an entry's position); the bound keeps this to ~64 live folds.
+#[derive(Default)]
+struct SnapshotCache {
+    map: HashMap<(SessionId, u64), CachedSnapshot>,
+    order: std::collections::VecDeque<(SessionId, u64)>,
+}
+
+impl SnapshotCache {
+    fn get(&self, key: &(SessionId, u64)) -> Option<CachedSnapshot> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: (SessionId, u64), value: CachedSnapshot) {
+        if !self.map.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        self.map.insert(key, value);
+        while self.map.len() > SNAPSHOT_CACHE_MAX {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&old);
+        }
+    }
+}
+
 /// What a session's system prompt was built with, kept so it never changes mid-session.
 struct Frozen {
     text: String,
@@ -235,6 +274,15 @@ pub struct Daemon {
     pub(crate) script_cancel: Mutex<CancellationToken>,
     /// Serializes concurrent `Op::WipeAllData` handlers.
     wipe_lock: Mutex<()>,
+    /// `(session, seq)`-keyed folded snapshots for subscribe (see
+    /// `SnapshotCache`). Deliberately caches the *unenriched* snapshot
+    /// and its events: enrichment depends on live settings/model and
+    /// the rebuilt system prompt, so it still runs per subscribe —
+    /// but over the already-parsed events, with no reload or re-fold.
+    snapshot_cache: Mutex<SnapshotCache>,
+    /// Fired whenever a run reaches a terminal status, so a waiting
+    /// `delegate` wakes at once instead of polling `get_run`.
+    pub(crate) run_finished: tokio::sync::Notify,
 }
 
 /// `Op::GetGoUsage` payload (everything but the reply's `req_id`).
@@ -494,6 +542,8 @@ impl Daemon {
             shutdown,
             script_cancel,
             wipe_lock: Mutex::new(()),
+            snapshot_cache: Mutex::new(SnapshotCache::default()),
+            run_finished: tokio::sync::Notify::new(),
         });
         daemon.sweep_empty_chats();
         daemon
@@ -555,11 +605,13 @@ impl Daemon {
     /// survive in old sessions (a wot whose directory was deleted).
     fn wot_infos(&self) -> Vec<WotInfo> {
         let default = self.default_bot();
+        // Names only: the persona contents are discarded here, so don't
+        // read every `AGENTS.md` to build the roster.
         let mut out: Vec<WotInfo> = self
             .bots
-            .list()
+            .names()
             .into_iter()
-            .map(|(name, _)| WotInfo {
+            .map(|name| WotInfo {
                 is_default: name == default,
                 exists: true,
                 workspace: Some(self.bots.dir(&name).to_string_lossy().into_owned()),
@@ -567,28 +619,61 @@ impl Daemon {
             })
             .collect();
         let known: HashSet<String> = out.iter().map(|w| w.name.clone()).collect();
-        if let Ok(sessions) = self.journal.store().list_sessions() {
-            let mut gone: Vec<String> = sessions
-                .into_iter()
-                .map(|s| s.bot.0)
-                .filter(|b| !known.contains(b))
-                .collect();
-            gone.sort();
-            gone.dedup();
-            out.extend(gone.into_iter().map(|name| WotInfo {
-                is_default: false,
-                exists: false,
-                workspace: None,
-                name,
-            }));
+        if let Ok(bots) = self.journal.store().distinct_bots() {
+            out.extend(
+                bots.into_iter()
+                    .filter(|b| !known.contains(b))
+                    .map(|name| WotInfo {
+                        is_default: false,
+                        exists: false,
+                        workspace: None,
+                        name,
+                    }),
+            );
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
 
-    /// Recent sessions of one wot, newest first. A chat's title is its opening
-    /// message, so it is only handed out when `caller` is that wot itself.
+    /// One store row as the `wots` tool sees it. Titles stay exactly as
+    /// the old all-sessions scan sized them: only a quick chat carries
+    /// one, and only for its own wot (cross-wot stripping happens here,
+    /// above the store helper — `BotSession.title` is populated for
+    /// every kind, so it is gated back to chats).
+    fn wot_session_meta(
+        caller: &str,
+        bot: &str,
+        running: &HashSet<SessionId>,
+        s: &wot_core::store::BotSession,
+    ) -> SessionMeta {
+        SessionMeta {
+            status: if running.contains(&s.id) {
+                "running".into()
+            } else {
+                serde_json::to_value(s.status)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            },
+            title: if caller == bot && s.kind.as_deref() == Some("chat") {
+                s.title.clone()
+            } else {
+                None
+            },
+            id: s.id.0.clone(),
+            kind: s.kind.clone(),
+            bot: bot.to_owned(),
+            updated_at_ms: s.updated_ms,
+        }
+    }
+
+    /// Recent sessions of one wot, newest first, via the bot-scoped
+    /// store query instead of scanning every session and filtering.
+    /// (The tool clamps `limit` to 50; the store clamps to 500.)
     fn wot_sessions(&self, caller: &str, bot: &str, limit: usize) -> Vec<SessionMeta> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let running: HashSet<SessionId> = self
             .running
             .lock()
@@ -598,40 +683,47 @@ impl Daemon {
             .collect();
         self.journal
             .store()
-            .list_sessions()
+            .list_sessions_for(&BotId(bot.to_owned()), None, limit)
             .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.bot.0 == bot)
-            .take(limit)
-            .map(|s| SessionMeta {
-                status: if running.contains(&s.id) {
-                    "running".into()
-                } else {
-                    serde_json::to_value(s.status)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .unwrap_or_default()
-                },
-                title: if caller == bot { s.title.clone() } else { None },
-                id: s.id.0.clone(),
-                kind: s.kind.clone(),
-                bot: s.bot.0.clone(),
-                updated_at_ms: s.updated_at_ms,
-            })
+            .iter()
+            .map(|s| Self::wot_session_meta(caller, bot, &running, s))
             .collect()
     }
 
     fn wot_status(&self, caller: &str, bot: &str) -> WotStatus {
         let exists = self.bots.exists(bot);
-        let sessions = self.wot_sessions(caller, bot, usize::MAX);
-        let running_sessions = sessions.iter().filter(|s| s.status == "running").count();
-        let total_sessions = sessions.len();
+        let store = self.journal.store();
+        let (total_sessions, stored_running) = store
+            .bot_session_totals(&BotId(bot.to_owned()))
+            .unwrap_or_default();
+        // Running = stored `running` rows, plus live turns of this wot
+        // whose stored status has not caught up — one pass over the
+        // running set, not a scan of every session.
+        let running_ids: Vec<SessionId> = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        let live_extra = store
+            .sessions_bot_status(&running_ids)
+            .unwrap_or_default()
+            .iter()
+            .filter(|(_, b, status)| b.0 == bot && *status != SessionStatus::Running)
+            .count();
+        let running_set: HashSet<SessionId> = running_ids.into_iter().collect();
+        let latest = store
+            .list_sessions_for(&BotId(bot.to_owned()), None, 1)
+            .unwrap_or_default()
+            .first()
+            .map(|s| Self::wot_session_meta(caller, bot, &running_set, s));
         WotStatus {
             is_default: exists && bot == self.default_bot(),
             workspace: exists.then(|| self.bots.dir(bot).to_string_lossy().into_owned()),
-            latest: sessions.into_iter().next(),
-            running_sessions,
-            total_sessions,
+            latest,
+            running_sessions: stored_running as usize + live_extra,
+            total_sessions: total_sessions as usize,
             exists,
             name: bot.to_owned(),
         }
@@ -1269,6 +1361,50 @@ impl Daemon {
         }
     }
 
+    /// The enriched snapshot a subscribe sends, reusing the folded
+    /// `(snapshot, events)` cached at `(session, seq)` when the log has
+    /// not moved since it was folded — a second client, a reconnect, an
+    /// eviction refetch then parse and fold nothing. Only the fold is
+    /// cached: enrichment (usage fields from live settings/model plus
+    /// the rebuilt system prompt) deliberately reruns per subscribe,
+    /// because any of those can change between subscribes; it now runs
+    /// over the already-parsed events instead of a fresh load.
+    ///
+    /// Race safety matches the uncached path: the caller registers its
+    /// live subscription before calling this, and the returned `seq`
+    /// is the one the snapshot is valid at; appends landing meanwhile
+    /// arrive over the live stream (deduped by seq) or on a miss,
+    /// because the load is keyed by the seq it actually folded to.
+    pub(crate) fn subscribe_snapshot(
+        &self,
+        session: &SessionId,
+    ) -> Result<(SessionSnapshot, u64), String> {
+        let store = self.journal.store();
+        let wanted = store.last_seq(session).map_err(|e| e.to_string())?;
+        let cached = self
+            .snapshot_cache
+            .lock()
+            .expect("snapshot cache poisoned")
+            .get(&(session.clone(), wanted));
+        let (entry, seq) = match cached {
+            Some(entry) => (entry, wanted),
+            None => {
+                let (snap, seq, events) = store
+                    .snapshot_with_events(session)
+                    .map_err(|e| e.to_string())?;
+                let entry = Arc::new((snap, events));
+                self.snapshot_cache
+                    .lock()
+                    .expect("snapshot cache poisoned")
+                    .insert((session.clone(), seq), entry.clone());
+                (entry, seq)
+            }
+        };
+        let mut snapshot = entry.0.clone();
+        self.enrich_snapshot_usage(session, &mut snapshot, &entry.1);
+        Ok((snapshot, seq))
+    }
+
     /// Fill `snap.usage`'s daemon-resolved fields (window + source,
     /// compaction threshold, guard cap, context size) from settings
     /// and the session's event log. Never fails the snapshot: every
@@ -1504,6 +1640,25 @@ impl Daemon {
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
             .map_or(IDLE_BEFORE_DREAM_MS, |s| s * 1000);
+        // One pass over the running turns for the whole tick (a bot is
+        // busy if any of its sessions is running), instead of cloning
+        // the running set and querying per bot.
+        let busy_bots: HashSet<String> = {
+            let running_ids: Vec<SessionId> = self
+                .running
+                .lock()
+                .expect("running map poisoned")
+                .keys()
+                .cloned()
+                .collect();
+            self.journal
+                .store()
+                .sessions_bot_status(&running_ids)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, bot, _)| bot.0)
+                .collect()
+        };
         for name in self.bots.names() {
             let bot = BotId(name);
             // Skill housekeeping, at most daily and without a model call.
@@ -1534,7 +1689,8 @@ impl Daemon {
             let Ok((count, newest)) = self.memory.undigested_summary(&bot.0) else {
                 continue;
             };
-            if count < MIN_MESSAGES_TO_DREAM || now - newest < idle_ms || self.is_busy(&bot) {
+            if count < MIN_MESSAGES_TO_DREAM || now - newest < idle_ms || busy_bots.contains(&bot.0)
+            {
                 continue;
             }
             {
@@ -1551,23 +1707,6 @@ impl Daemon {
                 Err(e) => tracing::debug!(bot = %bot, error = %e.message, "idle dream skipped"),
             }
         }
-    }
-
-    /// Does any session of `bot` have a turn running?
-    fn is_busy(&self, bot: &BotId) -> bool {
-        let running: Vec<SessionId> = self
-            .running
-            .lock()
-            .expect("running map poisoned")
-            .keys()
-            .cloned()
-            .collect();
-        running.iter().any(|s| {
-            self.journal
-                .store()
-                .session_info(s)
-                .is_ok_and(|(b, _)| b == *bot)
-        })
     }
 
     /// Start the passive loop (checks every few minutes until shutdown).
@@ -2107,8 +2246,14 @@ impl Daemon {
         autonomous: bool,
         hosts: Option<Vec<String>>,
     ) -> Result<Reply, OpError> {
-        let (snapshot, _) = self.journal.store().snapshot(session)?;
-        let Some(req) = snapshot.pending_secrets.iter().find(|r| r.id == request) else {
+        // Existence first (the old snapshot fold errored NotFound for an
+        // unknown session), then only the pending-secret rows are read.
+        let (bot, _) = self.journal.store().session_info(session)?;
+        let Some(req) = self
+            .journal
+            .store()
+            .pending_secret_request(session, request)?
+        else {
             return Err(OpError::new(ErrorCode::NotFound, "no such pending request"));
         };
         let stored = match value {
@@ -2116,7 +2261,7 @@ impl Daemon {
                 let scope = if req.shared {
                     wot_core::vault::SHARED
                 } else {
-                    &snapshot.bot.0
+                    &bot.0
                 };
                 // An invalid value is refused and the request stays open so they can retry.
                 let policy = wot_core::vault::Policy {
@@ -2429,12 +2574,15 @@ impl Daemon {
         let waiting_on_user = self
             .journal
             .store()
-            .snapshot(target)
-            .is_ok_and(|(snap, _)| {
-                !snap.pending_approvals.is_empty()
-                    || snap.status == SessionStatus::AwaitingApproval
-                    || snap.status == SessionStatus::Paused
-            });
+            .session_status(target)
+            .is_ok_and(|status| {
+                status == SessionStatus::AwaitingApproval || status == SessionStatus::Paused
+            })
+            || self
+                .journal
+                .store()
+                .pending_approvals(target)
+                .is_ok_and(|pending| !pending.is_empty());
         if !running && !waiting_on_user {
             self.drain_queue(target, false);
         }
@@ -2505,16 +2653,18 @@ impl Daemon {
         let key = TurnId::new().to_string();
         // Never interrupt and never drop: while the target is running, has messages
         // queued, is paused, or is awaiting approval, the delivery waits in its queue.
-        let (snapshot, _) = store.snapshot(&target)?;
+        // (Status first so an unknown target still errors NotFound, as the
+        // old snapshot fold did; the rest are kind-filtered reads.)
+        let status = store.session_status(&target)?;
         let blocked = self
             .running
             .lock()
             .expect("running map poisoned")
             .contains_key(&target)
-            || !snapshot.queue.is_empty()
-            || !snapshot.pending_approvals.is_empty()
-            || snapshot.status == SessionStatus::AwaitingApproval
-            || snapshot.status == SessionStatus::Paused;
+            || !store.queued_messages(&target)?.is_empty()
+            || !store.pending_approvals(&target)?.is_empty()
+            || status == SessionStatus::AwaitingApproval
+            || status == SessionStatus::Paused;
         if blocked {
             self.enqueue_bot_message(&target, text, key, hop)?;
             return Ok(target);
@@ -2635,39 +2785,29 @@ impl Daemon {
         turn: Option<&wot_protocol::TurnId>,
         idempotency_key: Option<&str>,
     ) -> Result<bool, OpError> {
-        let (snapshot, _) = self.journal.store().snapshot(session)?;
+        // Status-only read (errors NotFound like the old snapshot), then
+        // a seq lookup over user-message/rewound rows instead of two
+        // full-log parses (snapshot discard + reload).
+        let status = self.journal.store().session_status(session)?;
         let busy = self
             .running
             .lock()
             .expect("running map poisoned")
             .contains_key(session);
-        if busy || snapshot.status == SessionStatus::AwaitingApproval {
+        if busy || status == SessionStatus::AwaitingApproval {
             return Err(OpError::new(
                 ErrorCode::Busy,
                 "wait for the running turn to finish or stop it before undoing",
             ));
         }
-        let events = self.journal.store().events_since(session, 0)?;
-        let active = wot_core::state::active_events(&events);
-        let target_seq = match turn {
-            Some(t) => active
-                .iter()
-                .find_map(|(seq, ev)| match ev {
-                    SessionEvent::UserMessage { turn: ut, .. } if ut == t => Some(*seq),
-                    _ => None,
-                })
-                .ok_or_else(|| {
-                    OpError::new(ErrorCode::NotFound, "that turn is not in this session")
-                })?,
-            None => active
-                .iter()
-                .rev()
-                .find_map(|(seq, ev)| match ev {
-                    SessionEvent::UserMessage { .. } => Some(*seq),
-                    _ => None,
-                })
-                .ok_or_else(|| OpError::new(ErrorCode::BadRequest, "nothing to undo"))?,
-        };
+        let target_seq = self
+            .journal
+            .store()
+            .active_user_message_seq(session, turn)?
+            .ok_or_else(|| match turn {
+                Some(_) => OpError::new(ErrorCode::NotFound, "that turn is not in this session"),
+                None => OpError::new(ErrorCode::BadRequest, "nothing to undo"),
+            })?;
         let to_seq = target_seq.saturating_sub(1);
         let appended = self
             .journal
@@ -2721,8 +2861,7 @@ impl Daemon {
     }
 
     fn resume(self: &Arc<Self>, session: SessionId) -> Result<Reply, OpError> {
-        let (snapshot, _) = self.journal.store().snapshot(&session)?;
-        if snapshot.status != SessionStatus::Paused {
+        if self.journal.store().session_status(&session)? != SessionStatus::Paused {
             return Err(OpError::new(
                 ErrorCode::BadRequest,
                 "the session is not paused",
@@ -3090,6 +3229,241 @@ mod perf_tests {
             .search_messages("default", "postgres", 10)
             .unwrap();
         assert!(hits.iter().any(|h| h.text.contains("postgres")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn subscribe_snapshot_reuses_the_fold_at_the_same_seq() {
+        let root = temp_root("subcache");
+        let (daemon, journal) = test_daemon(&root, Settings::default());
+        let store = journal.store();
+        let session = store
+            .create_session(&BotId("default".into()), None)
+            .unwrap();
+        let t = TurnId::new();
+        store
+            .append(
+                &session,
+                &SessionEvent::UserMessage {
+                    turn: t.clone(),
+                    text: "hi".into(),
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .append(
+                &session,
+                &SessionEvent::AssistantTextDelta {
+                    turn: t.clone(),
+                    text: "hello".into(),
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .append(
+                &session,
+                &SessionEvent::Compacted {
+                    method: wot_protocol::CompactMethod::Snap,
+                    summary: "guide".into(),
+                    first_kept_seq: 1,
+                    tokens_before: 9_000,
+                    tokens_after: 2_000,
+                    files_read: vec![],
+                    files_modified: vec![],
+                    frames: vec!["QUJD".repeat(1000)],
+                    archive: "archive".into(),
+                    saved_memories: 0,
+                    focus: None,
+                    manual: false,
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .append(&session, &SessionEvent::TurnCompleted { turn: t }, None)
+            .unwrap();
+
+        let calls0 = store.snapshot_calls_for_test();
+        let bytes0 = store.payload_bytes_parsed_for_test();
+        let (snap1, seq1) = daemon.subscribe_snapshot(&session).unwrap();
+        assert_eq!(
+            store.snapshot_calls_for_test(),
+            calls0 + 1,
+            "first subscribe folds"
+        );
+        let bytes1 = store.payload_bytes_parsed_for_test();
+        assert!(bytes1 > bytes0);
+
+        // Second subscribe at the same seq: no fold, no parse, and the
+        // enriched JSON is byte-identical to the first — and to a
+        // directly folded + enriched snapshot.
+        let (snap2, seq2) = daemon.subscribe_snapshot(&session).unwrap();
+        assert_eq!(seq2, seq1);
+        assert_eq!(
+            store.snapshot_calls_for_test(),
+            calls0 + 1,
+            "cached subscribe must not re-fold"
+        );
+        assert_eq!(
+            store.payload_bytes_parsed_for_test(),
+            bytes1,
+            "cached subscribe parses no payload bytes"
+        );
+        let json = |s: &SessionSnapshot| serde_json::to_string(s).unwrap();
+        assert_eq!(json(&snap1), json(&snap2));
+        let (mut direct, _, events) = store.snapshot_with_events(&session).unwrap();
+        daemon.enrich_snapshot_usage(&session, &mut direct, &events);
+        assert_eq!(
+            json(&snap1),
+            json(&direct),
+            "cache preserves the snapshot bytes"
+        );
+
+        // An append bumps the seq: the next subscribe folds again.
+        let calls1 = store.snapshot_calls_for_test();
+        store
+            .append(&session, &SessionEvent::Resumed, None)
+            .unwrap();
+        let (_snap3, seq3) = daemon.subscribe_snapshot(&session).unwrap();
+        assert_eq!(seq3, seq1 + 1);
+        assert_eq!(store.snapshot_calls_for_test(), calls1 + 1);
+
+        // The cache is bounded: subscribing to enough other sessions
+        // evicts this session's entry (insertion order), so the next
+        // subscribe folds once more.
+        for _ in 0..SNAPSHOT_CACHE_MAX + 2 {
+            let other = store
+                .create_session(&BotId("default".into()), None)
+                .unwrap();
+            store
+                .append(
+                    &other,
+                    &SessionEvent::UserMessage {
+                        turn: TurnId::new(),
+                        text: "x".into(),
+                    },
+                    None,
+                )
+                .unwrap();
+            daemon.subscribe_snapshot(&other).unwrap();
+        }
+        let calls2 = store.snapshot_calls_for_test();
+        daemon.subscribe_snapshot(&session).unwrap();
+        assert_eq!(
+            store.snapshot_calls_for_test(),
+            calls2 + 1,
+            "the evicted entry folds again"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn wot_status_and_sessions_match_the_old_scan() {
+        let root = temp_root("wots");
+        let (daemon, journal) = test_daemon(&root, Settings::default());
+        daemon.bots.create("ada", "# ada").unwrap();
+        // bob exists only as sessions (no directory): the orphan case.
+        let store = journal.store();
+        let ada = BotId("ada".into());
+        let bob = BotId("bob".into());
+        let user = |store: &Store, s: &SessionId, text: &str| {
+            store
+                .append(
+                    s,
+                    &SessionEvent::UserMessage {
+                        turn: TurnId::new(),
+                        text: text.into(),
+                    },
+                    None,
+                )
+                .unwrap();
+        };
+        // ada: a chat left stored-running, and a plain session.
+        let ada_chat = store
+            .create_chat_session(&ada, &root.join("chats"))
+            .unwrap();
+        user(store, &ada_chat, "ada plan\nsecond line");
+        let ada_plain = store.create_session(&ada, None).unwrap();
+        user(store, &ada_plain, "plain work");
+        // bob: a chat (completed) and a plain session left running.
+        let bob_chat = store
+            .create_chat_session(&bob, &root.join("chats"))
+            .unwrap();
+        user(store, &bob_chat, "bob plan");
+        let bob_plain = store.create_session(&bob, None).unwrap();
+        user(store, &bob_plain, "bob work");
+        // ada_plain also has a live turn (its stored status is already
+        // running; the union must not double-count it).
+        daemon
+            .running
+            .lock()
+            .unwrap()
+            .insert(ada_plain.clone(), daemon.shutdown.child_token());
+
+        // The old implementation, as oracle: scan every session, filter
+        // in Rust, title only for the caller's own chats.
+        let running: std::collections::HashSet<SessionId> =
+            [ada_plain.clone()].into_iter().collect();
+        let old_sessions = |caller: &str, bot: &str, limit: usize| -> Vec<SessionMeta> {
+            store
+                .list_sessions()
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.bot.0 == bot)
+                .take(limit)
+                .map(|s| SessionMeta {
+                    status: if running.contains(&s.id) {
+                        "running".into()
+                    } else {
+                        serde_json::to_value(s.status)
+                            .unwrap()
+                            .as_str()
+                            .unwrap()
+                            .to_owned()
+                    },
+                    title: if caller == bot { s.title.clone() } else { None },
+                    id: s.id.0.clone(),
+                    kind: s.kind.clone(),
+                    bot: s.bot.0.clone(),
+                    updated_at_ms: s.updated_at_ms,
+                })
+                .collect()
+        };
+        for (caller, bot) in [
+            ("ada", "ada"),
+            ("ada", "bob"),
+            ("bob", "bob"),
+            ("ada", "zed"),
+        ] {
+            assert_eq!(
+                daemon.wot_sessions(caller, bot, 50),
+                old_sessions(caller, bot, 50),
+                "sessions for {caller} asking about {bot}"
+            );
+            let old_all = old_sessions(caller, bot, usize::MAX);
+            let st = daemon.wot_status(caller, bot);
+            assert_eq!(st.total_sessions, old_all.len(), "total for {bot}");
+            assert_eq!(
+                st.running_sessions,
+                old_all.iter().filter(|s| s.status == "running").count(),
+                "running for {bot}"
+            );
+            assert_eq!(st.latest, old_all.first().cloned(), "latest for {bot}");
+            assert_eq!(st.exists, daemon.bots.exists(bot));
+        }
+        assert!(daemon.wot_sessions("ada", "ada", 0).is_empty());
+
+        let infos = daemon.wot_infos();
+        let by_name = |n: &str| infos.iter().find(|w| w.name == n).unwrap().clone();
+        assert!(by_name("ada").exists);
+        assert!(by_name("default").exists);
+        let bob_info = by_name("bob");
+        assert!(
+            !bob_info.exists && bob_info.workspace.is_none(),
+            "orphan wot: {bob_info:?}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }
