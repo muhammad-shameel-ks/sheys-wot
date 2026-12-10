@@ -46,6 +46,10 @@ pub(crate) struct SettingsFields {
     pub embeddings_url: String,
     pub embeddings_model: String,
     pub embeddings_api_key_env: String,
+    // web search (`None` provider = auto free chain)
+    pub web_search_provider: Option<String>,
+    pub web_search_secret: String,
+    pub web_search_searxng_endpoint: String,
 }
 
 /// Fill the plain fields from a parsed `settings.json` value. Missing or
@@ -93,6 +97,25 @@ pub(crate) fn fields_from_doc(doc: &Value) -> SettingsFields {
         embeddings_url: txt(sub("embeddings", "url")),
         embeddings_model: txt(sub("embeddings", "model")),
         embeddings_api_key_env: txt(sub("embeddings", "api_key_env")),
+        web_search_provider: sub("web_search", "provider")
+            .and_then(Value::as_str)
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "auto"
+                        | "parallel"
+                        | "exa"
+                        | "keenable"
+                        | "hackernews"
+                        | "tavily"
+                        | "brave"
+                        | "searxng"
+                        | "off"
+                )
+            })
+            .and_then(|s| (s != "auto").then(|| s.to_string())),
+        web_search_secret: txt(sub("web_search", "secret")),
+        web_search_searxng_endpoint: txt(sub("web_search", "searxng_endpoint")),
     }
 }
 
@@ -174,6 +197,12 @@ fn patch_compaction(map: &mut Map<String, Value>, f: &SettingsFields) {
     put_opt_bool(map, "vision", f.compaction_vision);
 }
 
+fn patch_web_search(map: &mut Map<String, Value>, f: &SettingsFields) {
+    put_opt_str(map, "provider", &f.web_search_provider);
+    put_str(map, "secret", &f.web_search_secret);
+    put_str(map, "searxng_endpoint", &f.web_search_searxng_endpoint);
+}
+
 fn patch_embeddings(map: &mut Map<String, Value>, f: &SettingsFields) {
     put_str(map, "url", &f.embeddings_url);
     put_str(map, "model", &f.embeddings_model);
@@ -197,6 +226,7 @@ pub(crate) fn apply_to_doc(doc: &Value, f: &SettingsFields) -> Value {
     with_child(map, "guard", f, patch_guard);
     with_child(map, "compaction", f, patch_compaction);
     with_child(map, "embeddings", f, patch_embeddings);
+    with_child(map, "web_search", f, patch_web_search);
     out
 }
 
@@ -244,6 +274,9 @@ pub struct SettingsState {
     pub embeddings_url: TextEdit,
     pub embeddings_model: TextEdit,
     pub embeddings_api_key_env: TextEdit,
+    pub web_search_provider: Option<String>,
+    pub web_search_secret: TextEdit,
+    pub web_search_searxng_endpoint: TextEdit,
     /// Dedicated max-run-tokens text (S23): the committed mirror of
     /// `guard_max_run_tokens.text`, synced on load, blur, revert and save.
     /// While the field is being typed in, the `TextEdit` is the live source
@@ -264,6 +297,13 @@ pub struct SettingsState {
     pub status_error: bool,
     /// Show the "Saved" pill until the next open or segmented change.
     pub saved_flash: bool,
+    /// Danger zone: the inline wipe confirm panel is expanded.
+    pub wipe_open: bool,
+    /// Danger zone: the typed confirmation (must equal `DELETE` exactly).
+    pub wipe_text: TextEdit,
+    /// Danger zone: a wipe op is in flight; confirm shows progress and
+    /// ignores further presses until the ack (or an error) lands.
+    pub wipe_busy: bool,
 }
 
 impl Default for SettingsState {
@@ -286,6 +326,9 @@ impl Default for SettingsState {
             embeddings_url: TextEdit::new(""),
             embeddings_model: TextEdit::new(""),
             embeddings_api_key_env: TextEdit::new(""),
+            web_search_provider: None,
+            web_search_secret: TextEdit::new(""),
+            web_search_searxng_endpoint: TextEdit::new(""),
             max_run_tokens_text: String::new(),
             tokens_error: false,
             tokens_shake: 0,
@@ -293,6 +336,9 @@ impl Default for SettingsState {
             status: String::new(),
             status_error: false,
             saved_flash: false,
+            wipe_open: false,
+            wipe_text: TextEdit::new(""),
+            wipe_busy: false,
         }
     }
 }
@@ -320,6 +366,9 @@ fn fill_settings(st: &mut SettingsState, f: &SettingsFields) {
     st.embeddings_url.text = f.embeddings_url.clone();
     st.embeddings_model.text = f.embeddings_model.clone();
     st.embeddings_api_key_env.text = f.embeddings_api_key_env.clone();
+    st.web_search_provider = f.web_search_provider.clone();
+    st.web_search_secret.text = f.web_search_secret.clone();
+    st.web_search_searxng_endpoint.text = f.web_search_searxng_endpoint.clone();
 }
 
 /// Parse the dedicated max-run-tokens text (S23): commas and whitespace
@@ -381,14 +430,46 @@ fn fields_from_state(s: &State) -> Result<SettingsFields, String> {
         embeddings_url: st.embeddings_url.text.clone(),
         embeddings_model: st.embeddings_model.text.clone(),
         embeddings_api_key_env: st.embeddings_api_key_env.text.clone(),
+        web_search_provider: st.web_search_provider.clone(),
+        web_search_secret: st.web_search_secret.text.clone(),
+        web_search_searxng_endpoint: st.web_search_searxng_endpoint.text.clone(),
     })
 }
 
-/// Load `settings.json` into the form fields. A missing file means the
-/// built-in defaults. A broken file keeps `doc = {}` in memory and reports
-/// the error — the file itself is only replaced when the user presses Save.
-pub fn on_open(s: &mut State) {
-    s.settings.saved_flash = false;
+/// Sanitize the just-loaded saved effort (and any armed one-shot picker
+/// effort, against the model it belongs to) for the effective default
+/// model: a level the model doesn't offer resets to Auto (`None`).
+fn sanitize_saved_defaults(s: &mut State) {
+    let model = effective_default_model(s);
+    let prev = s.settings.default_effort.take();
+    s.settings.default_effort = effort_after_model_change(&model, &s.models, prev);
+    let draft_model = picker_chosen_model(s);
+    let prev_draft = s.draft_effort.take();
+    s.draft_effort = effort_after_model_change(&draft_model, &s.models, prev_draft);
+}
+
+/// Reload the saved defaults from a parsed `settings.json` document into
+/// the form fields, then sanitize the effort for the effective model.
+/// Split from [`reload_saved_defaults`] so tests can drive the reload
+/// (the same code `open_panel` runs before the picker) without touching
+/// the real settings file.
+pub(crate) fn reload_saved_defaults_from_doc(s: &mut State, v: &Value) {
+    let f = fields_from_doc(v);
+    s.settings.doc = v.clone();
+    fill_settings(&mut s.settings, &f);
+    s.settings.status.clear();
+    s.settings.status_error = false;
+    sanitize_saved_defaults(s);
+}
+
+/// Reload the saved defaults from `settings.json` into the form fields
+/// and sanitize the effort. Used by [`on_open`] and by the `/models`
+/// picker (`open_panel`, before it asks for models) so a chat opened
+/// before Settings ever was still sees the saved model/effort. A missing
+/// file means the built-in defaults. A broken file keeps `doc = {}` in
+/// memory and reports the error — the file itself is only replaced when
+/// the user presses Save.
+pub(crate) fn reload_saved_defaults(s: &mut State) {
     let load_defaults = |s: &mut State, status: String, error: bool| {
         s.settings.doc = Value::Object(Map::new());
         fill_settings(&mut s.settings, &SettingsFields::default());
@@ -397,13 +478,7 @@ pub fn on_open(s: &mut State) {
     };
     match std::fs::read_to_string(settings_path()) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(v) if v.is_object() => {
-                let f = fields_from_doc(&v);
-                s.settings.doc = v;
-                fill_settings(&mut s.settings, &f);
-                s.settings.status.clear();
-                s.settings.status_error = false;
-            }
+            Ok(v) if v.is_object() => reload_saved_defaults_from_doc(s, &v),
             Ok(_) => load_defaults(
                 s,
                 "settings.json isn't a JSON object — it's left untouched until you press Save."
@@ -423,6 +498,18 @@ pub fn on_open(s: &mut State) {
         }
         Err(e) => load_defaults(s, format!("Couldn't read settings.json: {e}"), true),
     }
+    sanitize_saved_defaults(s);
+}
+
+/// Load `settings.json` into the form fields (see
+/// [`reload_saved_defaults`]).
+pub fn on_open(s: &mut State) {
+    s.settings.saved_flash = false;
+    // The danger zone always starts closed and untyped on a fresh open.
+    s.settings.wipe_open = false;
+    s.settings.wipe_text = TextEdit::new("");
+    s.settings.wipe_busy = false;
+    reload_saved_defaults(s);
 }
 
 /// Validate the form and atomically write the patched document. Invalid
@@ -517,6 +604,64 @@ fn revert_settings(s: &mut State) {
     s.settings.saved_flash = false;
 }
 
+// ---------------------------------------------------------------- danger zone
+//
+// Debug reset (`Op::WipeAllData`): the one irreversible action in the app.
+// The confirm panel demands the exact word `DELETE` typed into its field
+// before the confirm button enables; Cancel sends nothing. A confirmed
+// wipe is tracked in `State.pending` under kind `wipe_all`, and the ack
+// fold in `main.rs` resets the local app state (see `reset_after_wipe`).
+
+/// The exact confirmation word for the danger-zone wipe.
+pub(crate) const WIPE_CONFIRM_WORD: &str = "DELETE";
+
+/// What the wipe deletes, stated plainly (also the daemon's scope).
+pub(crate) const WIPE_DELETED_COPY: &str = "Deletes every wot and its workspace, memories and skills; all sessions (wot chats, quick chats with their scratch folders, and sub-agent/job transcripts); jobs and run history; background task logs; shared memory and skills; each wot's MCP config; and every vault secret. This cannot be undone.";
+
+/// What the wipe deliberately keeps, so a debug reset never forces a
+/// re-login: credentials and config-dir settings live outside the data dir.
+pub(crate) const WIPE_KEPT_COPY: &str = "Kept: your sign-in and API credentials and config-dir settings (global MCP servers, model settings), so you don't have to sign in again. The built-in Default wot reappears fresh afterwards.";
+
+/// The confirm button is armed only by the exact word (case-sensitive,
+/// no trimming) — pure so the button state and the send guard share it.
+pub(crate) fn wipe_confirm_ready(text: &str) -> bool {
+    text == WIPE_CONFIRM_WORD
+}
+
+/// Open the inline confirm panel (nothing is sent).
+pub(crate) fn open_wipe(s: &mut State) {
+    s.settings.wipe_open = true;
+}
+
+/// Close the confirm panel, forget the typed word, send nothing.
+pub(crate) fn cancel_wipe(s: &mut State) {
+    s.settings.wipe_open = false;
+    s.settings.wipe_text = TextEdit::new("");
+    s.settings.wipe_busy = false;
+}
+
+/// Send the wipe op exactly once: guarded by the typed word and the busy
+/// flag, tracked in `pending` so the ack reset knows it is ours. A failed
+/// send (offline/demo) reports in the footer status and sends nothing.
+pub(crate) fn confirm_wipe(s: &mut State) {
+    if s.settings.wipe_busy || !wipe_confirm_ready(&s.settings.wipe_text.text) {
+        return;
+    }
+    let req_id = s.next_req();
+    if send_op_with_id(
+        s,
+        req_id.clone(),
+        serde_json::json!({ "type": "wipe_all_data" }),
+    ) {
+        s.pending
+            .insert(req_id, ("wipe_all".to_string(), String::new()));
+        s.settings.wipe_busy = true;
+    } else {
+        s.settings.status = "Couldn't reach wotd — nothing was deleted.".to_string();
+        s.settings.status_error = true;
+    }
+}
+
 // ---------------------------------------------------------------- setters
 
 fn touched(s: &mut State) {
@@ -549,6 +694,15 @@ fn set_passive_on(s: &mut State, on: bool) {
 fn set_guard_stuck_on(s: &mut State, on: bool) {
     touched(s);
     s.settings.guard_stuck = if on { None } else { Some(false) };
+}
+
+fn set_web_search_provider(s: &mut State, v: &str) {
+    touched(s);
+    // "auto" is the built-in default: stored as unset, like effort Auto.
+    s.settings.web_search_provider = match v {
+        "auto" => None,
+        other => Some(other.to_string()),
+    };
 }
 
 fn set_compaction_enabled_on(s: &mut State, on: bool) {
@@ -590,10 +744,11 @@ fn set_vision(s: &mut State, v: &str) {
 //
 // Settings A winner (round7 8.1) ported onto the real fields:
 // - 200px rail with drawn-shape 16px icons; selecting a rail item filters
-//   the pane to its group. Each field's editable home is exactly one
-//   destination (S-B5): Basics owns model/effort/approval/default-wot
-//   controls, General owns the global prompt plus a read-only defaults
-//   summary, and the rest show their own group.
+//   the pane to its group. The shared model/default-wot dropdown fields
+//   render in both General and Basics (same builders/handlers; the
+//   rail filter means they never render together); effort/approval
+//   controls live in Basics (read-only values on General), and the
+//   rest show their own group.
 // - Matched-pill segmented controls, label-above dropdown pills with a
 //   floating popover menu, neutral switches on `super::SWITCH_ON_TRACK`,
 //   hairline groups, and a pinned footer save bar (status / Revert / Save).
@@ -607,9 +762,10 @@ const RAIL_LABELS: [&str; 6] = [
     "Embeddings",
 ];
 
-const MODEL_MENU_OPEN: &str = "settings/model-menu/open";
-const WOT_MENU_OPEN: &str = "settings/wot-menu/open";
-const EFFORT_MENU_OPEN: &str = "settings/effort-menu/open";
+pub(crate) const MODEL_MENU_OPEN: &str = "settings/model-menu/open";
+pub(crate) const WOT_MENU_OPEN: &str = "settings/wot-menu/open";
+pub(crate) const EFFORT_MENU_OPEN: &str = "settings/effort-menu/open";
+const WEB_SEARCH_MENU_OPEN: &str = "settings/web-search-menu/open";
 
 fn wrap(key: &str, s: &str) -> El {
     rich_text(s, c(TEXT3), body(13.0, 400.0)).key(key.to_string())
@@ -1048,7 +1204,16 @@ fn dropdown_menu(
             close_key,
         ));
     }
-    menu
+    // Outside press closes this dropdown (non-blocking: the press
+    // below still acts). The pill trigger sits above the card (menu
+    // floats 40px under the pill's top; pill is 36 tall): exempt the
+    // y<0 band so the pill's own toggle press closes instead of the
+    // observer close-then-reopening.
+    dismiss_keys_outside(
+        menu,
+        |p: PointerEvent| p.y < 0.0 && p.y >= -40.0,
+        vec![close_key.to_string()],
+    )
 }
 
 fn pick_model(s: &mut State, v: &str) {
@@ -1112,6 +1277,7 @@ fn segmented(key: &str, options: &[(&str, &str, bool)], setter: fn(&mut State, &
                     .radius(15.0)
                     .fill(c(BUBBLE_BOT))
                     .matched(format!("{key}/selection"))
+                    .matched_in_place()
                     .matched_motion(motion::SNAP),
             );
         }
@@ -1341,10 +1507,9 @@ fn default_wot_value(s: &State) -> String {
         .unwrap_or_else(|| "No wots yet".to_string())
 }
 
-/// Read-only defaults shown on General (S-B5): label + current value for
-/// each Basics-owned default, as plain text — never the editable controls,
-/// which live in Basics only. Pure: display labels come from the same
-/// mappings Basics edits through.
+/// Display labels for the defaults: General reads the effort/approval
+/// entries (indices 1–2) as plain text, Basics edits through the same
+/// mappings. Pure.
 fn general_default_values(
     model: &str,
     models: &[ModelEntry],
@@ -1396,7 +1561,8 @@ fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
             st.expanded.remove(MODEL_MENU_OPEN);
             st.expanded.remove(WOT_MENU_OPEN);
             st.expanded.remove(EFFORT_MENU_OPEN);
-            if label == "Basics" {
+            st.expanded.remove(WEB_SEARCH_MENU_OPEN);
+            if label == "Basics" || label == "General" {
                 request_models(st);
             }
         });
@@ -1407,6 +1573,7 @@ fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
                 .radius(10.0)
                 .fill(c(BUBBLE_BOT))
                 .matched("settings-rail-selection")
+                .matched_in_place()
                 .matched_motion(motion::SNAP),
         );
     }
@@ -1690,7 +1857,92 @@ fn tokens_row(s: &State) -> El {
     )
 }
 
-fn basics_group(s: &State) -> El {
+/// Web-search provider options (wire value, display label). `auto` is the
+/// free keyless chain and the built-in default.
+pub(crate) fn web_search_options() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("auto", "Auto (free chain)"),
+        ("parallel", "Parallel"),
+        ("exa", "Exa"),
+        ("keenable", "Keenable"),
+        ("tavily", "Tavily (needs secret)"),
+        ("brave", "Brave (needs secret)"),
+        ("searxng", "SearXNG"),
+        ("off", "Off"),
+    ]
+}
+
+fn web_search_block(s: &State) -> El {
+    let st = &s.settings;
+    let current = st.web_search_provider.as_deref().unwrap_or("auto");
+    let opts = web_search_options();
+    let value = opts
+        .iter()
+        .find(|(v, _)| *v == current)
+        .map(|(_, l)| *l)
+        .unwrap_or("Auto (free chain)");
+    let menu_opts: Vec<(String, String)> = opts
+        .iter()
+        .map(|(v, l)| (v.to_string(), l.to_string()))
+        .collect();
+    let enabled = dropdown_pill_enabled(menu_opts.len(), st.saving);
+    let picker = dropdown_pill(
+        "settings-val-web-search",
+        "Web search",
+        value,
+        None,
+        WEB_SEARCH_MENU_OPEN,
+        s.expanded.contains(WEB_SEARCH_MENU_OPEN),
+        enabled,
+        Some(dropdown_menu(
+            "settings-web-search-menu",
+            &menu_opts,
+            current,
+            set_web_search_provider,
+            WEB_SEARCH_MENU_OPEN,
+        )),
+    );
+    col()
+        .key("settings-web-search-block")
+        .w_full()
+        .child(labelled_block(
+            "settings/web-search-provider",
+            "Web search",
+            "What your wots search with. Auto tries free providers in order (Parallel, Exa, Keenable).",
+            picker,
+        ))
+        .child(labelled_block(
+            "settings-web-search-secret",
+            "Search secret (vault name)",
+            "Name of a vault secret used as the API key for REST/keyed providers — only the name is stored, never the key. Empty = keyless only.",
+            text_field(
+                "settings-web-search-secret-input",
+                &st.web_search_secret,
+                "Search secret vault name",
+                "SEARCH_KEY",
+                |stt: &mut State| &mut stt.settings.web_search_secret,
+            ),
+        ))
+        .child(labelled_block(
+            "settings-web-search-searxng",
+            "SearXNG endpoint",
+            "Optional self-hosted SearXNG base URL (e.g. http://127.0.0.1:8888). Empty = not used.",
+            text_field(
+                "settings-web-search-searxng-input",
+                &st.web_search_searxng_endpoint,
+                "SearXNG endpoint",
+                "http://127.0.0.1:8888",
+                |stt: &mut State| &mut stt.settings.web_search_searxng_endpoint,
+            ),
+        ))
+}
+
+/// Shared Default-model dropdown field: label-above pill whose menu
+/// picks via [`pick_model`] (Save-gated, like every settings field;
+/// picking also resets an effort the new model doesn't offer).
+/// Rendered by both Basics and General — they never render together
+/// (rail filter), so the keys are shared safely.
+fn default_model_field(s: &State) -> El {
     let st = &s.settings;
     let model_opts: Vec<(String, String)> = model_options(&st.default_model.text, &s.models)
         .into_iter()
@@ -1698,7 +1950,7 @@ fn basics_group(s: &State) -> El {
         .collect();
     let model_value = model_display(&st.default_model.text);
     let model_enabled = dropdown_pill_enabled(model_opts.len(), st.saving);
-    let model_col = col()
+    col()
         .key("settings-field-model")
         .grow(1.0)
         .shrink()
@@ -1727,7 +1979,14 @@ fn basics_group(s: &State) -> El {
                 )),
             )
             .mt(6.0),
-        );
+        )
+}
+
+/// Shared Default-wot dropdown field: label-above pill whose menu
+/// picks via [`pick_wot`] (immediate daemon op, no Save). Rendered by
+/// both Basics and General.
+fn default_wot_field(s: &State) -> El {
+    let st = &s.settings;
     // Default wot applies immediately via the daemon (no Save).
     let current_bot = s
         .bots
@@ -1744,7 +2003,7 @@ fn basics_group(s: &State) -> El {
     let wot_selected = current_bot.map(|b| b.id.clone()).unwrap_or_default();
     // Disabled on a real field until wots load: no bots, nothing to pick.
     let wot_enabled = dropdown_pill_enabled(wot_opts.len(), st.saving);
-    let wot_col = col()
+    col()
         .key("settings-field-wot")
         .grow(1.0)
         .shrink()
@@ -1780,8 +2039,13 @@ fn basics_group(s: &State) -> El {
                 "New chats open with this wot. Applies right away, no Save needed.",
             )
             .mt(6.0),
-        );
-    let fields_block = col()
+        )
+}
+
+/// The shared model + wot fields row (the same block Basics has always
+/// shown), reused verbatim by General.
+fn default_fields_block(s: &State) -> El {
+    col()
         .key("settings-fields")
         .w_full()
         .py(10.0)
@@ -1790,8 +2054,8 @@ fn basics_group(s: &State) -> El {
                 .key("settings-fields-row")
                 .w_full()
                 .gap(16.0)
-                .child(model_col)
-                .child(wot_col),
+                .child(default_model_field(s))
+                .child(default_wot_field(s)),
         )
         .child(
             wrap(
@@ -1799,7 +2063,13 @@ fn basics_group(s: &State) -> El {
                 "Used when a chat doesn't name a model. Empty uses the built-in fallback (kimi-k3).",
             )
             .mt(8.0),
-        );
+        )
+}
+
+fn basics_group(s: &State) -> El {
+    let st = &s.settings;
+    let fields_block = default_fields_block(s);
+    let model_value = model_display(&st.default_model.text);
     let mode_now = st.default_mode.as_deref().unwrap_or("ask");
     let mode_help = match mode_now {
         "auto" => "Auto — Ask, plus file writes and edits inside the workspace run freely.",
@@ -1817,6 +2087,7 @@ fn basics_group(s: &State) -> El {
             fields_block,
             effort_block(s, "settings/effort", &effort_help, &effort_opts),
             segmented_block("settings/mode", "Approval mode", mode_help, &mode, set_mode),
+            web_search_block(s),
         ],
     )
 }
@@ -1998,12 +2269,13 @@ fn embeddings_group(s: &State) -> El {
     )
 }
 
-/// General's own group (S-B5): a read-only summary of the current
-/// defaults (the editable controls for these live in Basics only, so no
-/// field renders as a control in two rail sections). Values render in
-/// TEXT at the Basics pill size/weight, so one data item keeps one
-/// prominence across destinations (S-C3). The global prompt editor
-/// follows as its own group in `global_group`.
+/// General's own group: the shared editable Default-model and
+/// Default-wot pills (the exact fields Basics renders, via
+/// [`default_fields_block`] — same Save-gated model pick, same
+/// immediate wot op), plus read-only Effort/Approval-mode values
+/// (their editable controls live in Basics). Read-only values render
+/// in TEXT at the Basics pill size/weight (S-C3). The global prompt
+/// editor follows as its own group in `global_group`.
 fn general_group(s: &State) -> El {
     let st = &s.settings;
     let values = general_default_values(
@@ -2013,11 +2285,12 @@ fn general_group(s: &State) -> El {
         st.default_mode.as_deref(),
         &default_wot_value(s),
     );
-    let summaries = [
-        "Used when a chat doesn't name a model.",
-        "How hard the model thinks by default.",
-        "How tool approvals are handled by default.",
-        "New chats open with this wot.",
+    // Effort + approval mode stay read-only summaries here (indices
+    // 1 and 2 of the shared display mapping); model/wot are editable
+    // pills above instead of plain-text rows.
+    let readonly: [(usize, &str); 2] = [
+        (1, "How hard the model thinks by default."),
+        (2, "How tool approvals are handled by default."),
     ];
     let mut rows = vec![
         col()
@@ -2026,26 +2299,26 @@ fn general_group(s: &State) -> El {
             .py(10.0)
             .child(wrap(
                 "settings-general-intro-text",
-                "Your current defaults at a glance. Edit the defaults themselves in Basics.",
+                "Your defaults. The model applies on Save; the wot applies right away.",
             )),
+        default_fields_block(s),
     ];
-    rows.extend(values.iter().zip(summaries.iter()).enumerate().map(
-        |(i, ((label, value), summary))| {
-            let value_el = text(value.clone())
-                .key(format!("settings-general-value-{i}"))
-                .font(body(13.5, 500.0))
-                .color(c(TEXT))
-                .shrink()
-                .min_w(0.0)
-                .truncate();
-            row_control(
-                &format!("settings-general-row-{i}"),
-                label,
-                summary,
-                value_el,
-            )
-        },
-    ));
+    rows.extend(readonly.iter().map(|&(i, summary)| {
+        let (label, value) = &values[i];
+        let value_el = text(value.clone())
+            .key(format!("settings-general-value-{i}"))
+            .font(body(13.5, 500.0))
+            .color(c(TEXT))
+            .shrink()
+            .min_w(0.0)
+            .truncate();
+        row_control(
+            &format!("settings-general-row-{i}"),
+            label,
+            summary,
+            value_el,
+        )
+    }));
     group("settings-general", "General", 0, rows)
 }
 
@@ -2066,6 +2339,141 @@ fn global_group() -> El {
             ),
         )],
     )
+}
+
+/// Danger-zone pill button: red outline, quiet fill; truly disabled (no
+/// role, no handler) while `enabled` is false.
+fn wipe_pill(key: &str, label: &str, enabled: bool, filled: bool, on_press: fn(&mut State)) -> El {
+    let mut btn = el()
+        .key(key.to_string())
+        .h(36.0)
+        .px(16.0)
+        .center()
+        .radius(18.0)
+        .border(1.5, c(RED))
+        .fill(c(if filled && enabled { RED } else { SURFACE2 }))
+        .motion(motion::SNAP);
+    if enabled {
+        btn = btn
+            .role("button")
+            .label(label.to_string())
+            .hover_fill(c(if filled { RED } else { SURFACE }))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .on_press(on_press);
+    }
+    btn.child(
+        text(label.to_string())
+            .font(body(13.5, 600.0))
+            .color(c(if enabled && filled {
+                APP_BG
+            } else if enabled {
+                RED
+            } else {
+                TEXT3
+            })),
+    )
+}
+
+/// The danger zone (General tab, bottom): red-outline debug card. The
+/// opener only expands the inline confirm panel; the typed word arms
+/// the confirm button, and Cancel sends nothing.
+fn danger_group(s: &State) -> El {
+    let st = &s.settings;
+    let mut card = col()
+        .key("settings-danger-zone")
+        .w_full()
+        .radius(12.0)
+        .fill(c(SURFACE))
+        .border(1.5, c(RED))
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .transition(enter_snap())
+        .child(
+            text("Debug: delete everything".to_string())
+                .key("settings-danger-title")
+                .font(body(13.5, 600.0))
+                .color(c(RED)),
+        )
+        .child(wrap("settings-danger-deleted", WIPE_DELETED_COPY))
+        .child(wrap("settings-danger-kept", WIPE_KEPT_COPY));
+    if st.wipe_open {
+        let ready = wipe_confirm_ready(&st.wipe_text.text) && !st.wipe_busy;
+        let confirm_label = if st.wipe_busy {
+            "Deleting\u{2026}"
+        } else {
+            "Delete everything"
+        };
+        let mut panel = col()
+            .key("settings-wipe-panel")
+            .w_full()
+            .gap(8.0)
+            .mt(4.0)
+            .transition(enter_snap())
+            .child(wrap(
+                "settings-wipe-explain",
+                "This permanently deletes all of the above right now. Type DELETE to confirm.",
+            ));
+        panel = panel.child(
+            text_field(
+                "settings-wipe-text",
+                &st.wipe_text,
+                "Type DELETE to confirm",
+                "DELETE",
+                |stt: &mut State| &mut stt.settings.wipe_text,
+            )
+            .mt(2.0),
+        );
+        panel = panel.child(
+            row()
+                .key("settings-wipe-actions")
+                .w_full()
+                .gap(8.0)
+                .mt(2.0)
+                .child(wipe_pill(
+                    "settings-wipe-cancel",
+                    "Cancel",
+                    !st.wipe_busy,
+                    false,
+                    cancel_wipe,
+                ))
+                .child(wipe_pill(
+                    "settings-wipe-confirm",
+                    confirm_label,
+                    ready,
+                    true,
+                    confirm_wipe,
+                )),
+        );
+        card = card.child(panel);
+    } else {
+        card = card.child(
+            row()
+                .key("settings-wipe-open-row")
+                .w_full()
+                .mt(4.0)
+                .child(wipe_pill(
+                    "settings-wipe-open",
+                    "Delete all bots, sessions and data\u{2026}",
+                    true,
+                    false,
+                    open_wipe,
+                )),
+        );
+    }
+    col()
+        .key("settings-danger-group")
+        .w_full()
+        .gap(6.0)
+        .transition(enter_snap())
+        .child(
+            text("Danger zone".to_string())
+                .key("settings-danger-heading")
+                .font(body(13.0, 600.0))
+                .color(c(TEXT2)),
+        )
+        .child(card)
 }
 
 /// Footer controls are enabled only while dirty and not mid-save (S-B2):
@@ -2302,9 +2710,10 @@ pub fn view(s: &State) -> El {
                 .truncate()
                 .mt(4.0),
         );
-    // S-B5: General shows its own content (defaults summary + Global
-    // prompt); Basics alone holds the editable model/effort/approval/
-    // default-wot controls. No group renders under two destinations.
+    // General shows its own content (shared model/wot controls +
+    // read-only effort/approval values + Global prompt); Basics holds
+    // the same model/wot fields plus editable effort/approval. No
+    // *group* renders under two destinations.
     for gid in rail_groups(rail_sel).iter() {
         inner = match *gid {
             "learning" => inner.child(learning_group(s).mt(16.0)),
@@ -2312,10 +2721,12 @@ pub fn view(s: &State) -> El {
             "compaction" => inner.child(compaction_group(s).mt(16.0)),
             "embeddings" => inner.child(embeddings_group(s).mt(16.0)),
             "basics" => inner.child(basics_group(s).mt(16.0)),
-            // General: defaults summary, then the Global prompt editor.
+            // General: defaults summary, the Global prompt editor, then
+            // the danger zone at the very bottom.
             _ => inner
                 .child(general_group(s).mt(16.0))
-                .child(global_group().mt(20.0)),
+                .child(global_group().mt(20.0))
+                .child(danger_group(s).mt(20.0)),
         };
     }
 
@@ -2411,6 +2822,9 @@ mod tests {
             embeddings_url: "http://127.0.0.1:11434/v1/embeddings".to_string(),
             embeddings_model: "nomic-embed-text".to_string(),
             embeddings_api_key_env: "OLLAMA_KEY".to_string(),
+            web_search_provider: Some("exa".to_string()),
+            web_search_secret: "EXA_KEY".to_string(),
+            web_search_searxng_endpoint: "http://127.0.0.1:8888".to_string(),
         };
         let out = apply_to_doc(&json!({}), &f);
         assert_eq!(out["default_model"], json!("glm-5.4")); // trimmed
@@ -2424,6 +2838,12 @@ mod tests {
         assert_eq!(out["compaction"]["vision"], json!(true));
         assert_eq!(out["compaction"]["snap_scale"], json!(1));
         assert_eq!(out["embeddings"]["api_key_env"], json!("OLLAMA_KEY"));
+        assert_eq!(out["web_search"]["provider"], json!("exa"));
+        assert_eq!(out["web_search"]["secret"], json!("EXA_KEY"));
+        assert_eq!(
+            out["web_search"]["searxng_endpoint"],
+            json!("http://127.0.0.1:8888")
+        );
         // The daemon-owned key is never invented by a save.
         assert!(out.get("default_bot").is_none());
 
@@ -2451,7 +2871,8 @@ mod tests {
                 "summary_model": "mini", "precompact": false,
                 "snap_scale": 1, "vision": false
             },
-            "embeddings": { "url": "u", "model": "m", "api_key_env": "KEY" }
+            "embeddings": { "url": "u", "model": "m", "api_key_env": "KEY" },
+            "web_search": { "provider": "tavily", "secret": "TAV_KEY", "searxng_endpoint": "https://searx.example" }
         }));
         assert_eq!(f.default_model, "kimi-k2");
         assert_eq!(f.default_effort.as_deref(), Some("high"));
@@ -2468,6 +2889,9 @@ mod tests {
         assert_eq!(f.compaction_vision, Some(false));
         assert_eq!(f.embeddings_url, "u");
         assert_eq!(f.embeddings_api_key_env, "KEY");
+        assert_eq!(f.web_search_provider.as_deref(), Some("tavily"));
+        assert_eq!(f.web_search_secret, "TAV_KEY");
+        assert_eq!(f.web_search_searxng_endpoint, "https://searx.example");
 
         // Unrecognised enum values fall back to unset instead of panicking.
         let weird = fields_from_doc(&json!({
@@ -2756,5 +3180,177 @@ mod tests {
         // covers "xlarge" -> None).
         let weird = fields_from_doc(&json!({ "default_effort": "turbo" }));
         assert_eq!(weird.default_effort, None);
+    }
+
+    #[test]
+    fn wipe_confirm_word_is_exact_and_case_sensitive() {
+        assert!(wipe_confirm_ready("DELETE"));
+        for no in [
+            "", "delete", "Delete", " DELETE", "DELETE ", "DELET", "DELETEE", "DE LETE",
+        ] {
+            assert!(!wipe_confirm_ready(no), "{no:?} must not arm the wipe");
+        }
+        assert_eq!(WIPE_CONFIRM_WORD, "DELETE");
+    }
+
+    #[test]
+    fn wipe_copy_states_the_full_scope_and_what_is_kept() {
+        // Deleted: every category the daemon actually erases.
+        for needle in [
+            "every wot",
+            "memories and skills",
+            "all sessions",
+            "quick chats",
+            "jobs and run history",
+            "background task logs",
+            "shared memory and skills",
+            "MCP config",
+            "vault secret",
+            "cannot be undone",
+        ] {
+            assert!(
+                WIPE_DELETED_COPY.contains(needle),
+                "deleted copy lacks {needle:?}"
+            );
+        }
+        // Kept: sign-in/credentials and config-dir settings, named plainly,
+        // plus the fresh builtin wot coming back.
+        for needle in [
+            "sign-in",
+            "credentials",
+            "config-dir settings",
+            "Default wot reappears fresh",
+        ] {
+            assert!(
+                WIPE_KEPT_COPY.contains(needle),
+                "kept copy lacks {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_wipe_closes_clears_and_sends_nothing() {
+        let mut s = demo_state();
+        s.settings.wipe_open = true;
+        s.settings.wipe_text = TextEdit::new("DELETE");
+        let seq_before = s.req_seq;
+        cancel_wipe(&mut s);
+        assert!(!s.settings.wipe_open);
+        assert_eq!(s.settings.wipe_text.text, "");
+        assert!(!s.settings.wipe_busy);
+        assert_eq!(s.req_seq, seq_before, "cancel must not send any op");
+        assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn confirm_wipe_without_the_word_or_offline_sends_nothing() {
+        // Wrong word: the guard returns before any send attempt.
+        let mut s = demo_state();
+        s.settings.wipe_open = true;
+        s.settings.wipe_text = TextEdit::new("delete");
+        let seq_before = s.req_seq;
+        confirm_wipe(&mut s);
+        assert_eq!(s.req_seq, seq_before, "wrong word: no send attempted");
+        assert!(!s.settings.wipe_busy);
+
+        // Right word but no daemon (demo/offline writer): one attempt,
+        // no pending entry, busy cleared, footer status explains.
+        let mut s = demo_state();
+        s.settings.wipe_open = true;
+        s.settings.wipe_text = TextEdit::new("DELETE");
+        confirm_wipe(&mut s);
+        assert!(s.pending.is_empty(), "nothing in flight");
+        assert!(!s.settings.wipe_busy, "offline confirm must not stick busy");
+        assert!(
+            s.settings.status.contains("nothing was deleted"),
+            "status: {}",
+            s.settings.status
+        );
+        assert!(s.settings.status_error);
+    }
+
+    #[test]
+    fn web_search_fields_roundtrip_and_default_to_auto() {
+        // Unset provider = auto (None), and unknown values fall back to it.
+        let f = fields_from_doc(&json!({"web_search": {"provider": "auto"}}));
+        assert_eq!(f.web_search_provider, None);
+        let f = fields_from_doc(&json!({"web_search": {"provider": "yahoo"}}));
+        assert_eq!(f.web_search_provider, None);
+        let f = fields_from_doc(&json!({"web_search": {"provider": "off"}}));
+        assert_eq!(f.web_search_provider.as_deref(), Some("off"));
+        // Options carry the briefed set, auto first.
+        let opts = web_search_options();
+        assert_eq!(opts[0], ("auto", "Auto (free chain)"));
+        assert!(opts.iter().any(|(v, _)| *v == "tavily"));
+        assert!(opts.iter().any(|(v, _)| *v == "off"));
+        // Clearing removes the whole nested key.
+        let out = apply_to_doc(
+            &json!({"web_search": {"provider": "exa", "secret": "K"}}),
+            &SettingsFields::default(),
+        );
+        assert!(out.get("web_search").is_none());
+    }
+
+    #[test]
+    fn reload_saved_defaults_sanitizes_effort_for_saved_model() {
+        // The picker-before-Settings path: `open_panel` reloads the saved
+        // defaults (this helper is the file-free half of that reload) on
+        // a state whose settings were never loaded. Flash offers
+        // low/high/max only: saved (and armed) "high" is kept, "xhigh"
+        // drops to Auto.
+        let mut s = crate::demo_state();
+        s.models = vec![meta_entry(
+            "deepseek-v4.1-flash",
+            &["low", "high", "max"],
+            true,
+        )];
+        reload_saved_defaults_from_doc(
+            &mut s,
+            &json!({ "default_model": "deepseek-v4.1-flash", "default_effort": "high" }),
+        );
+        assert_eq!(s.settings.default_model.text, "deepseek-v4.1-flash");
+        assert_eq!(s.settings.default_effort.as_deref(), Some("high"));
+
+        s.draft_effort = Some("xhigh".to_string());
+        reload_saved_defaults_from_doc(
+            &mut s,
+            &json!({ "default_model": "deepseek-v4.1-flash", "default_effort": "xhigh" }),
+        );
+        assert_eq!(s.settings.default_effort, None, "xhigh dropped for Flash");
+        assert_eq!(s.draft_effort, None, "armed xhigh resets to Auto for Flash");
+
+        s.draft_effort = Some("high".to_string());
+        reload_saved_defaults_from_doc(
+            &mut s,
+            &json!({ "default_model": "deepseek-v4.1-flash", "default_effort": "high" }),
+        );
+        assert_eq!(s.settings.default_effort.as_deref(), Some("high"));
+        assert_eq!(
+            s.draft_effort.as_deref(),
+            Some("high"),
+            "armed high kept for Flash"
+        );
+    }
+
+    #[test]
+    fn picking_a_model_on_general_resets_unsupported_effort() {
+        // General renders the shared `default_model_field`, whose menu
+        // picks through `pick_model` — the same handler Basics uses.
+        // Flash has no "medium": it must reset to Auto (None).
+        let mut s = crate::demo_state();
+        s.models = vec![meta_entry(
+            "deepseek-v4.1-flash",
+            &["low", "high", "max"],
+            true,
+        )];
+        s.settings.default_model.text = "kimi-k3".to_string();
+        s.settings.default_effort = Some("medium".to_string());
+        pick_model(&mut s, "deepseek-v4.1-flash");
+        assert_eq!(s.settings.default_model.text, "deepseek-v4.1-flash");
+        assert_eq!(s.settings.default_effort, None, "medium resets to Auto");
+        // A supported effort carries over the same pick.
+        s.settings.default_effort = Some("high".to_string());
+        pick_model(&mut s, "deepseek-v4.1-flash");
+        assert_eq!(s.settings.default_effort.as_deref(), Some("high"));
     }
 }
