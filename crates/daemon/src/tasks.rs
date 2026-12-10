@@ -25,7 +25,7 @@ pub(crate) struct Task {
     view: TaskView,
     bot: String,
     log: std::path::PathBuf,
-    kill: watch::Sender<bool>,
+    pub(crate) kill: watch::Sender<bool>,
 }
 
 fn new_id() -> String {

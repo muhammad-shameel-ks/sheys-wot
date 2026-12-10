@@ -285,6 +285,15 @@ impl Vault {
         self.save(&store)
     }
 
+    /// Debug reset: drop every stored entry (including MCP OAuth tokens),
+    /// leaving an empty `vault.json`. The master key file is deliberately
+    /// kept: with no entries left it encrypts nothing, and keeping it
+    /// avoids silently minting a new key on the next `set`.
+    pub fn wipe_all(&self) -> Result<(), VaultError> {
+        let _g = self.lock.lock().expect("vault poisoned");
+        self.save(&Store::new())
+    }
+
     pub fn delete(&self, scope: &str, name: &str) -> Result<bool, VaultError> {
         let _g = self.lock.lock().expect("vault poisoned");
         let mut store = self.load()?;
