@@ -762,9 +762,9 @@ const RAIL_LABELS: [&str; 6] = [
     "Embeddings",
 ];
 
-const MODEL_MENU_OPEN: &str = "settings/model-menu/open";
-const WOT_MENU_OPEN: &str = "settings/wot-menu/open";
-const EFFORT_MENU_OPEN: &str = "settings/effort-menu/open";
+pub(crate) const MODEL_MENU_OPEN: &str = "settings/model-menu/open";
+pub(crate) const WOT_MENU_OPEN: &str = "settings/wot-menu/open";
+pub(crate) const EFFORT_MENU_OPEN: &str = "settings/effort-menu/open";
 const WEB_SEARCH_MENU_OPEN: &str = "settings/web-search-menu/open";
 
 fn wrap(key: &str, s: &str) -> El {
@@ -1204,7 +1204,16 @@ fn dropdown_menu(
             close_key,
         ));
     }
-    menu
+    // Outside press closes this dropdown (non-blocking: the press
+    // below still acts). The pill trigger sits above the card (menu
+    // floats 40px under the pill's top; pill is 36 tall): exempt the
+    // y<0 band so the pill's own toggle press closes instead of the
+    // observer close-then-reopening.
+    dismiss_keys_outside(
+        menu,
+        |p: PointerEvent| p.y < 0.0 && p.y >= -40.0,
+        vec![close_key.to_string()],
+    )
 }
 
 fn pick_model(s: &mut State, v: &str) {
