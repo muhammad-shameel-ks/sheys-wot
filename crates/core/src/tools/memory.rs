@@ -206,9 +206,11 @@ async fn recall(mem: &MemoryCtx, a: Args) -> ToolResult {
                     out.push_str("\nPast conversations:\n");
                     for h in hits {
                         out.push_str(&format!(
-                            "[{} · {}] {}\n",
+                            "[{} · {} · session {} · turn {}] {}\n",
                             fmt_date(h.ts_ms),
                             h.role,
+                            h.session,
+                            h.turn,
                             h.text.replace('\n', " ")
                         ));
                     }
@@ -395,6 +397,7 @@ mod tests {
             jobs: None,
             delegator: None,
             background: None,
+            sessions: None,
             memory: Some(MemoryCtx {
                 store: Arc::new(MemoryStore::open_in_memory().unwrap()),
                 blocks: Blocks::new(d.path().join("memory")),
@@ -496,6 +499,11 @@ mod tests {
             "{}",
             r.output
         );
+        assert!(
+            r.output.contains("session s0") && r.output.contains("turn t"),
+            "history hits carry their session and turn so the wot can open them: {}",
+            r.output
+        );
         let r = run(&c, json!({"action":"recall","query":"kubernetes"})).await;
         assert!(r.output.contains("Nothing relevant found"));
     }
@@ -567,6 +575,7 @@ mod tests {
             jobs: None,
             delegator: None,
             background: None,
+            sessions: None,
             memory: None,
         };
         assert!(
