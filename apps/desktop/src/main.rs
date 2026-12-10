@@ -11955,6 +11955,42 @@ mod tests {
     }
 
     #[test]
+    fn rail_gear_opens_jobs_then_closes_rail_and_monitor_reopens() {
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.page, Page::Chat, "starts on Chat");
+        // Open the rail from Chat via the header monitor toggle.
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert!(r.state.jobs.rail_open, "monitor opens the rail");
+        assert!(r.find("jobs-rail-gear").is_some(), "gear in rail header");
+        // First gear press (not on Jobs): navigate to Jobs, rail stays open.
+        jobs_click(&mut r, "jobs-rail-gear");
+        assert_eq!(r.state.page, Page::Jobs, "gear navigates to Jobs");
+        assert!(r.state.jobs.rail_open, "rail stays open beside Jobs");
+        let rail = jobs_rect_of(&r, "jobs-rail");
+        assert!((rail[2] - 300.0).abs() < 1.0, "rail rect present: {rail:?}");
+        let table_open = jobs_rect_of(&r, "jobs-table");
+        // Second gear press (already on Jobs): close the rail, stay on Jobs.
+        jobs_click(&mut r, "jobs-rail-gear");
+        assert_eq!(r.state.page, Page::Jobs, "still on Jobs after close");
+        assert!(!r.state.jobs.rail_open, "second gear press closes the rail");
+        assert!(r.find("jobs-rail").is_none(), "rail unmounted when closed");
+        let table_closed = jobs_rect_of(&r, "jobs-table");
+        assert!(
+            table_closed[2] > table_open[2] + 200.0,
+            "main column back to full width: open {table_open:?} closed {table_closed:?}"
+        );
+        // Monitor toggle (Jobs header) reopens the rail.
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert_eq!(r.state.page, Page::Jobs, "monitor keeps Jobs page");
+        assert!(r.state.jobs.rail_open, "monitor reopens the rail");
+        assert!(r.find("jobs-rail").is_some(), "rail remounted");
+    }
+
+    #[test]
     fn rail_row_clicks_drill_l1_l2_l3_and_back() {
         let mut r = rt();
         r.frame(0.0);
