@@ -475,10 +475,11 @@ fn rail_item_a(key: &str, kind: &str, label: &str, selected: bool) -> El {
     )
 }
 
-/// A-only switch (S13/S21, identity §3.8): thumb near-white (`TEXT` →
+/// A-only switch (S13/S21/S24, identity §3.8): thumb near-white (`TEXT` →
 /// `TEXT2` gradient, both states) with a 1px `BORDER2` rim; state reads by
 /// thumb position + track step. ON track = `BORDER3` with a 1px lighter
-/// top rim bar (`TEXT2` strip across the track top), OFF track stays
+/// top rim bar (`TEXT2` strip spanning the track inset, x=6 w=34 y=1 —
+/// S24 full-width rim, not the round-5 centre dash), OFF track stays
 /// `SURFACE2`/`BORDER2`. Measured thumb/track contrast (WCAG relative
 /// luminance, computed round 5): TEXT #f7f7f7 vs ON BORDER3 #3d3d3d =
 /// 10.1:1, vs OFF SURFACE2 #1e1e1e = 15.6:1 — both ≥5:1. Hover steps the
@@ -508,8 +509,8 @@ fn switch_a(key: &str, label: &str, default_on: bool, s: &State) -> El {
     if on {
         track = track.child(
             el().key(format!("{key}/rim"))
-                .absolute(10.0, 1.0)
-                .size(26.0, 1.0)
+                .absolute(6.0, 1.0)
+                .size(34.0, 1.0)
                 .radius(0.5)
                 .fill(c(TEXT2)),
         );
@@ -766,6 +767,9 @@ static TOKENS_SHAKE_A: [Beat; 4] = [
 /// is unused by this scene's view) with the specimen value as its
 /// placeholder in `TEXT`. The field shakes once on mount via
 /// `TOKENS_SHAKE_A`; the error text enters on `enter_snap()`.
+/// S23 [build] honesty debt stays open on purpose: a dedicated numeric
+/// field with a real value and invalid-submit-only shake is owed in
+/// `main.rs` (OQ3) — not faked in this variant file.
 fn tokens_row_a(s: &State) -> El {
     let field = text_input(&s.search, body(14.0, 400.0))
         .key("a-val-tokens")
@@ -847,17 +851,249 @@ fn group_a(prefix: &str, title: &str, idx: usize, rows: Vec<El>) -> El {
         .child(block)
 }
 
+/// A-only static Save pill for the footer-state specimen frames (S22):
+/// same fixed 104px width and fills/labels as `save_button_a` per state,
+/// but a plain frame (no press role) inside the labelled specimen box —
+/// the live footer pill above stays the wired control. Saving pulses on
+/// the same paced opacity loop as the production pill.
+fn save_pill_frame_a(key: &str, state: &str) -> El {
+    let (fill, label_colour, label, border): (&str, &str, &str, Option<&str>) = match state {
+        "saving" => (BUBBLE_BOT, TEXT, "Saving\u{2026}", Some(BORDER3)),
+        "saved" | "clean" => (SURFACE2, TEXT3, "Save", None),
+        _ => (TEXT, APP_BG, "Save", None),
+    };
+    let mut pill = el()
+        .key(key.to_string())
+        .w(104.0)
+        .h(36.0)
+        .center()
+        .radius(18.0)
+        .fill(c(fill));
+    if let Some(b) = border {
+        pill = pill.border(1.0, c(b));
+    }
+    let mut label_el = text(label.to_string())
+        .font(body(13.5, 600.0))
+        .color(c(label_colour));
+    if state == "saving" {
+        label_el = label_el.looping(LoopSpec::opacity(1.2, 0.0, 0.35, 1.0).fps(30.0));
+    }
+    pill.child(label_el)
+}
+
+/// A-only labelled footer-state frame (S22): one mini bar at production
+/// pill sizes — state name, status (drawn check on Saved), and the
+/// fixed-104px Save frame for `state`. (Mini-bar: no Revert pill — the
+/// pinned main footer above shows Revert; these frames prove the
+/// status + Save states S22 names, and fit the specimen column.)
+fn footer_frame_a(key: &str, name: &str, status: &str, state: &str) -> El {
+    let mut status_row = row()
+        .key(format!("{key}/status-row"))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .center_y()
+        .gap(6.0);
+    if state == "saved" {
+        status_row = status_row.child(check_icon_a(&format!("{key}/status-check"), TEXT2));
+    }
+    status_row = status_row.child(
+        text(status.to_string())
+            .shrink()
+            .min_w(0.0)
+            .truncate()
+            .font(body(13.0, 500.0))
+            .color(c(if state == "clean" { TEXT3 } else { TEXT2 })),
+    );
+    row()
+        .key(key.to_string())
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(
+            text(name.to_string())
+                .key(format!("{key}/name"))
+                .w(56.0)
+                .shrink()
+                .font(body(13.0, 600.0))
+                .color(c(TEXT2)),
+        )
+        .child(status_row)
+        .child(save_pill_frame_a(&format!("{key}/save"), state))
+}
+
+/// A-only state-frames specimen box (S22/S24), docked at the end of the
+/// scroll column after Compaction: below the fold in the 800px main snap
+/// (default scene shows the model popover CLOSED, summary readable, dirty
+/// footer pinned), visible in the tall capture. Clearly labelled specimen,
+/// not shipped UI. Contents, all at production sizes:
+/// - model dropdown OPEN specimen — a wired replica pill (272px)
+///   defaulting open via its own closed-key, menu in flow under it;
+/// - ON + OFF switches at 100% (46×26, S24 full-width rim on ON);
+/// - four footer frames: Clean / Dirty / Saving / Saved (S22).
+fn specimens_a(s: &State) -> El {
+    let spec_val = pill_selected(s, "a-spec-model/sel", &["deepseek-v4.1-flash", "kimi-k3"]);
+    let spec_open = !s.expanded.contains("a-spec-model/closed");
+    let mut pop_col = col()
+        .key("a-spec-popover")
+        .w_full()
+        .gap(4.0)
+        .child(
+            text("Model dropdown \u{2014} open specimen".to_string())
+                .key("a-spec-popover-caption")
+                .font(body(13.0, 600.0))
+                .color(c(TEXT2)),
+        )
+        .child(dropdown_pill_a(
+            "a-spec-model",
+            "Default model specimen",
+            &spec_val,
+            Some(272.0),
+            None,
+            "a-spec-model/closed",
+            spec_open,
+            None,
+        ));
+    if spec_open {
+        // Menu in flow under the replica pill (the production pill floats
+        // its menu; here the specimen sits in the specimen grid, so flow
+        // keeps the following rows clear). Pressing the replica pill
+        // toggles `a-spec-model/closed`, closing chevron + menu together.
+        pop_col = pop_col.child(
+            pill_menu_a(
+                "a-spec-model-menu",
+                &model_options(),
+                "a-spec-model/sel",
+                "a-spec-model/closed",
+                true,
+                s,
+            )
+            .mt(4.0),
+        );
+    }
+    let switch_row = row()
+        .key("a-spec-switches")
+        .w_full()
+        .center_y()
+        .gap(24.0)
+        .child(
+            row()
+                .key("a-spec-switch-on-row")
+                .center_y()
+                .gap(8.0)
+                .child(switch_a("a-spec-switch-on", "Specimen switch on", true, s))
+                .child(
+                    text("On".to_string())
+                        .key("a-spec-switch-on-word")
+                        .font(body(13.0, 500.0))
+                        .color(c(TEXT2)),
+                ),
+        )
+        .child(
+            row()
+                .key("a-spec-switch-off-row")
+                .center_y()
+                .gap(8.0)
+                .child(switch_a(
+                    "a-spec-switch-off",
+                    "Specimen switch off",
+                    false,
+                    s,
+                ))
+                .child(
+                    text("Off".to_string())
+                        .key("a-spec-switch-off-word")
+                        .font(body(13.0, 500.0))
+                        .color(c(TEXT2)),
+                ),
+        );
+    let mut frames = col().key("a-spec-footers").w_full().gap(6.0);
+    for (key, name, status, state) in [
+        (
+            "a-spec-footer-clean",
+            "Clean",
+            "No unsaved changes",
+            "clean",
+        ),
+        ("a-spec-footer-dirty", "Dirty", "Unsaved changes", "dirty"),
+        ("a-spec-footer-saving", "Saving", "Saving\u{2026}", "saving"),
+        ("a-spec-footer-saved", "Saved", "Saved", "saved"),
+    ] {
+        frames = frames.child(footer_frame_a(key, name, status, state));
+    }
+    // Two-column specimen grid so every frame fits the 1280x1400 tall
+    // capture below Compaction: open popover + switches left (272px,
+    // the specimen pill width), footer-state frames right.
+    let left = col()
+        .key("a-spec-left")
+        .w(272.0)
+        .shrink()
+        .gap(6.0)
+        .child(pop_col)
+        .child(
+            col()
+                .key("a-spec-switch-col")
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text("Switch rim \u{2014} ON / OFF at 100%".to_string())
+                        .key("a-spec-switches-caption")
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT2)),
+                )
+                .child(switch_row),
+        );
+    let right = col()
+        .key("a-spec-right")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            text("Footer states \u{2014} specimen only".to_string())
+                .key("a-spec-footers-caption")
+                .font(body(13.0, 600.0))
+                .color(c(TEXT2)),
+        )
+        .child(frames);
+    col()
+        .key("a-specimens")
+        .w_full()
+        .radius(12.0)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER))
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .child(
+            text("State frames \u{2014} specimen only".to_string())
+                .key("a-specimens-title")
+                .font(body(13.0, 600.0))
+                .color(c(TEXT2)),
+        )
+        .child(
+            row()
+                .key("a-spec-grid")
+                .w_full()
+                .gap(16.0)
+                .child(left)
+                .child(right),
+        )
+}
+
 fn variant_a(s: &State) -> El {
     let wot_id = default_wot(s);
     // The default wot's own mini blob beside its name in the pill (S3 owner
     // context, identity §1.2) — the only per-wot colour in global Settings.
     // Pill selections + open states live in `expanded` (S14): model menu
-    // opens by default as the S12 specimen (stored key closes it), the
-    // wot menu opens on press. The wot pill's mini blob is shown only while
-    // the default wot itself is the selected value.
+    // is CLOSED by default (S22 closed-popover main frame — the summary
+    // under Default model stays fully readable) and opens on press; the
+    // open popover is proven by the wired press and the specimen replica
+    // at the end of the scroll column (`specimens_a`). The wot pill's
+    // mini blob is shown only while the default wot itself is selected.
     let model_opts = model_options();
     let model_val = pill_selected(s, "a-val-model/sel", &["deepseek-v4.1-flash", "kimi-k3"]);
-    let model_open = !s.expanded.contains("a-val-model/closed");
+    let model_open = s.expanded.contains("a-val-model/open");
     let wot_val = pill_selected(s, "a-val-wot/sel", &[wot_id.as_str(), "data-bot"]);
     let wot_open = s.expanded.contains("a-val-wot/open");
     let wot_blob = if wot_val == wot_id {
@@ -896,7 +1132,7 @@ fn variant_a(s: &State) -> El {
                 &model_val,
                 None,
                 None,
-                "a-val-model/closed",
+                "a-val-model/open",
                 model_open,
                 // The open menu renders at fields-block level below (last
                 // child, painted over the summary it floats above).
@@ -974,8 +1210,8 @@ fn variant_a(s: &State) -> El {
                                 "a-model-menu",
                                 &model_opts,
                                 "a-val-model/sel",
-                                "a-val-model/closed",
-                                true,
+                                "a-val-model/open",
+                                false,
                                 s,
                             )
                             .absolute(0.0, 72.0),
@@ -1265,7 +1501,10 @@ fn variant_a(s: &State) -> El {
             .child(basics.mt(16.0))
             .child(learning.mt(20.0))
             .child(guard.mt(20.0))
-            .child(compaction.mt(20.0));
+            .child(compaction.mt(20.0))
+            // S22/S24 evidence frames: below the fold at 800px, in the
+            // tall capture — open popover, ON/OFF switches, footer states.
+            .child(specimens_a(s).mt(16.0));
     }
 
     // S7/S18: pinned footer bar for the right pane (outside the scroll,

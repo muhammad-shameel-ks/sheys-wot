@@ -76,6 +76,14 @@ const BOB_TEXT: &str = "Morning, nothing blocking on my side, the queue is clear
 /// it from the measured laid-out width on resize (build item).
 const VM_RELAY_BODY_W_A: f32 = 600.0;
 
+/// A-only app-frame height token (round-6 M22): the standard capture
+/// height. The A root is a column of [fixed-height app frame, specimen
+/// shelf], so at an 800px capture the app frame fills the frame exactly
+/// and the shelf starts below the fold — it can no longer compress the
+/// transcript (the round-5 mid-bullet top clip). At a taller capture the
+/// same column shows the complete app frame with the shelf below it.
+const VM_APP_FRAME_H_A: f32 = 800.0;
+
 /// User: compact right pill (Grok consumer chat), wrapping inside the pill.
 fn vm_user(key: &str, txt: &str) -> El {
     row()
@@ -261,7 +269,7 @@ fn vm_wot_reply_a(key: &str) -> El {
         ))
         .child(list)
         .child(
-            text("Worked 14s · read the release notes and the migration log".to_string())
+            text("Worked 14 s · read the release notes and the migration log".to_string())
                 .key(format!("{key}-meta"))
                 .font(body(13.0, 400.0))
                 .color(c(TEXT3))
@@ -344,7 +352,7 @@ fn vm_thinking(key: &str, verb: &str) -> El {
 }
 
 /// A-only thinking row (baseline M8): single line, live verb + counting
-/// elapsed ("Checking the three indexes · 12s", a >10s specimen). Production
+/// elapsed ("Checking the three indexes · 12 s", a >10s specimen). Production
 /// source is the run's status event — the current action in plain words from
 /// the daemon/agent loop, never raw tool output; this specimen shows the
 /// long-wait form. Orbit dots/core take the chat owner's (shey's) own accent
@@ -1190,11 +1198,60 @@ fn vm_a_specimen_box(key: &str, label: &str, content: El) -> El {
         .child(content)
 }
 
-/// A-only centred floating bot (round-5 M20, boss signature; tokens match
-/// Sidebar SB21): shey's real blob avatar at hero 56px centred, floating on
-/// the `avatar()` breathe loop (`main.rs` `LoopSpec::scale` 3.2s,
-/// 0.99–1.015) amplified by an outer 30fps scale loop, name "shey" 15/600
-/// `TEXT` mt12 under it, one muted guide line 13px `TEXT3` mt4.
+/// A-only float beats (round-6 M24): `Beat`s for the Empty hero's
+/// repeating translate float — `at`/`translate` carry y −4px → +4px → 0
+/// over 2.4s (all other channels neutral), the one float mechanism
+/// shared with the Sidebar hero (SB21). The ground shadow below counters
+/// it with a paced scale loop.
+const VM_A_FLOAT_BEATS_A: &[Beat] = &[
+    Beat {
+        at: 0.0,
+        opacity: 1.0,
+        scale: 1.0,
+        translate: [0.0, 0.0],
+        rotate: 0.0,
+        easing: Easing::Linear,
+    },
+    Beat {
+        at: 0.6,
+        opacity: 1.0,
+        scale: 1.0,
+        translate: [0.0, -4.0],
+        rotate: 0.0,
+        easing: Easing::Linear,
+    },
+    Beat {
+        at: 1.2,
+        opacity: 1.0,
+        scale: 1.0,
+        translate: [0.0, 0.0],
+        rotate: 0.0,
+        easing: Easing::Linear,
+    },
+    Beat {
+        at: 1.8,
+        opacity: 1.0,
+        scale: 1.0,
+        translate: [0.0, 4.0],
+        rotate: 0.0,
+        easing: Easing::Linear,
+    },
+    Beat {
+        at: 2.4,
+        opacity: 1.0,
+        scale: 1.0,
+        translate: [0.0, 0.0],
+        rotate: 0.0,
+        easing: Easing::Linear,
+    },
+];
+
+/// A-only centred floating bot (round-5 M20, boss signature; round-6 M24
+/// unified with Sidebar SB21): shey's real blob avatar at hero 56px
+/// centred, floating on the repeating ±4px translate sequence (2.4s) over
+/// the `avatar()` breathe loop, with a ground shadow scaling on a paced
+/// `.fps(30)` loop beneath it; name "shey" 15/600 `TEXT` mt8 under the
+/// shadow, one muted guide line 13px `TEXT3` mt4.
 fn vm_a_empty_bot() -> El {
     col()
         .key("vm-a-empty-bot")
@@ -1204,13 +1261,22 @@ fn vm_a_empty_bot() -> El {
             el().key("vm-a-empty-float")
                 .size(56.0, 56.0)
                 .shrink()
-                .looping(LoopSpec::scale(2.8, 0.0, 0.98, 1.04).fps(30.0))
+                .sequence(Sequence::new(VM_A_FLOAT_BEATS_A).repeating())
                 .child(avatar(&vm_shey_bot_a(), 56.0, 0, false)),
+        )
+        .child(
+            el().key("vm-a-empty-shadow")
+                .size(40.0, 6.0)
+                .mt(8.0)
+                .radius(3.0)
+                .fill(c(BORDER2))
+                .shrink()
+                .looping(LoopSpec::scale(2.4, 0.0, 0.82, 1.0).fps(30.0)),
         )
         .child(
             text("shey".to_string())
                 .key("vm-a-empty-name")
-                .mt(12.0)
+                .mt(8.0)
                 .font(body(15.0, 600.0))
                 .color(c(TEXT))
                 .shrink(),
@@ -1227,8 +1293,9 @@ fn vm_a_empty_bot() -> El {
         )
 }
 
-/// Specimen shelf (round-5 M12/M20/M21/M15/M16/M19): NOT part of the app —
-/// a bordered shelf below the composer, outside the app chrome, headed
+/// Specimen shelf (round-5 M12/M20/M21/M15/M16/M19; round-6 M22/M24):
+/// NOT part of the app — a bordered shelf below the fixed-height app
+/// frame (visible only in the tall capture), outside the app chrome, headed
 /// "Specimens". Every state lives in its own labelled box (slots, Empty
 /// centred floating bot, Streaming + reduced-motion static mark, Queued,
 /// Error, Approval card, Paused) so the production frame above reads as a
@@ -1280,7 +1347,7 @@ fn vm_specimens_a(s: &State) -> El {
                         .radius(1.0)
                         .fill(c(TEXT3))
                         .shrink()
-                        .looping(LoopSpec::opacity(1.06, 0.0, 0.15, 1.0)),
+                        .looping(LoopSpec::opacity(1.06, 0.0, 0.15, 1.0).fps(30.0)),
                 ),
         )
         .child(
@@ -1291,7 +1358,7 @@ fn vm_specimens_a(s: &State) -> El {
                 .center_y()
                 .child(rm_orbit)
                 .child(
-                    text("Checking the three indexes · 12s".to_string())
+                    text("Checking the three indexes · 12 s".to_string())
                         .font(body(13.0, 400.0))
                         .color(c(TEXT2))
                         .grow(1.0)
@@ -1722,7 +1789,7 @@ pub fn variant_messages(s: &State, which: u8) -> El {
     let thinking = if which == 1 {
         vm_thinking_a(
             &format!("vm-thinking-{suffix}"),
-            "Checking the three indexes · 12s",
+            "Checking the three indexes · 12 s",
         )
     } else {
         vm_thinking(
@@ -1793,34 +1860,52 @@ pub fn variant_messages(s: &State, which: u8) -> El {
                 ),
         );
 
-    let root = col()
-        .key(format!("variant-messages-{suffix}"))
-        .w_full()
-        .h_full()
-        .fill(c(APP_BG))
-        .child(if which == 1 {
-            vm_header_a()
-        } else {
-            vm_header(suffix, label)
-        })
-        .child(
-            el().key(format!("vm-header-divider-{suffix}"))
-                .w_full()
-                .h(1.0)
-                .fill(c(BORDER)),
-        )
-        .child(transcript)
-        .child(if which == 1 {
-            vm_composer_a(s)
-        } else {
-            vm_composer(s, suffix)
-        });
-    // Round-5 M12: A specimens live in a separate shelf BELOW the app frame
-    // (outside the app chrome) — the production frame above ends at the
-    // composer. B/C unchanged (no shelf).
     if which == 1 {
-        root.child(vm_specimens_a(s))
+        // Round-6 M22: the A root is [fixed-height app frame, specimen
+        // shelf]. The app frame is a nested column whose only
+        // grow/shrink child is the transcript, so the shelf after it can
+        // never compress it: at an 800px capture the app frame above
+        // fills the capture exactly (header → transcript start → relays
+        // → long pill → thinking → composer, no mid-line top clip; the
+        // M17 bullet proof lines sit fully inside) and the shelf begins
+        // below the fold. At a taller capture (--size tall) the same
+        // column shows the complete app frame with the labelled shelf
+        // below it as the separate states snap. B/C root unchanged.
+        let app_frame = col()
+            .key("vm-a-app-frame")
+            .w_full()
+            .h(VM_APP_FRAME_H_A)
+            .fill(c(APP_BG))
+            .child(vm_header_a())
+            .child(
+                el().key(format!("vm-header-divider-{suffix}"))
+                    .w_full()
+                    .h(1.0)
+                    .fill(c(BORDER)),
+            )
+            .child(transcript)
+            .child(vm_composer_a(s));
+        col()
+            .key(format!("variant-messages-{suffix}"))
+            .w_full()
+            .h_full()
+            .fill(c(APP_BG))
+            .child(app_frame)
+            .child(vm_specimens_a(s))
     } else {
-        root
+        col()
+            .key(format!("variant-messages-{suffix}"))
+            .w_full()
+            .h_full()
+            .fill(c(APP_BG))
+            .child(vm_header(suffix, label))
+            .child(
+                el().key(format!("vm-header-divider-{suffix}"))
+                    .w_full()
+                    .h(1.0)
+                    .fill(c(BORDER)),
+            )
+            .child(transcript)
+            .child(vm_composer(s, suffix))
     }
 }

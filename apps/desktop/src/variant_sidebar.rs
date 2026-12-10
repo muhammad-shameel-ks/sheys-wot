@@ -1,26 +1,32 @@
 //! Variant-sidebar designer file: scenes `variant-sidebar-a|b`
 //! (`which` = 1|2). Owns the whole root element for those scenes.
 //!
-//! Round 5, `which == 1` "Current sidebar, fixed": today's sidebar look
-//! kept with the round-4 flaws fixed in place (SB15–SB23). Layout is
-//! three zones: fixed top (New chat pill + search), the sole scrolling
-//! middle (Wots rows + Chats, `grow` + `shrink` + `min_h(0)`, `ScrollSpec`,
-//! stick_bottom false, no edge fade, 32 generated chat rows, hard clip at
-//! its own box), then the pinned bottom block painted after the scroller
-//! (line-2 hairline, Library + Workspace nav, raised daemon banner box
-//! when down, Settings row, user row) — primary nav can never be
-//! scrolled away (SB20). The empty-state bot is a centred floating hero:
-//! 56px avatar on a repeating translate-y float over `avatar()`'s
-//! breathe/blink, name + guide static below it (SB21). Dead presses are
-//! wired to scene-State toggles in `expanded` (bot/chat selection, chat
-//! delete + Undo, header `…` menu, daemon Retry, Persona, user menu;
-//! SB22). Exactly one plus in the whole scene: drawn bars inside the
-//! neutral raised "New chat" pill.
+//! Round 6, `which == 1` "Current sidebar, fixed": round-5 look with
+//! SB24–SB27 fixed (SB15–SB23 kept as-is). Layout is three zones: fixed
+//! top (New chat pill + search), the sole scrolling middle (Wots rows +
+//! Chats, `grow` + `shrink` + `min_h(0)`, `ScrollSpec`, stick_bottom
+//! false, no edge fade, 32 generated chat rows, hard clip at its own
+//! box), then the pinned bottom block painted after the scroller
+//! (line-2 hairline, one compact Library/Workspace icon row, raised
+//! daemon banner box when down, Settings row, user row). SB24
+//! mechanism: `State` carries no window height and Rune flex cannot
+//! branch on container height, so the pinned zone always ships the
+//! compact icon row (48px with tiny labels under the icons) directly
+//! above the banner — the roster wins the space at short heights;
+//! full labelled Library/Workspace rows restore in build once a height
+//! query exists (build debt, see footer builder). The empty-state bot
+//! is a centred floating hero: 56px avatar on a repeating translate-y
+//! float over `avatar()`'s breathe/blink, name + guide static below it
+//! (SB21). Dead presses are wired to scene-State toggles in `expanded`
+//! (bot/chat selection, chat delete + Undo, header `…` menu, daemon
+//! Retry, Persona, user menu; SB22). Exactly one plus in the whole
+//! scene: drawn bars inside the neutral raised "New chat" pill.
 //! Every nav/menu icon is a drawn-shape construction in a fixed 16x16
-//! slot (`fixed_icon`, SB14) — no text glyphs, no dot bullets. Below the
-//! main frame, a bordered specimen box labelled "Menu states" holds two
-//! compact header bars (closed, then open with the menu card attached
-//! under its `…` button) so the open menu never reads as a second window.
+//! slot (`fixed_icon`, SB14) — no text glyphs, no dot bullets. A
+//! compact bordered specimen box (menu closed/open bars + a search-open
+//! row, SB26; overflow buttons de-roled, SB25) sits at the bottom of
+//! the chat pane below the composer, shrink-hugging its content, so it
+//! no longer steals sidebar height or clips roster rows (SB15).
 //!
 //! B "Grok Bot roster" (docs/research/grok-chat.md Bot section): one
 //! circle plus button + search icon on top, then pinned bots, all bots,
@@ -513,17 +519,73 @@ fn fixed_section_label(key: String, label: &str) -> El {
         .color(c(TEXT3))
 }
 
-/// Pinned-zone section label (SB20): same 13px/600 `TEXT3` style, tighter
-/// rhythm so the whole Library/Workspace block fits the 800px frame and
-/// the scrolling middle still shows the Wots list over the Chats label.
-fn fixed_pinned_label(key: String, label: &str, mt: f32) -> El {
-    text(label.to_string())
-        .key(key)
-        .ml(10.0)
-        .mt(mt)
-        .mb(2.0)
-        .font(body(13.0, 600.0))
-        .color(c(TEXT3))
+/// SB24 compact Library/Workspace icon row: one horizontal row of five
+/// equal cells (Memory/Skills/MCP/Jobs/Secrets), each a drawn 16px icon
+/// with its full name as a tiny 11px label centred under it, pinned
+/// directly above the daemon banner. Total height mt4 + h44 = 48px
+/// (round-5 labelled block was ~228px). `State` carries no window
+/// height, so this compact form ships at every height in the variant;
+/// the ≥1100px full labelled rows are build debt pending a height
+/// query. Active page: icon + label `TEXT`, else `TEXT3`.
+fn fixed_icon_row(s: &State) -> El {
+    let items: [(&str, FixedIcon, Page); 5] = [
+        ("Memory", FixedIcon::Memory, Page::Memory),
+        ("Skills", FixedIcon::Skills, Page::Skills),
+        ("MCP", FixedIcon::Mcp, Page::Mcp),
+        ("Jobs", FixedIcon::Jobs, Page::Jobs),
+        ("Secrets", FixedIcon::Secrets, Page::Secrets),
+    ];
+    let mut r = row()
+        .key("fixed-icon-row")
+        .w_full()
+        .mt(4.0)
+        .px(10.0)
+        .gap(4.0);
+    for &(label, icon, page) in items.iter() {
+        let active = s.page == page;
+        let colour = if active { TEXT } else { TEXT3 };
+        r = r.child(
+            el().key(format!("fixed-icon-cell-{label}"))
+                .role("button")
+                .label(label.to_string())
+                .grow(1.0)
+                // h44 (with banner/settings margins below) tuned in round 6
+                // so the 800px scroll viewport bottom lands on a chat-row
+                // boundary — last row fully visible or fully hidden (SB24).
+                .h(44.0)
+                .center()
+                .radius(8.0)
+                .hover_fill(c(SURFACE))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(move |st: &mut State| {
+                    st.page = page;
+                })
+                .child(
+                    col()
+                        .key(format!("fixed-icon-cell-inner-{label}"))
+                        .child(
+                            row()
+                                .key(format!("fixed-icon-cell-icon-{label}"))
+                                .center()
+                                .child(fixed_icon(icon, &format!("fixed-icon-{label}"), colour)),
+                        )
+                        .child(
+                            row()
+                                .key(format!("fixed-icon-cell-label-{label}"))
+                                .mt(2.0)
+                                .center()
+                                .child(
+                                    text(label.to_string())
+                                        .font(body(11.0, 500.0))
+                                        .color(c(colour)),
+                                ),
+                        ),
+                ),
+        );
+    }
+    r
 }
 
 /// Branch-1 scrolling middle (SB1): `grow` + `min_h(0)` so the flex column
@@ -563,6 +625,7 @@ enum FixedIcon {
     ArrowUp,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fi_bar(key: &str, x: f32, y: f32, w: f32, h: f32, r: f32, angle: f32, colour: &str) -> El {
     el().key(key.to_string())
         .absolute(x, y)
@@ -583,8 +646,9 @@ fn fi_ring(key: &str, x: f32, y: f32, size: f32, colour: &str) -> El {
 fn fixed_icon(kind: FixedIcon, key: &str, colour: &str) -> El {
     let mut s = el().key(key.to_string()).size(16.0, 16.0).shrink();
     match kind {
-        // Memory (SB23): three stacked layers — the middle bar pulled to
-        // x=5/w=10 reads as offset sheets, not a hamburger menu.
+        // Memory (SB23/SB27): three stacked layers — the middle bar pulled
+        // to x=6/w=8 (widened from x=5/w=10 in round 6; at 100% the old
+        // offset still read as a hamburger) reads as offset sheets.
         FixedIcon::Memory => {
             s = s
                 .child(fi_bar(
@@ -599,9 +663,9 @@ fn fixed_icon(kind: FixedIcon, key: &str, colour: &str) -> El {
                 ))
                 .child(fi_bar(
                     &format!("{key}-l2"),
-                    5.0,
+                    6.0,
                     7.0,
-                    10.0,
+                    8.0,
                     2.0,
                     1.0,
                     0.0,
@@ -1460,9 +1524,10 @@ fn sidebar_current_fixed(s: &State) -> El {
         );
     // SB20/SB12 pinned bottom block (solid fill, painted after the
     // scroller, so it never scrolls and nothing bleeds behind it): line-2
-    // hairline, then Library + Workspace primary nav — pinned directly
-    // above the daemon banner so it can never sit below an unbounded
-    // chat list — then the raised banner box (`SURFACE2` fill, `BORDER2`
+    // hairline, then the SB24 compact Library/Workspace icon row (48px,
+    // directly above the banner so primary nav can never sit below an
+    // unbounded chat list, and the roster keeps the space at short
+    // heights) — then the raised banner box (`SURFACE2` fill, `BORDER2`
     // border, py8; `.transition(enter_rise())` on appear, SB17), then
     // Settings and the user row.
     let mut footer = col()
@@ -1477,75 +1542,14 @@ fn sidebar_current_fixed(s: &State) -> El {
                 .h(1.0)
                 .fill(c(BORDER2)),
         )
-        .child(fixed_pinned_label(
-            "fixed-library-label".into(),
-            "Library",
-            6.0,
-        ))
-        .child(
-            col()
-                .key("fixed-library-rows")
-                .w_full()
-                .gap(2.0)
-                .child(fixed_nav_row(
-                    "fixed-nav-memory".into(),
-                    "Memory",
-                    FixedIcon::Memory,
-                    Page::Memory,
-                    s.page == Page::Memory,
-                    false,
-                ))
-                .child(fixed_nav_row(
-                    "fixed-nav-skills".into(),
-                    "Skills",
-                    FixedIcon::Skills,
-                    Page::Skills,
-                    s.page == Page::Skills,
-                    false,
-                ))
-                .child(fixed_nav_row(
-                    "fixed-nav-mcp".into(),
-                    "MCP servers",
-                    FixedIcon::Mcp,
-                    Page::Mcp,
-                    s.page == Page::Mcp,
-                    false,
-                )),
-        )
-        .child(fixed_pinned_label(
-            "fixed-workspace-label".into(),
-            "Workspace",
-            8.0,
-        ))
-        .child(
-            col()
-                .key("fixed-workspace-rows")
-                .w_full()
-                .gap(2.0)
-                .child(fixed_nav_row(
-                    "fixed-nav-jobs".into(),
-                    "Jobs & Runs",
-                    FixedIcon::Jobs,
-                    Page::Jobs,
-                    s.page == Page::Jobs,
-                    false,
-                ))
-                .child(fixed_nav_row(
-                    "fixed-nav-secrets".into(),
-                    "Secrets",
-                    FixedIcon::Secrets,
-                    Page::Secrets,
-                    s.page == Page::Secrets,
-                    false,
-                )),
-        );
+        .child(fixed_icon_row(s));
     if offline && retry_ok {
         // SB22: Retry succeeded — same banner anatomy, connected state.
         footer = footer.child(
             row()
                 .key("fixed-connected-banner")
                 .w_full()
-                .mt(8.0)
+                .mt(4.0)
                 .mb(2.0)
                 .px(10.0)
                 .py(8.0)
@@ -1579,7 +1583,7 @@ fn sidebar_current_fixed(s: &State) -> El {
             row()
                 .key("fixed-offline-banner")
                 .w_full()
-                .mt(8.0)
+                .mt(4.0)
                 .mb(2.0)
                 .px(10.0)
                 .py(8.0)
@@ -1643,7 +1647,7 @@ fn sidebar_current_fixed(s: &State) -> El {
                 s.page == Page::Settings,
                 true,
             )
-            .mt(if offline { 4.0 } else { 8.0 }),
+            .mt(if offline { 2.0 } else { 8.0 }),
         )
         .child(user_row);
 
@@ -2122,6 +2126,10 @@ fn fixed_chat_pane(s: &State) -> El {
                         ),
                 ),
         )
+        // SB15: specimen box docked below the composer in the chat pane
+        // (shrink-hug, bodies above absorb the height) — compact menu /
+        // search-open states in frame without touching sidebar height.
+        .child(fixed_specimen_box(s))
 }
 
 /// Compact single-line specimen header bar: small face, the wot's name
@@ -2162,18 +2170,15 @@ fn fixed_specimen_bar(s: &State, prefix: &str, open: bool) -> El {
                 .truncate(),
         )
         .child(
+            // SB25: de-roled specimen furniture — no role, no press
+            // handlers (the live header `…` in `fixed_header` is the
+            // wired control; these bars only picture its two states).
             el().key(format!("{prefix}-overflow-btn"))
-                .role("button")
-                .label("More actions for this wot".to_string())
                 .size(28.0, 28.0)
                 .center()
                 .radius(14.0)
                 .fill(if open { c(SURFACE2) } else { c(SURFACE) })
                 .border(1.0, c(if open { BORDER3 } else { BORDER2 }))
-                .hover_fill(c(SURFACE2))
-                .press_scale(0.97)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
                 .shrink()
                 .child(fixed_icon(
                     FixedIcon::Overflow,
@@ -2183,15 +2188,18 @@ fn fixed_specimen_bar(s: &State, prefix: &str, open: bool) -> El {
         )
 }
 
-/// Specimen box (SB15, compacted round 5): ONE bordered, rounded box
-/// that shrink-hugs its content with no grow — a tiny muted "Menu
-/// states" label (specimen furniture, not app chrome), then two compact
-/// header bars stacked (closed, then open with the menu card 8px under
-/// its `…` button, right-aligned, box `pb8` below the card). No full
-/// second window, no name repeated as a fake window header, nothing
-/// bleeding at the bottom edge, no empty middle. Menu items reuse the
-/// SB14 drawn icons (Memory layers, Skills star badge, MCP plug,
-/// Persona) at the same 16px slot via the shared menu builder.
+/// Specimen box (SB15/SB26): ONE bordered, rounded box that
+/// shrink-hugs its content with no grow — a tiny muted label
+/// (specimen furniture, not app chrome), then two compact header bars
+/// stacked (closed, then open with the menu card 8px under its `…`
+/// button, right-aligned), plus one search-open field row (SB26) so the
+/// open search state ships in a frame; box `pb8` below the card. No
+/// full second window, no name repeated as a fake window header,
+/// nothing bleeding at the bottom edge, no empty middle. Menu items
+/// reuse the SB14 drawn icons (Memory layers, Skills star badge, MCP
+/// plug, Persona) at the same 16px slot via the shared menu builder.
+/// Docked at the bottom of the chat pane (below the composer), never
+/// in the sidebar column, so it cannot starve or clip the roster.
 fn fixed_specimen_box(s: &State) -> El {
     let menu = fixed_overflow_menu("fixed-specimen", s);
     row()
@@ -2212,7 +2220,7 @@ fn fixed_specimen_box(s: &State) -> El {
                 .fill(c(SURFACE))
                 .border(1.0, c(BORDER2))
                 .child(
-                    text("Menu states".to_string())
+                    text("Menu and search-open states".to_string())
                         .key("fixed-specimen-label")
                         .ml(16.0)
                         .mt(8.0)
@@ -2226,7 +2234,41 @@ fn fixed_specimen_box(s: &State) -> El {
                         .w_full()
                         .child(fixed_specimen_bar(s, "fixed-closed", false)),
                 )
-                .child(hairline("fixed-specimen-bar-div".into()))
+                .child(
+                    // SB26: the search-open field pictured at production
+                    // size (same h36 pill anatomy as the sidebar top zone).
+                    row()
+                        .key("fixed-specimen-search")
+                        .w_full()
+                        .px(16.0)
+                        .mt(2.0)
+                        .child(
+                            el().key("fixed-specimen-search-field")
+                                .w_full()
+                                .h(36.0)
+                                .px(12.0)
+                                .center_y()
+                                .radius(18.0)
+                                .fill(c(SURFACE2))
+                                .border(1.0, c(BORDER2))
+                                .child(fixed_icon(
+                                    FixedIcon::Search,
+                                    "fixed-specimen-search-icon",
+                                    TEXT3,
+                                ))
+                                .child(
+                                    text("Search bots and chats".to_string())
+                                        .ml(8.0)
+                                        .font(body(13.0, 400.0))
+                                        .color(c(TEXT3))
+                                        .grow(1.0)
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .truncate(),
+                                ),
+                        ),
+                )
+                .child(hairline("fixed-specimen-bar-div".into()).mt(6.0))
                 .child(
                     col()
                         .key("fixed-specimen-open-wrap")
@@ -2246,9 +2288,10 @@ fn fixed_specimen_box(s: &State) -> El {
 }
 
 /// Branch 1 scene: main window frame (sidebar fixed in place, header
-/// menu closed) at full height, with the bordered specimen box below it
-/// (closed + open header bars), so one snap proves both header states
-/// without a duplicate window frame.
+/// menu closed) at full height. The specimen box lives inside the chat
+/// pane (see `fixed_chat_pane`), so this root column is the production
+/// frame alone — at 800px the sidebar gets the full window height and
+/// its scroller clips only at row boundaries (SB24/SB15).
 fn current_sidebar_scene(s: &State) -> El {
     col()
         .key("variant-sidebar-fixed")
@@ -2266,7 +2309,6 @@ fn current_sidebar_scene(s: &State) -> El {
                 .child(el().key("fixed-divider").w(1.0).h_full().fill(c(BORDER)))
                 .child(fixed_chat_pane(s)),
         )
-        .child(fixed_specimen_box(s))
 }
 
 fn sidebar_b(s: &State) -> El {
