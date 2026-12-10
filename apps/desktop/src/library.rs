@@ -289,12 +289,25 @@ pub struct SkillChange {
     pub source: Option<String>,
 }
 
-#[derive(Default)]
 pub struct SkillsState {
     pub loaded_bot: String,
     pub status: String,
     pub skills: Vec<SkillInfo>,
     pub changes: Vec<SkillChange>,
+    /// Live table filter (search pill above the skills table).
+    pub query: TextEdit,
+}
+
+impl Default for SkillsState {
+    fn default() -> Self {
+        Self {
+            loaded_bot: String::new(),
+            status: String::new(),
+            skills: Vec::new(),
+            changes: Vec::new(),
+            query: TextEdit::new(""),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -799,6 +812,8 @@ fn bot_chips(s: &State, prefix: &str, active: &str, memory: bool) -> El {
                     refresh_memory(st);
                 } else {
                     st.library.skills.loaded_bot = id.clone();
+                    st.library.skills.query.clear();
+                    st.library.skills.query.focused = false;
                     refresh_skills(st);
                 }
             },
@@ -2324,7 +2339,64 @@ pub fn memory_view(s: &State) -> El {
 
 // ----------------------------------------------------------------- skills view
 
-fn skill_card(s: &State, sk: &SkillInfo, idx: usize) -> El {
+/// Visible skill indices for the search pill: name-prefix hits first
+/// (the `@`-popup ranking), then the rest in list order — name
+/// substrings plus description substrings, all case-insensitive.
+/// An empty query shows all.
+fn skill_visible_indices(skills: &[SkillInfo], query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return (0..skills.len()).collect();
+    }
+    let qk = mention_key(query);
+    let mut prefix: Vec<usize> = Vec::new();
+    let mut rest: Vec<usize> = Vec::new();
+    for (i, sk) in skills.iter().enumerate() {
+        let name_key = mention_key(&sk.name);
+        let pretty_key = mention_key(&prettify(&sk.name));
+        if name_key.starts_with(&qk) || pretty_key.starts_with(&qk) {
+            prefix.push(i);
+            continue;
+        }
+        if name_key.contains(&qk)
+            || pretty_key.contains(&qk)
+            || sk.description.to_lowercase().contains(&q)
+        {
+            rest.push(i);
+        }
+    }
+    prefix.extend(rest);
+    prefix
+}
+
+fn skill_th_label(key: &str, label: &str) -> El {
+    text(label.to_string())
+        .key(key.to_string())
+        .font(body(13.0, 500.0))
+        .color(c(TEXT3))
+        .shrink()
+}
+
+fn skills_table_header() -> El {
+    row()
+        .key("skills-table-head")
+        .w_full()
+        .h(36.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            skill_th_label("skills-th-name", "Name")
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(skill_th_label("skills-th-scope", "Scope"))
+        .child(skill_th_label("skills-th-stats", "Stats"))
+        .child(skill_th_label("skills-th-actions", "Actions"))
+}
+
+fn skill_row(s: &State, sk: &SkillInfo, idx: usize) -> El {
     let is_shared = sk.scope == "shared";
     let expanded = s.expanded.contains(&format!("skill/{}", sk.name));
     let armed = s.expanded.contains(&format!("delskill/{}", sk.name));
@@ -2333,6 +2405,8 @@ fn skill_card(s: &State, sk: &SkillInfo, idx: usize) -> El {
     let mut head = row()
         .key(format!("skill-head/{}", sk.name))
         .w_full()
+        .min_h(44.0)
+        .px(12.0)
         .gap(8.0)
         .center_y()
         .child(
@@ -2376,60 +2450,16 @@ fn skill_card(s: &State, sk: &SkillInfo, idx: usize) -> El {
             SURFACE2,
         ));
     }
-
-    let mut card = col()
-        .key(format!("skill/{}", sk.name))
-        .w_full()
-        .radius(18.0)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
-        .px(16.0)
-        .py(14.0)
-        .gap(8.0)
-        .motion(motion::SNAP)
-        .transition(enter_snap())
-        .enter_in_instant()
-        .enter_delay(idx as f32 * 0.03)
-        .child(head)
-        .child(
-            text(sk.description.clone())
-                .key(format!("skill-desc/{}", sk.name))
-                .font(body(13.0, 400.0))
-                .color(c(TEXT2))
-                .w_full(),
-        )
-        .child(
-            text(format!(
-                "loads {} · wins {} · fails {}",
-                sk.loads, sk.wins, sk.fails
-            ))
-            .key(format!("skill-stats/{}", sk.name))
-            .font(body(12.0, 400.0))
-            .color(c(TEXT3))
-            .w_full(),
-        );
-
-    if let Some(note) = &sk.last_note {
-        card = card.child(
-            text(format!("Last note: {note}"))
-                .key(format!("skill-note/{}", sk.name))
-                .font(body(12.0, 400.0))
-                .color(c(MUTED))
-                .w_full(),
-        );
-    }
-
-    if expanded && !sk.body.is_empty() {
-        card = card.child(
-            text(sk.body.clone())
-                .key(format!("skill-body/{}", sk.name))
-                .font(body(12.5, 400.0))
-                .color(c(TEXT2))
-                .w_full()
-                .transition(enter_snap())
-                .enter_in_instant(),
-        );
-    }
+    head = head.child(
+        text(format!(
+            "loads {} \u{b7} wins {} \u{b7} fails {}",
+            sk.loads, sk.wins, sk.fails
+        ))
+        .key(format!("skill-stats/{}", sk.name))
+        .font(body(12.0, 400.0))
+        .color(c(TEXT3))
+        .shrink(),
+    );
 
     // actions
     let pinned = sk.pinned;
@@ -2438,9 +2468,41 @@ fn skill_card(s: &State, sk: &SkillInfo, idx: usize) -> El {
     let nm_del = name.clone();
     let mut actions = row()
         .key(format!("skill-actions/{}", sk.name))
-        .w_full()
-        .gap(8.0)
+        .gap(6.0)
         .center_y()
+        .justify_end()
+        .shrink();
+    {
+        let view_key = format!("skill/{name}");
+        let chevron_key = format!("skill-chevron/{}", sk.name);
+        actions = actions.child(
+            row()
+                .key(format!("skill-view/{}", sk.name))
+                .role("button")
+                .label(if expanded { "Hide skill" } else { "View skill" })
+                .h(30.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(15.0)
+                .fill(c("#1a1a1a"))
+                .border(1.0, c(BORDER3))
+                .hover_fill(c("#2a2a2a"))
+                .press_scale(0.96)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(move |st: &mut State| {
+                    toggle_key(st, &view_key);
+                })
+                .child(
+                    text(if expanded { "Hide" } else { "View" }.to_string())
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT)),
+                )
+                .child(centre_chevron(&chevron_key, expanded)),
+        );
+    }
+    actions = actions
         .child(mini_pill(
             &format!("skill-pin/{}", sk.name),
             if pinned { "Unpin" } else { "Pin" },
@@ -2514,21 +2576,14 @@ fn skill_card(s: &State, sk: &SkillInfo, idx: usize) -> El {
             },
         ));
 
+    let del_row_name = nm_del.clone();
     if armed {
         let del_key = format!("delskill/{nm_del}");
         let del_key2 = del_key.clone();
         let del_name_key = format!("skill-del-cancel/{nm_del}");
+        // The arm explanation sits on its own under-row (below),
+        // not squeezed into the actions cell.
         actions = actions
-            .child(
-                text(format!("Delete {nm_del}? Kept under skills/.removed/."))
-                    .key(format!("skill-del-text/{nm_del}"))
-                    .font(body(12.0, 400.0))
-                    .color(c(RED))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            )
             .child(mini_pill(
                 &format!("skill-del-confirm/{nm_del}"),
                 "Confirm delete",
@@ -2577,12 +2632,91 @@ fn skill_card(s: &State, sk: &SkillInfo, idx: usize) -> El {
             },
         ));
     }
-    card = card.child(actions);
+    head = head.child(actions);
 
-    let toggle = format!("skill/{name}");
-    card.on_press(move |st: &mut State| {
-        toggle_key(st, &toggle);
-    })
+    let mut row_col = col()
+        .key(format!("skill/{}", sk.name))
+        .w_full()
+        .motion(motion::SNAP)
+        .transition(enter_snap())
+        .enter_in_instant()
+        .enter_delay(idx as f32 * 0.03)
+        .child(head);
+
+    if armed {
+        row_col = row_col.child(
+            row()
+                .key(format!("skill-del-row/{del_row_name}"))
+                .w_full()
+                .px(12.0)
+                .pb(10.0)
+                .child(
+                    text(format!(
+                        "Delete {del_row_name}? Kept under skills/.removed/."
+                    ))
+                    .key(format!("skill-del-text/{del_row_name}"))
+                    .font(body(12.0, 400.0))
+                    .color(c(RED))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+                ),
+        );
+    }
+
+    // Expanded detail: description, last note, then body — each only
+    // when present, all through `wrap_text` so long text wraps inside
+    // the table instead of crossing its right edge.
+    let has_detail = !sk.description.is_empty() || sk.last_note.is_some() || !sk.body.is_empty();
+    if expanded && has_detail {
+        let mut detail = col()
+            .key(format!("skill-detail/{}", sk.name))
+            .w_full()
+            .px(12.0)
+            .pb(12.0)
+            .gap(8.0)
+            .transition(enter_snap())
+            .enter_in_instant()
+            .child(hairline_el(
+                &format!("skill-detail-hairline/{}", sk.name),
+                BORDER,
+            ));
+        if !sk.description.is_empty() {
+            detail = detail.child(wrap_text(
+                &format!("skill-desc/{}", sk.name),
+                &sk.description,
+                c(TEXT2),
+                body(13.0, 400.0),
+                None,
+            ));
+        }
+        if let Some(note) = &sk.last_note {
+            detail = detail.child(wrap_text(
+                &format!("skill-note/{}", sk.name),
+                &format!("Last note: {note}"),
+                c(MUTED),
+                body(12.0, 400.0),
+                None,
+            ));
+        }
+        if !sk.body.is_empty() {
+            detail = detail.child(
+                wrap_text(
+                    &format!("skill-body/{}", sk.name),
+                    &sk.body,
+                    c(TEXT2),
+                    body(12.5, 400.0),
+                    None,
+                )
+                .transition(enter_snap())
+                .enter_in_instant(),
+            );
+        }
+        row_col = row_col.child(detail);
+    }
+
+    row_col
 }
 
 fn change_card(s: &State, ch: &SkillChange, idx: usize) -> El {
@@ -2785,18 +2919,74 @@ pub fn skills_view(s: &State) -> El {
     }
 
     page = page.child(section_label("skills-head-label", "Skills"));
+
+    // Search pill above the table (same pill styling as the sidebar
+    // search); its focus ring follows the real `TextEdit.focused`.
+    let (search_bw, search_bc) = if k.query.focused {
+        (1.5, TEXT)
+    } else {
+        (1.0, BORDER2)
+    };
+    page = page.child(
+        text_input(&k.query, body(13.0, 400.0))
+            .key("skills-search")
+            .label("Search skills")
+            .placeholder("Search skills\u{2026}", c(TEXT3))
+            .color(c(TEXT))
+            .align_y(Align::Center)
+            .w_full()
+            .h(36.0)
+            .px(14.0)
+            .radius(18.0)
+            .fill(c(SURFACE2))
+            .border(search_bw, c(search_bc))
+            .motion(motion::SNAP)
+            .on_edit(|st: &mut State| &mut st.library.skills.query),
+    );
+
+    // One grouped table: header, hairline-separated rows, and the
+    // empty / no-match states as rows inside the same card.
+    let visible = skill_visible_indices(&k.skills, &k.query.text);
+    let mut table = col()
+        .key("skills-table")
+        .w_full()
+        .radius(12.0)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .enter_in_instant()
+        .child(skills_table_header());
     if k.skills.is_empty() {
-        page = page.child(
-            text("No skills yet. A wot writes one after working out a reusable procedure.")
-                .key("skills-empty")
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .w_full(),
-        );
+        table = table
+            .child(hairline_el("skills-table-div-empty", BORDER))
+            .child(
+                text("No skills yet. A wot writes one after working out a reusable procedure.")
+                    .key("skills-empty")
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .w_full()
+                    .px(12.0)
+                    .py(12.0),
+            );
+    } else if visible.is_empty() {
+        table = table
+            .child(hairline_el("skills-table-div-nomatch", BORDER))
+            .child(
+                text(format!("No skills match \"{}\"", k.query.text))
+                    .key("skills-no-match")
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .w_full()
+                    .px(12.0)
+                    .py(12.0),
+            );
+    } else {
+        for (pos, &si) in visible.iter().enumerate() {
+            table = table.child(hairline_el(&format!("skills-table-div-{pos}"), BORDER));
+            table = table.child(skill_row(s, &k.skills[si], pos));
+        }
     }
-    for (idx, sk) in k.skills.iter().enumerate() {
-        page = page.child(skill_card(s, sk, idx));
-    }
+    page = page.child(table);
 
     page = page.child(section_label("skills-changes-head", "Background learning"));
     page = page.child(
@@ -3262,5 +3452,360 @@ mod tests {
         // outline, unfocused the 1px hairline-strong border.
         assert_eq!(memory_search_border(true), (1.5, TEXT));
         assert_eq!(memory_search_border(false), (1.0, BORDER2));
+    }
+
+    #[test]
+    fn skill_card_long_text_wraps_inside_card() {
+        fn rect_of(r: &rune::Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        let name = "python-package-scaffold";
+        let mut s = crate::demo_state();
+        s.page = Page::Skills;
+        // Keep poll from treating this as a page transition, which would
+        // re-seed the demo skills over the fixture below.
+        s.last_page = Page::Skills;
+        let bot = s.display_bot();
+        s.last_page_bot = bot.clone();
+        s.library.skills.loaded_bot = bot;
+        s.library.skills.changes.clear();
+        s.library.skills.skills = vec![SkillInfo {
+            name: name.to_string(),
+            description: "Scaffold a new Python package whenever asked to start one: \
+                create the src layout, pyproject metadata, tests skeleton and CI \
+                workflow, then verify the package imports cleanly before handing \
+                back the summary of what was generated for review."
+                .to_string(),
+            body: "First create the directory tree and write the packaging \
+                metadata, then run the verification command and keep the full \
+                report at \
+                /private/var/folders/ty/zbd319w909zcscmsq7ghjm3r0000gn/T/opencode/very-long-output.json \
+                for the record.\nSecond paragraph: only hand back once the \
+                generated package imports cleanly and its test skeleton passes \
+                in a fresh interpreter with no user site packages enabled."
+                .to_string(),
+            scope: "wot".to_string(),
+            loads: 12,
+            wins: 9,
+            fails: 1,
+            last_note: Some(
+                "The scaffold missed the CI workflow on the last two runs \
+                 because the template path changed; re-check where the \
+                 workflow template lives before generating anything new."
+                    .to_string(),
+            ),
+            ..Default::default()
+        }];
+        s.expanded.insert(format!("skill/{name}"));
+
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+
+        let card_key = format!("skill/{name}");
+        assert!(r.find(&card_key).is_some(), "skill card");
+        let desc = rect_of(&r, &format!("skill-desc/{name}"));
+        assert!(
+            r.find(&format!("skill-desc/{name}")).is_some(),
+            "description goes through wrap_text"
+        );
+        assert!(
+            desc[3] > 2.0 * 13.0,
+            "long description wraps to multiple lines, height {}",
+            desc[3]
+        );
+        let note = rect_of(&r, &format!("skill-note/{name}"));
+        assert!(
+            r.find(&format!("skill-note/{name}")).is_some(),
+            "last note goes through wrap_text"
+        );
+        assert!(
+            note[3] > 2.0 * 12.0,
+            "long last note wraps to multiple lines, height {}",
+            note[3]
+        );
+        let body = rect_of(&r, &format!("skill-body/{name}"));
+        assert!(
+            r.find(&format!("skill-body/{name}")).is_some(),
+            "expanded body goes through wrap_text"
+        );
+        assert!(
+            body[3] > 2.0 * 12.5,
+            "long body wraps to multiple lines, height {}",
+            body[3]
+        );
+
+        // Nothing in the card subtree crosses the card's right edge
+        // (mirrors `approval_long_command_wraps_inside_card` in main.rs).
+        let card = rect_of(&r, &card_key);
+        let card_right = card[0] + card[2];
+        let els = r.elements();
+        let subtree = els
+            .iter()
+            .filter(|e| !e.exiting && e.path.replace("%2F", "/").contains(&card_key))
+            .count();
+        assert!(
+            subtree > 10,
+            "skill card subtree measured: {subtree} elements"
+        );
+        let offenders: Vec<String> = els
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter(|e| e.path.replace("%2F", "/").contains(&card_key))
+            .filter(|e| e.rect[0] + e.rect[2] > card_right + 1.0)
+            .map(|e| {
+                format!(
+                    "{} {:?} right {} > card right {card_right}",
+                    e.path,
+                    e.key,
+                    e.rect[0] + e.rect[2]
+                )
+            })
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "skill card subtree overflows card right edge {card_right}: {offenders:?}"
+        );
+    }
+
+    fn skills_press_key(r: &mut rune::Runtime<State>, key: &str) {
+        let (x, y) = r.find(key).unwrap_or_else(|| panic!("press {key} present"));
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    fn skills_type_text(r: &mut rune::Runtime<State>, text: &str) {
+        for ch in text.chars() {
+            r.key(rune::KeyEvent {
+                key: rune::Key::Text(ch.to_string()),
+                mods: rune::Mods::default(),
+            });
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    fn skills_fixture_state() -> State {
+        let mut s = crate::demo_state();
+        s.page = Page::Skills;
+        s.last_page = Page::Skills;
+        let bot = s.display_bot();
+        s.last_page_bot = bot.clone();
+        s.library.skills.loaded_bot = bot;
+        s.library.skills.changes.clear();
+        s.library.skills.skills = vec![
+            SkillInfo {
+                name: "launch-email".into(),
+                description: "Schedule launch emails at the best hour.".into(),
+                body: "Pick the best hour, then schedule and confirm.".into(),
+                scope: "shared".into(),
+                loads: 14,
+                wins: 9,
+                fails: 1,
+                last_note: Some("Subject line was too long.".into()),
+                pinned: true,
+                stale: false,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "weekly-digest".into(),
+                description: "Summarize the week into a short digest.".into(),
+                body: "Pull the numbers and write three bullets.".into(),
+                scope: "wot".into(),
+                loads: 3,
+                wins: 0,
+                fails: 0,
+                last_note: None,
+                pinned: false,
+                stale: true,
+                ..Default::default()
+            },
+        ];
+        s
+    }
+
+    #[test]
+    fn skills_filter_ranks_name_prefix_then_substrings() {
+        let s = skills_fixture_state();
+        let sk = &s.library.skills.skills;
+        assert_eq!(skill_visible_indices(sk, ""), vec![0, 1]);
+        assert_eq!(skill_visible_indices(sk, "week"), vec![1]);
+        assert_eq!(skill_visible_indices(sk, "LAUNCH"), vec![0]);
+        // Description substring.
+        assert_eq!(skill_visible_indices(sk, "summarize"), vec![1]);
+        assert_eq!(skill_visible_indices(sk, "zzz"), Vec::<usize>::new());
+        // Prefix hits rank ahead of substring hits.
+        let custom = vec![
+            SkillInfo {
+                name: "xdigest".into(),
+                description: "plain".into(),
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "digest-x".into(),
+                description: "plain".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(skill_visible_indices(&custom, "digest"), vec![1, 0]);
+    }
+
+    #[test]
+    fn skills_table_search_expand_pin_and_delete_arm() {
+        let s = skills_fixture_state();
+        let other_bot = s
+            .bots
+            .iter()
+            .find(|b| b.id != s.library.skills.loaded_bot)
+            .map(|b| b.id.clone())
+            .expect("a second demo bot");
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+
+        for key in [
+            "skills-table",
+            "skills-th-name",
+            "skills-th-scope",
+            "skills-th-stats",
+            "skills-th-actions",
+            "skills-search",
+            "skill-name/launch-email",
+            "skill-name/weekly-digest",
+            "skill-shared/launch-email",
+            "skill-scope/weekly-digest",
+            "skill-pinned/launch-email",
+            "skill-stale/weekly-digest",
+            "skill-stats/launch-email",
+            "skill-view/launch-email",
+            "skill-pin/weekly-digest",
+            "skill-share/launch-email",
+            "skill-share/weekly-digest",
+            "skill-delete/weekly-digest",
+        ] {
+            assert!(r.find(key).is_some(), "present: {key}");
+        }
+        // No Edit button: there is no skills edit op to wire one to.
+        assert!(
+            r.find("skill-edit/launch-email").is_none(),
+            "no edit action"
+        );
+        // Collapsed by default: detail texts are not mounted.
+        assert!(
+            r.find("skill-desc/launch-email").is_none(),
+            "collapsed desc"
+        );
+        assert!(
+            r.find("skill-body/launch-email").is_none(),
+            "collapsed body"
+        );
+
+        // View expands desc + last note + body under the row.
+        skills_press_key(&mut r, "skill-view/launch-email");
+        assert!(r.state.expanded.contains("skill/launch-email"));
+        assert!(r.find("skill-desc/launch-email").is_some(), "expanded desc");
+        assert!(r.find("skill-note/launch-email").is_some(), "expanded note");
+        assert!(r.find("skill-body/launch-email").is_some(), "expanded body");
+        skills_press_key(&mut r, "skill-view/launch-email");
+        assert!(
+            r.find("skill-desc/launch-email").is_none(),
+            "collapsed again"
+        );
+
+        // Pin toggles the demo skill's pinned flag.
+        skills_press_key(&mut r, "skill-pin/weekly-digest");
+        let weekly = r
+            .state
+            .library
+            .skills
+            .skills
+            .iter()
+            .find(|x| x.name == "weekly-digest")
+            .expect("weekly-digest still listed");
+        assert!(weekly.pinned, "pin toggled demo state");
+        assert_eq!(r.state.library.skills.status, "weekly-digest is pinned.");
+
+        // Live search filters by name/description.
+        skills_press_key(&mut r, "skills-search");
+        skills_type_text(&mut r, "digest");
+        assert_eq!(r.state.library.skills.query.text, "digest");
+        assert!(r.find("skill-name/weekly-digest").is_some(), "match stays");
+        assert!(r.find("skill-name/launch-email").is_none(), "filtered out");
+        r.update(|s, _tx| {
+            s.library.skills.query.replace_text("zzz");
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("skills-no-match").is_some(), "no-match row shown");
+        r.update(|s, _tx| {
+            s.library.skills.query.replace_text("");
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+
+        // Delete stays an armed two-step flow.
+        skills_press_key(&mut r, "skill-delete/weekly-digest");
+        assert!(r.state.expanded.contains("delskill/weekly-digest"));
+        assert!(r.find("skill-del-text/weekly-digest").is_some(), "arm text");
+        assert!(
+            r.find("skill-del-confirm/weekly-digest").is_some(),
+            "confirm shown"
+        );
+        skills_press_key(&mut r, "skill-del-cancel/weekly-digest");
+        assert!(!r.state.expanded.contains("delskill/weekly-digest"));
+        assert!(r.find("skill-del-confirm/weekly-digest").is_none());
+        skills_press_key(&mut r, "skill-delete/weekly-digest");
+        skills_press_key(&mut r, "skill-del-confirm/weekly-digest");
+        assert!(
+            r.state
+                .library
+                .skills
+                .skills
+                .iter()
+                .all(|x| x.name != "weekly-digest"),
+            "confirmed delete removes the demo skill"
+        );
+
+        // Switching bot chips clears the skills search query.
+        r.update(|s, _tx| {
+            s.library.skills.query.replace_text("digest");
+        });
+        r.frame(1.0 / 60.0);
+        skills_press_key(&mut r, &format!("skills-bot/{other_bot}"));
+        assert_eq!(r.state.library.skills.loaded_bot, other_bot);
+        assert!(
+            r.state.library.skills.query.text.is_empty(),
+            "query cleared on bot switch"
+        );
     }
 }
