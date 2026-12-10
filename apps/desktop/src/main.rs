@@ -23,8 +23,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::tok::motion;
 use rune::{
@@ -58,7 +59,11 @@ const TEXT: &str = "#f7f7f7";
 const TEXT2: &str = "#a3a3a3";
 const TEXT3: &str = "#8e8e93";
 const MUTED: &str = "#6f6f74";
-const MENTION: &str = "#5aa9ff";
+/// Plain @mentions render in body colour (M-B2): this token aliases the
+/// body text colour, so `markdown.rs` mention/link spans and the jobs
+/// `@wot` tag inherit TEXT instead of the old blue accent. There is no
+/// blue mention colour anywhere (design §1).
+const MENTION: &str = TEXT;
 const HEART: &str = "#ff4d6d";
 const AMBER: &str = "#f5a623";
 const RED: &str = "#ff5f57";
@@ -138,6 +143,10 @@ enum Item {
         key: String,
         turn: String,
         text: String,
+        /// Finished-run meta ("Worked N s") stamped on the run's last
+        /// assistant item from the real `turn_completed` event (M-B1);
+        /// `None` while streaming / for historical snapshot items.
+        worked_s: Option<u64>,
     },
     /// A message another wot sent this wot. The daemon delivers it as a
     /// plain user turn whose text starts `From @<sender>: ` (daemon.rs
@@ -216,6 +225,11 @@ struct Session {
     queue: Vec<QueuedMsg>,
     paused_reason: Option<String>,
     streaming_turn: Option<String>,
+    /// Poll-clock time the current run started (stamped on the running
+    /// transition in `poll`); drives the thinking-row elapsed (M-B3)
+    /// and the finished "Worked N s" meta (M-B1). Cleared when the run
+    /// ends (completed / failed / stopped).
+    run_started_t: Option<f64>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -266,6 +280,15 @@ struct State {
     edit_draft: TextEdit,
     editing: Option<String>, // item key being edited (current session)
     conn_label: String,
+    /// Server version from the daemon `Hello` (empty while offline);
+    /// shown on the footer's connected line (SB-B1).
+    daemon_version: String,
+    /// Manual-reconnect signal for the io thread (SB-B1): the banner
+    /// Retry press sets it and `io_loop`'s backoff sleeps wake early.
+    reconnect: Arc<AtomicBool>,
+    /// Chat-row delete confirm arm (SB-B2): the session id whose delete
+    /// slot is armed to "Sure?" after a first press; `None` = no arm.
+    confirm_delete: Option<String>,
     connected: bool,
     demo: bool,
     error_note: String,
@@ -586,6 +609,7 @@ fn demo_state() -> State {
             key: "msg/t1".into(),
             turn: "t1".into(),
             text: "Proofs look right, so the cards ship tomorrow. Reviewers have their units, and social posts are queued. Last thing is the launch email. The copy is ready, and I set it for 9 AM since that's when your last launch email got the most opens.".into(),
+            worked_s: Some(14),
         },
         Item::User { key: "msg/t2".into(), turn: "t2".into(), text: "love the subject line. schedule it".into(), reacted: true },
         Item::Date("Thursday 10:12 AM".into()),
@@ -593,6 +617,7 @@ fn demo_state() -> State {
             key: "msg/t3".into(),
             turn: "t3".into(),
             text: "Pendel Arc is live! I pinged @Social Bot to keep an eye on the conversation on X.".into(),
+            worked_s: Some(9),
         },
         Item::User { key: "msg/t4".into(), turn: "t4".into(), text: "amazing, what are people saying so far?".into(), reacted: false },
     ];
@@ -615,6 +640,9 @@ fn demo_state() -> State {
         edit_draft: TextEdit::new(""),
         editing: None,
         conn_label: "Demo · wotd not reachable yet".into(),
+        daemon_version: String::new(),
+        reconnect: Arc::new(AtomicBool::new(false)),
+        confirm_delete: None,
         connected: false,
         demo: true,
         error_note: String::new(),
@@ -719,12 +747,35 @@ fn push_inbox(
     waker();
 }
 
+/// Backoff sleep that wakes early when the user presses Retry in the
+/// daemon banner (SB-B1): polls the reconnect flag in 50ms slices and
+/// consumes it on wake, so a press cuts the remaining backoff at once
+/// instead of waiting out the retry interval.
+fn sleep_or_reconnect(flag: &AtomicBool, dur: Duration) {
+    let deadline = Instant::now() + dur;
+    loop {
+        if flag.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let slice = Duration::from_millis(50).min(deadline - now);
+        std::thread::sleep(slice);
+    }
+}
+
 fn io_loop(
     inbox: Arc<Mutex<VecDeque<serde_json::Value>>>,
     writer_slot: Arc<Mutex<Option<UnixStream>>>,
     waker: Waker,
+    reconnect: Arc<AtomicBool>,
 ) {
     loop {
+        // A Retry press landed while connected (or just before this
+        // attempt) is consumed here: the dial below already happens now.
+        let _ = reconnect.swap(false, Ordering::SeqCst);
         push_inbox(
             &inbox,
             &waker,
@@ -738,7 +789,7 @@ fn io_loop(
                     &waker,
                     serde_json::json!({ "type": "_daemon", "state": "unreachable" }),
                 );
-                std::thread::sleep(Duration::from_secs(2));
+                sleep_or_reconnect(&reconnect, Duration::from_secs(2));
                 continue;
             }
         };
@@ -746,7 +797,7 @@ fn io_loop(
         let read_half = match stream.try_clone() {
             Ok(h) => h,
             Err(_) => {
-                std::thread::sleep(Duration::from_secs(2));
+                sleep_or_reconnect(&reconnect, Duration::from_secs(2));
                 continue;
             }
         };
@@ -789,7 +840,7 @@ fn io_loop(
                 if let Ok(mut w) = writer_slot.lock() {
                     *w = None;
                 }
-                std::thread::sleep(Duration::from_secs(1));
+                sleep_or_reconnect(&reconnect, Duration::from_secs(1));
                 continue;
             }
         }
@@ -840,7 +891,22 @@ fn io_loop(
             &waker,
             serde_json::json!({ "type": "_daemon", "state": "unreachable" }),
         );
-        std::thread::sleep(Duration::from_secs(1));
+        sleep_or_reconnect(&reconnect, Duration::from_secs(1));
+    }
+}
+
+/// Ask the io thread to re-dial now (daemon-banner Retry, SB-B1): sets
+/// the flag its backoff sleeps poll, and reflects the attempt in the
+/// status label. In demo/no-thread states the flag simply stays set
+/// until the next `io_loop` attempt consumes it.
+fn request_reconnect(s: &mut State) {
+    s.reconnect.store(true, Ordering::SeqCst);
+    if !s.connected {
+        s.conn_label = if s.demo {
+            "Demo · wotd not reachable yet".into()
+        } else {
+            "Connecting to wotd…".into()
+        };
     }
 }
 
@@ -850,7 +916,8 @@ fn setup(s: &mut State, waker: Waker) {
     }
     let inbox = s.inbox.clone();
     let writer = s.writer.clone();
-    std::thread::spawn(move || io_loop(inbox, writer, waker));
+    let reconnect = s.reconnect.clone();
+    std::thread::spawn(move || io_loop(inbox, writer, waker, reconnect));
 }
 
 fn id_str(v: &serde_json::Value) -> String {
@@ -1035,7 +1102,12 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
         if get_str(m, "role") == "user" {
             ses.items.push(user_item(&ses.bot.clone(), key, turn, text));
         } else {
-            ses.items.push(Item::Assistant { key, turn, text });
+            ses.items.push(Item::Assistant {
+                key,
+                turn,
+                text,
+                worked_s: None,
+            });
         }
     }
     if let Some(ns) = notice_at.get(&messages.len()) {
@@ -1106,6 +1178,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
     let etype = get_str(&ev, "type");
     let suppress_snapshot = s.suppress_edit.clone();
     let mut suppressed_hit = false;
+    let now = s.clock_t;
     let ses = match s.session_mut(&sid) {
         Some(x) => x,
         None => return,
@@ -1146,6 +1219,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                     key: format!("msg/{turn}"),
                     turn,
                     text,
+                    worked_s: None,
                 }),
             }
             ses.status = "running".into();
@@ -1380,10 +1454,22 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
         "turn_completed" => {
             ses.status = "idle".into();
             ses.streaming_turn = None;
+            // Finished meta (M-B1): stamp the run's last assistant item
+            // with the real elapsed from the run-start stamp (M-B3).
+            if let Some(started) = ses.run_started_t.take() {
+                let worked = elapsed_secs(started, now).max(1);
+                for it in ses.items.iter_mut().rev() {
+                    if let Item::Assistant { worked_s, .. } = it {
+                        *worked_s = Some(worked);
+                        break;
+                    }
+                }
+            }
         }
         "turn_failed" => {
             ses.status = "idle".into();
             ses.streaming_turn = None;
+            ses.run_started_t = None;
             ses.items.push(Item::Notice {
                 key: format!("notice/failed-{seq}"),
                 kind: "error".into(),
@@ -1393,6 +1479,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
         }
         "rewound" => {
             ses.items.clear();
+            ses.run_started_t = None;
             ses.seq = 0;
             let sid2 = sid.clone();
             // Re-snapshot after the borrow of ses ends: handled by caller flag below.
@@ -1417,6 +1504,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             match get_str(msg, "state").as_str() {
                 "connected" => {
                     s.connected = true;
+                    s.daemon_version = get_str(msg, "version");
                     // NOTE: `demo` stays true until the first real `bots` reply
                     // lands (apply_bots swaps the demo seed out wholesale);
                     // clearing it here would strand the selection on demo-launch.
@@ -1432,6 +1520,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                 }
                 _ => {
                     s.connected = false;
+                    s.daemon_version.clear();
                     s.subscribed.clear();
                     if s.demo {
                         s.conn_label = "Demo · wotd not reachable yet".into();
@@ -1554,10 +1643,15 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             s.demo_turn += 1;
             let turn = format!("demo-{}", s.demo_turn);
             if let Some(ses) = s.cur_mut() {
+                let worked = ses
+                    .run_started_t
+                    .take()
+                    .map(|started| elapsed_secs(started, t).max(1));
                 ses.items.push(Item::Assistant {
                     key: format!("msg/{turn}"),
                     turn,
                     text,
+                    worked_s: worked,
                 });
                 ses.status = "idle".into();
                 ses.streaming_turn = None;
@@ -1579,6 +1673,15 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     for m in &drained {
         if apply_message(s, m) {
             changed = true;
+        }
+    }
+    // Stamp run starts on the running transition (M-B3): whatever fold
+    // set a session running (delta, snapshot, demo send) starts its
+    // elapsed clock here, on the poll clock; an already-stamped run
+    // keeps its original start across further deltas.
+    for ses in s.sessions.iter_mut() {
+        if ses.status == "running" && ses.run_started_t.is_none() {
+            ses.run_started_t = Some(t);
         }
     }
     // Page/bot transitions fetch their data (on_open sends the list ops, or
@@ -1761,6 +1864,7 @@ fn stop_turn(s: &mut State, sid: &str) {
         if let Some(ses) = s.session_mut(sid) {
             ses.status = "idle".into();
             ses.streaming_turn = None;
+            ses.run_started_t = None;
         }
         s.demo_reply = None;
     } else {
@@ -1924,7 +2028,40 @@ fn submit_secret(s: &mut State, session_id: &str, req: &SecretReq, value: Option
     s.secret_drafts.retain(|(id, _)| id != &req.id);
 }
 
+/// What a chat-row delete-slot press does (SB-B2): the first press arms
+/// the confirm state on that row; only a second press while armed
+/// deletes. Pure so the arm logic is unit-testable without a frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DeleteAction {
+    Arm,
+    Confirm,
+}
+
+fn chat_delete_action(armed: Option<&str>, sid: &str) -> DeleteAction {
+    if armed == Some(sid) {
+        DeleteAction::Confirm
+    } else {
+        DeleteAction::Arm
+    }
+}
+
+/// Chat-row delete press (SB-B2): arm on first press, delete on the
+/// second press while armed. Selecting another row clears the arm (the
+/// sidebar row press handler), as does a completed delete.
+fn press_chat_delete(s: &mut State, sid: &str) {
+    match chat_delete_action(s.confirm_delete.as_deref(), sid) {
+        DeleteAction::Arm => s.confirm_delete = Some(sid.to_string()),
+        DeleteAction::Confirm => {
+            s.confirm_delete = None;
+            delete_chat(s, sid);
+        }
+    }
+}
+
 fn delete_chat(s: &mut State, sid: &str) {
+    if s.confirm_delete.as_deref() == Some(sid) {
+        s.confirm_delete = None;
+    }
     if s.demo {
         s.sessions.retain(|x| x.id != sid);
         if s.sel == Sel::Session(sid.to_string()) {
@@ -1945,7 +2082,8 @@ fn delete_chat(s: &mut State, sid: &str) {
 // ---------------------------------------------------------------- view helpers
 
 fn rich_text(source: &str, color: Color, style: rune::TextStyle) -> El {
-    // Paragraphs: each becomes a wrapping row of word spans (@mentions coloured).
+    // Paragraphs: each becomes a wrapping row of word spans. Plain
+    // @mentions inherit the body colour (M-B2) — no blue span.
     let mut out = col().key("rich").w_full().gap(8.0);
     let mut any = false;
     for para in source.split('\n') {
@@ -1955,9 +2093,7 @@ fn rich_text(source: &str, color: Color, style: rune::TextStyle) -> El {
             row = row.child(text(" ".to_string()).font(style).color(color));
         }
         for word in para.split_inclusive(' ') {
-            let is_mention = word.trim_start().starts_with('@') && word.trim().len() > 1;
-            let colr = if is_mention { c(MENTION) } else { color };
-            row = row.child(text(word.to_string()).font(style).color(colr).shrink());
+            row = row.child(text(word.to_string()).font(style).color(color).shrink());
         }
         out = out.child(row);
     }
@@ -2012,6 +2148,60 @@ fn user_item(session_bot: &str, key: String, turn: String, text: String) -> Item
         text,
         reacted: false,
     }
+}
+
+/// Whole elapsed seconds on the poll clock (floored, never negative).
+fn elapsed_secs(started: f64, now: f64) -> u64 {
+    (now - started).max(0.0) as u64
+}
+
+/// Thinking-row label (M-B3): the honest live verb plus elapsed seconds
+/// from the run-start stamp — `"Working · 3s"`. With no stamp (the
+/// running fold has not been stamped yet) the bare verb shows.
+fn thinking_label(verb: &str, run_started_t: Option<f64>, now: f64) -> String {
+    match run_started_t {
+        Some(started) => format!("{verb} · {}s", elapsed_secs(started, now)),
+        None => verb.to_string(),
+    }
+}
+
+/// True when `items[idx]` opens a wot reply run (M-B1): an assistant
+/// item whose preceding non-tool item is not itself an assistant item.
+/// Tool rows inside a turn do not restart the run, so the face + name
+/// cluster renders once per run and following assistant items align
+/// under the body indent without repeating it.
+fn assistant_run_leader(items: &[Item], idx: usize) -> bool {
+    if !matches!(items.get(idx), Some(Item::Assistant { .. })) {
+        return false;
+    }
+    let mut i = idx;
+    while i > 0 {
+        i -= 1;
+        match &items[i] {
+            Item::Tool { .. } => continue,
+            Item::Assistant { .. } => return false,
+            _ => return true,
+        }
+    }
+    true
+}
+
+/// True when `items[idx]` closes a wot reply run (M-B1): an assistant
+/// item with no later assistant item before the next non-tool break.
+/// The finished "Worked N s" meta line renders only here.
+fn assistant_run_last(items: &[Item], idx: usize) -> bool {
+    if !matches!(items.get(idx), Some(Item::Assistant { .. })) {
+        return false;
+    }
+    let mut i = idx + 1;
+    while i < items.len() {
+        match &items[i] {
+            Item::Tool { .. } => i += 1,
+            Item::Assistant { .. } => return false,
+            _ => return true,
+        }
+    }
+    true
 }
 
 /// 3-line clamp budget in characters, derived from the measured body
@@ -2723,7 +2913,9 @@ fn thinking_row(verb: &str, accent_hex: &str) -> El {
         .child(box_el)
         .child(
             text(verb.to_string())
-                .key(format!("verb/{verb}"))
+                // Key on the verb stem only: the elapsed suffix ticks
+                // every second and must update in place, not remount.
+                .key(format!("verb/{}", verb.split(" · ").next().unwrap_or(verb)))
                 .font(body(13.0, 500.0))
                 .color(c(TEXT3))
                 .transition(Transition::opacity().springs(motion::pair::SNAP)),
@@ -2750,6 +2942,36 @@ fn status_dot(status: &str) -> El {
     }
 }
 
+/// Drawn heart reaction icon (M-B5): two lobe circles over a rotated
+/// square point, in a 14×12 slot — shapes only, never a text glyph.
+fn heart_icon(key: &str) -> El {
+    el().key(key.to_string())
+        .size(14.0, 12.0)
+        .shrink()
+        .child(
+            el().key(format!("{key}-lobe-l"))
+                .absolute(0.5, 0.5)
+                .size(7.0, 7.0)
+                .radius(3.5)
+                .fill(c(HEART)),
+        )
+        .child(
+            el().key(format!("{key}-lobe-r"))
+                .absolute(6.5, 0.5)
+                .size(7.0, 7.0)
+                .radius(3.5)
+                .fill(c(HEART)),
+        )
+        .child(
+            el().key(format!("{key}-point"))
+                .absolute(3.5, 3.5)
+                .size(7.0, 7.0)
+                .radius(1.0)
+                .fill(c(HEART))
+                .rotate(std::f32::consts::FRAC_PI_4),
+        )
+}
+
 fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
     match item {
         Item::Date(d) => row()
@@ -2757,7 +2979,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             .w_full()
             .center()
             .py(6.0)
-            .child(text(d.clone()).font(body(12.0, 500.0)).color(c("#777777"))),
+            .child(text(d.clone()).font(body(13.0, 500.0)).color(c("#777777"))),
         Item::User {
             key,
             text: txt,
@@ -2855,11 +3077,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                         )
                         .enter_in_instant()
                         .enter_delay(0.25)
-                        .child(
-                            text("\u{2764}".to_string())
-                                .font(body(10.0, 400.0))
-                                .color(c(HEART)),
-                        ),
+                        .child(heart_icon(&format!("heart-icon/{key}"))),
                 );
             }
             row()
@@ -2868,36 +3086,71 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .justify_end()
                 .child(wrap)
         }
-        Item::Assistant { key, text: txt, .. } => {
+        // Bubble-free wot reply run (M-B1, design §3): no bubble fill.
+        // The 20px face + neutral name render once at the run leader;
+        // following assistant items in the run align under the body
+        // indent (face 20 + gap 8) with no repeated face. The finished
+        // "Worked N s" meta closes the run.
+        Item::Assistant {
+            key,
+            text: txt,
+            worked_s,
+            ..
+        } => {
             let streaming = ses.streaming_turn.as_deref()
                 == Some(item.key().strip_prefix("msg/").unwrap_or(""));
-            let colr = if ses.status == "paused" {
-                c(TEXT2)
-            } else {
-                c(TEXT)
-            };
+            let leader = assistant_run_leader(&ses.items, idx);
             let mut inner = col()
                 .key(key.clone())
-                .radius(18.0)
-                .fill(c(BUBBLE_BOT))
-                .px(16.0)
-                .py(12.0)
-                .max_w(640.0)
+                .w_full()
                 .motion(motion::REFLOW)
                 .transition(enter_rise())
                 .enter_in_instant()
                 .enter_delay((idx % 5) as f32 * 0.03)
-                .opacity(if ses.status == "paused" { 0.65 } else { 1.0 })
+                .opacity(if ses.status == "paused" { 0.65 } else { 1.0 });
+            if leader {
+                let face = match s.bot(&ses.bot) {
+                    Some(bot) => avatar(bot, 20.0, idx, ses.status == "running"),
+                    None => el()
+                        .key(format!("sender-face-fallback/{key}"))
+                        .size(20.0, 20.0)
+                        .radius(10.0)
+                        .fill(c(SURFACE2))
+                        .border(1.0, c(BORDER2))
+                        .shrink(),
+                };
+                inner = inner.child(
+                    row()
+                        .key(format!("sender/{key}"))
+                        .gap(8.0)
+                        .center_y()
+                        .child(face)
+                        .child(
+                            text(prettify(&ses.bot))
+                                .font(body(13.0, 600.0))
+                                .color(c(TEXT))
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        ),
+                );
+            }
+            let mut body_col = col()
+                .key(format!("abody/{key}"))
+                .ml(28.0)
+                .mt(if leader { 4.0 } else { 0.0 })
+                .w_full()
+                .max_w(640.0)
                 // Word-span markdown normally; a message carrying a >28-char
                 // unbroken token goes through the chunked wrapper so the
-                // token breaks inside the bubble instead of past its edge.
+                // token breaks inside the measure instead of past its edge.
                 .child(if has_long_token(txt) {
                     wrap_text(&format!("wrap/{key}"), txt, c(TEXT), body(15.0, 400.0))
                 } else {
                     markdown::render_markdown(txt)
                 });
             if streaming {
-                inner = inner.child(
+                body_col = body_col.child(
                     el().key("stream-caret")
                         .mt(6.0)
                         .size(2.0, 14.0)
@@ -2906,7 +3159,36 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                         .looping(LoopSpec::opacity(1.06, 0.0, 0.15, 1.0).fps(30.0)),
                 );
             }
-            let _ = colr;
+            inner = inner.child(body_col);
+            if let Some(worked) = worked_s {
+                if assistant_run_last(&ses.items, idx) {
+                    // Tool count inside this run, for the meta tail.
+                    let mut tools = 0usize;
+                    let mut i = idx;
+                    loop {
+                        if matches!(&ses.items[i], Item::Tool { .. }) {
+                            tools += 1;
+                        }
+                        if i == 0 || assistant_run_leader(&ses.items, i) {
+                            break;
+                        }
+                        i -= 1;
+                    }
+                    let meta = if tools > 0 {
+                        format!("Worked {worked} s · {tools} tools")
+                    } else {
+                        format!("Worked {worked} s")
+                    };
+                    inner = inner.child(
+                        text(meta)
+                            .key(format!("worked/{key}"))
+                            .ml(28.0)
+                            .mt(6.0)
+                            .font(body(13.0, 400.0))
+                            .color(c(TEXT3)),
+                    );
+                }
+            }
             row()
                 .key(format!("arow/{key}"))
                 .w_full()
@@ -3124,7 +3406,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                         .child(glyph)
                         .child(
                             text(label.clone())
-                                .font(body(12.5, 500.0))
+                                .font(body(13.0, 500.0))
                                 .color(c(TEXT2))
                                 .grow(1.0)
                                 .truncate(),
@@ -3140,7 +3422,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                     text(g.clone())
                         .key(format!("guardian/{call}"))
                         .mt(6.0)
-                        .font(body(11.5, 500.0))
+                        .font(body(13.0, 500.0))
                         .color(c(AMBER))
                         .transition(
                             Transition::offset(0.0, 4.0)
@@ -3156,7 +3438,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                         &format!("wrap/{key}-out"),
                         output,
                         c(TEXT3),
-                        body(11.5, 400.0).mono(),
+                        body(13.0, 400.0).mono(),
                     )
                     .mt(7.0),
                 );
@@ -3212,14 +3494,14 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                         )
                         .child(
                             text(title.clone())
-                                .font(body(12.0, 500.0))
+                                .font(body(13.0, 500.0))
                                 .color(c(TEXT2))
                                 .truncate(),
                         ),
                 );
             if expanded && !detail.is_empty() {
                 col_el = col_el.child(
-                    rich_text(detail, c(TEXT3), body(12.0, 400.0))
+                    rich_text(detail, c(TEXT3), body(13.0, 400.0))
                         .mt(6.0)
                         .w_full(),
                 );
@@ -3320,7 +3602,7 @@ fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
         .enter_delay(idx as f32 * 0.05)
         .child(
             text("Needs your OK".to_string())
-                .font(body(11.0, 600.0))
+                .font(body(13.0, 600.0))
                 .color(c("#8a8a8a")),
         )
         .child(
@@ -3410,7 +3692,7 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
         .enter_in_instant()
         .child(
             text("Needs a secret".to_string())
-                .font(body(11.0, 600.0))
+                .font(body(13.0, 600.0))
                 .color(c(AMBER)),
         )
         .child(
@@ -3429,7 +3711,7 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
         .child(
             text(hosts_note)
                 .mt(6.0)
-                .font(body(11.5, 400.0))
+                .font(body(13.0, 400.0))
                 .color(c(TEXT3)),
         )
         .child(row().gap(10.0).mt(14.0).child(submit).child(decline))
@@ -3517,7 +3799,7 @@ fn mini_pill(key: &str, label: &str, accent: bool, on_press: impl Fn(&mut State)
         .on_press(on_press)
         .child(
             text(label.to_string())
-                .font(body(12.0, 600.0))
+                .font(body(13.0, 600.0))
                 .color(if accent { c("#111111") } else { c(TEXT) }),
         )
 }
@@ -3854,8 +4136,19 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         bot_list = bot_list.child(bot_row(s, b, i));
     }
     middle = middle.child(bot_list);
-    if !chats.is_empty() {
-        middle = middle.child(section_label("chats-label", "Chats"));
+    // The "Chats" label always renders (SB-B3); with no chats a
+    // one-line guide keeps first-run users off a bare void.
+    middle = middle.child(section_label("chats-label", "Chats"));
+    if chats.is_empty() {
+        middle = middle.child(
+            text("No chats yet".to_string())
+                .key("chats-empty")
+                .ml(10.0)
+                .mt(2.0)
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3)),
+        );
+    } else {
         for chat in &chats {
             let cid = chat.id.clone();
             let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
@@ -3882,17 +4175,28 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .motion(motion::SNAP)
                 .transition(enter_snap())
                 .on_press(move |st: &mut State| {
+                    // Selecting a different chat disarms any delete confirm.
+                    if st.confirm_delete.as_deref() != Some(cid.as_str()) {
+                        st.confirm_delete = None;
+                    }
                     st.sel = Sel::Session(cid.clone());
                     st.page = Page::Chat;
                     st.selected_bot = st.session(&cid).map(|x| x.bot.clone()).unwrap_or_default();
                 });
+            // Delete-confirm arm for this row (SB-B2), read before `r`
+            // captures anything: the armed slot widens to "Sure?".
+            let armed = s.confirm_delete.as_deref() == Some(chat.id.as_str());
             if selected {
-                // Delete sits out of flow at the row's right edge (24px slot
-                // at right:4 on the 232px row); the row's right padding
-                // grows so the tag pins before it and the title truncates last.
-                r = r.fill(c(SURFACE2)).pr(28.0);
+                // Delete sits out of flow at the row's right edge; the
+                // row's right padding grows to absorb it (28px for the
+                // x slot, 60px for the armed "Sure?" pill) so the tag
+                // pins before it and the title truncates last.
+                r = r.fill(c(SURFACE2)).pr(if armed { 60.0 } else { 28.0 });
             }
-            let inner_gap = if selected { 4.0 } else { 8.0 };
+            // Inner gap is 8px on selected rows too (SB-B4): the delete
+            // slot is absorbed by right padding only, never by the
+            // icon-to-label gap.
+            let inner_gap = 8.0;
             r = r
                 .child(
                     el().key("chat-dot")
@@ -3919,23 +4223,38 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                         .shrink(),
                 );
             if selected {
+                // Two-step delete (SB-B2): first press arms this slot
+                // ("Sure?" pill, destructive red); only a second press
+                // while armed runs the existing delete op.
                 let sid_del = chat.id.clone();
-                r = r.child(
-                    el().key(format!("chat-del/{}", chat.id))
-                        .role("button")
-                        .label("Delete chat".to_string())
-                        .absolute(204.0, 5.0)
-                        .size(24.0, 24.0)
-                        .center()
-                        .radius(12.0)
-                        .hover_fill(c(BUBBLE_BOT))
-                        .press_scale(0.97)
-                        .token_press_motion(motion::INSTANT, motion::SNAP)
-                        .motion(motion::SNAP)
-                        .on_press(move |st: &mut State| delete_chat(st, &sid_del))
-                        .shrink()
-                        .child(delete_icon(&format!("chat-del-icon/{}", chat.id), TEXT3)),
-                );
+                let mut del = el()
+                    .key(format!("chat-del/{}", chat.id))
+                    .role("button")
+                    .label(if armed {
+                        "Delete chat — press again to confirm".to_string()
+                    } else {
+                        "Delete chat".to_string()
+                    })
+                    .absolute(if armed { 172.0 } else { 204.0 }, 5.0)
+                    .size(if armed { 56.0 } else { 24.0 }, 24.0)
+                    .center()
+                    .radius(12.0)
+                    .hover_fill(if armed { c(RED) } else { c(BUBBLE_BOT) })
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .on_press(move |st: &mut State| press_chat_delete(st, &sid_del))
+                    .shrink();
+                del = if armed {
+                    del.fill(c(RED)).child(
+                        text("Sure?".to_string())
+                            .font(body(13.0, 600.0))
+                            .color(c(APP_BG)),
+                    )
+                } else {
+                    del.child(delete_icon(&format!("chat-del-icon/{}", chat.id), TEXT3))
+                };
+                r = r.child(del);
             }
             middle = middle.child(r);
         }
@@ -3954,8 +4273,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .child(middle),
     );
     // Pinned footer (solid fill, painted after the scroller): hairline,
-    // Library icon row, daemon banner while disconnected, Settings row,
-    // then the user/connection row. It can never scroll away.
+    // Library icon row, daemon line (offline banner with a wired Retry,
+    // or the plain connected line with the wotd version), Settings row,
+    // then the user row. It can never scroll away.
     let mut footer = col()
         .key("sidebar-footer")
         .w_full()
@@ -3965,9 +4285,10 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .child(hairline_el("footer-hairline", BORDER2))
         .child(library_icon_row(s));
     if !s.connected {
-        // No manual reconnect path exists to wire a Retry press to: the
-        // io loop retries the socket on its own. Say so in words instead
-        // of faking a button.
+        // Offline banner (SB-B1): short copy that fits one line at 13px
+        // in the 232px footer, plus a wired Retry — the press sets the
+        // reconnect flag the io thread's backoff sleeps poll, so the
+        // client re-dials immediately instead of waiting out backoff.
         footer = footer.child(
             row()
                 .key("daemon-banner")
@@ -3990,10 +4311,77 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                         .shrink(),
                 )
                 .child(
-                    text("Daemon not reachable — auto-retrying".to_string())
+                    text("Daemon not reachable".to_string())
                         .ml(6.0)
                         .font(body(13.0, 400.0))
                         .color(c(TEXT2))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    el().key("daemon-retry")
+                        .role("button")
+                        .label("Retry daemon connection".to_string())
+                        .h(24.0)
+                        .px(10.0)
+                        .center()
+                        .radius(12.0)
+                        .fill(c(SURFACE))
+                        .border(1.0, c(BORDER3))
+                        .hover_fill(c(BUBBLE_BOT))
+                        .press_scale(0.97)
+                        .token_press_motion(motion::INSTANT, motion::SNAP)
+                        .motion(motion::SNAP)
+                        .on_press(|st: &mut State| request_reconnect(st))
+                        .shrink()
+                        .child(
+                            text("Retry".to_string())
+                                .font(body(13.0, 500.0))
+                                .color(c(TEXT2)),
+                        ),
+                ),
+        );
+    } else {
+        // Connected line (SB-B1): a plain muted confirmation with the
+        // live daemon version. Connection state reads here only — the
+        // user row no longer repeats it (SB-B4 dedupe).
+        let connected_line = if !s.daemon_version.is_empty() {
+            format!("Daemon connected · wotd {}", s.daemon_version)
+        } else if let Some(rest) = s.conn_label.strip_prefix("Connected · ") {
+            let rest = rest.trim();
+            if rest.is_empty() || rest == "wotd" {
+                "Daemon connected".to_string()
+            } else {
+                format!("Daemon connected · {rest}")
+            }
+        } else {
+            "Daemon connected".to_string()
+        };
+        footer = footer.child(
+            row()
+                .key("daemon-connected")
+                .w_full()
+                .mt(2.0)
+                .mb(2.0)
+                .px(10.0)
+                .py(6.0)
+                .center_y()
+                .transition(enter_rise())
+                .motion(motion::SNAP)
+                .child(
+                    el().key("daemon-connected-dot")
+                        .size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(c(GREEN_OK))
+                        .shrink(),
+                )
+                .child(
+                    text(connected_line)
+                        .ml(6.0)
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3))
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
@@ -4002,7 +4390,8 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         );
     }
     // User row (identity from the environment; the demo seed keeps the
-    // screenshot's), with the live connection status under the name.
+    // screenshot's). Connection state reads once, on the footer daemon
+    // line above — the user sublabel no longer repeats it (SB-B4).
     let user_name = if s.demo {
         "Armand Segall".to_string()
     } else {
@@ -4042,23 +4431,12 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .child(text(initial_str).font(body(13.0, 700.0)).color(c(TEXT2))),
         )
         .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .ml(10.0)
-                .child(
-                    text(user_name)
-                        .font(body(13.5, 500.0))
-                        .color(c(TEXT))
-                        .truncate(),
-                )
-                .child(
-                    text(s.conn_label.clone())
-                        .font(body(13.0, 400.0))
-                        .color(c(TEXT3))
-                        .truncate(),
-                ),
+            col().grow(1.0).shrink().min_w(0.0).ml(10.0).child(
+                text(user_name)
+                    .font(body(13.5, 500.0))
+                    .color(c(TEXT))
+                    .truncate(),
+            ),
         );
     footer = footer
         .child(settings_row(s).mt(if s.connected { 8.0 } else { 2.0 }))
@@ -4127,6 +4505,17 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                             .truncate(),
                     ),
             )
+    } else if matches!(s.page, Page::Settings | Page::Memory) {
+        // One title per page (S-B1/B-B7): Settings and Memory render
+        // their own 24px pane titles, so the shell header carries no
+        // second title. The 56px header bar (and its window drag)
+        // stays; no back/breadcrumb lived here to preserve.
+        row()
+            .key("header-left")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .center_y()
     } else {
         row()
             .key("header-left")
@@ -4262,7 +4651,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 )
                 .child(
                     text(prettify(&b.id))
-                        .font(body(12.5, 600.0))
+                        .font(body(13.0, 600.0))
                         .color(if active { c("#111111") } else { c(TEXT) }),
                 );
             if active {
@@ -4304,7 +4693,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     })
                     .child(
                         text("Make default".to_string())
-                            .font(body(12.5, 500.0))
+                            .font(body(13.0, 500.0))
                             .color(c(MENTION)),
                     ),
             );
@@ -4354,8 +4743,11 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     label.split_whitespace().next().unwrap_or("tool")
                 )
             } else {
-                "Exploring".into()
+                // Honest fallback (M-B3): never claim "Exploring" while
+                // the run may simply be writing; "Working" always holds.
+                "Working".into()
             };
+            let verb = thinking_label(&verb, x.run_started_t, s.clock_t);
             stream_inner = stream_inner.child(thinking_row(&verb, accent_hex));
         }
         if x.status == "paused" {
@@ -4380,7 +4772,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                         .enter_in_instant()
                         .child(
                             text(format!("Paused · {reason}"))
-                                .font(body(12.5, 500.0))
+                                .font(body(13.0, 500.0))
                                 .color(c(TEXT2)),
                         )
                         .child(pill_button(
@@ -4487,7 +4879,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                         .transition(enter_snap())
                         .enter_delay(i as f32 * 0.05)
                         .enter_in_instant()
-                        .child(text(q.text.clone()).font(body(12.5, 400.0)).color(c(TEXT3)).grow(1.0).shrink().min_w(0.0).truncate())
+                        .child(text(q.text.clone()).font(body(13.0, 400.0)).color(c(TEXT3)).grow(1.0).shrink().min_w(0.0).truncate())
                         .child(pill_button(format!("queue-now/{}", q.id), "Send now".into(), false, move |st: &mut State| {
                             if !st.demo {
                                 let _ = send_op(st, serde_json::json!({ "type": "send_queued_now", "session": sid, "id": qid }));
@@ -4512,7 +4904,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         main = main.child(
             row().key("error-note").w_full().px(24.0).pb(4.0).child(
                 text(format!("wotd: {}", s.error_note))
-                    .font(body(11.5, 400.0))
+                    .font(body(13.0, 400.0))
                     .color(c(RED))
                     .truncate(),
             ),
@@ -4522,8 +4914,11 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // ---- composer: one pill, one trailing slot. The slot state is
     // derived from the real draft/running state (Mic empty → Send typed
     // → Stop running) and keyed by state so the swap morphs (M13). Send
-    // is the neutral raised-inverse pill with a dark drawn arrow
-    // (Messages A); Mic keeps its existing no-op stub behaviour.
+    // takes the chat wot's light colour with a near-black glyph inside
+    // that wot's chat (neutral outside, when no wot is known); Mic keeps
+    // its existing no-op stub behaviour. Focus rings (M-B4): a neutral
+    // TEXT ring offset 2px on the composer pill while focus is inside
+    // it, and the same ring on the 36px slot itself.
     let has_text = !s.draft.text.trim().is_empty();
     let running_now = ses.is_some_and(|x| x.status == "running");
     let slot_kind = slot_state(has_text, running_now);
@@ -4547,16 +4942,22 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .shrink()
         .press_scale(0.97)
         .motion(motion::MORPH)
+        .focus_ring(1.5, 2.0, c(TEXT))
         .transition(
             Transition::scale(0.92)
                 .combined(Transition::opacity())
                 .springs(motion::pair::MORPH),
         )
         .token_press_motion(motion::INSTANT, motion::MORPH);
+    // Send colour (M-B4): the display wot's light accent inside its own
+    // chat/draft; neutral TEXT when no wot is in context.
+    let send_fill = bot
+        .map(|b| c(ACCENTS[b.accent % ACCENTS.len()].0))
+        .unwrap_or(c(TEXT));
     slot = match slot_kind {
         SlotKind::Send => slot
-            .fill(c(TEXT))
-            .hover_fill(c(TEXT2))
+            .fill(send_fill)
+            .hover_fill(send_fill)
             .on_press(|st: &mut State, tx: &mut Tx| send_current(st, tx)),
         SlotKind::Stop => {
             let sid = ses.map(|x| x.id.clone()).unwrap_or_default();
@@ -4600,6 +5001,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .radius(28.0)
         .fill(c(SURFACE))
         .border(1.0, c(BORDER2))
+        .focus_within_ring(1.5, 2.0, c(TEXT))
         .child(field)
         .child(slot);
     if s.page == Page::Chat {
@@ -4917,6 +5319,78 @@ mod tests {
             "draft transcript centres the floating bot"
         );
         assert!(r.find("empty-face-float").is_some());
+    }
+
+    #[test]
+    fn assistant_run_grouping_faces_once_per_run() {
+        let a = |k: &str| Item::Assistant {
+            key: k.into(),
+            turn: k.into(),
+            text: "x".into(),
+            worked_s: None,
+        };
+        let u = |k: &str| Item::User {
+            key: k.into(),
+            turn: k.into(),
+            text: "y".into(),
+            reacted: false,
+        };
+        let t = Item::Tool {
+            key: "tool/c1".into(),
+            call: "c1".into(),
+            label: "bash".into(),
+            ok: Some(true),
+            output: String::new(),
+            guardian: None,
+        };
+        // user, a1, tool, a2, a3, user, a4 — one run spans a1..a3
+        // (the tool row inside the turn does not restart it).
+        let items = vec![u("u1"), a("a1"), t, a("a2"), a("a3"), u("u2"), a("a4")];
+        assert!(assistant_run_leader(&items, 1));
+        assert!(!assistant_run_leader(&items, 3));
+        assert!(!assistant_run_leader(&items, 4));
+        assert!(assistant_run_leader(&items, 6));
+        assert!(!assistant_run_leader(&items, 0));
+        assert!(!assistant_run_leader(&items, 2));
+        assert!(!assistant_run_last(&items, 1));
+        assert!(!assistant_run_last(&items, 3));
+        assert!(assistant_run_last(&items, 4));
+        assert!(assistant_run_last(&items, 6));
+    }
+
+    #[test]
+    fn chat_delete_arms_before_it_deletes() {
+        assert_eq!(chat_delete_action(None, "s1"), DeleteAction::Arm);
+        assert_eq!(chat_delete_action(Some("s1"), "s1"), DeleteAction::Confirm);
+        assert_eq!(chat_delete_action(Some("s2"), "s1"), DeleteAction::Arm);
+        let mut s = demo_state();
+        press_chat_delete(&mut s, "demo-launch");
+        assert_eq!(s.confirm_delete.as_deref(), Some("demo-launch"));
+        assert!(
+            s.session("demo-launch").is_some(),
+            "first press only arms — nothing deleted yet"
+        );
+        press_chat_delete(&mut s, "demo-launch");
+        assert!(s.confirm_delete.is_none());
+        assert!(
+            s.session("demo-launch").is_none(),
+            "second press while armed deletes"
+        );
+    }
+
+    #[test]
+    fn thinking_label_counts_elapsed_from_stamp() {
+        assert_eq!(thinking_label("Working", None, 5.0), "Working");
+        assert_eq!(thinking_label("Working", Some(10.0), 12.7), "Working · 2s");
+        assert_eq!(thinking_label("Writing", Some(10.0), 9.0), "Writing · 0s");
+    }
+
+    #[test]
+    fn retry_press_sets_the_reconnect_flag() {
+        let mut s = demo_state();
+        assert!(!s.reconnect.load(Ordering::SeqCst));
+        request_reconnect(&mut s);
+        assert!(s.reconnect.load(Ordering::SeqCst));
     }
 
     #[test]
