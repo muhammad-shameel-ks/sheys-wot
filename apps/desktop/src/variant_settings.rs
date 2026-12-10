@@ -40,16 +40,117 @@ fn hairline(key: &str) -> El {
     el().key(key.to_string()).w_full().h(1.0).fill(c(BORDER))
 }
 
-/// A-only dropdown pill (S3/S9, identity §3.3): outlined h36 pill, value
-/// left at `px(12)` in `TEXT`, real chevron glyph (`⌄`, the existing glyph
-/// token in `main.rs`) pinned right in a 16px slot. `full` fills its field
-/// column and truncates the value before the chevron is ever squeezed;
-/// `leading` carries the default wot's own mini blob (S3 owner context).
-fn dropdown_pill_a(key: &str, field: &str, value: &str, full: bool, leading: Option<El>) -> El {
-    let mut pill = el()
+/// Toggle a key in the scene's generic `expanded` set (the same store
+/// `library.rs` uses) — wires A specimens without new State fields.
+fn toggle_expanded(s: &mut State, key: &str) {
+    if !s.expanded.remove(key) {
+        s.expanded.insert(key.to_string());
+    }
+}
+
+/// Currently selected value for a pill menu group (first stored, else first
+/// option — the specimen default).
+fn pill_selected(s: &State, group: &str, values: &[&str]) -> String {
+    for v in values {
+        if s.expanded.contains(&format!("{group}/{v}")) {
+            return v.to_string();
+        }
+    }
+    values.first().map(|v| v.to_string()).unwrap_or_default()
+}
+
+/// A-only drawn chevron (S17): two 9×2 bars rotated ±45° meeting at a point
+/// in a fixed 16×16 slot — pointing down closed, up open. No text glyph.
+fn chevron_icon_a(key: &str, open: bool, colour: &str) -> El {
+    let down = if open { -0.785 } else { 0.785 };
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(
+            el().key(format!("{key}/arm-l"))
+                .absolute(0.0, 5.0)
+                .size(9.0, 2.0)
+                .radius(1.0)
+                .fill(c(colour))
+                .rotate(down),
+        )
+        .child(
+            el().key(format!("{key}/arm-r"))
+                .absolute(7.0, 5.0)
+                .size(9.0, 2.0)
+                .radius(1.0)
+                .fill(c(colour))
+                .rotate(-down),
+        )
+}
+
+/// A-only drawn check (S17): short + long 2px bars rotated to a tick in a
+/// 16×16 slot. No text glyph.
+fn check_icon_a(key: &str, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(
+            el().key(format!("{key}/tick-a"))
+                .absolute(1.0, 8.0)
+                .size(6.0, 2.0)
+                .radius(1.0)
+                .fill(c(colour))
+                .rotate(0.785),
+        )
+        .child(
+            el().key(format!("{key}/tick-b"))
+                .absolute(5.0, 4.5)
+                .size(11.0, 2.0)
+                .radius(1.0)
+                .fill(c(colour))
+                .rotate(-0.785),
+        )
+}
+
+/// A-only dropdown pill (S12/S17, identity §3.3): outlined h36 pill, value
+/// left at `px(12)` in `TEXT` (truncates before the chevron is squeezed),
+/// drawn chevron pinned right in a 16px slot 8px from the value. `width`
+/// `None` fills the field column. Press toggles `toggle_key` in `expanded`;
+/// when `open`, `menu` renders as an absolutely-positioned popover 4px
+/// under the pill inside the wrapper — out of flow, so opening never moves
+/// the page (S12). `leading` carries the default wot's own mini blob.
+#[allow(clippy::too_many_arguments)]
+fn dropdown_pill_a(
+    key: &str,
+    field: &str,
+    value: &str,
+    width: Option<f32>,
+    leading: Option<El>,
+    toggle_key: &str,
+    open: bool,
+    menu: Option<El>,
+) -> El {
+    let toggle_key = toggle_key.to_string();
+    let mut inner = row()
+        .key(format!("{key}/inner"))
+        .w_full()
+        .center_y()
+        .gap(8.0);
+    if let Some(blob) = leading {
+        inner = inner.child(blob);
+    }
+    inner = inner
+        .child(
+            text(value.to_string())
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+                .font(body(13.5, 500.0))
+                .color(c(TEXT)),
+        )
+        .child(chevron_icon_a(&format!("{key}/chev"), open, TEXT3));
+    let pill = el()
         .key(key.to_string())
         .role("button")
         .label(format!("{field}, currently {value}"))
+        .w_full()
         .h(36.0)
         .px(12.0)
         .center_y()
@@ -59,41 +160,37 @@ fn dropdown_pill_a(key: &str, field: &str, value: &str, full: bool, leading: Opt
         .hover_fill(c(BUBBLE_BOT))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP);
-    if full {
-        pill = pill.w_full();
+        .motion(motion::SNAP)
+        .on_press(move |st: &mut State| toggle_expanded(st, &toggle_key))
+        .child(inner);
+    let mut wrap = el().key(format!("{key}/wrap"));
+    wrap = match width {
+        Some(w) => wrap.w(w).min_w(w).shrink(),
+        None => wrap.w_full(),
+    };
+    wrap = wrap.child(pill);
+    if open {
+        if let Some(menu) = menu {
+            wrap = wrap.child(menu.absolute(0.0, 40.0));
+        }
     }
-    let mut inner = row().key(format!("{key}/inner")).center_y().gap(8.0);
-    if full {
-        inner = inner.w_full();
-    }
-    if let Some(blob) = leading {
-        inner = inner.child(blob);
-    }
-    let mut val = text(value.to_string())
-        .font(body(13.5, 500.0))
-        .color(c(TEXT));
-    if full {
-        val = val.grow(1.0).shrink().min_w(0.0).truncate();
-    }
-    inner = inner.child(val).child(
-        el().key(format!("{key}/chev-slot"))
-            .w(16.0)
-            .h(20.0)
-            .center()
-            .child(
-                text("\u{2304}".to_string())
-                    .font(body(13.0, 500.0))
-                    .color(c(TEXT3)),
-            ),
-    );
-    pill.child(inner)
+    wrap
 }
 
-/// A-only segmented control (S2, identity §3.2): one full-width track,
+/// A-only segmented control (S14, identity §3.2): one full-width track,
 /// equal segments; selected = raised `BUBBLE_BOT` pill with `TEXT` label,
-/// unselected muted. Neutral always — never a wot colour.
-fn segmented_a(key: &str, options: &[(&str, bool)]) -> El {
+/// unselected muted. Neutral always — never a wot colour. Pressing a
+/// segment stores the selection in `expanded` (`{key}/sel-{i}`, siblings
+/// cleared); with nothing stored, `default_idx` is selected. Segments are
+/// state, not buttons: no press scale.
+fn segmented_a(key: &str, s: &State, options: &[&str], default_idx: usize) -> El {
+    let mut sel_idx = default_idx;
+    for i in 0..options.len() {
+        if s.expanded.contains(&format!("{key}/sel-{i}")) {
+            sel_idx = i;
+            break;
+        }
+    }
     let mut track = row()
         .key(key.to_string())
         .w_full()
@@ -104,8 +201,10 @@ fn segmented_a(key: &str, options: &[(&str, bool)]) -> El {
         .radius(18.0)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER));
-    for (i, (label, selected)) in options.iter().enumerate() {
-        let selected = *selected;
+    for (i, label) in options.iter().enumerate() {
+        let selected = i == sel_idx;
+        let group = key.to_string();
+        let n = options.len();
         let mut seg = el()
             .key(format!("{key}/seg-{i}"))
             .role("button")
@@ -115,7 +214,14 @@ fn segmented_a(key: &str, options: &[(&str, bool)]) -> El {
             .min_w(0.0)
             .h(30.0)
             .center()
-            .radius(15.0);
+            .radius(15.0)
+            .hover_fill(c(if selected { BORDER3 } else { BUBBLE_BOT }))
+            .on_press(move |st: &mut State| {
+                for j in 0..n {
+                    st.expanded.remove(&format!("{group}/sel-{j}"));
+                }
+                st.expanded.insert(format!("{group}/sel-{i}"));
+            });
         if selected {
             seg = seg.fill(c(BUBBLE_BOT));
         }
@@ -130,11 +236,176 @@ fn segmented_a(key: &str, options: &[(&str, bool)]) -> El {
     track
 }
 
-/// A-only rail row (S1, identity §3.1): 16px glyph slot + label at an 8px
-/// gap; selected = raised pill filling the rail width, `TEXT` icon+label,
-/// others muted. No real icon assets exist in `main.rs`, so one consistent
-/// simple-glyph family at 13px (gear, bars, pencil, shield, stack, dots).
-fn rail_item_a(key: &str, glyph: &str, label: &str, selected: bool) -> El {
+/// A-only drawn rail icon (S11, identity §3.1): built from `el()` shapes in
+/// a fixed 16×16 slot (no icon assets exist in `main.rs`; text dingbats
+/// proved mush). One `colour` for every part; `bg` paints the gear hub hole
+/// and slider knobs so they read against the row fill behind them.
+/// - gear: filled hub 10px + eight chunky 3.5×3 teeth centred on a 12px
+///   circle (inner ends merged into the hub so the silhouette is a cog,
+///   not spikes), each rotated to point outward, centre hole in `bg`.
+/// - sliders: three 12×2 bars at y=3/7/11, ring knobs 5px centred on each
+///   bar at x=5/11/8.
+/// - book: outline rect 10×12 radius 2 (2px border) at (3,2), filled spine
+///   2×12 at its left edge, two text-line bars inside.
+/// - shield: rect 10×8 radius 2 at (3,1) over a 45°-rotated 7×7 square
+///   centred (8,10) forming the point, small `bg` emblem dot.
+/// - stack: three centred bars 12/9/6×2 at y=4/7.5/11, tapering, no knobs.
+/// - dots: four 4px circles at the corners of a 9px square centred in slot.
+fn rail_icon_a(key: &str, kind: &str, colour: &str, bg: &str) -> El {
+    let mut slot = el().key(key.to_string()).size(16.0, 16.0).shrink();
+    match kind {
+        "gear" => {
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let cx = 8.0 + 6.0 * a.sin();
+                let cy = 8.0 - 6.0 * a.cos();
+                slot = slot.child(
+                    el().key(format!("{key}/tooth-{i}"))
+                        .absolute(cx - 1.75, cy - 1.5)
+                        .size(3.5, 3.0)
+                        .radius(0.75)
+                        .fill(c(colour))
+                        .rotate(a),
+                );
+            }
+            slot = slot
+                .child(
+                    el().key(format!("{key}/hub"))
+                        .absolute(3.0, 3.0)
+                        .size(10.0, 10.0)
+                        .radius(5.0)
+                        .fill(c(colour)),
+                )
+                .child(
+                    el().key(format!("{key}/hole"))
+                        .absolute(6.5, 6.5)
+                        .size(3.0, 3.0)
+                        .radius(1.5)
+                        .fill(c(bg)),
+                );
+        }
+        "sliders" => {
+            for (i, (y, cx)) in [(3.0, 5.0), (7.0, 11.0), (11.0, 8.0)].iter().enumerate() {
+                slot = slot.child(
+                    el().key(format!("{key}/bar-{i}"))
+                        .absolute(2.0, *y)
+                        .size(12.0, 2.0)
+                        .radius(1.0)
+                        .fill(c(colour)),
+                );
+                slot = slot.child(
+                    el().key(format!("{key}/knob-{i}"))
+                        .absolute(cx - 2.5, y - 1.5)
+                        .size(5.0, 5.0)
+                        .radius(2.5)
+                        .fill(c(bg))
+                        .border(1.5, c(colour)),
+                );
+            }
+        }
+        "book" => {
+            slot = slot
+                .child(
+                    el().key(format!("{key}/cover"))
+                        .absolute(3.0, 2.0)
+                        .size(10.0, 12.0)
+                        .radius(2.0)
+                        .border(2.0, c(colour)),
+                )
+                .child(
+                    el().key(format!("{key}/spine"))
+                        .absolute(3.0, 2.0)
+                        .size(2.0, 12.0)
+                        .radius(1.0)
+                        .fill(c(colour)),
+                )
+                .child(
+                    el().key(format!("{key}/line-0"))
+                        .absolute(6.0, 6.0)
+                        .size(5.0, 2.0)
+                        .radius(1.0)
+                        .fill(c(colour)),
+                )
+                .child(
+                    el().key(format!("{key}/line-1"))
+                        .absolute(6.0, 9.5)
+                        .size(3.5, 2.0)
+                        .radius(1.0)
+                        .fill(c(colour)),
+                );
+        }
+        "shield" => {
+            slot = slot
+                .child(
+                    el().key(format!("{key}/point"))
+                        .absolute(4.5, 6.5)
+                        .size(7.0, 7.0)
+                        .radius(1.5)
+                        .fill(c(colour))
+                        .rotate(std::f32::consts::FRAC_PI_4),
+                )
+                .child(
+                    el().key(format!("{key}/face"))
+                        .absolute(3.0, 1.0)
+                        .size(10.0, 8.0)
+                        .radius(2.0)
+                        .fill(c(colour)),
+                )
+                .child(
+                    el().key(format!("{key}/mark"))
+                        .absolute(6.5, 5.5)
+                        .size(3.0, 3.0)
+                        .radius(1.5)
+                        .fill(c(bg)),
+                );
+        }
+        "stack" => {
+            for (i, (w, y)) in [(12.0, 4.0), (9.0, 7.5), (6.0, 11.0)].iter().enumerate() {
+                slot = slot.child(
+                    el().key(format!("{key}/bar-{i}"))
+                        .absolute((16.0 - *w) / 2.0, *y)
+                        .size(*w, 2.0)
+                        .radius(1.0)
+                        .fill(c(colour)),
+                );
+            }
+        }
+        _ => {
+            for (i, (cx, cy)) in [(3.5, 3.5), (12.5, 3.5), (3.5, 12.5), (12.5, 12.5)]
+                .iter()
+                .enumerate()
+            {
+                slot = slot.child(
+                    el().key(format!("{key}/dot-{i}"))
+                        .absolute(cx - 2.0, cy - 2.0)
+                        .size(4.0, 4.0)
+                        .radius(2.0)
+                        .fill(c(colour)),
+                );
+            }
+        }
+    }
+    slot
+}
+
+/// Rail labels in order — the single-select group for `rail_item_a` presses.
+const RAIL_LABELS: [&str; 6] = [
+    "General",
+    "Basics",
+    "Learning",
+    "Guard",
+    "Compaction",
+    "Embeddings",
+];
+
+/// A-only rail row (S11/S14, identity §3.1): drawn 16×16 icon slot + label
+/// at an 8px gap; selected = raised `BUBBLE_BOT` pill filling the rail
+/// width, icon+label in `TEXT`, others muted (`TEXT3` icon, `TEXT2` label).
+/// Press stores the single `a-rail/sel/{label}` selection in `expanded`.
+fn rail_item_a(key: &str, kind: &str, label: &str, selected: bool) -> El {
+    let icon_colour = if selected { TEXT } else { TEXT3 };
+    let icon_bg = if selected { BUBBLE_BOT } else { SIDEBAR_BG };
+    let sel_key = format!("a-rail/sel/{label}");
     let mut item = el()
         .key(key.to_string())
         .role("button")
@@ -147,7 +418,13 @@ fn rail_item_a(key: &str, glyph: &str, label: &str, selected: bool) -> El {
         .hover_fill(c(if selected { BUBBLE_BOT } else { SURFACE2 }))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP);
+        .motion(motion::SNAP)
+        .on_press(move |st: &mut State| {
+            for l in RAIL_LABELS.iter() {
+                st.expanded.remove(&format!("a-rail/sel/{l}"));
+            }
+            st.expanded.insert(sel_key.clone());
+        });
     if selected {
         item = item.fill(c(BUBBLE_BOT));
     }
@@ -157,17 +434,12 @@ fn rail_item_a(key: &str, glyph: &str, label: &str, selected: bool) -> El {
             .w_full()
             .center_y()
             .gap(8.0)
-            .child(
-                el().key(format!("{key}/icon"))
-                    .w(16.0)
-                    .h(20.0)
-                    .center()
-                    .child(
-                        text(glyph.to_string())
-                            .font(body(13.0, 500.0))
-                            .color(c(if selected { TEXT } else { TEXT3 })),
-                    ),
-            )
+            .child(rail_icon_a(
+                &format!("{key}/icon"),
+                kind,
+                icon_colour,
+                icon_bg,
+            ))
             .child(
                 text(label.to_string())
                     .font(body(13.5, if selected { 600.0 } else { 500.0 }))
@@ -176,32 +448,43 @@ fn rail_item_a(key: &str, glyph: &str, label: &str, selected: bool) -> El {
     )
 }
 
-/// A-only switch (S6, neutral law): on-track `TEXT` (near-white) with an
-/// `APP_BG` thumb, off-track `BORDER3` with a `TEXT` thumb — thumb/track
-/// contrast reads in both states (~5:1), recoloured from teal to neutral.
-/// Thumb 20px in a 46×26 track at `px(3)`, press 0.97, SNAP motion.
-fn switch_stub(key: &str, on: bool) -> El {
-    let track = el()
+/// A-only switch (S13, identity §3.8): thumb near-white (`TEXT`) in BOTH
+/// states with a 1px `BORDER2` rim; state reads by thumb position + track
+/// step. ON track = raised `BUBBLE_BOT` with a 1px `BORDER3` rim (the
+/// lighter top rim of §3.8, token-only), OFF track = mid-neutral
+/// `SURFACE2` with `BORDER2` rim — thumb/track ≈9–12:1 both states, well
+/// over the ~5:1 floor. Hover steps the track one step. Press toggles
+/// `{key}/toggled` in `expanded` (effective state = `default_on` flipped
+/// when the key is stored) and the thumb slides on SNAP. 46×26 track,
+/// 20px thumb inset 3px, press 0.97.
+fn switch_a(key: &str, label: &str, default_on: bool, s: &State) -> El {
+    let on = default_on ^ s.expanded.contains(&format!("{key}/toggled"));
+    let toggle_key = format!("{key}/toggled");
+    let mut track = el()
         .key(key.to_string())
         .role("button")
-        .label(if on { "On" } else { "Off" }.to_string())
+        .label(format!("{label}, {}", if on { "on" } else { "off" }))
         .w(46.0)
         .h(26.0)
         .px(3.0)
         .center_y()
         .radius(13.0)
-        .fill(c(if on { TEXT } else { BORDER3 }))
-        .border(1.0, c(if on { TEXT } else { BORDER3 }))
+        .fill(c(if on { BUBBLE_BOT } else { SURFACE2 }))
+        .border(1.0, c(if on { BORDER3 } else { BORDER2 }))
+        .hover_fill(c(if on { BORDER3 } else { BUBBLE_BOT }))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP);
-    let track = if on { track.justify_end() } else { track };
+        .motion(motion::SNAP)
+        .on_press(move |st: &mut State| toggle_expanded(st, &toggle_key));
+    if on {
+        track = track.justify_end();
+    }
     track.child(
         el().key(format!("{key}/thumb"))
             .size(20.0, 20.0)
             .radius(10.0)
-            .fill(c(if on { APP_BG } else { TEXT }))
-            .border(1.0, c(if on { APP_BG } else { TEXT }))
+            .fill(c(TEXT))
+            .border(1.0, c(BORDER2))
             .motion(motion::SNAP),
     )
 }
@@ -226,26 +509,51 @@ fn save_button(key: &str) -> El {
         )
 }
 
-/// A-only Save (S7): neutral raised white pill — `TEXT` fill, `APP_BG`
-/// label — enabled because the pinned footer specimen is dirty ("Unsaved
-/// changes"). `save_button` above is left untouched: variant B still uses it.
-fn save_button_a(key: &str) -> El {
-    el().key(key.to_string())
+/// A-only Save (S7/S18): neutral raised white pill at a fixed 104px width
+/// across states — `TEXT` fill + `APP_BG` label while dirty, `BUBBLE_BOT`
+/// "Saving…" while saving, disabled `SURFACE2`/`TEXT3` once saved. Press
+/// cycles dirty → saving → saved in `expanded` (Revert resets to dirty);
+/// the saved pill carries no press scale. `save_button` above is B's.
+fn save_button_a(key: &str, state: &str) -> El {
+    let (fill, label_colour, label, border): (&str, &str, &str, Option<&str>) = match state {
+        "saving" => (BUBBLE_BOT, TEXT, "Saving\u{2026}", Some(BORDER3)),
+        "saved" => (SURFACE2, TEXT3, "Save", None),
+        _ => (TEXT, APP_BG, "Save", None),
+    };
+    let mut btn = el()
+        .key(key.to_string())
         .role("button")
-        .label("Save".to_string())
+        .label(match state {
+            "saving" => "Saving".to_string(),
+            "saved" => "Save, unavailable, saved".to_string(),
+            _ => "Save".to_string(),
+        })
+        .w(104.0)
         .h(36.0)
-        .px(20.0)
         .center()
         .radius(18.0)
-        .fill(c(TEXT))
-        .press_scale(0.97)
+        .fill(c(fill))
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
-        .child(
-            text("Save".to_string())
-                .font(body(13.5, 600.0))
-                .color(c(APP_BG)),
-        )
+        .on_press(|st: &mut State| {
+            if st.expanded.contains("a-savebar/saving") {
+                st.expanded.remove("a-savebar/saving");
+                st.expanded.insert("a-savebar/saved".to_string());
+            } else if !st.expanded.contains("a-savebar/saved") {
+                st.expanded.insert("a-savebar/saving".to_string());
+            }
+        });
+    if state != "saved" {
+        btn = btn.press_scale(0.97);
+    }
+    if let Some(b) = border {
+        btn = btn.border(1.0, c(b));
+    }
+    btn.child(
+        text(label.to_string())
+            .font(body(13.5, 600.0))
+            .color(c(label_colour)),
+    )
 }
 
 fn page_title(key: &str) -> El {
@@ -282,10 +590,25 @@ fn row_a(key: &str, label: &str, summary: Option<&str>, control: El) -> El {
         .child(control)
 }
 
-/// One option row inside the open model menu (S5 specimen, look-only per
-/// OQ8): selected row raised one step (`BUBBLE_BOT`) with `TEXT` label and
-/// a trailing check; unselected `TEXT2`. Accent-free — no teal text.
-fn menu_option_a(key: &str, label: &str, selected: bool) -> El {
+/// One option row inside an open pill menu (S12/S17): selected row raised
+/// one step (`BUBBLE_BOT`) with `TEXT` label and a drawn trailing check;
+/// unselected `TEXT2`. Accent-free — no teal text. Press stores this value
+/// in the `{group}/{value}` slot (siblings cleared) and closes the menu
+/// (`close_insert` inserts the close key, else removes the open key).
+#[allow(clippy::too_many_arguments)]
+fn menu_option_a(
+    key: &str,
+    label: &str,
+    selected: bool,
+    group: &str,
+    value: &str,
+    siblings: Vec<String>,
+    close_key: &str,
+    close_insert: bool,
+) -> El {
+    let group = group.to_string();
+    let value = value.to_string();
+    let close_key = close_key.to_string();
     let mut opt = el()
         .key(key.to_string())
         .role("button")
@@ -298,7 +621,18 @@ fn menu_option_a(key: &str, label: &str, selected: bool) -> El {
         .hover_fill(c(BUBBLE_BOT))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP);
+        .motion(motion::SNAP)
+        .on_press(move |st: &mut State| {
+            for sib in siblings.iter() {
+                st.expanded.remove(&format!("{group}/{sib}"));
+            }
+            st.expanded.insert(format!("{group}/{value}"));
+            if close_insert {
+                st.expanded.insert(close_key.clone());
+            } else {
+                st.expanded.remove(&close_key);
+            }
+        });
     if selected {
         opt = opt.fill(c(BUBBLE_BOT));
     }
@@ -317,36 +651,60 @@ fn menu_option_a(key: &str, label: &str, selected: bool) -> El {
                 .color(c(if selected { TEXT } else { TEXT2 })),
         );
     if selected {
-        inner = inner.child(
-            text("\u{2713}".to_string())
-                .key(format!("{key}/check"))
-                .font(body(13.0, 500.0))
-                .color(c(TEXT)),
-        );
+        inner = inner.child(check_icon_a(&format!("{key}/check"), TEXT));
     }
     opt.child(inner)
 }
 
-/// The open Default-model menu (S5's one open-dropdown specimen): anchored
-/// directly under its pill at the pill's own width (`w_full` of the field
-/// column, 4px gap applied by the caller), raised `SURFACE2` card, radius
-/// 12, hairline border. Two real model options; selected carries the check.
-fn model_menu_a() -> El {
-    col()
-        .key("a-model-menu")
+/// A floating pill menu (S12): raised `SURFACE2` card, radius 12, hairline
+/// border, rendered absolutely under its pill by `dropdown_pill_a` at the
+/// pill's own width. `options` are (value, label) pairs; the stored
+/// selection (or first option) carries the raised row + drawn check.
+fn pill_menu_a(
+    key: &str,
+    options: &[(String, String)],
+    group: &str,
+    close_key: &str,
+    close_insert: bool,
+    s: &State,
+) -> El {
+    let values: Vec<String> = options.iter().map(|(v, _)| v.clone()).collect();
+    let value_refs: Vec<&str> = values.iter().map(|v| v.as_str()).collect();
+    let sel = pill_selected(s, group, &value_refs);
+    let mut menu = col()
+        .key(key.to_string())
         .w_full()
         .radius(12.0)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .px(6.0)
         .py(6.0)
-        .gap(2.0)
-        .child(menu_option_a(
-            "a-model-menu-flash",
-            "deepseek-v4.1-flash",
-            true,
-        ))
-        .child(menu_option_a("a-model-menu-kimi", "kimi-k3", false))
+        .gap(2.0);
+    for (i, (value, label)) in options.iter().enumerate() {
+        menu = menu.child(menu_option_a(
+            &format!("{key}/opt-{i}"),
+            label,
+            value == &sel,
+            group,
+            value,
+            values.clone(),
+            close_key,
+            close_insert,
+        ));
+    }
+    menu
+}
+
+/// The two real model options shared by the Default-model and
+/// Summary-model menus.
+fn model_options() -> [(String, String); 2] {
+    [
+        (
+            "deepseek-v4.1-flash".to_string(),
+            "deepseek-v4.1-flash".to_string(),
+        ),
+        ("kimi-k3".to_string(), "kimi-k3".to_string()),
+    ]
 }
 
 /// Max run tokens row (S4): label + helper left ("Stop a run after this
@@ -439,16 +797,32 @@ fn variant_a(s: &State) -> El {
     let wot_id = default_wot(s);
     // The default wot's own mini blob beside its name in the pill (S3 owner
     // context, identity §1.2) — the only per-wot colour in global Settings.
-    let wot_blob = s
-        .bots
-        .iter()
-        .find(|b| b.is_default)
-        .map(|b| avatar(b, 18.0, 0, false));
+    // Pill selections + open states live in `expanded` (S14): model menu
+    // opens by default as the S12 specimen (stored key closes it), the
+    // wot menu opens on press. The wot pill's mini blob is shown only while
+    // the default wot itself is the selected value.
+    let model_opts = model_options();
+    let model_val = pill_selected(s, "a-val-model/sel", &["deepseek-v4.1-flash", "kimi-k3"]);
+    let model_open = !s.expanded.contains("a-val-model/closed");
+    let wot_val = pill_selected(s, "a-val-wot/sel", &[wot_id.as_str(), "data-bot"]);
+    let wot_open = s.expanded.contains("a-val-wot/open");
+    let wot_blob = if wot_val == wot_id {
+        s.bots
+            .iter()
+            .find(|b| b.is_default)
+            .map(|b| avatar(b, 18.0, 0, false))
+    } else {
+        None
+    };
+    let wot_opts: [(String, String); 2] = [
+        (wot_id.clone(), wot_id.clone()),
+        ("data-bot".to_string(), "data-bot".to_string()),
+    ];
 
     // S3: Default model + Default wot side by side, small muted label ABOVE
     // each outlined pill (6px gap), consequence summaries below at 13px.
-    // The model field carries the one open dropdown menu (S5), anchored 4px
-    // under its pill at the pill's width; its consequence sentence sits
+    // The model menu is a floating popover 4px under its pill at the pill's
+    // width (S12) — flow never moves; the model consequence sentence sits
     // full-width under the fields block.
     let model_col = col()
         .key("a-field-model")
@@ -465,13 +839,17 @@ fn variant_a(s: &State) -> El {
             dropdown_pill_a(
                 "a-val-model",
                 "Default model",
-                "deepseek-v4.1-flash",
-                true,
+                &model_val,
+                None,
+                None,
+                "a-val-model/closed",
+                model_open,
+                // The open menu renders at fields-block level below (last
+                // child, painted over the summary it floats above).
                 None,
             )
             .mt(6.0),
-        )
-        .child(model_menu_a().mt(4.0));
+        );
     let wot_col = col()
         .key("a-field-wot")
         .grow(1.0)
@@ -483,9 +861,28 @@ fn variant_a(s: &State) -> El {
                 .font(body(13.0, 500.0))
                 .color(c(TEXT3)),
         )
-        .child(dropdown_pill_a("a-val-wot", "Default wot", &wot_id, true, wot_blob).mt(6.0))
+        .child(
+            dropdown_pill_a(
+                "a-val-wot",
+                "Default wot",
+                &wot_val,
+                None,
+                wot_blob,
+                "a-val-wot/open",
+                wot_open,
+                Some(pill_menu_a(
+                    "a-wot-menu",
+                    &wot_opts,
+                    "a-val-wot/sel",
+                    "a-val-wot/open",
+                    false,
+                    s,
+                )),
+            )
+            .mt(6.0),
+        )
         .child(wrap_a("a-row-wot-summary", "New chats open with this wot.").mt(6.0));
-    let fields_block = col()
+    let mut fields_block = col()
         .key("a-fields")
         .w_full()
         .py(10.0)
@@ -498,6 +895,24 @@ fn variant_a(s: &State) -> El {
                 .child(wot_col),
         )
         .child(wrap_a("a-row-model-summary", LONG_SUMMARY).mt(8.0));
+    if model_open {
+        // S12 popover at fields-block level (last child so it paints over
+        // the summary): 4px under the model pill (block py10 + label ~16 +
+        // mt6 + pill 36 + gap 4 ≈ y72), x=0 at the pill's left edge, width
+        // = the pill's field column ((640−16)/2 = 312 at the 720 measure).
+        fields_block = fields_block.child(
+            pill_menu_a(
+                "a-model-menu",
+                &model_opts,
+                "a-val-model/sel",
+                "a-val-model/closed",
+                true,
+                s,
+            )
+            .absolute(0.0, 72.0)
+            .w(312.0),
+        );
+    }
 
     // S2: Effort and Approval are full-width segmented tracks under
     // label + consequence summary — never dropdown menus.
@@ -517,13 +932,7 @@ fn variant_a(s: &State) -> El {
             )
             .mt(2.0),
         )
-        .child(
-            segmented_a(
-                "a-seg-effort",
-                &[("Low", false), ("Medium", false), ("High", true)],
-            )
-            .mt(8.0),
-        );
+        .child(segmented_a("a-seg-effort", s, &["Low", "Medium", "High"], 2).mt(8.0));
     let approval_block = col()
         .key("a-row-approval")
         .w_full()
@@ -540,13 +949,7 @@ fn variant_a(s: &State) -> El {
             )
             .mt(2.0),
         )
-        .child(
-            segmented_a(
-                "a-seg-approval",
-                &[("Ask", false), ("Auto", true), ("Yolo", false)],
-            )
-            .mt(8.0),
-        );
+        .child(segmented_a("a-seg-approval", s, &["Ask", "Auto", "Yolo"], 1).mt(8.0));
 
     let basics = group_a(
         "a-basics",
@@ -561,14 +964,14 @@ fn variant_a(s: &State) -> El {
                 "a-row-passive",
                 "Passive learning",
                 Some("Skill reviews, dreaming and housekeeping run in the background."),
-                switch_stub("a-val-passive", true),
+                switch_a("a-val-passive", "Passive learning", true, s),
             ),
             // Neutral off specimen, paired with the on switch directly above.
             row_a(
                 "a-row-embeddings",
                 "Embeddings",
                 Some("Keyword recall only until an embeddings endpoint is set."),
-                switch_stub("a-val-embeddings", false),
+                switch_a("a-val-embeddings", "Embeddings", false, s),
             ),
         ],
     );
@@ -580,21 +983,51 @@ fn variant_a(s: &State) -> El {
                 "a-row-stuck",
                 "Stuck detection",
                 Some("Pauses a run that loops or repeats the same error."),
-                switch_stub("a-val-stuck", true),
+                switch_a("a-val-stuck", "Stuck detection", true, s),
             ),
             tokens_row_a(),
         ],
     );
+    // S15 (OQ5): compaction tier is a segmented track like Effort/Approval
+    // (Auto + the other tiers), full-width under label + consequence
+    // summary. The Summary-model pill keeps a dropdown; its long default
+    // value truncates inside the fixed 216px pill (S16 ugly-data specimen)
+    // and its own floating menu opens on press (S14).
+    let summary_val = pill_selected(
+        s,
+        "a-val-summary-model/sel",
+        &["deepseek-v4.1-flash-long-context", "kimi-k3"],
+    );
+    let summary_open = s.expanded.contains("a-val-summary-model/open");
+    let summary_opts: [(String, String); 2] = [
+        (
+            "deepseek-v4.1-flash-long-context".to_string(),
+            "deepseek-v4.1-flash-long-context".to_string(),
+        ),
+        ("kimi-k3".to_string(), "kimi-k3".to_string()),
+    ];
+    let tier_block = col()
+        .key("a-row-method")
+        .w_full()
+        .py(10.0)
+        .child(
+            text("Compaction tier".to_string())
+                .font(body(13.5, 600.0))
+                .color(c(TEXT)),
+        )
+        .child(
+            wrap_a(
+                "a-row-method-summary",
+                "Auto picks the cheapest tier that fits the model in use.",
+            )
+            .mt(2.0),
+        )
+        .child(segmented_a("a-seg-tier", s, &["Auto", "Shake", "Snap", "Summary"], 0).mt(8.0));
     let compaction = group_a(
         "a-compaction",
         "Compaction",
         vec![
-            row_a(
-                "a-row-method",
-                "Compaction tier",
-                Some("Auto picks the cheapest tier that fits the model in use."),
-                dropdown_pill_a("a-val-method", "Compaction tier", "Auto", false, None),
-            ),
+            tier_block,
             row_a(
                 "a-row-summary-model",
                 "Summary model",
@@ -602,25 +1035,41 @@ fn variant_a(s: &State) -> El {
                 dropdown_pill_a(
                     "a-val-summary-model",
                     "Summary model",
-                    "deepseek-v4.1-flash",
-                    false,
+                    &summary_val,
+                    Some(216.0),
                     None,
+                    "a-val-summary-model/open",
+                    summary_open,
+                    Some(pill_menu_a(
+                        "a-summary-menu",
+                        &summary_opts,
+                        "a-val-summary-model/sel",
+                        "a-val-summary-model/open",
+                        false,
+                        s,
+                    )),
                 ),
             ),
         ],
     );
 
-    // S1: left rail inside the page (~200px, hairline divider at its right).
-    // General is selected; the pane below still scrolls as one column of
-    // grouped cards (A's one-scroll rule), so the rail is the shell, not a
-    // pane switcher, in this specimen.
-    let rail_items: [(&str, &str, &str, bool); 6] = [
-        ("a-rail-general", "\u{2699}\u{FE0E}", "General", true),
-        ("a-rail-basics", "\u{2261}", "Basics", false),
-        ("a-rail-learning", "\u{270E}\u{FE0E}", "Learning", false),
-        ("a-rail-guard", "\u{26E8}\u{FE0E}", "Guard", false),
-        ("a-rail-compaction", "\u{29C9}\u{FE0E}", "Compaction", false),
-        ("a-rail-embeddings", "\u{22EE}", "Embeddings", false),
+    // S11/S14: left rail inside the page (~200px, hairline divider at its
+    // right) with drawn-shape 16×16 icons (gear/sliders/book/shield/stack/
+    // dots). General is selected by default; pressing a row stores the
+    // single `a-rail/sel/{label}` selection. The pane below still scrolls
+    // as one column of grouped cards (A's one-scroll rule).
+    let rail_sel = RAIL_LABELS
+        .iter()
+        .find(|l| s.expanded.contains(&format!("a-rail/sel/{l}")))
+        .copied()
+        .unwrap_or("General");
+    let rail_items: [(&str, &str, &str); 6] = [
+        ("a-rail-general", "gear", "General"),
+        ("a-rail-basics", "sliders", "Basics"),
+        ("a-rail-learning", "book", "Learning"),
+        ("a-rail-guard", "shield", "Guard"),
+        ("a-rail-compaction", "stack", "Compaction"),
+        ("a-rail-embeddings", "dots", "Embeddings"),
     ];
     let mut rail = col()
         .key("a-rail")
@@ -631,12 +1080,13 @@ fn variant_a(s: &State) -> El {
         .px(12.0)
         .pt(20.0)
         .gap(2.0);
-    for (key, glyph, label, selected) in rail_items.iter() {
-        rail = rail.child(rail_item_a(key, glyph, label, *selected));
+    for (key, kind, label) in rail_items.iter() {
+        rail = rail.child(rail_item_a(key, kind, label, *label == rail_sel));
     }
 
-    // Right-pane header: title left, quiet X close circle top-right. No
-    // hairline under the header — spacing alone separates it (§3.1).
+    // Right-pane header: title left, quiet drawn-X close circle top-right
+    // (S17: two 12×2 bars rotated ±45°, never a glyph). No hairline under
+    // the header — spacing alone separates it (§3.1).
     let header = row()
         .key("a-header")
         .w_full()
@@ -657,9 +1107,20 @@ fn variant_a(s: &State) -> El {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .child(
-                    text("\u{2715}".to_string())
-                        .font(body(13.0, 500.0))
-                        .color(c(TEXT2)),
+                    el().key("a-close-bar-a")
+                        .absolute(10.0, 15.0)
+                        .size(12.0, 2.0)
+                        .radius(1.0)
+                        .fill(c(TEXT2))
+                        .rotate(0.785),
+                )
+                .child(
+                    el().key("a-close-bar-b")
+                        .absolute(10.0, 15.0)
+                        .size(12.0, 2.0)
+                        .radius(1.0)
+                        .fill(c(TEXT2))
+                        .rotate(-0.785),
                 ),
         );
 
@@ -676,11 +1137,38 @@ fn variant_a(s: &State) -> El {
         .child(guard.mt(24.0))
         .child(compaction.mt(24.0));
 
-    // S7: pinned footer bar for the right pane (outside the scroll, hairline
-    // on top, same 720/24 measure as the scroll content). Left: the quiet
-    // dirty-state status paired with the enabled neutral Save. Revert is a
-    // quiet outlined pill beside Save (same h36). Disabled/saving/saved
-    // states are build states (OQ8 look-only round); status text swaps then.
+    // S7/S18: pinned footer bar for the right pane (outside the scroll,
+    // hairline on top, same 720/24 measure as the scroll content). Left:
+    // the quiet status paired with the fixed-width neutral Save. The three
+    // states cycle on press in `expanded`: dirty ("Unsaved changes", Save
+    // enabled) → saving ("Saving…" status + button) → saved (drawn check +
+    // "Saved", Save disabled `SURFACE2`/`TEXT3`); Revert resets to dirty.
+    let save_state = if s.expanded.contains("a-savebar/saved") {
+        "saved"
+    } else if s.expanded.contains("a-savebar/saving") {
+        "saving"
+    } else {
+        "dirty"
+    };
+    let status_text = match save_state {
+        "saving" => "Saving\u{2026}",
+        "saved" => "Saved",
+        _ => "Unsaved changes",
+    };
+    let mut status_row = row()
+        .key("a-savebar-status-row")
+        .w_full()
+        .center_y()
+        .gap(6.0);
+    if save_state == "saved" {
+        status_row = status_row.child(check_icon_a("a-savebar-status-check", TEXT2));
+    }
+    status_row = status_row.child(
+        text(status_text.to_string())
+            .key("a-savebar-status")
+            .font(body(13.0, 500.0))
+            .color(c(TEXT2)),
+    );
     let footer = col()
         .key("a-savebar")
         .w_full()
@@ -701,12 +1189,7 @@ fn variant_a(s: &State) -> El {
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
-                        .child(
-                            text("Unsaved changes".to_string())
-                                .key("a-savebar-status")
-                                .font(body(13.0, 500.0))
-                                .color(c(TEXT2)),
-                        ),
+                        .child(status_row),
                 )
                 .child(
                     el().key("a-revert")
@@ -721,13 +1204,17 @@ fn variant_a(s: &State) -> El {
                         .press_scale(0.97)
                         .token_press_motion(motion::INSTANT, motion::SNAP)
                         .motion(motion::SNAP)
+                        .on_press(|st: &mut State| {
+                            st.expanded.remove("a-savebar/saving");
+                            st.expanded.remove("a-savebar/saved");
+                        })
                         .child(
                             text("Revert".to_string())
                                 .font(body(13.5, 500.0))
                                 .color(c(TEXT2)),
                         ),
                 )
-                .child(save_button_a("a-save")),
+                .child(save_button_a("a-save", save_state)),
         );
 
     // Modal shell: rail | hairline | right pane (scroll + pinned save bar).
