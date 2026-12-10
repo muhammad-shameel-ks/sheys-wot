@@ -29,9 +29,9 @@ use std::time::{Duration, Instant};
 
 use rune::tok::motion;
 use rune::{
-    Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, Key, KeyEvent, LoopSpec, Mark, MarkRange,
-    PillStyle, Pixels, ScrollFade, ScrollSpec, Sequence, Span, TextEdit, TextStyle, Transition, Tx,
-    Waker, auto_grow, col, color, el, row, text, text_input,
+    Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, GrowthSpec, Key, KeyEvent, LoopSpec, Mark,
+    MarkRange, PillStyle, Pixels, ScrollFade, ScrollSpec, Sequence, Span, TextEdit, TextStyle,
+    Transition, Tx, Waker, auto_grow, col, color, el, row, text, text_input,
 };
 
 mod jobs_page;
@@ -307,6 +307,12 @@ struct Session {
     /// deltas: run tokens reset per run, counters per tool start,
     /// compaction savings per `compacted`, context = last prompt size.
     usage: Option<SessionUsageData>,
+    /// Item history was dropped locally by `enforce_retained_item_caps`
+    /// (non-current idle sessions only). Approvals/secrets/queue/status
+    /// are untouched, so sidebar badges keep working; reopening the
+    /// session re-subscribes (`since_seq: null`) to refetch the full
+    /// snapshot. Cleared when a snapshot rebuilds the items.
+    items_evicted: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -352,8 +358,32 @@ impl Page {
     }
 }
 
+/// Precomputed sidebar activity for one wot (MED 5): computed in
+/// `ensure_bot_activity` (poll time) from that wot's sessions, so
+/// `bot_row` never re-scans every session/item per bot per view.
+#[derive(Clone)]
+struct BotPrecomp {
+    activity: Option<(BotActivity, Option<String>)>,
+    expr: Expr,
+    settle_gen: u32,
+}
+
 struct State {
     bots: Vec<Bot>,
+    /// Roster index by bot id (rebuilt in `apply_bots`): replaces the
+    /// per-chat `bots.iter().position(...)` scan in the sidebar.
+    bot_index: HashMap<String, usize>,
+    /// Per-wot sidebar activity, precomputed in poll (see `BotPrecomp`).
+    bot_activity_map: HashMap<String, BotPrecomp>,
+    /// Bumped on every `ensure_bot_activity` recompute (fingerprint change
+    /// only — folds/lists/local status mutations, never per view).
+    bot_activity_gen: u64,
+    bot_activity_fp: u64,
+    /// Composer popup model cache (LOW 10/11), computed once per poll in
+    /// `ensure_popup_cache` and read by `popup_open` (which otherwise
+    /// recomputed bot forms/prettify + slash skills on every call).
+    popup_cache_key: u64,
+    popup_cache: Option<PopupOpen>,
     /// Models the daemon has told us about (folded from a `models` reply;
     /// see `apply_message`), with each model's advertised effort ladder.
     /// Empty until a `list_models` reply lands; the Settings model pill and
@@ -549,6 +579,10 @@ impl State {
     }
     fn bot(&self, id: &str) -> Option<&Bot> {
         self.bots.iter().find(|b| b.id == id)
+    }
+    /// Roster index for `id` from the cached index (0 when unknown).
+    fn bot_idx(&self, id: &str) -> usize {
+        self.bot_index.get(id).copied().unwrap_or(0)
     }
     fn default_bot(&self) -> String {
         self.bots
@@ -1023,6 +1057,188 @@ fn activity_expr(bot_status: &str, sessions: &[&Session]) -> Expr {
 /// run → idle transition across its loaded sessions (0 = none).
 fn bot_settle_gen(sessions: &[&Session]) -> u32 {
     sessions.iter().map(|x| x.settle_gen).max().unwrap_or(0)
+}
+
+// --- Sidebar activity precompute + retained-item caps (MED 5/8) --------
+//
+// `bot_row` used to collect each bot's sessions and re-derive activity,
+// expression and settle gen on every view (O(B×S) plus item scans for
+// running-tool labels). `ensure_bot_activity` (called once per poll)
+// recomputes the per-bot map only when a cheap O(B+S) fingerprint over
+// bot/session status fields changes — folds, lists and local status
+// mutations all move it; views never do. The generation counter bumps
+// only on recompute, so tests can prove views are free.
+
+fn fnv_mix(h: u64, v: u64) -> u64 {
+    let mut h = h ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    h ^ (h >> 29)
+}
+
+fn fnv_str(h: u64, s: &str) -> u64 {
+    let mut h = fnv_mix(h, s.len() as u64);
+    for b in s.bytes() {
+        h = fnv_mix(h, b as u64);
+    }
+    h
+}
+
+/// Cheap fingerprint of everything `bot_activity`/`activity_expr`/
+/// `bot_settle_gen` can read, without scanning item contents: per
+/// session id/bot/status/seq/item-count/approvals/paused/streaming/
+/// settle. Tool-labelled changes ride `seq` + item count + status, all
+/// covered (a finished tool arrives as a new delta seq; a local send
+/// pushes an item and sets status).
+fn bot_activity_fingerprint(s: &State) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = fnv_mix(h, s.bots.len() as u64);
+    for b in &s.bots {
+        h = fnv_str(h, &b.id);
+        h = fnv_str(h, &b.status);
+    }
+    h = fnv_mix(h, s.sessions.len() as u64);
+    for ses in &s.sessions {
+        h = fnv_str(h, &ses.id);
+        h = fnv_str(h, &ses.bot);
+        h = fnv_str(h, &ses.status);
+        h = fnv_mix(h, ses.seq);
+        h = fnv_mix(h, ses.items.len() as u64);
+        h = fnv_mix(h, ses.approvals.len() as u64);
+        h = fnv_mix(h, ses.settle_gen as u64);
+        match &ses.paused_reason {
+            Some(r) => h = fnv_str(h, r),
+            None => h = fnv_mix(h, 0),
+        }
+        match &ses.streaming_turn {
+            Some(t) => h = fnv_str(h, t),
+            None => h = fnv_mix(h, 1),
+        }
+    }
+    h
+}
+
+/// Recompute `bot_activity_map` iff the fingerprint changed since the
+/// last build. Grouping is one O(S) pass; per-bot derivation then runs
+/// exactly as the old per-view code did, but once per change, not per
+/// view per bot.
+fn ensure_bot_activity(s: &mut State) {
+    let fp = bot_activity_fingerprint(s);
+    if fp == s.bot_activity_fp && !s.bot_activity_map.is_empty() {
+        return;
+    }
+    if fp == s.bot_activity_fp && s.bots.is_empty() {
+        return;
+    }
+    let mut grouped: HashMap<String, Vec<&Session>> = HashMap::new();
+    for ses in &s.sessions {
+        grouped.entry(ses.bot.clone()).or_default().push(ses);
+    }
+    let mut map: HashMap<String, BotPrecomp> = HashMap::new();
+    for b in &s.bots {
+        let empty: Vec<&Session> = Vec::new();
+        let sessions = grouped.get(&b.id).unwrap_or(&empty);
+        map.insert(
+            b.id.clone(),
+            BotPrecomp {
+                activity: bot_activity(&b.status, sessions),
+                expr: activity_expr(&b.status, sessions),
+                settle_gen: bot_settle_gen(sessions),
+            },
+        );
+    }
+    s.bot_activity_map = map;
+    s.bot_activity_fp = fp;
+    s.bot_activity_gen = s.bot_activity_gen.wrapping_add(1);
+}
+
+/// Retained items per non-current idle session (MED 8): older history
+/// is dropped locally; approvals/secrets/queue/status stay, so sidebar
+/// badges (derived from pending fields + live deltas, and from the
+/// precomputed activity map) keep working. Reopening refetches.
+const MAX_ITEMS_PER_IDLE_SESSION: usize = 300;
+/// Total retained items across all sessions before the largest idle
+/// non-current sessions are cleared entirely (metadata kept).
+const MAX_TOTAL_RETAINED_ITEMS: usize = 20_000;
+
+/// Bound retained item history. The CURRENT session is exempt (its
+/// transcript is on screen; virtualized rendering is the streaming
+/// track's), and so are running / awaiting-approval / paused sessions
+/// (their running-tool label is derived from items, and badges must
+/// never degrade). Everything else keeps only its last
+/// `MAX_ITEMS_PER_IDLE_SESSION` items and is flagged `items_evicted`
+/// so reopening re-subscribes for a full snapshot. If the total still
+/// exceeds `MAX_TOTAL_RETAINED_ITEMS`, the largest idle non-current
+/// sessions are cleared item-by-item (largest first) until under it.
+fn enforce_retained_item_caps(s: &mut State) {
+    let current_id = match &s.sel {
+        Sel::Session(id) => Some(id.clone()),
+        Sel::Draft => None,
+    };
+    let evictable = |ses: &Session, current_id: &Option<String>| {
+        current_id.as_deref() != Some(ses.id.as_str())
+            && ses.status != "running"
+            && ses.status != "awaiting_approval"
+            && ses.status != "paused"
+            && ses.approvals.is_empty()
+    };
+    for ses in s.sessions.iter_mut() {
+        if evictable(ses, &current_id) && ses.items.len() > MAX_ITEMS_PER_IDLE_SESSION {
+            let drop = ses.items.len() - MAX_ITEMS_PER_IDLE_SESSION;
+            ses.items.drain(..drop);
+            if !ses.msg_ts.is_empty() {
+                let kept: HashSet<&str> = ses
+                    .items
+                    .iter()
+                    .map(|it| match it {
+                        Item::User { key, .. } => key.as_str(),
+                        Item::Assistant { key, .. } => key.as_str(),
+                        _ => "",
+                    })
+                    .collect();
+                ses.msg_ts.retain(|k, _| kept.contains(k.as_str()));
+            }
+            ses.items_evicted = true;
+        }
+    }
+    loop {
+        let total: usize = s.sessions.iter().map(|x| x.items.len()).sum();
+        if total <= MAX_TOTAL_RETAINED_ITEMS {
+            break;
+        }
+        let mut victim: Option<usize> = None;
+        for (i, ses) in s.sessions.iter().enumerate() {
+            if evictable(ses, &current_id) && !ses.items.is_empty() {
+                if victim.is_none_or(|v| ses.items.len() > s.sessions[v].items.len()) {
+                    victim = Some(i);
+                }
+            }
+        }
+        let Some(v) = victim else { break };
+        let ses = &mut s.sessions[v];
+        ses.items.clear();
+        ses.msg_ts.clear();
+        ses.items_evicted = true;
+    }
+}
+
+/// Re-subscribe (full snapshot) when reopening a session whose item
+/// history was evicted. No-op offline/demo or when nothing was
+/// evicted; a no-op send failure leaves the flag set so the next open
+/// retries.
+fn refetch_evicted_session(s: &mut State, id: &str) {
+    if !s.connected {
+        return;
+    }
+    let evicted = s
+        .session(id)
+        .is_some_and(|x| x.items_evicted && !x.id.starts_with("demo-"));
+    if evicted {
+        s.subscribed.insert(id.to_string());
+        let _ = send_op(
+            s,
+            serde_json::json!({ "type": "subscribe", "session": id, "since_seq": null }),
+        );
+    }
 }
 
 /// Eye pose `(scale_x, scale_y, offset_x, offset_y)` for eye `i` (0 =
@@ -1931,8 +2147,19 @@ fn demo_state() -> State {
             worked_s: Some(6),
         },
     ];
+    let bot_index: HashMap<String, usize> = bots
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id.clone(), i))
+        .collect();
     State {
         bots,
+        bot_index,
+        bot_activity_map: HashMap::new(),
+        bot_activity_gen: 0,
+        bot_activity_fp: 0,
+        popup_cache_key: 0,
+        popup_cache: None,
         models: Vec::new(),
         models_requested: false,
         go_windows: Vec::new(),
@@ -2362,6 +2589,12 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) {
             }
         })
         .collect();
+    s.bot_index = s
+        .bots
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id.clone(), i))
+        .collect();
     if s.bots.iter().all(|b| b.id != s.selected_bot) {
         s.selected_bot = s.default_bot();
         s.draft_bot = s.selected_bot.clone();
@@ -2442,7 +2675,12 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
     }
 }
 
-fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
+fn apply_snapshot_inner(
+    s: &mut State,
+    snap: &serde_json::Value,
+    messages: &[serde_json::Value],
+    notices: &[serde_json::Value],
+) {
     let id = get_str(snap, "id");
     if id.is_empty() {
         return;
@@ -2476,11 +2714,8 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
             n
         }
     };
-    let messages = get(snap, "messages")
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let notices = get(snap, "notices").as_array().cloned().unwrap_or_default();
+    // `messages`/`notices` arrive borrowed (borrow path) or taken out
+    // of the owned snapshot (owned path) — never cloned here (MED 8).
     // Snapshots carry no `updated_at_ms` (only message `ts_ms`): seed
     // recency from the latest message, keeping any fresher local stamp.
     let latest_ms = messages
@@ -2489,10 +2724,10 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
         .max()
         .unwrap_or(0);
     bump_session_activity(&mut ses, latest_ms);
-    let mut notice_at: HashMap<usize, Vec<serde_json::Value>> = HashMap::new();
-    for n in &notices {
+    let mut notice_at: HashMap<usize, Vec<&serde_json::Value>> = HashMap::new();
+    for n in notices {
         let at = get(n, "at_message").as_u64().unwrap_or(0) as usize;
-        notice_at.entry(at).or_default().push(n.clone());
+        notice_at.entry(at).or_default().push(n);
     }
     let push_notice = |ses: &mut Session, n: &serde_json::Value, idx: usize| {
         ses.items.push(Item::Notice {
@@ -2626,6 +2861,38 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
         Some(x) => *x = ses,
         None => s.sessions.push(ses),
     }
+}
+
+/// Borrowed snapshot fold (tests/direct calls): slices the arrays in
+/// place instead of cloning the whole messages/notices JSON.
+fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
+    static EMPTY: &[serde_json::Value] = &[];
+    let messages = get(snap, "messages")
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(EMPTY);
+    let notices = get(snap, "notices")
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(EMPTY);
+    apply_snapshot_inner(s, snap, messages, notices);
+}
+
+/// Owned snapshot fold (the poll drain path): `take`s the
+/// messages/notices arrays out of the snapshot value instead of
+/// cloning them (MED 8a). Other fields are read by reference first.
+fn apply_snapshot_owned(s: &mut State, mut snap: serde_json::Value) {
+    let mut messages: Vec<serde_json::Value> = Vec::new();
+    let mut notices: Vec<serde_json::Value> = Vec::new();
+    if let serde_json::Value::Object(map) = &mut snap {
+        if let Some(serde_json::Value::Array(a)) = map.remove("messages") {
+            messages = a;
+        }
+        if let Some(serde_json::Value::Array(a)) = map.remove("notices") {
+            notices = a;
+        }
+    }
+    apply_snapshot_inner(s, &snap, &messages, &notices);
 }
 
 fn apply_delta(s: &mut State, msg: &serde_json::Value) {
@@ -3259,6 +3526,21 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
     }
 }
 
+/// Owned-message fold for the poll drain: snapshot messages take their
+/// session value (and inside it, messages/notices) instead of cloning
+/// (MED 8a); everything else folds by reference exactly as before.
+fn apply_message_owned(s: &mut State, mut msg: serde_json::Value) -> bool {
+    if get_str(&msg, "type") == "snapshot" {
+        if let serde_json::Value::Object(map) = &mut msg {
+            if let Some(session) = map.remove("session") {
+                apply_snapshot_owned(s, session);
+                return true;
+            }
+        }
+    }
+    apply_message(s, &msg)
+}
+
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     s.clock_t = t;
     let mut changed = false;
@@ -3312,8 +3594,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             drained.push(m);
         }
     }
-    for m in &drained {
-        if apply_message(s, m) {
+    let had_drained = !drained.is_empty();
+    for m in drained {
+        if apply_message_owned(s, m) {
             changed = true;
         }
     }
@@ -3377,6 +3660,16 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     library::tick_memory(s);
     // Slash popup skills load (once per display bot; no-op otherwise).
     ensure_composer_skills(s);
+    // Perf ensures (MED 5/8/9, LOW 10/11): bound retained history, then
+    // refresh the once-per-poll caches the views read — sidebar bot
+    // activity, the composer popup model, and the Memory/Skills
+    // filtered-index lists behind their virtual rows. Each is a no-op
+    // when its fingerprint is unchanged.
+    enforce_retained_item_caps(s);
+    ensure_bot_activity(s);
+    ensure_popup_cache(s);
+    library::ensure_memory_filtered(s);
+    library::ensure_skills_visible(s);
     if flush_expired_chat_deletes(s, t) {
         changed = true;
     }
@@ -3420,7 +3713,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         s.last_page_bot = bot_now;
         changed = true;
     }
-    if changed || !drained.is_empty() {
+    if changed || had_drained {
         // Daemon commits are unprompted: entrances would land instantly without
         // this. Animation audit §6 P0-2: rescue every drained fold that could
         // mount animated elements, not only folds whose handler happened to
@@ -3471,6 +3764,9 @@ fn open_bot(s: &mut State, bot_id: &str) {
         Some(id) => Sel::Session(id),
         None => Sel::Draft,
     };
+    if let Sel::Session(id) = &s.sel.clone() {
+        refetch_evicted_session(s, id);
+    }
 }
 
 fn new_chat(s: &mut State) {
@@ -3509,6 +3805,8 @@ fn open_session_by_id(s: &mut State, id: &str) {
             serde_json::json!({ "type": "subscribe", "session": id, "since_seq": null }),
         );
     }
+    // Already subscribed but history evicted (MED 8): refetch snapshot.
+    refetch_evicted_session(s, id);
     s.sel = Sel::Session(id.to_string());
     s.send_anchor = None;
     s.page = Page::Chat;
@@ -7214,9 +7512,21 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         _ => c(BORDER3),
     };
     // Living row (design §3): activity only from real state; idle rows
-    // are exactly the static row.
-    let bot_sessions: Vec<&Session> = s.sessions.iter().filter(|x| x.bot == bot.id).collect();
-    let activity = bot_activity(&bot.status, &bot_sessions);
+    // are exactly the static row. Read the per-bot precomputed entry
+    // (MED 5, built in poll); the on-the-fly derivation is only a
+    // fallback for a view rendered before the first poll built it.
+    let (activity, expr, settle_gen) = match s.bot_activity_map.get(&bot.id) {
+        Some(p) => (p.activity.clone(), p.expr, p.settle_gen),
+        None => {
+            let bot_sessions: Vec<&Session> =
+                s.sessions.iter().filter(|x| x.bot == bot.id).collect();
+            (
+                bot_activity(&bot.status, &bot_sessions),
+                activity_expr(&bot.status, &bot_sessions),
+                bot_settle_gen(&bot_sessions),
+            )
+        }
+    };
     let accent_hex = ACCENTS[bot.accent % ACCENTS.len()].0;
     // The wrapper always mounts so the face keeps one node path (and its
     // blink/breathe loop phase) when the row turns active or idle; only
@@ -7236,8 +7546,8 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         28.0,
         idx,
         bot.status == "running",
-        activity_expr(&bot.status, &bot_sessions),
-        bot_settle_gen(&bot_sessions),
+        expr,
+        settle_gen,
     ));
     let preview = match &activity {
         Some((_, Some(verb))) => text(verb.clone())
@@ -8428,10 +8738,15 @@ enum PopupItem {
     Skill(usize),
 }
 
+#[derive(Clone)]
 struct PopupOpen {
     query: String,
     kind: TriggerKind,
     items: Vec<PopupItem>,
+    /// Slash-mode skills section results, computed with the popup model
+    /// (once per poll) so the card never recomputes the section per view.
+    skill_note: Option<String>,
+    skill_matched: usize,
 }
 
 struct SkillSection {
@@ -8465,9 +8780,58 @@ fn slash_skill_section(s: &State, query: &str) -> SkillSection {
     SkillSection { matched, note }
 }
 
+/// Fingerprint of everything the popup model reads: draft text,
+/// Esc-dismissal, panel state, display bot, demo/connected (the slash
+/// note), bot ids (mention forms) and loaded skill names. Cheap hash —
+/// no form clones, no prettify — so checking the cache is far cheaper
+/// than computing the model.
+fn popup_cache_fingerprint(s: &State) -> u64 {
+    let mut h: u64 = 0x8422_2325_cbf2_9ce4;
+    h = fnv_str(h, &s.draft.text);
+    match &s.popup_dismissed {
+        Some(d) => h = fnv_str(h, d),
+        None => h = fnv_mix(h, 0),
+    }
+    h = fnv_mix(h, panel_is_open(s) as u64);
+    h = fnv_str(h, &s.display_bot());
+    h = fnv_mix(h, s.demo as u64);
+    h = fnv_mix(h, s.connected as u64);
+    h = fnv_mix(h, s.bots.len() as u64);
+    for b in &s.bots {
+        h = fnv_str(h, &b.id);
+    }
+    h = fnv_str(h, &s.library.skills.loaded_bot);
+    h = fnv_mix(h, s.library.skills.skills.len() as u64);
+    for sk in &s.library.skills.skills {
+        h = fnv_str(h, &sk.name);
+        h = fnv_str(h, &sk.description);
+    }
+    h
+}
+
+/// Compute the popup model once per poll (called from
+/// `ensure_popup_cache`); `popup_open` serves the cached clone.
+fn ensure_popup_cache(s: &mut State) {
+    let fp = popup_cache_fingerprint(s);
+    if fp == s.popup_cache_key && s.popup_cache_key != 0 {
+        return;
+    }
+    s.popup_cache = compute_popup_open(s);
+    s.popup_cache_key = fp;
+}
+
 /// The composer popup currently derivable from `s.draft` (mode from
 /// the trailing trigger token; Esc-dismissed query/dt stays closed).
+/// Serves the poll-computed cache when its key still matches; computes
+/// fresh (uncached) otherwise, e.g. direct calls in tests.
 fn popup_open(s: &State) -> Option<PopupOpen> {
+    if s.popup_cache_key != 0 && popup_cache_fingerprint(s) == s.popup_cache_key {
+        return s.popup_cache.clone();
+    }
+    compute_popup_open(s)
+}
+
+fn compute_popup_open(s: &State) -> Option<PopupOpen> {
     if panel_is_open(s) {
         return None;
     }
@@ -8475,6 +8839,8 @@ fn popup_open(s: &State) -> Option<PopupOpen> {
     if s.popup_dismissed.as_deref() == Some(trigger_key(&query, kind).as_str()) {
         return None;
     }
+    let mut skill_note: Option<String> = None;
+    let mut skill_matched: usize = 0;
     let items = match kind {
         TriggerKind::Mention => {
             let forms: Vec<Vec<String>> = s
@@ -8497,19 +8863,26 @@ fn popup_open(s: &State) -> Option<PopupOpen> {
                 .map(PopupItem::Command)
                 .collect();
             let section = slash_skill_section(s, &query);
+            skill_matched = section.matched.len();
+            skill_note = section.note;
             v.extend(section.matched.iter().take(8).map(|&i| PopupItem::Skill(i)));
             v
         }
     };
     if items.is_empty() {
         // Slash mode still shows its loading note with no rows yet.
-        let show_note =
-            kind == TriggerKind::Command && slash_skill_section(s, &query).note.is_some();
+        let show_note = kind == TriggerKind::Command && skill_note.is_some();
         if !show_note {
             return None;
         }
     }
-    Some(PopupOpen { query, kind, items })
+    Some(PopupOpen {
+        query,
+        kind,
+        items,
+        skill_note,
+        skill_matched,
+    })
 }
 
 /// Remove the trailing trigger token (`/mo`, `@ja`) from the draft,
@@ -8962,9 +9335,8 @@ fn composer_popup(s: &State) -> Option<El> {
                 card = card.child(r);
                 flat += 1;
             }
-            let section = slash_skill_section(s, &open.query);
             let has_skill_rows = open.items.iter().any(|i| matches!(i, PopupItem::Skill(_)));
-            if has_skill_rows || section.note.is_some() {
+            if has_skill_rows || open.skill_note.is_some() {
                 card = card.child(
                     text("Skills".to_string())
                         .ml(8.0)
@@ -9030,9 +9402,9 @@ fn composer_popup(s: &State) -> Option<El> {
                 card = card.child(r);
                 flat += 1;
             }
-            if section.matched.len() > 8 {
+            if open.skill_matched > 8 {
                 card = card.child(
-                    text(format!("+{} more", section.matched.len() - 8))
+                    text(format!("+{} more", open.skill_matched - 8))
                         .key("slash-more")
                         .ml(8.0)
                         .mt(2.0)
@@ -9040,7 +9412,7 @@ fn composer_popup(s: &State) -> Option<El> {
                         .color(c(TEXT3)),
                 );
             }
-            if let Some(note) = &section.note {
+            if let Some(note) = &open.skill_note {
                 card = card.child(
                     text(note.clone())
                         .key("slash-skills-note")
@@ -10466,7 +10838,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             // identical across known/unknown rows.
             let leading = match s.bot(&chat.bot) {
                 Some(bot) => {
-                    let roster_idx = s.bots.iter().position(|b| b.id == bot.id).unwrap_or(0);
+                    let roster_idx = s.bot_idx(&bot.id);
                     avatar(bot, 20.0, roster_idx, bot.status == "running")
                 }
                 None => el().size(20.0, 20.0).center().shrink().child(
@@ -10499,6 +10871,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     st.sel = Sel::Session(cid.clone());
                     st.page = Page::Chat;
                     st.selected_bot = st.session(&cid).map(|x| x.bot.clone()).unwrap_or_default();
+                    // Evicted history (MED 8): reopening refetches the
+                    // full snapshot; badges already kept working.
+                    refetch_evicted_session(st, &cid);
                 });
             // Delete-confirm arm for this row (SB-B2), read before `r`
             // captures anything: the armed slot widens to "Sure?".
@@ -17761,6 +18136,253 @@ mod tests {
             bot_activity("running", &[]),
             Some((BotActivity::Thinking, Some("Working…".into())))
         );
+    }
+
+    #[test]
+    fn bot_activity_precompute_matches_derivation() {
+        // MED 5: the poll-precomputed map must equal the old per-view
+        // derivation for every bot, incl. NeedsApproval, and the
+        // generation must not move when nothing changed.
+        let mut s = demo_state();
+        let mk = |id: &str, bot: &str, status: &str| {
+            let mut ses = Session::default();
+            ses.id = id.into();
+            ses.bot = bot.into();
+            ses.status = status.into();
+            ses
+        };
+        let mut running = mk("s-run", "data-bot", "running");
+        running
+            .items
+            .push(t_tool("tool/1", "edit {\"path\":\"a.rs\"}", None));
+        running.settle_gen = 3;
+        let mut awaiting = mk("s-await", "media-bot", "awaiting_approval");
+        awaiting.approvals.push(Approval {
+            id: "a1".into(),
+            call: "c1".into(),
+            tool: "bash".into(),
+            summary: "run it".into(),
+            primary: None,
+            secondary: None,
+        });
+        let mut paused = mk("s-pause", "design-bot", "paused");
+        paused.paused_reason = Some("needs_approval: secret".into());
+        let mut streaming = mk("s-stream", "copy-bot", "running");
+        streaming.streaming_turn = Some("t9".into());
+        s.sessions = vec![
+            running,
+            awaiting,
+            paused,
+            streaming,
+            mk("s-idle", "launch-bot", "idle"),
+        ];
+        for (id, st) in [
+            ("data-bot", "running"),
+            ("media-bot", "awaiting_approval"),
+            ("design-bot", "paused"),
+            ("copy-bot", "running"),
+            ("launch-bot", "idle"),
+            ("expense-bot", "idle"),
+        ] {
+            if let Some(b) = s.bots.iter_mut().find(|b| b.id == id) {
+                b.status = st.into();
+            }
+        }
+        ensure_bot_activity(&mut s);
+        let gen0 = s.bot_activity_gen;
+        assert!(gen0 > 0, "first build bumps the generation");
+        for b in &s.bots {
+            let mine: Vec<&Session> = s.sessions.iter().filter(|x| x.bot == b.id).collect();
+            let p = s
+                .bot_activity_map
+                .get(&b.id)
+                .unwrap_or_else(|| panic!("precomputed entry for {}", b.id));
+            assert_eq!(
+                p.activity,
+                bot_activity(&b.status, &mine),
+                "{} activity",
+                b.id
+            );
+            assert_eq!(p.expr, activity_expr(&b.status, &mine), "{} expr", b.id);
+            assert_eq!(p.settle_gen, bot_settle_gen(&mine), "{} settle", b.id);
+        }
+        assert_eq!(
+            s.bot_activity_map["media-bot"].activity,
+            Some((BotActivity::NeedsApproval, Some("Needs approval".into())))
+        );
+        assert_eq!(
+            s.bot_activity_map["design-bot"]
+                .activity
+                .as_ref()
+                .map(|a| a.0),
+            Some(BotActivity::NeedsApproval)
+        );
+        assert_eq!(
+            s.bot_activity_map["data-bot"].activity,
+            Some((BotActivity::Editing, Some("Editing file…".into())))
+        );
+        // No change -> no recompute.
+        ensure_bot_activity(&mut s);
+        assert_eq!(s.bot_activity_gen, gen0, "unchanged fingerprint is free");
+        // A fold-like mutation (status) -> exactly one recompute.
+        s.session_mut("s-stream").unwrap().status = "paused".into();
+        s.session_mut("s-stream").unwrap().paused_reason = Some("stuck".into());
+        ensure_bot_activity(&mut s);
+        assert_eq!(s.bot_activity_gen, gen0 + 1);
+        assert_eq!(
+            s.bot_activity_map["copy-bot"]
+                .activity
+                .as_ref()
+                .map(|a| a.0),
+            Some(BotActivity::Error)
+        );
+    }
+
+    #[test]
+    fn roster_index_follows_apply_bots_reorder() {
+        use serde_json::json;
+        let mut s = demo_state();
+        assert_eq!(s.bot_idx("launch-bot"), 0);
+        assert_eq!(s.bot_idx("data-bot"), 1);
+        let bots = |ids: &[&str]| -> Vec<serde_json::Value> {
+            ids.iter()
+                .map(|id| json!({ "id": id, "is_default": *id == "data-bot", "agents_md": "" }))
+                .collect()
+        };
+        apply_bots(&mut s, &bots(&["data-bot", "launch-bot"]));
+        assert_eq!(s.bot_idx("data-bot"), 0, "index rebuilt on reorder");
+        assert_eq!(s.bot_idx("launch-bot"), 1);
+        assert_eq!(s.bot_idx("nope"), 0, "unknown falls back to 0");
+        apply_bots(&mut s, &bots(&["launch-bot", "data-bot"]));
+        assert_eq!(s.bot_idx("launch-bot"), 0);
+        assert_eq!(s.bot_idx("data-bot"), 1);
+    }
+
+    #[test]
+    fn retained_item_caps_evict_idle_and_refetch_restores() {
+        use serde_json::json;
+        use std::io::Read;
+        let mut s = demo_state();
+        s.connected = true;
+        // Current session (sel = demo-launch) is exempt; an idle
+        // neighbour sheds history but keeps pending fields; an
+        // awaiting-approval session is never touched.
+        let mut old = Session::default();
+        old.id = "s-old".into();
+        old.bot = "data-bot".into();
+        old.kind = Some("chat".into());
+        old.status = "idle".into();
+        old.items = (0..1000)
+            .map(|i| Item::Assistant {
+                key: format!("msg/old-{i}"),
+                turn: format!("old-{i}"),
+                text: format!("reply {i}"),
+                worked_s: None,
+            })
+            .collect();
+        old.queue = vec![QueuedMsg {
+            id: "q1".into(),
+            text: "later".into(),
+        }];
+        let mut guarded = Session::default();
+        guarded.id = "s-guard".into();
+        guarded.bot = "media-bot".into();
+        guarded.status = "awaiting_approval".into();
+        guarded.items = old.items.clone();
+        guarded.approvals.push(Approval {
+            id: "a1".into(),
+            call: "c1".into(),
+            tool: "bash".into(),
+            summary: "run".into(),
+            primary: None,
+            secondary: None,
+        });
+        s.sessions.push(old);
+        s.sessions.push(guarded);
+        enforce_retained_item_caps(&mut s);
+        let old = s.session("s-old").unwrap();
+        assert_eq!(old.items.len(), MAX_ITEMS_PER_IDLE_SESSION, "capped");
+        assert!(old.items_evicted, "eviction flagged for refetch-on-open");
+        assert_eq!(old.queue.len(), 1, "pending queue survives eviction");
+        assert_eq!(old.status, "idle");
+        let guarded = s.session("s-guard").unwrap();
+        assert_eq!(guarded.items.len(), 1000, "approval session exempt");
+        assert_eq!(guarded.approvals.len(), 1, "badge source intact");
+        assert!(!guarded.items_evicted);
+        // Precomputed badge still reports NeedsApproval for media-bot.
+        ensure_bot_activity(&mut s);
+        assert_eq!(
+            s.bot_activity_map["media-bot"]
+                .activity
+                .as_ref()
+                .map(|a| a.0),
+            Some(BotActivity::NeedsApproval)
+        );
+        // Reopen: a subscribe goes out on the wire (socket pair) even
+        // though the session is already in the subscribed set — that
+        // re-subscribe is the eviction refetch, not the first subscribe.
+        s.subscribed.insert("s-old".into());
+        let (mut rd, wr) = std::os::unix::net::UnixStream::pair().unwrap();
+        *s.writer.lock().unwrap() = Some(wr);
+        rd.set_nonblocking(true).unwrap();
+        open_session_by_id(&mut s, "s-old");
+        let mut raw = [0u8; 8192];
+        let n = rd.read(&mut raw).unwrap_or(0);
+        let buf = String::from_utf8_lossy(&raw[..n]).to_string();
+        assert!(
+            buf.contains("\"subscribe\"") && buf.contains("s-old"),
+            "refetch subscribe on open, got: {buf}"
+        );
+        *s.writer.lock().unwrap() = None;
+        // The snapshot refills history and clears the flag (owned path).
+        let messages: Vec<serde_json::Value> = (1..=5)
+            .map(|i| {
+                json!({
+                    "role": if i % 2 == 0 { "assistant" } else { "user" },
+                    "turn": format!("t{i}"), "text": format!("m{i}"), "ts_ms": i,
+                })
+            })
+            .collect();
+        let snap = json!({
+            "id": "s-old", "bot": "data-bot", "status": "idle",
+            "messages": messages,
+            "notices": [], "pending_approvals": [], "pending_secrets": [], "queue": [],
+        });
+        apply_snapshot_owned(&mut s, snap);
+        let old = s.session("s-old").unwrap();
+        assert_eq!(old.items.len(), 5, "snapshot restored full history");
+        assert!(!old.items_evicted);
+    }
+
+    #[test]
+    fn popup_cache_keyed_by_draft() {
+        let mut s = demo_state();
+        s.draft = TextEdit::new("/mo");
+        ensure_popup_cache(&mut s);
+        let key1 = s.popup_cache_key;
+        let a = popup_open(&s).expect("slash popup");
+        assert_eq!(a.query, "mo");
+        assert!(
+            a.items.iter().any(|i| matches!(i, PopupItem::Command(_))),
+            "models command listed"
+        );
+        // Same draft -> same computed model, fingerprint unchanged.
+        ensure_popup_cache(&mut s);
+        assert_eq!(s.popup_cache_key, key1);
+        let b = popup_open(&s).expect("slash popup cached");
+        assert_eq!(a.items, b.items);
+        assert_eq!(a.skill_matched, b.skill_matched);
+        // Slash skills section rode along in the same compute.
+        assert_eq!(
+            s.popup_cache.as_ref().unwrap().skill_matched,
+            slash_skill_section(&s, "mo").matched.len()
+        );
+        // Changed draft -> recompute with a new key.
+        s.draft = TextEdit::new("/mod");
+        ensure_popup_cache(&mut s);
+        assert_ne!(s.popup_cache_key, key1, "changed draft recomputes");
+        let c = popup_open(&s).expect("slash popup recomputed");
+        assert_eq!(c.query, "mod");
     }
 
     #[test]
