@@ -5020,6 +5020,8 @@ fn tool_step_phrase(label: &str) -> String {
             }
         }
         "memory" => "Checking memory".to_string(),
+        // Never the query itself: searches can carry private text.
+        "websearch" | "web_search" | "websearch_tool" => "Searching the web".to_string(),
         "http" | "fetch" => {
             let host = arg_string_field(args, &["url", "host", "endpoint"])
                 .and_then(|url| host_of_url(&url))
@@ -5144,6 +5146,7 @@ fn tool_intent_phrase(label: &str) -> String {
             "Searching your files".to_string()
         }
         "delegate" => "Handing work to a sub-agent".to_string(),
+        "websearch" | "web_search" | "websearch_tool" => "Searching the web".to_string(),
         "job" => "Running a scheduled job".to_string(),
         "task" | "background" => "Running in the background".to_string(),
         "secret" | "secret_request" | "request_secret" => "Using a secret".to_string(),
@@ -12995,6 +12998,14 @@ mod tests {
         assert_eq!(tool_step_phrase("http"), "Using the web");
         assert_eq!(
             tool_step_phrase(&label(
+                "websearch",
+                serde_json::json!({"query": "secret launch plans"})
+            )),
+            "Searching the web"
+        );
+        assert_eq!(tool_step_phrase("websearch"), "Searching the web");
+        assert_eq!(
+            tool_step_phrase(&label(
                 "mcp__github__search_code",
                 serde_json::json!({"q": "x"})
             )),
@@ -13200,6 +13211,14 @@ mod tests {
             (
                 label("secret", serde_json::json!({"action": "request"})),
                 "Using a secret",
+            ),
+            // websearch: fixed phrase, the query never appears.
+            (
+                label(
+                    "websearch",
+                    serde_json::json!({"query": "secret launch plans"}),
+                ),
+                "Searching the web",
             ),
             // unknown fallback: humanised tool name only, never the args.
             ("frobnicate now".to_string(), "Using frobnicate"),

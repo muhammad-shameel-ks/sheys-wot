@@ -1818,6 +1818,8 @@ impl Daemon {
             vault: self.vault.clone(),
             bot: bot.0.clone(),
         });
+        // Fresh per turn from settings; `None` (provider off) = no tool.
+        cfg.web_search = settings.web_search_config();
         let guard = settings.guard.clone().unwrap_or_default();
         cfg.stuck_detection = guard.stuck.unwrap_or(true);
         cfg.max_run_tokens = guard.max_run_tokens;
