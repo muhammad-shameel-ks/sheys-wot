@@ -29,7 +29,7 @@ pub struct SubSpec {
 
 /// Expand tool presets (`read_only`) and validate names against what a sub-agent can ever have.
 pub fn expand_tools(requested: &[String]) -> Result<Vec<String>, String> {
-    const KNOWN: [&str; 9] = [
+    const KNOWN: [&str; 10] = [
         "read",
         "write",
         "edit",
@@ -37,6 +37,7 @@ pub fn expand_tools(requested: &[String]) -> Result<Vec<String>, String> {
         "memory",
         "skill",
         "http",
+        "websearch",
         "mcp_tools",
         "react",
     ];
@@ -151,7 +152,7 @@ impl Tool for DelegateTool {
                     "wait": {"type": "boolean", "description": "start: wait for the report (default true)"},
                     "model": {"type": "string", "description": "start: model id for the sub-agent (default: yours)"},
                     "effort": {"type": "string", "enum": ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "start: thinking effort (default: yours; availability depends on the model)"},
-                    "tools": {"type": "array", "items": {"type": "string"}, "description": "start: tools it may use: read_only (preset) or any of read, write, edit, bash, memory, skill, http, react, mcp_tools (all your MCP tools), mcp__<server> (one server's tools). Default: all"},
+                    "tools": {"type": "array", "items": {"type": "string"}, "description": "start: tools it may use: read_only (preset) or any of read, write, edit, bash, memory, skill, http, websearch, react, mcp_tools (all your MCP tools), mcp__<server> (one server's tools). Default: all"},
                     "id": {"type": "string", "description": "get / cancel: the run id"}
                 },
                 "required": ["action"]
@@ -280,7 +281,16 @@ mod mcp_tool_tests {
         let ro = expand_tools(&["read_only".into()]).unwrap();
         assert!(!ro.iter().any(|t| t.starts_with("mcp")));
         assert!(!ro.contains(&"react".to_owned()));
+        // websearch is listable explicitly but NOT in the read_only preset
+        // (its secret-backed form is not read-only).
+        assert!(
+            expand_tools(&["websearch".into()])
+                .unwrap()
+                .contains(&"websearch".to_owned())
+        );
+        assert!(!ro.contains(&"websearch".to_owned()));
         let all = expand_tools(&["all".into()]).unwrap();
+        assert!(all.contains(&"websearch".to_owned()));
         assert!(all.contains(&"mcp_tools".to_owned()));
         assert!(all.contains(&"react".to_owned()));
         let one = expand_tools(&["read".into(), "mcp__github".into()]).unwrap();

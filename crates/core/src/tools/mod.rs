@@ -12,6 +12,7 @@ pub mod react;
 pub mod safe_bash;
 pub mod secret;
 pub mod skill;
+pub mod websearch;
 
 use std::path::{Component, Path, PathBuf};
 
@@ -133,6 +134,13 @@ pub trait Tool: Send + Sync {
     /// call is its own decision (adding an MCP server) say no.
     fn session_approvable(&self, _args: &Value) -> bool {
         true
+    }
+    /// Vault secrets this call would use from the tool's own configuration
+    /// (not from its arguments — `secrets_in_call` covers those). The agent
+    /// gate merges both, so configured-secret tools (websearch) get the same
+    /// guardian/approval treatment as `{{secret:..}}` calls.
+    fn secret_names(&self, _args: &Value) -> Vec<String> {
+        Vec::new()
     }
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult>;
 }
