@@ -168,6 +168,12 @@ struct Bot {
     /// Persona text from BotInfo (`agents_md`); empty in the demo seed until
     /// filled by the wot-admin agent's defaults. Used by Persona edit.
     agents_md: String,
+    /// Saved-default model from BotInfo (`model_role_default`): the
+    /// daemon's `model_or_fallback()` (saved `default_model`, else the
+    /// built-in fallback), broadcast on every `list_bots`. Empty in the
+    /// demo seed / old daemons. First source for the picker's effective
+    /// default model (see `effective_default_model`).
+    model_role_default: String,
 }
 
 #[derive(Clone, Debug)]
@@ -240,6 +246,11 @@ struct Approval {
     call: String,
     tool: String,
     summary: String,
+    /// Whether the daemon honors "For session" for this call (MCP management
+    /// and secret-carrying calls: never). Absent on the wire (older daemon)
+    /// reads as false — don't offer session trust we cannot verify. The demo
+    /// card sets it true; its secondary label hides the button anyway.
+    session_approvable: bool,
     /// Screenshot-style labels for the seeded demo card; real approvals use the
     /// protocol's approve_once / approve_for_session / deny.
     primary: Option<String>,
@@ -265,6 +276,11 @@ struct Session {
     id: String,
     bot: String,
     kind: Option<String>,
+    /// The wot that opened this session by @-mention (daemon `peer`): a
+    /// legacy peer session. New bot-to-bot deliveries land in the target's
+    /// main session (`peer: None`), but an awaiting-approval peer is still
+    /// opened from the bot row so its card can be answered.
+    peer: Option<String>,
     title: Option<String>,
     status: String,
     seq: u64,
@@ -823,6 +839,8 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
         .size(size, size);
     if expr == Expr::Reading {
         eyes = eyes.sequence(Sequence::new(&EYE_SCAN_BEATS).fps(30.0).repeating());
+    } else if expr == Expr::Search {
+        eyes = eyes.sequence(prop_loop(&EYE_SEARCH_BEATS));
     }
     let eyes = eyes.child(eye(0, cx - spread)).child(eye(1, cx + spread));
     let mut face = el()
@@ -865,8 +883,11 @@ enum Expr {
     Editing,
     /// bash and unknown tools.
     Command,
-    /// `http`, web fetch/search (the open web).
+    /// `http`, web fetch (one page off the open web): the globe.
     Web,
+    /// `websearch` (querying the web for results): a magnifier sweeps
+    /// over result lines that light up as it passes.
+    Search,
     /// `mcp__*` tools (a connected MCP server): the Library's plug.
     Mcp,
     /// `delegate`, `job`, `task` (sub-agents and background work).
@@ -893,6 +914,7 @@ impl Expr {
             Expr::Editing => "editing",
             Expr::Command => "command",
             Expr::Web => "web",
+            Expr::Search => "search",
             Expr::Mcp => "mcp",
             Expr::Delegate => "delegate",
             Expr::Secret => "secret",
@@ -925,7 +947,8 @@ fn tool_expr(label: &str) -> Expr {
         "memory" if memory_label_saves(label) => Expr::MemorySave,
         "memory" => Expr::MemoryRecall,
         "skill" => Expr::Skill,
-        "http" | "fetch" | "web_fetch" | "web_search" | "webfetch" | "websearch" => Expr::Web,
+        "websearch" | "web_search" | "websearch_tool" => Expr::Search,
+        "http" | "fetch" | "web_fetch" | "webfetch" => Expr::Web,
         _ if name.starts_with("mcp__") => Expr::Mcp,
         "delegate" | "job" | "task" | "subagent" | "agent" => Expr::Delegate,
         "secret" => Expr::Secret,
@@ -1044,6 +1067,8 @@ fn eye_pose(expr: Expr, running: bool, i: usize, k: f32) -> (f32, f32, f32, f32)
         Expr::Command => (1.15, 0.55, 0.8 * k, 0.0),
         // Wide, watching the globe.
         Expr::Web => (1.12, 1.12, 2.0 * k, -0.8 * k),
+        // Peering up-right into the lens; the eye group follows its sweep.
+        Expr::Search => (1.18, 1.0, 1.8 * k, -1.2 * k),
         // Down-right at the plug going in.
         Expr::Mcp => (1.05, 0.95, 1.8 * k, 1.0 * k),
         // A sideways look, handing work off.
@@ -1072,6 +1097,39 @@ static EYE_SCAN_BEATS: [Beat; 4] = [
     Beat::new(0.7).translate(-2.2, 0.0),
     Beat::new(1.4).translate(2.2, 0.0),
     Beat::new(2.1),
+];
+/// Web search: the magnifier sweeps left over the top result, dips to
+/// the lower lines, and returns (one 1.6 s loop, rest pose first so
+/// Reduce Motion holds the lens over the results).
+static PROP_LENS_SWEEP_BEATS: [Beat; 5] = [
+    Beat::new(0.0),
+    Beat::new(0.45)
+        .translate(-4.5, 1.0)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(0.9)
+        .translate(-2.0, 4.2)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(1.35).easing(Easing::EASE_IN_OUT),
+    Beat::new(1.6),
+];
+/// The eyes follow the lens (same 1.6 s period, a smaller echo).
+static EYE_SEARCH_BEATS: [Beat; 5] = [
+    Beat::new(0.0),
+    Beat::new(0.45)
+        .translate(-1.8, 0.4)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(0.9)
+        .translate(-0.8, 1.6)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(1.35).easing(Easing::EASE_IN_OUT),
+    Beat::new(1.6),
+];
+/// A result line lighting up as the lens passes it (staggered per line).
+static PROP_HIT_BEATS: [Beat; 4] = [
+    Beat::new(0.0).opacity(0.45),
+    Beat::new(0.2).opacity(1.0).scale(1.06),
+    Beat::new(0.6).opacity(0.45),
+    Beat::new(1.6).opacity(0.45),
 ];
 static PROP_BOB_BEATS: [Beat; 3] = [
     Beat::new(0.0),
@@ -1498,6 +1556,45 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                     .radius(0.6 * u)
                     .fill(paper),
             ),
+        Expr::Search => {
+            // Result lines under a sweeping magnifier: the lens (ring +
+            // handle, static tilt) translates over the lines and each
+            // line lights up as it passes. No ripple, no globe: http's
+            // one-page fetch keeps those.
+            let mut wrap = group("search-wrap");
+            for (i, (y, w, delay)) in [(2.4f32, 9.0f32, 0.35f64), (6.0, 7.0, 0.7), (9.6, 8.0, 1.0)]
+                .into_iter()
+                .enumerate()
+            {
+                wrap = wrap.child(
+                    part(&format!("hit-{i}"), 0.5, y, w, 1.8)
+                        .radius(0.9 * u)
+                        .fill(paper)
+                        .sequence(prop_loop(&PROP_HIT_BEATS).delay(delay)),
+                );
+            }
+            wrap.child(
+                group("lens")
+                    .sequence(prop_loop(&PROP_LENS_SWEEP_BEATS))
+                    .child(
+                        part("glass", 6.5, 1.0, 8.0, 8.0)
+                            .radius(4.0 * u)
+                            .fill(accent)
+                            .opacity(0.35),
+                    )
+                    .child(
+                        part("rim", 6.5, 1.0, 8.0, 8.0)
+                            .radius(4.0 * u)
+                            .border(1.7 * u, paper),
+                    )
+                    .child(
+                        part("handle", 13.0, 7.0, 2.2, 6.0)
+                            .radius(1.1 * u)
+                            .fill(paper)
+                            .rotate(-std::f32::consts::FRAC_PI_4),
+                    ),
+            )
+        }
         Expr::Mcp => group("mcp-wrap")
             .child(
                 part("spark", 5.6, 0.0, 4.8, 1.3)
@@ -1859,6 +1956,7 @@ fn demo_state() -> State {
             agents_md: format!(
                 "# {id}\n\nA dependable teammate. Keep replies clear, direct, and check your work before sharing it."
             ),
+            model_role_default: String::new(),
         }
     };
     let bots = vec![
@@ -1905,6 +2003,7 @@ fn demo_state() -> State {
         tool: "Schedule launch email".into(),
         summary: "Launch email · \u{201c}Meet Pendel Arc\u{201d}\nWaitlist · Thursday 9:00 AM PT"
             .into(),
+        session_approvable: true,
         primary: Some("Schedule it".into()),
         secondary: Some("Edit first".into()),
     }];
@@ -2359,6 +2458,17 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) {
                 accent,
                 shape,
                 agents_md: get_str(b, "agents_md"),
+                model_role_default: {
+                    let role = get_str(b, "model_role_default");
+                    if role.trim().is_empty() {
+                        // Old daemon omitted the field: keep the last
+                        // known value instead of flickering to fallback.
+                        prev.map(|p| p.model_role_default.clone())
+                            .unwrap_or_default()
+                    } else {
+                        role
+                    }
+                },
             }
         })
         .collect();
@@ -2378,6 +2488,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
             continue; // runs are not chats
         }
         let bot = get_str(sum, "bot");
+        let peer = get(sum, "peer").as_str().map(|x| x.to_string());
         let title = get(sum, "title").as_str().map(|x| x.to_string());
         let status = get_str(sum, "status");
         let updated_at_ms = get_i64(sum, "updated_at_ms");
@@ -2386,6 +2497,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
                 let ses = s.session_mut(&id).unwrap();
                 ses.bot = bot;
                 ses.kind = kind;
+                ses.peer = peer;
                 ses.title = title;
                 ses.status = if ses.status.is_empty() {
                     status
@@ -2401,6 +2513,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
                 ses.id = id.clone();
                 ses.bot = bot;
                 ses.kind = kind;
+                ses.peer = peer;
                 ses.title = title;
                 ses.status = status;
                 ses.updated_at_ms = updated_at_ms;
@@ -2462,6 +2575,7 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
                 id: x.id.clone(),
                 bot: x.bot.clone(),
                 kind: x.kind.clone(),
+                peer: x.peer.clone(),
                 title: x.title.clone(),
                 status: x.status.clone(),
                 updated_at_ms: x.updated_at_ms,
@@ -2571,6 +2685,7 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
                     call: id_str(get(x, "call")),
                     tool: get_str(x, "tool"),
                     summary: get_str(x, "summary"),
+                    session_approvable: get(x, "session_approvable").as_bool().unwrap_or(false),
                     primary: None,
                     secondary: None,
                 })
@@ -2774,6 +2889,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 call: id_str(get(a, "call")),
                 tool: get_str(a, "tool"),
                 summary: get_str(a, "summary"),
+                session_approvable: get(a, "session_approvable").as_bool().unwrap_or(false),
                 primary: None,
                 secondary: None,
             });
@@ -3051,6 +3167,59 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
     }
 }
 
+/// Post-wipe local reset (the ack of a tracked `wipe_all` op): drop every
+/// session and roster entry this client holds, land on the fresh built-in
+/// Default wot's empty chat home, and clear the page caches so they
+/// refetch clean. The daemon already recreated Default; `list_all`
+/// confirms the roster/sessions we now show.
+pub(crate) fn reset_after_wipe(s: &mut State) {
+    s.settings.wipe_open = false;
+    s.settings.wipe_text = TextEdit::new("");
+    s.settings.wipe_busy = false;
+    s.settings.status = "Everything deleted. Fresh start.".to_string();
+    s.settings.status_error = false;
+    s.sessions.clear();
+    s.subscribed.clear();
+    s.pending.clear();
+    s.pending_delete_chats.clear();
+    s.confirm_delete = None;
+    s.secret_drafts.clear();
+    s.suppress_edit = None;
+    s.send_anchor = None;
+    s.editing = None;
+    s.popup_sel = None;
+    s.popup_dismissed = None;
+    s.recall_back = None;
+    s.draft_model = None;
+    s.draft_effort = None;
+    s.demo_reply = None;
+    let (accent, shape) = appearance("default");
+    s.bots = vec![Bot {
+        id: "default".to_string(),
+        preview: String::new(),
+        status: "idle".to_string(),
+        is_default: true,
+        accent,
+        shape,
+        agents_md: String::new(),
+        model_role_default: String::new(),
+    }];
+    s.selected_bot = "default".to_string();
+    s.draft_bot = "default".to_string();
+    s.sel = Sel::Draft;
+    s.page = Page::Chat;
+    s.last_page = Page::Chat;
+    s.last_page_bot = "default".to_string();
+    s.library = library::LibraryState::default();
+    s.mcp = mcp_page::McpState::default();
+    s.jobs = jobs_page::JobsState::default();
+    s.secrets_admin = secrets_page::SecretsState::default();
+    s.wot_admin = wot_admin::WotAdminState::default();
+    s.demo = false;
+    s.error_note = "Everything deleted. Fresh start.".to_string();
+    list_all(s);
+}
+
 fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
     let t = get_str(msg, "type");
     match t.as_str() {
@@ -3242,6 +3411,16 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
         }
         "error" => {
             s.error_note = get_str(msg, "message");
+            // A failed wipe must unbusy the danger zone and say so where
+            // the user is looking (the Settings footer, not just chat).
+            let req = get_str(msg, "req_id");
+            if let Some((kind, _)) = s.pending.remove(&req)
+                && kind == "wipe_all"
+            {
+                s.settings.wipe_busy = false;
+                s.settings.status = format!("Couldn't delete everything: {}", s.error_note.clone());
+                s.settings.status_error = true;
+            }
             true
         }
         "memory" | "dreamed" => library::handle_memory(s, msg),
@@ -3251,7 +3430,18 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
         "runs" => jobs_page::handle_runs(s, msg),
         "secrets" => secrets_page::handle_secrets(s, msg),
         "global_prompt" => wot_admin::handle_global(s, msg),
-        "ack" => false,
+        "ack" => {
+            // Only a tracked wipe ack changes anything (reset local state);
+            // every other ack stays a quiet no-op, as before.
+            let req = get_str(msg, "req_id");
+            match s.pending.remove(&req) {
+                Some((kind, _)) if kind == "wipe_all" => {
+                    reset_after_wipe(s);
+                    true
+                }
+                _ => false,
+            }
+        }
         // Unknown/future message kinds may still mount animated elements;
         // report changed so the poll rescue below animates their entrances
         // (animation audit §6 P0-2).
@@ -3432,6 +3622,38 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
 
 // ---------------------------------------------------------------- actions
 
+/// A session is waiting on the user: a pending approval card, the
+/// awaiting-approval status, or paused for approval (mirrors
+/// `bot_activity`'s needs-approval cases).
+fn session_needs_approval(ses: &Session) -> bool {
+    !ses.approvals.is_empty()
+        || ses.status == "awaiting_approval"
+        || (ses.status == "paused"
+            && ses
+                .paused_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("needs_approval")))
+}
+
+/// The newest session of `bot_id` waiting on an approval — including a
+/// legacy peer session a bot-to-bot turn left hanging — if any. Sub/job
+/// runs are excluded: they surface under their job, not the bot row.
+fn awaiting_approval_session(s: &State, bot_id: &str) -> Option<String> {
+    s.sessions
+        .iter()
+        .filter(|x| {
+            x.bot == bot_id
+                && !matches!(x.kind.as_deref(), Some("sub" | "job"))
+                && session_needs_approval(x)
+        })
+        .max_by(|a, b| {
+            a.updated_at_ms
+                .cmp(&b.updated_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|x| x.id.clone())
+}
+
 fn open_bot(s: &mut State, bot_id: &str) {
     s.selected_bot = bot_id.to_string();
     s.draft_bot = bot_id.to_string();
@@ -3445,17 +3667,25 @@ fn open_bot(s: &mut State, bot_id: &str) {
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
-    // Newest ordinary (non-chat, non-peer) session for this wot, else draft.
-    let main = s
-        .sessions
-        .iter()
-        .filter(|x| {
-            x.bot == bot_id
-                && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job"))
-                && !x.id.starts_with("demo-chat")
-        })
-        .map(|x| x.id.clone())
-        .next();
+    // A session waiting on approval wins (including a legacy peer session:
+    // that is where its card is); otherwise the newest ordinary main
+    // session for this wot (non-chat, non-peer), else draft.
+    let main = awaiting_approval_session(s, bot_id).or_else(|| {
+        s.sessions
+            .iter()
+            .filter(|x| {
+                x.bot == bot_id
+                    && x.peer.is_none()
+                    && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job"))
+                    && !x.id.starts_with("demo-chat")
+            })
+            .max_by(|a, b| {
+                a.updated_at_ms
+                    .cmp(&b.updated_at_ms)
+                    .then_with(|| a.id.cmp(&b.id))
+            })
+            .map(|x| x.id.clone())
+    });
     // Demo launch session is the main session for launch-bot in the seed.
     let main = main.or_else(|| {
         if bot_id == "launch-bot" {
@@ -4945,6 +5175,8 @@ fn tool_step_phrase(label: &str) -> String {
             }
         }
         "memory" => "Checking memory".to_string(),
+        // Never the query itself: searches can carry private text.
+        "websearch" | "web_search" | "websearch_tool" => "Searching the web".to_string(),
         "http" | "fetch" => {
             let host = arg_string_field(args, &["url", "host", "endpoint"])
                 .and_then(|url| host_of_url(&url))
@@ -5069,6 +5301,7 @@ fn tool_intent_phrase(label: &str) -> String {
             "Searching your files".to_string()
         }
         "delegate" => "Handing work to a sub-agent".to_string(),
+        "websearch" | "web_search" | "websearch_tool" => "Searching the web".to_string(),
         "job" => "Running a scheduled job".to_string(),
         "task" | "background" => "Running in the background".to_string(),
         "secret" | "secret_request" | "request_secret" => "Using a secret".to_string(),
@@ -5375,9 +5608,9 @@ enum NavIcon {
     Search,
     Plus,
     Overflow,
-    Chevron,
     /// Monitor/screen: the docked "{Bot}'s computer" rail toggle.
     Monitor,
+    Gear,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5699,29 +5932,6 @@ fn nav_icon(kind: NavIcon, key: &str, colour: &str) -> El {
                     colour,
                 ));
         }
-        NavIcon::Chevron => {
-            s = s
-                .child(ni_bar(
-                    &format!("{key}-up"),
-                    4.5,
-                    2.0,
-                    2.0,
-                    7.0,
-                    1.0,
-                    -std::f32::consts::FRAC_PI_4,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-lo"),
-                    4.5,
-                    7.0,
-                    2.0,
-                    7.0,
-                    1.0,
-                    std::f32::consts::FRAC_PI_4,
-                    colour,
-                ));
-        }
         // Monitor: screen outline (top/left/right/bottom bars), stand neck
         // and base — the reference's "{Bot}'s computer" affordance.
         NavIcon::Monitor => {
@@ -5786,6 +5996,36 @@ fn nav_icon(kind: NavIcon, key: &str, colour: &str) -> El {
                     0.0,
                     colour,
                 ));
+        }
+        // Gear: the `settings_gear` teeth/disc drawing on its native
+        // 16 px grid (scale 1, centred in the 16 px slot), so menu
+        // rows keep the 16 px icon slot the other nav icons use.
+        NavIcon::Gear => {
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                let cx = 8.0 + 5.25 * a.sin();
+                let cy = 8.0 - 5.25 * a.cos();
+                s = s.child(ni_bar(
+                    &format!("{key}-tooth{k}"),
+                    cx - 1.75,
+                    cy - 2.25,
+                    3.5,
+                    4.5,
+                    0.8,
+                    a,
+                    colour,
+                ));
+            }
+            s = s.child(ni_bar(
+                &format!("{key}-disc"),
+                2.5,
+                2.5,
+                11.0,
+                11.0,
+                5.5,
+                0.0,
+                colour,
+            ));
         }
     }
     s
@@ -7015,15 +7255,19 @@ fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
             },
         ));
     } else {
-        let (sid2, aid2) = (sid.clone(), aid.clone());
-        buttons = buttons.child(pill_button(
-            "approval-session".into(),
-            "For session".into(),
-            false,
-            move |st: &mut State| {
-                approve(st, &aid2, "approve_for_session", &sid2);
-            },
-        ));
+        // Only offer "For session" when the daemon will honor it; for
+        // non-session-approvable calls (MCP management, secrets) it is ignored.
+        if a.session_approvable {
+            let (sid2, aid2) = (sid.clone(), aid.clone());
+            buttons = buttons.child(pill_button(
+                "approval-session".into(),
+                "For session".into(),
+                false,
+                move |st: &mut State| {
+                    approve(st, &aid2, "approve_for_session", &sid2);
+                },
+            ));
+        }
         let (sid3, aid3) = (sid.clone(), aid.clone());
         buttons = buttons.child(pill_button(
             "approval-deny".into(),
@@ -7188,6 +7432,9 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
 fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
     let selected = s.display_bot() == bot.id && matches!(s.sel, Sel::Session(_));
     let id = bot.id.clone();
+    // Needs-approval row: the click goes straight to the awaiting session
+    // (a main, or a legacy peer) where the card can be answered.
+    let awaiting = awaiting_approval_session(s, &bot.id);
     let mut row_el = el()
         .key(format!("botrow/{}", bot.id))
         .role("button")
@@ -7203,7 +7450,10 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         .motion(motion::SNAP)
         .transition(enter_snap())
         .enter_delay(idx as f32 * 0.04)
-        .on_press(move |st: &mut State| open_bot(st, &id));
+        .on_press(move |st: &mut State| match &awaiting {
+            Some(sid) => open_session_by_id(st, sid),
+            None => open_bot(st, &id),
+        });
     if selected {
         row_el = row_el.fill(c(SURFACE2));
     }
@@ -7373,10 +7623,9 @@ fn library_icon_row(s: &State) -> El {
     r
 }
 
-/// Footer gear: a 28 px box (the profile avatar's size) with a 20 px
-/// gear centred in it, so the Settings row carries the same leading
-/// visual mass as the profile row. Tooth/disc gear drawn on a 16 px grid,
-/// scaled by 20/16.
+/// Rail gear (Jobs rail): a 28 px box with a 20 px gear centred in
+/// it. Tooth/disc gear drawn on a 16 px grid, scaled by 20/16. The
+/// 16 px menu-slot version is `NavIcon::Gear`.
 fn settings_gear(key: &str, colour: &str) -> El {
     const BOX: f32 = 28.0;
     const K: f32 = 20.0 / 16.0;
@@ -7408,49 +7657,6 @@ fn settings_gear(key: &str, colour: &str) -> El {
         0.0,
         colour,
     ))
-}
-
-/// Pinned Settings row (Sidebar winner): drawn gear + label + trailing
-/// chevron; active state is the neutral raised fill, never a coloured dot.
-fn settings_row(s: &State) -> El {
-    let active = s.page == Page::Settings;
-    let mut r = el()
-        .key("settings-row")
-        .role("button")
-        .label("Settings".to_string())
-        .w_full()
-        .h(34.0)
-        .px(10.0)
-        .radius(10.0)
-        .center_y()
-        .hover_fill(c(SURFACE))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP)
-        .on_press(move |st: &mut State| {
-            st.page = Page::Settings;
-        });
-    if active {
-        r = r.fill(c(SURFACE2));
-    }
-    let colour = if active { TEXT } else { TEXT3 };
-    // Alignment law (sidebar px16 + row px10): the gear sits in a 28 px
-    // box, the same box as the profile avatar, so both rows share the
-    // left edge x26 AND the optical centre x40; the label starts on the
-    // wot name column x64 (26 + 28 box + 10 gap), like the profile row.
-    r.child(settings_gear("settings-icon", colour))
-        .child(
-            text("Settings".to_string())
-                .key("settings-label")
-                .ml(10.0)
-                .font(body(13.0, if active { 600.0 } else { 500.0 }))
-                .color(if active { c(TEXT) } else { c(TEXT2) })
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(nav_icon(NavIcon::Chevron, "settings-chevron", TEXT3))
 }
 
 /// Expanded-set key for the chat-header overflow (`…`) menu. The
@@ -7497,15 +7703,17 @@ where
 }
 
 /// Chat-header overflow menu (winner): one card of icon+label rows
-/// (Memory, Skills, MCP, Persona) separated by hairlines, POP-entering
-/// when the `…` button toggles it. Every press closes the menu and acts:
-/// pages navigate, Persona opens the existing wot-admin modal flow.
+/// (Memory, Skills, MCP, Persona, Settings) separated by hairlines,
+/// POP-entering when the `…` button toggles it. Every press closes
+/// the menu and acts: pages navigate, Persona opens the existing
+/// wot-admin modal flow.
 fn overflow_menu(persona_bot: &str) -> El {
-    let items: [(&str, NavIcon, Option<Page>); 4] = [
+    let items: [(&str, NavIcon, Option<Page>); 5] = [
         ("Memory", NavIcon::Memory, Some(Page::Memory)),
         ("Skills", NavIcon::Skills, Some(Page::Skills)),
         ("MCP", NavIcon::Mcp, Some(Page::Mcp)),
         ("Persona", NavIcon::Persona, None),
+        ("Settings", NavIcon::Gear, Some(Page::Settings)),
     ];
     let mut menu = col()
         .key("header-menu")
@@ -7568,6 +7776,68 @@ fn overflow_menu(persona_bot: &str) -> El {
     )
 }
 
+/// Profile popup: the overflow card's styling with a single Settings
+/// row, POP-entering above the profile row when the row toggles it.
+/// Pressing Settings closes both header menus (the profile menu and
+/// the overflow menu, mutually exclusive with this one) and navigates.
+fn profile_menu() -> El {
+    let card = col()
+        .key("profile-menu")
+        .w(220.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(12.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .motion(motion::POP)
+        .enter_in_instant()
+        .child(
+            el().key("profile-menu-Settings")
+                .role("button")
+                .label("Settings".to_string())
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .radius(8.0)
+                .center_y()
+                .hover_fill(c(BUBBLE_BOT))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(move |st: &mut State| {
+                    st.expanded.remove(PROFILE_MENU_KEY);
+                    st.expanded.remove(HEADER_MENU_KEY);
+                    st.page = Page::Settings;
+                })
+                .child(nav_icon(NavIcon::Gear, "profile-menu-icon-Settings", TEXT3))
+                .child(
+                    text("Settings".to_string())
+                        .ml(8.0)
+                        .font(body(13.0, 500.0))
+                        .color(c(TEXT2))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
+    // Outside press closes (non-blocking). The trigger — the profile
+    // row — sits BELOW the card (the card floats above it), so exempt
+    // the row band under the card; the row's own toggle stays the only
+    // closer there.
+    dismiss_keys_outside(
+        card,
+        |p: PointerEvent| p.y > p.h && p.y < p.h + 64.0 && p.x >= 0.0 && p.x <= p.w + 16.0,
+        vec![PROFILE_MENU_KEY.to_string()],
+    )
+}
+
+/// Expanded-set keys for the header overflow menu and the profile
+/// popup. The two menus are mutually exclusive: opening either one
+/// removes the other's key (and a menu item press removes its own).
+const PROFILE_MENU_KEY: &str = "profile-menu-open";
+
 /// Expanded-set key for the floating centre-pill bot menu (closed by
 /// default; cleared on every draft/session switch — `open_bot`,
 /// `new_chat`, `open_session_by_id`).
@@ -7589,6 +7859,11 @@ fn close_centre_menu(s: &mut State) {
 /// already focused so typing searches at once) or close and hand
 /// typing back to the composer.
 fn toggle_centre_menu(s: &mut State) {
+    // Defence in depth: the pill is interactive only in a draft (a
+    // started session's bot is fixed), so a stray press there is a no-op.
+    if !matches!(s.sel, Sel::Draft) {
+        return;
+    }
     if s.expanded.contains(CENTRE_BOT_MENU_KEY) {
         close_centre_menu(s);
         s.draft.focused = true;
@@ -7665,10 +7940,11 @@ fn centre_menu_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Centre-pill menu selection. In draft it sets the bot the next chat
-/// starts with. In a started session the session's bot is fixed, so
-/// picking the current bot only closes the menu, while picking another
-/// bot starts a NEW draft chat preselected with it (the `new_chat`
-/// transition, never a mutation of the current session).
+/// starts with. In a started session the session's bot is fixed and
+/// the pill is static, so selection there is unreachable — and if it
+/// somehow fires it is a no-op beyond closing the menu: it never
+/// creates a draft or repoints the next chat (switching bots is the
+/// sidebar's job, via `open_bot`).
 fn select_centre_bot(s: &mut State, bot_id: &str) {
     close_centre_menu(s);
     // The search field held focus while the menu was open; typing
@@ -7677,22 +7953,7 @@ fn select_centre_bot(s: &mut State, bot_id: &str) {
     if matches!(s.sel, Sel::Draft) {
         s.draft_bot = bot_id.to_string();
         s.selected_bot = bot_id.to_string();
-        return;
     }
-    if s.display_bot() == bot_id {
-        return;
-    }
-    s.draft_bot = bot_id.to_string();
-    s.selected_bot = bot_id.to_string();
-    s.sel = Sel::Draft;
-    s.editing = None;
-    close_panels(s);
-    // Session switch: a one-shot model/effort never carries over.
-    s.draft_model = None;
-    s.draft_effort = None;
-    s.popup_sel = None;
-    s.popup_dismissed = None;
-    s.recall_back = None;
 }
 
 /// Toggle `key` in `s.expanded`; returns the new open state.
@@ -7957,6 +8218,10 @@ fn open_panel(s: &mut State, key: &str) {
     if key == MODELS_PANEL_KEY {
         reset_model_search(s);
         s.model_query.focused = true;
+        // Load the saved defaults first (the picker must not depend on
+        // Settings having been opened), sanitizing the saved/one-shot
+        // effort for the effective model.
+        settings_page::reload_saved_defaults(s);
         request_models(s);
     }
     if key == USAGE_PANEL_KEY {
@@ -7974,9 +8239,34 @@ fn panel_is_open(s: &State) -> bool {
     s.expanded.contains(MODELS_PANEL_KEY) || s.expanded.contains(USAGE_PANEL_KEY)
 }
 
-/// Effective saved-default model (settings text, else the built-in
-/// kimi-k3 fallback the settings page documents).
+/// The daemon-broadcast default model (`BotInfo.model_role_default`):
+/// the default bot's value, else the `default_bot()` bot's, else the
+/// first non-empty. `None` when no bot carries one (demo seed / old
+/// daemon / not yet listed).
+fn daemon_default_model(s: &State) -> Option<String> {
+    let pick = |b: &Bot| {
+        let t = b.model_role_default.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    s.bots
+        .iter()
+        .find(|b| b.is_default)
+        .and_then(pick)
+        .or_else(|| s.bot(&s.default_bot()).and_then(pick))
+        .or_else(|| s.bots.iter().find_map(pick))
+}
+
+/// Effective saved-default model, in precedence order: the daemon's
+/// `BotInfo.model_role_default` (always the saved truth, refreshed on
+/// every `list_bots` poll), then the locally loaded settings text,
+/// else the built-in kimi-k3 fallback the settings page documents.
+/// Picker chosen/first/Default-badge all derive from this, so a chat
+/// opened before Settings ever was shows the saved model, not the
+/// fallback.
 fn effective_default_model(s: &State) -> String {
+    if let Some(m) = daemon_default_model(s) {
+        return m;
+    }
     let t = s.settings.default_model.text.trim();
     if t.is_empty() {
         "kimi-k3".to_string()
@@ -8775,7 +9065,10 @@ fn root_preview_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         if settings_keys.iter().any(|k| s.expanded.remove(*k)) {
             return true;
         }
-        return s.expanded.remove(HEADER_MENU_KEY);
+        return s.expanded.remove(HEADER_MENU_KEY) || s.expanded.remove(PROFILE_MENU_KEY);
+    }
+    if s.expanded.remove(PROFILE_MENU_KEY) {
+        return true;
     }
     if s.expanded.remove(HEADER_MENU_KEY) {
         return true;
@@ -10180,15 +10473,19 @@ fn usage_go_unavailable_row(line: &str) -> El {
 }
 
 /// Floating centre pill (the only bot identity in active chat): the
-/// display bot's own 20px face, name 13/600 and a drawn chevron in a
-/// SURFACE2 hairline pill (radius full, px10, subtle shadow). Press
-/// toggles a 240px menu under the pill: a focused search field on top
-/// (typing filters at once; Enter opens the selection, arrows move
-/// it — `centre_menu_on_key`), then the matching bots (24px
-/// own-accent face, name, muted status; current row raised SURFACE2,
-/// keyboard-selected row ringed). Selection goes through
-/// `select_centre_bot`: draft sets the next chat's bot; in a session
-/// another bot starts a new draft chat.
+/// display bot's own 20px face and name 13/600 in a SURFACE2 hairline
+/// pill (radius full, px10, subtle shadow). Only a draft is
+/// interactive — the bot a new chat starts with can still be picked,
+/// so there the pill carries a drawn chevron and a press toggles a
+/// 240px menu under it: a focused search field on top (typing filters
+/// at once; Enter opens the selection, arrows move it —
+/// `centre_menu_on_key`), then the matching bots (24px own-accent
+/// face, name, muted status; current row raised SURFACE2,
+/// keyboard-selected row ringed), via `select_centre_bot`. In a
+/// started session the bot is fixed, so the same pill is static:
+/// no chevron, no button role, no press — avatar and name only,
+/// whatever the session kind (persistent, chat, sub/job all alike,
+/// keyed off `Sel`, not `kind`).
 /// Returns None when there are no bots to pick.
 fn centre_bot_pill(s: &State) -> Option<El> {
     let cur_id = s.display_bot();
@@ -10198,10 +10495,10 @@ fn centre_bot_pill(s: &State) -> Option<El> {
         .enumerate()
         .find(|(_, b)| b.id == cur_id)
         .or_else(|| s.bots.iter().enumerate().next())?;
-    let open = s.expanded.contains(CENTRE_BOT_MENU_KEY);
-    let pill = el()
+    let interactive = matches!(s.sel, Sel::Draft);
+    let open = interactive && s.expanded.contains(CENTRE_BOT_MENU_KEY);
+    let mut pill = el()
         .key("centre-bot-pill")
-        .role("button")
         .label(prettify(&cur.id))
         .h(32.0)
         .px(10.0)
@@ -10211,20 +10508,24 @@ fn centre_bot_pill(s: &State) -> Option<El> {
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .shadow(2.0, 8.0, c("#00000055"))
-        .hover_fill(c(BUBBLE_BOT))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
-        .preserve_focus_on_press(true)
-        .on_press(move |st: &mut State| toggle_centre_menu(st))
         .child(avatar(cur, 20.0, cur_idx, cur.status == "running"))
         .child(
             text(prettify(&cur.id))
                 .font(body(13.0, 600.0))
                 .color(c(TEXT))
                 .shrink(),
-        )
-        .child(centre_chevron("centre-bot-chevron", open));
+        );
+    if interactive {
+        pill = pill
+            .role("button")
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .preserve_focus_on_press(true)
+            .on_press(move |st: &mut State| toggle_centre_menu(st))
+            .child(centre_chevron("centre-bot-chevron", open));
+    }
     // The pill hugs its content and the menu card sits under it in-flow.
     let mut wrap = col().key("centre-bot-switcher").center().child(pill);
     if open {
@@ -10720,9 +11021,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .child(middle),
     );
     // Pinned footer (solid fill, painted after the scroller): hairline,
-    // Library icon row, Settings row, then the user/profile row. Daemon
-    // status lives only as the profile row's sublabel (dot + word, with
-    // a tiny Retry only while disconnected) — there is no banner box.
+    // Library icon row, then the user/profile row. Daemon status lives
+    // only as the profile row's sublabel (dot + word, with a tiny
+    // Retry only while disconnected) — there is no banner box.
     // It can never scroll away.
     let mut footer = col()
         .key("sidebar-footer")
@@ -10761,6 +11062,8 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     };
     let daemon_line = daemon_status_line(s.connected, &s.daemon_version, &s.conn_label);
     let daemon_dot = if s.connected { GREEN_OK } else { AMBER };
+    let profile_open = s.expanded.contains(PROFILE_MENU_KEY);
+    let user_name_label = user_name.clone();
     // Name line carries the tiny Retry at its right end (only while
     // disconnected): keeping it off the status line lets the full
     // "Daemon not reachable" word fit under the name at this width.
@@ -10805,12 +11108,23 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 ),
         );
     }
-    let user_row = row()
+    // Whole profile row is the button: toggling its popup. Opening
+    // removes the overflow menu's key (the two menus are mutually
+    // exclusive). The nested daemon Retry keeps its own press — a
+    // nested button inside a row button wins, as chat-delete does.
+    let mut user_row = row()
         .key("user-row")
+        .role("button")
+        .label(user_name_label)
         .w_full()
         .mt(6.0)
         .px(10.0)
         .center_y()
+        .on_press(move |st: &mut State| {
+            if toggle_expanded_key(st, PROFILE_MENU_KEY) {
+                st.expanded.remove(HEADER_MENU_KEY);
+            }
+        })
         .child(
             el().key("user-avatar")
                 .size(28.0, 28.0)
@@ -10853,7 +11167,12 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                         ),
                 ),
         );
-    footer = footer.child(settings_row(s).mt(8.0)).child(user_row);
+    if profile_open {
+        // Out-of-flow above the profile row: the popup never pushes
+        // footer (or any other) layout.
+        user_row = user_row.child(profile_menu().absolute(0.0, -50.0));
+    }
+    footer = footer.child(user_row);
     side = side.child(footer);
 
     // ---- main
@@ -10873,7 +11192,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // chat view — header-left is intentionally empty on Chat; bot
     // identity lives only in the floating centre pill over the
     // transcript. The single trailing `…` button at right opens the
-    // overflow menu (Memory / Skills / MCP / Persona). The old
+    // overflow menu (Memory / Skills / MCP / Persona / Settings). The old
     // permanent header pills are gone. On other pages the header
     // just carries the page title.
     let header_left: El = if matches!(s.page, Page::Chat | Page::Settings | Page::Memory) {
@@ -10976,6 +11295,8 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     .motion(motion::SNAP)
                     .on_press(move |st: &mut State| {
                         if !st.expanded.remove(&menu_toggle) {
+                            // Opening the ⋯ menu closes the profile popup.
+                            st.expanded.remove(PROFILE_MENU_KEY);
                             st.expanded.insert(menu_toggle.clone());
                         }
                     })
@@ -11868,6 +12189,12 @@ fn main() {
             ("blob-http", |s: &mut State| {
                 expressions_scene_set(s, Some("http {\"url\":\"https://x.dev\"}"), 0)
             }),
+            // Web search vs http (docs/built-blob-websearch/): the
+            // chat face runs `websearch`; sidebar set 1 keeps data-bot
+            // on http's globe for contrast.
+            ("blob-websearch", |s: &mut State| {
+                expressions_scene_set(s, Some("websearch {\"query\":\"rust gui\"}"), 1)
+            }),
             ("blob-mcp", |s: &mut State| {
                 expressions_scene_set(s, Some("mcp__github__list_issues {}"), 0)
             }),
@@ -11945,6 +12272,16 @@ fn main() {
                 }
             }),
             ("settings", |s: &mut State| s.page = Page::Settings),
+            // Danger-zone proof frame (docs/built-wipe/settings-danger.png):
+            // General tab, confirm panel open with the word typed (armed).
+            // last_page bookkeeping stops poll's on-open reset from closing it.
+            ("settings-danger", |s: &mut State| {
+                s.page = Page::Settings;
+                s.settings.wipe_open = true;
+                s.settings.wipe_text = TextEdit::new("DELETE");
+                s.last_page = Page::Settings;
+                s.last_page_bot = s.display_bot();
+            }),
             ("memory", |s: &mut State| s.page = Page::Memory),
             // Memory variant M3 (master-detail) proof frames
             // (docs/built-memory/m3-*.png): main = first fact selected,
@@ -11986,7 +12323,12 @@ fn main() {
             // (docs/built8/overflow-popup.png): pinned popup proof.
             ("overflow-popup", |s: &mut State| {
                 s.sel = Sel::Session("demo-launch".into());
-                s.expanded.insert("header-menu-open".into());
+                s.expanded.insert(HEADER_MENU_KEY.into());
+            }),
+            // Profile popup open above the footer profile row
+            // (docs/built-settings-relocation/): Settings inside it.
+            ("profile-menu", |s: &mut State| {
+                s.expanded.insert(PROFILE_MENU_KEY.into());
             }),
         ],
         setup: Some(setup),
@@ -12138,6 +12480,151 @@ mod tests {
     }
 
     #[test]
+    fn confirm_wipe_sends_once_and_its_ack_resets_local_state() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        let mut s = demo_state();
+        assert!(!s.sessions.is_empty(), "demo seed has sessions to clear");
+        let (mine, peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        *s.writer.lock().unwrap() = Some(mine);
+        s.settings.wipe_open = true;
+        s.settings.wipe_text = TextEdit::new("DELETE");
+        s.page = Page::Settings;
+        settings_page::confirm_wipe(&mut s);
+        assert!(s.settings.wipe_busy, "confirm marks the wipe in flight");
+        assert_eq!(s.pending.len(), 1);
+        let req_id = s.pending.keys().next().unwrap().clone();
+        assert_eq!(s.pending[&req_id].0, "wipe_all");
+
+        // Exactly one wire line, carrying the wipe op under our req_id.
+        let mut reader = BufReader::new(peer);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(sent["op"]["type"], "wipe_all_data", "{sent}");
+        assert_eq!(sent["req_id"], req_id, "{sent}");
+
+        // A second press while busy sends nothing more.
+        let seq = s.req_seq;
+        settings_page::confirm_wipe(&mut s);
+        assert_eq!(s.req_seq, seq, "busy confirm must not resend");
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let mut extra = String::new();
+        assert!(
+            matches!(reader.read_line(&mut extra), Ok(0) | Err(_)),
+            "no second send: {extra:?}"
+        );
+
+        // The ack folds into a fresh default-wot chat home.
+        assert!(apply_message(
+            &mut s,
+            &serde_json::json!({ "type": "ack", "req_id": req_id })
+        ));
+        assert!(s.sessions.is_empty(), "sessions cleared");
+        assert!(matches!(s.sel, Sel::Draft));
+        assert_eq!(s.page, Page::Chat);
+        assert_eq!(s.bots.len(), 1);
+        assert_eq!(s.bots[0].id, "default");
+        assert!(s.bots[0].is_default);
+        assert_eq!(s.selected_bot, "default");
+        assert_eq!(s.draft_bot, "default");
+        assert!(!s.settings.wipe_busy && !s.settings.wipe_open);
+        assert_eq!(s.settings.wipe_text.text, "");
+        assert!(
+            s.error_note.contains("Everything deleted. Fresh start."),
+            "{}",
+            s.error_note
+        );
+        assert!(s.pending.is_empty(), "wipe tracking consumed");
+    }
+
+    #[test]
+    fn wipe_error_reply_unbusies_the_danger_zone() {
+        let mut s = demo_state();
+        s.pending
+            .insert("rq1".into(), ("wipe_all".to_string(), String::new()));
+        s.settings.wipe_busy = true;
+        s.settings.wipe_open = true;
+        assert!(apply_message(
+            &mut s,
+            &serde_json::json!({ "type": "error", "req_id": "rq1", "code": "internal", "message": "disk error" })
+        ));
+        assert!(!s.settings.wipe_busy, "a failed wipe must not stick busy");
+        assert!(
+            s.settings.status.contains("disk error"),
+            "footer status: {}",
+            s.settings.status
+        );
+        assert!(s.settings.status_error);
+        assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn settings_general_renders_the_danger_zone_with_its_scope_copy() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("settings-danger-zone").is_some(),
+            "danger card renders on General"
+        );
+        let title = element_text(&r, "settings-danger-title").unwrap_or_default();
+        assert!(title.contains("Debug: delete everything"), "title: {title}");
+        // The scope copy renders as wrapping rich text (no plain `.text`
+        // for the harness to read); its wording is pinned by the pure
+        // `wipe_copy_states_the_full_scope_and_what_is_kept` test, so here
+        // presence of both lines is the render assertion.
+        assert!(
+            r.find("settings-danger-deleted").is_some(),
+            "deleted-scope copy renders"
+        );
+        assert!(
+            r.find("settings-danger-kept").is_some(),
+            "kept-scope copy renders"
+        );
+        assert!(
+            settings_page::WIPE_DELETED_COPY.contains("vault secret")
+                && settings_page::WIPE_KEPT_COPY.contains("sign-in"),
+            "scope constants wired into the card"
+        );
+        assert!(
+            r.find("settings-wipe-open").is_some(),
+            "opener button present while the panel is closed"
+        );
+        assert!(
+            r.find("settings-wipe-confirm").is_none(),
+            "no confirm button before the panel opens"
+        );
+
+        // Opening the panel reveals the typed-confirm field and both
+        // actions (the confirm enable gate itself is unit-tested via
+        // `wipe_confirm_ready` / `confirm_wipe`).
+        r.update(|s, _| {
+            s.settings.wipe_open = true;
+        });
+        for _ in 0..5 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("settings-wipe-text").is_some(), "confirm field");
+        assert!(r.find("settings-wipe-confirm").is_some(), "confirm button");
+        assert!(r.find("settings-wipe-cancel").is_some(), "cancel button");
+        assert!(
+            r.find("settings-wipe-explain").is_some(),
+            "destructive explanation renders"
+        );
+    }
+
+    #[test]
     fn longest_effort_ladder_fits_basics_card() {
         fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
             r.elements()
@@ -12209,6 +12696,194 @@ mod tests {
         assert!(
             track[0] >= card[0] - 0.5 && track[0] + track[2] <= card[0] + card[2] + 0.5,
             "effort segments {track:?} fit basics card {card:?}"
+        );
+    }
+
+    #[test]
+    fn general_section_renders_editable_default_model_and_wot() {
+        // Regression ("Settings > General: I cannot change the default
+        // model or the default wot"): General used to render plain-text
+        // values only. It must render the same enabled dropdown pills
+        // as Basics — model pick is Save-gated and resets an effort the
+        // new model doesn't offer; wot pill opens its menu.
+        fn entry(id: &str, efforts: &[&str]) -> ModelEntry {
+            ModelEntry {
+                id: id.to_string(),
+                efforts: efforts.iter().map(|s| s.to_string()).collect(),
+                reasoning: true,
+                context: Some(1_000_000),
+                has_metadata: true,
+            }
+        }
+        fn settle(r: &mut Runtime<State>) {
+            for _ in 0..30 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} present"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        // Enter Settings on Basics first, let the on-open load settle,
+        // then set the fields (the load would overwrite them from disk).
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+            s.expanded.insert("settings-rail/sel/Basics".to_string());
+        });
+        settle(&mut r);
+        r.update(|s, _| {
+            s.models = vec![
+                entry("deepseek-v4.1-flash", &["low", "high", "max"]),
+                entry("kimi-k3", &[]),
+            ];
+            s.settings.default_model.text = "kimi-k3".to_string();
+            s.settings.default_effort = Some("medium".to_string());
+        });
+        settle(&mut r);
+        // Switch rail to General (also fires request_models there).
+        tap(&mut r, "settings-rail-general");
+        settle(&mut r);
+        assert!(
+            r.find("settings-val-model").is_some(),
+            "General renders the model pill"
+        );
+        assert!(
+            r.find("settings-val-wot").is_some(),
+            "General renders the wot pill"
+        );
+        // Enabled model pill: tapping opens its menu (current model
+        // first, Flash second).
+        tap(&mut r, "settings-val-model");
+        settle(&mut r);
+        assert!(
+            r.find("settings-model-menu/opt-1").is_some(),
+            "model menu opens on General"
+        );
+        tap(&mut r, "settings-model-menu/opt-1");
+        settle(&mut r);
+        assert_eq!(
+            r.state.settings.default_model.text, "deepseek-v4.1-flash",
+            "picking on General sets the (unsaved) default model"
+        );
+        assert_eq!(
+            r.state.settings.default_effort, None,
+            "medium resets to Auto for DeepSeek Flash"
+        );
+        // Enabled wot pill: tapping opens its menu.
+        tap(&mut r, "settings-val-wot");
+        settle(&mut r);
+        assert!(
+            r.find("settings-wot-menu/opt-0").is_some(),
+            "wot menu opens on General"
+        );
+    }
+
+    #[test]
+    fn rail_selection_pill_flies_behind_basics_label() {
+        // Regression ("Basic text disappears"): the rail sel-pill's matched
+        // flight lifted above the whole window, painting over the Basics
+        // icon+label for ~1s. `matched_in_place` keeps the flight in the
+        // destination's paint order, behind the label row painted after it.
+        use rune::render::{KIND_GLYPH, KIND_RECT};
+        fn basics_label_rect(r: &Runtime<State>) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| {
+                    !e.exiting
+                        && e.text.as_deref() == Some("Basics")
+                        && e.path.contains("settings-rail-basics")
+                })
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("Basics rail label present"))
+        }
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        // Open Settings on General (no rail/sel entry -> General default)
+        // and let the on-open load settle.
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        // (a) The Basics label is in the tree before the click.
+        let _ = basics_label_rect(&r);
+        let basics_item = rect_of(&r, "settings-rail-basics");
+        let (x, y) = r
+            .find("settings-rail-basics")
+            .expect("basics rail pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        // One step into the flight.
+        r.frame(1.0 / 60.0);
+        // (a) ... and still present mid-flight.
+        let label = basics_label_rect(&r);
+        // The destination pill's presented rect is still en route (not
+        // landed on Basics), so the instance below is the flying pill,
+        // not the static hover rect already sitting at the destination.
+        let pill = r
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some("sel-pill")
+                    && e.path.ends_with("settings-rail-basics/sel-pill")
+            })
+            .unwrap_or_else(|| panic!("rail sel-pill present mid-flight"))
+            .rect;
+        assert!(
+            pill[1] < basics_item[1] - 1.0,
+            "pill still flying toward Basics: pill {pill:?} basics item {basics_item:?}"
+        );
+        // (b) Instance render order: the flying BUBBLE_BOT rect emits
+        // before the first Basics glyph. Instances are device px.
+        let scale = r.env.scale;
+        let want = 0x2a as f32 / 255.0; // BUBBLE_BOT #2a2a2a
+        let pill_idx = r
+            .instances
+            .iter()
+            .position(|q| {
+                if q.params[1] != KIND_RECT {
+                    return false;
+                }
+                let a = q.fill[3].max(1e-4);
+                (q.fill[0] / a - want).abs() < 0.05
+                    && (q.fill[1] / a - want).abs() < 0.05
+                    && (q.fill[2] / a - want).abs() < 0.05
+                    && (q.rect[0] - pill[0] * scale).abs() < 2.0
+                    && (q.rect[1] - pill[1] * scale).abs() < 2.0
+                    && (q.rect[2] - pill[2] * scale).abs() < 2.0
+                    && (q.rect[3] - pill[3] * scale).abs() < 2.0
+            })
+            .unwrap_or_else(|| panic!("flying pill rect emitted at presented {pill:?}"));
+        let glyph_idx = r
+            .instances
+            .iter()
+            .position(|q| {
+                q.params[1] == KIND_GLYPH
+                    && q.rect[0] < (label[0] + label[2]) * scale
+                    && q.rect[0] + q.rect[2] > label[0] * scale
+                    && q.rect[1] < (label[1] + label[3]) * scale
+                    && q.rect[1] + q.rect[3] > label[1] * scale
+            })
+            .expect("Basics glyphs emitted mid-flight");
+        assert!(
+            pill_idx < glyph_idx,
+            "in-place pill ({pill_idx}) must emit before Basics glyphs ({glyph_idx})"
         );
     }
 
@@ -12797,6 +13472,14 @@ mod tests {
         assert_eq!(tool_step_phrase("http"), "Using the web");
         assert_eq!(
             tool_step_phrase(&label(
+                "websearch",
+                serde_json::json!({"query": "secret launch plans"})
+            )),
+            "Searching the web"
+        );
+        assert_eq!(tool_step_phrase("websearch"), "Searching the web");
+        assert_eq!(
+            tool_step_phrase(&label(
                 "mcp__github__search_code",
                 serde_json::json!({"q": "x"})
             )),
@@ -13002,6 +13685,14 @@ mod tests {
             (
                 label("secret", serde_json::json!({"action": "request"})),
                 "Using a secret",
+            ),
+            // websearch: fixed phrase, the query never appears.
+            (
+                label(
+                    "websearch",
+                    serde_json::json!({"query": "secret launch plans"}),
+                ),
+                "Searching the web",
             ),
             // unknown fallback: humanised tool name only, never the args.
             ("frobnicate now".to_string(), "Using frobnicate"),
@@ -13411,26 +14102,18 @@ mod tests {
             r.find("daemon-retry").is_some(),
             "disconnected demo shows the tiny profile-row Retry"
         );
-        // Leading edges (centre minus half the element): wot avatar 28,
-        // Settings gear box 28, profile avatar 28 — all on x26, so the
-        // gear and avatar optical centres coincide too.
+        // Settings is no longer a pinned footer row (it lives in the
+        // profile popup and the header overflow menu now).
+        assert!(r.find("settings-row").is_none(), "no Settings footer row");
+        // Leading edges (centre minus half the element): wot avatar 28
+        // and profile avatar 28 both sit on x26.
         let (wx, _) = r.find("avatar/launch-bot/28").expect("wot avatar");
-        let (sx, _) = r.find("settings-icon").expect("settings gear");
         let (px, _) = r.find("user-avatar").expect("profile avatar");
         let wot_left = wx - 14.0;
-        let settings_left = sx - 14.0;
         let profile_left = px - 14.0;
-        assert!(
-            (settings_left - wot_left).abs() < 3.0,
-            "settings gear left {settings_left} vs wot avatar left {wot_left}"
-        );
         assert!(
             (profile_left - wot_left).abs() < 3.0,
             "profile avatar left {profile_left} vs wot avatar left {wot_left}"
-        );
-        assert!(
-            (sx - px).abs() < 0.5,
-            "settings gear centre {sx} vs profile avatar centre {px}"
         );
         // Connected (fresh runtime: a direct state poke does not dirty
         // the live tree): still no banner, and no Retry button at all.
@@ -13602,6 +14285,43 @@ mod tests {
         r.state = st;
         r.frame(1.0 / 60.0);
         assert!(r.state.cur().unwrap().approvals.is_empty());
+    }
+
+    #[test]
+    fn for_session_button_only_when_session_approvable() {
+        fn set_approvable(s: &mut State, approvable: bool) {
+            if let Some(ses) = s.session_mut("demo-launch")
+                && let Some(a) = ses.approvals.first_mut()
+            {
+                // Real (non-demo) card: protocol decisions, no demo labels.
+                a.primary = None;
+                a.secondary = None;
+                a.session_approvable = approvable;
+            }
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        assert!(r.find("approval/demo-approval").is_some(), "approval card");
+        // Not session-approvable (MCP management, secret-carrying calls): the
+        // daemon would ignore "For session", so the card must not offer it.
+        r.update(|s, _| set_approvable(s, false));
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.find("approval-primary").is_some(),
+            "approve once still offered"
+        );
+        assert!(r.find("approval-deny").is_some(), "deny still offered");
+        assert!(
+            r.find("approval-session").is_none(),
+            "For session must be absent for non-approvable calls"
+        );
+        // Session-approvable: the button is there.
+        r.update(|s, _| set_approvable(s, true));
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.find("approval-session").is_some(),
+            "For session offered for approvable calls"
+        );
     }
 
     #[test]
@@ -13852,31 +14572,30 @@ mod tests {
             pos("centre-bot-pill") > pos("header") && pos("centre-bot-pill") > pos("stream-wrap"),
             "pill paints above header and transcript"
         );
-        // Still pressable at its (raised) centre: opens the centre menu,
-        // which hangs below the pill without covering the overflow
-        // button or clipping at the window top.
-        let overflow = rect_of(&r, "overflow-btn");
-        let (x, y) = r.find("centre-bot-pill").expect("pill pressable");
+        // Started session: the pill is static. A press at its aligned
+        // centre opens nothing — no chevron, menu or items, ever.
+        assert!(
+            r.find("centre-bot-chevron").is_none(),
+            "no chevron on a started session's pill"
+        );
+        let (x, y) = (pill[0] + pill[2] / 2.0, pill_cy);
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
         assert!(
-            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
-            "pill press at aligned centre opens the menu"
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "press at the aligned centre opens no menu in a session"
         );
-        for _ in 0..90 {
-            r.frame(1.0 / 60.0);
-        }
-        let menu = rect_of(&r, "centre-bot-menu");
-        let pill_bottom = pill[1] + pill[3];
+        assert!(r.find("centre-bot-menu").is_none(), "no menu card");
         assert!(
-            menu[1] >= pill_bottom - 1.0 && (menu[1] - (pill_bottom + 6.0)).abs() <= 1.0,
-            "menu hangs just under the pill: menu {menu:?} pill bottom {pill_bottom}"
+            r.find("centre-bot-item/launch-bot").is_none(),
+            "no menu items"
         );
-        assert!(menu[1] >= 0.0, "menu not clipped at window top: {menu:?}");
         assert!(
-            menu[0] + menu[2] <= overflow[0] || menu[1] >= overflow[1] + overflow[3],
-            "menu does not cover overflow button: menu {menu:?} overflow {overflow:?}"
+            r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("centre-bot-pill") && !e.exiting),
+            "static pill still present after the press"
         );
     }
 
@@ -14254,36 +14973,156 @@ mod tests {
     }
 
     #[test]
-    fn centre_pill_session_selection_starts_new_draft() {
-        // Session bot is fixed once started: selecting the current bot
-        // only closes the menu; another bot starts a new draft chat
-        // preselected with it and leaves the session untouched.
+    fn centre_pill_session_selection_is_noop() {
+        // Session bot is fixed once started and the pill is static
+        // there: selecting any bot (current or another) stays in the
+        // session and repoints nothing — no draft is created.
         let mut s = demo_state();
         assert!(matches!(s.sel, Sel::Session(_)), "demo starts in a session");
+        let sel_before = s.sel.clone();
         s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
         select_centre_bot(&mut s, "launch-bot");
-        assert!(
-            matches!(s.sel, Sel::Session(_)),
-            "same bot keeps the session"
-        );
+        assert_eq!(s.sel, sel_before, "same bot keeps the session");
         assert!(
             !s.expanded.contains(CENTRE_BOT_MENU_KEY),
             "same-bot press just closes the menu"
         );
         s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
         select_centre_bot(&mut s, "data-bot");
-        assert_eq!(s.sel, Sel::Draft, "other bot starts a new draft chat");
-        assert_eq!(s.draft_bot, "data-bot");
-        assert_eq!(s.selected_bot, "data-bot");
+        assert_eq!(s.sel, sel_before, "other bot stays in the session");
+        assert_eq!(s.draft_bot, "launch-bot", "next-chat bot unmoved");
+        assert_eq!(s.selected_bot, "launch-bot", "selected bot unmoved");
+        assert!(
+            !s.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "other-bot press just closes the menu"
+        );
         assert!(
             s.session("demo-launch")
                 .is_some_and(|x| x.bot == "launch-bot"),
             "the started session keeps its bot"
         );
+        // Toggle is likewise a no-op outside a draft.
+        toggle_centre_menu(&mut s);
+        assert!(
+            !s.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "pill toggle cannot open the menu in a session"
+        );
         // In draft, selection just repoints the next chat's bot.
-        select_centre_bot(&mut s, "media-bot");
+        s.sel = Sel::Draft;
+        select_centre_bot(&mut s, "data-bot");
         assert_eq!(s.sel, Sel::Draft);
+        assert_eq!(s.draft_bot, "data-bot");
+        assert_eq!(s.selected_bot, "data-bot");
+        select_centre_bot(&mut s, "media-bot");
         assert_eq!(s.draft_bot, "media-bot");
+    }
+
+    #[test]
+    fn centre_pill_interactive_only_in_draft() {
+        // Presence is read off the element tree (not `r.find`, which
+        // only sees pressable elements — a static pill has no press).
+        fn present(r: &Runtime<State>, key: &str) -> bool {
+            r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        }
+        fn any_item(r: &Runtime<State>) -> bool {
+            r.elements().iter().any(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("centre-bot-item/"))
+            })
+        }
+        fn runtime_for(sel: Sel, with_sub: bool) -> Runtime<State> {
+            let mut st = demo_state();
+            if with_sub {
+                let mut sub = st.session("demo-launch").expect("seed session").clone();
+                sub.id = "demo-sub-1".into();
+                sub.kind = Some("sub".into());
+                st.sessions.push(sub);
+            }
+            st.sel = sel;
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut r = Runtime::new(st, view, (1280.0, 800.0), env);
+            r.poll = Some(poll);
+            r.frame(0.0);
+            for _ in 0..5 {
+                r.frame(1.0 / 60.0);
+            }
+            r
+        }
+        // Draft: chevron present, press opens the menu with its items.
+        let mut r = runtime_for(Sel::Draft, false);
+        assert!(present(&r, "centre-bot-pill"), "draft pill present");
+        assert!(
+            present(&r, "centre-bot-chevron"),
+            "draft pill carries the dropdown chevron"
+        );
+        assert!(!present(&r, "centre-bot-menu"), "menu closed at start");
+        let (x, y) = r.find("centre-bot-pill").expect("draft pill pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "draft pill press opens the menu"
+        );
+        assert!(present(&r, "centre-bot-menu"), "draft menu mounted");
+        assert!(any_item(&r), "draft menu items mounted");
+        // Started sessions — persistent (kind None), started chat and
+        // sub alike: static pill, and a press at its centre opens
+        // nothing (no chevron, menu or items before or after).
+        for (label, id, with_sub) in [
+            ("persistent kind=None", "demo-launch", false),
+            ("started kind=chat", "demo-chat-1", false),
+            ("kind=sub", "demo-sub-1", true),
+        ] {
+            let mut r = runtime_for(Sel::Session(id.into()), with_sub);
+            assert!(
+                present(&r, "centre-bot-pill"),
+                "{label}: static pill present"
+            );
+            assert!(
+                !present(&r, "centre-bot-chevron"),
+                "{label}: no chevron"
+            );
+            assert!(!present(&r, "centre-bot-menu"), "{label}: no menu");
+            assert!(!any_item(&r), "{label}: no menu items");
+            let pill = r
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("centre-bot-pill") && !e.exiting)
+                .map(|e| e.rect)
+                .expect("pill rect");
+            let (x, y) = (pill[0] + pill[2] / 2.0, pill[1] + pill[3] / 2.0);
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+            assert!(
+                !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+                "{label}: press opens no menu"
+            );
+            assert!(
+                present(&r, "centre-bot-pill"),
+                "{label}: pill still present after press"
+            );
+            assert!(
+                !present(&r, "centre-bot-chevron"),
+                "{label}: still no chevron after press"
+            );
+            assert!(
+                !present(&r, "centre-bot-menu"),
+                "{label}: still no menu after press"
+            );
+            assert!(
+                !any_item(&r),
+                "{label}: still no menu items after press"
+            );
+        }
     }
 
     #[test]
@@ -14394,6 +15233,211 @@ mod tests {
         );
         assert!(r.find("header-menu").is_none(), "menu card gone");
         assert!(r.find("header-menu-row").is_none(), "pinned row gone");
+
+        // Settings is the last overflow item: back on Chat, reopen and
+        // press it — the generic item handler navigates and closes.
+        r.update(|s, _| s.page = Page::Chat);
+        r.frame(1.0 / 60.0);
+        let (x, y) = r.find("overflow-btn").expect("overflow button again");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains("header-menu-open"),
+            "overflow reopened"
+        );
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        let (x, y) = r.find("header-menu-Settings").expect("Settings menu item");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.page, Page::Settings, "Settings item navigates");
+        assert!(
+            !r.state.expanded.contains("header-menu-open"),
+            "Settings press closes the menu"
+        );
+        assert!(r.find("header-menu").is_none(), "menu card gone");
+    }
+
+    #[test]
+    fn profile_menu_opens_above_profile_row_and_navigates_to_settings() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        fn press(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile menu closed at rest"
+        );
+        assert!(r.find("profile-menu").is_none(), "no popup card at rest");
+        assert!(r.find("settings-row").is_none(), "no Settings footer row");
+        let footer_before = rect_of(&r, "sidebar-footer");
+        let library_before = rect_of(&r, "library-icons");
+        let user_before = rect_of(&r, "user-row");
+
+        // The nested Retry keeps its own press (chat-delete precedent
+        // for a button inside a row button): it reconnects, and does
+        // not toggle the profile popup around it.
+        press(&mut r, "daemon-retry");
+        assert!(
+            r.state.reconnect.load(std::sync::atomic::Ordering::SeqCst),
+            "Retry press ran request_reconnect"
+        );
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "Retry press does not toggle the profile menu"
+        );
+        assert!(r.find("profile-menu").is_none(), "no popup after Retry");
+
+        // Profile press opens the popup; a second press toggles it shut.
+        press(&mut r, "user-row");
+        assert!(
+            r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile press opens the popup"
+        );
+        assert!(r.find("profile-menu").is_some(), "popup card mounted");
+        assert!(
+            r.find("profile-menu-Settings").is_some(),
+            "Settings item mounted in the popup"
+        );
+        assert!(
+            r.find("profile-menu-icon-Settings").is_some(),
+            "Settings item carries the 16px gear icon"
+        );
+        press(&mut r, "user-row");
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "second profile press toggles the popup shut"
+        );
+        assert!(r.find("profile-menu").is_none(), "popup card gone");
+
+        // Reopen and settle: the card sits above the profile row with
+        // the footer rows exactly where they were (zero layout shift).
+        press(&mut r, "user-row");
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        let card = rect_of(&r, "profile-menu");
+        assert!(
+            card[1] < user_before[1],
+            "popup card above the profile row: {card:?} vs {user_before:?}"
+        );
+        assert!(
+            card[1] + card[3] <= user_before[1] + 1.0,
+            "popup card bottom clears the profile row top: {card:?}"
+        );
+        assert!((card[2] - 220.0).abs() < 1.0, "popup width 220: {card:?}");
+        assert_eq!(
+            rect_of(&r, "sidebar-footer"),
+            footer_before,
+            "footer unmoved with the popup open"
+        );
+        assert_eq!(
+            rect_of(&r, "library-icons"),
+            library_before,
+            "Library row unmoved with the popup open"
+        );
+        assert_eq!(
+            rect_of(&r, "user-row"),
+            user_before,
+            "profile row unmoved with the popup open"
+        );
+
+        // Mutual exclusion, both directions: opening the ⋯ menu
+        // closes the profile popup, and vice versa.
+        press(&mut r, "overflow-btn");
+        assert!(
+            r.state.expanded.contains("header-menu-open"),
+            "overflow press opens its menu"
+        );
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "opening the overflow menu closes the profile popup"
+        );
+        assert!(r.find("profile-menu").is_none(), "profile card gone");
+        press(&mut r, "user-row");
+        assert!(
+            r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile press reopens the popup"
+        );
+        assert!(
+            !r.state.expanded.contains("header-menu-open"),
+            "opening the profile popup closes the overflow menu"
+        );
+        assert!(r.find("header-menu").is_none(), "overflow card gone");
+
+        // The Settings item navigates and closes both menu keys.
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        press(&mut r, "profile-menu-Settings");
+        assert_eq!(r.state.page, Page::Settings, "Settings item navigates");
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "Settings press closes the profile popup"
+        );
+        assert!(
+            !r.state.expanded.contains("header-menu-open"),
+            "Settings press leaves the overflow menu closed"
+        );
+        assert!(r.find("profile-menu").is_none(), "popup card gone");
+    }
+
+    #[test]
+    fn profile_menu_closes_on_outside_press_and_root_escape() {
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        tap(&mut r, "user-row");
+        assert!(
+            r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile press opens the popup"
+        );
+        // Outside press on a sidebar bot row: the popup dismisses AND
+        // the row's own action still runs (non-blocking observer).
+        tap(&mut r, "botrow/data-bot");
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "outside press dismisses the profile popup"
+        );
+        assert!(r.find("profile-menu").is_none(), "popup card gone");
+        assert_eq!(r.state.draft_bot, "data-bot", "target below still acted");
+        // Root Escape fallback closes it too (composer focused, so the
+        // key reaches the root preview hook).
+        tap(&mut r, "user-row");
+        assert!(
+            r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile press reopens the popup"
+        );
+        r.update(|_s, tx| tx.focus("composer", false));
+        r.frame(1.0 / 60.0);
+        composer_key(&mut r, Key::Escape);
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "root Escape closes the profile popup"
+        );
+        assert!(r.find("profile-menu").is_none(), "popup card gone");
     }
 
     #[test]
@@ -15949,6 +16993,90 @@ mod tests {
     }
 
     #[test]
+    fn picker_default_comes_from_botinfo_when_settings_never_loaded() {
+        // Regression ("New chat → /models shows Kimi K3 as default even
+        // though Settings shows DeepSeek"): the daemon broadcasts the
+        // saved model in BotInfo.model_role_default on every list_bots,
+        // but the desktop Bot used to discard it, so the picker fell
+        // back to kimi-k3 until Settings was opened. With EMPTY local
+        // settings text, the BotInfo value must drive effective/chosen/
+        // first (and thereby the Default badge, which compares to
+        // effective in `models_panel`).
+        let mut s = demo_state();
+        assert!(s.settings.default_model.text.is_empty());
+        apply_bots(
+            &mut s,
+            &[serde_json::json!({
+                "id": "default",
+                "model_role_default": "deepseek-v4.1-flash",
+                "agents_md": "",
+                "is_default": true
+            })],
+        );
+        assert_eq!(
+            effective_default_model(&s),
+            "deepseek-v4.1-flash",
+            "BotInfo wins over empty settings text"
+        );
+        assert_eq!(picker_chosen_model(&s), "deepseek-v4.1-flash");
+        assert_eq!(
+            model_picker_options(&s)[0],
+            "deepseek-v4.1-flash",
+            "picker lists the effective default first"
+        );
+        // BotInfo still wins over a (stale/unloaded) settings text.
+        s.settings.default_model.text = "kimi-k3".to_string();
+        assert_eq!(effective_default_model(&s), "deepseek-v4.1-flash");
+        // Without a BotInfo value, the settings text is the fallback…
+        let mut s2 = demo_state();
+        s2.settings.default_model.text = "glm-5.4".to_string();
+        assert_eq!(effective_default_model(&s2), "glm-5.4");
+        // …and with neither, the built-in kimi-k3.
+        let s3 = demo_state();
+        assert_eq!(effective_default_model(&s3), "kimi-k3");
+    }
+
+    #[test]
+    fn opening_picker_before_settings_reloads_and_sanitizes_effort() {
+        // `open_panel` reloads the saved defaults before asking for
+        // models, so the armed picker effort is sanitized against the
+        // effective (Flash, via BotInfo) model even though Settings was
+        // never opened: xhigh drops to Auto, high is kept. BotInfo
+        // precedence makes this independent of the on-disk file the
+        // reload reads.
+        let mut s = demo_state();
+        apply_bots(
+            &mut s,
+            &[serde_json::json!({
+                "id": "default",
+                "model_role_default": "deepseek-v4.1-flash",
+                "agents_md": "",
+                "is_default": true
+            })],
+        );
+        s.models = vec![ModelEntry {
+            id: "deepseek-v4.1-flash".to_string(),
+            efforts: vec!["low".to_string(), "high".to_string(), "max".to_string()],
+            reasoning: true,
+            context: Some(1_000_000),
+            has_metadata: true,
+        }];
+        s.draft_effort = Some("xhigh".to_string());
+        open_panel(&mut s, MODELS_PANEL_KEY);
+        assert_eq!(
+            s.draft_effort, None,
+            "xhigh not offered by Flash resets to Auto on picker open"
+        );
+        s.draft_effort = Some("high".to_string());
+        open_panel(&mut s, MODELS_PANEL_KEY);
+        assert_eq!(
+            s.draft_effort.as_deref(),
+            Some("high"),
+            "supported high kept on picker open"
+        );
+    }
+
+    #[test]
     fn send_clears_one_shot_model_and_effort() {
         let mut s = demo_state();
         s.draft = TextEdit::new("hello there");
@@ -16326,9 +17454,10 @@ mod tests {
             r.frame(1.0 / 60.0);
             r.frame(1.0 / 60.0);
         }
-        // Picker order: effective default (kimi-k3) first, then the
-        // daemon list deduped: [kimi-k3, deepseek-v4.1-flash,
-        // deepseek-v4-pro]; flash thinking = [Auto, Low, High, Max].
+        // Picker order: effective default first, then the daemon list
+        // deduped (the effective default is the saved/BotInfo model,
+        // so Flash's index varies — assertions compute it); flash
+        // thinking = [Auto, Low, High, Max].
         let mut r = rt();
         r.frame(0.0);
         r.update(|s, _| {
@@ -16389,7 +17518,13 @@ mod tests {
             Some("deepseek-v4.1-flash"),
             "Back keeps the provisional model"
         );
-        assert_eq!(r.state.model_sel, Some(1), "picked row highlighted");
+        assert_eq!(
+            r.state.model_sel,
+            model_picker_options(&r.state)
+                .iter()
+                .position(|m| m == "deepseek-v4.1-flash"),
+            "picked row highlighted (its index follows the effective default)"
+        );
         assert!(r.state.model_query.focused, "search regains focus");
         settle(&mut r);
         assert!(
@@ -16407,7 +17542,13 @@ mod tests {
         settle(&mut r);
         tap(&mut r, "model-back");
         assert_eq!(r.state.model_step, ModelPickerStep::Models, "Back button");
-        assert_eq!(r.state.model_sel, Some(1), "picked row highlighted");
+        assert_eq!(
+            r.state.model_sel,
+            model_picker_options(&r.state)
+                .iter()
+                .position(|m| m == "deepseek-v4.1-flash"),
+            "picked row highlighted (its index follows the effective default)"
+        );
         // Re-advance and click Auto: closes, effort absent, composer focused.
         composer_key(&mut r, Key::Enter);
         assert_eq!(r.state.model_step, ModelPickerStep::Thinking);
@@ -18129,6 +19270,53 @@ mod tests {
     }
 
     #[test]
+    fn open_bot_prefers_awaiting_approval_then_newest_main() {
+        use serde_json::json;
+        let mut s = demo_state();
+        s.demo = false;
+        let v = json!([
+            { "id": "main-old", "bot": "data-bot", "status": "idle", "updated_at_ms": 100 },
+            { "id": "main-new", "bot": "data-bot", "status": "idle", "peer": null, "updated_at_ms": 300 },
+            { "id": "peer-legacy", "bot": "data-bot", "status": "awaiting_approval", "peer": "launch-bot", "updated_at_ms": 200 },
+            { "id": "chat-newest", "bot": "data-bot", "status": "idle", "kind": "chat", "updated_at_ms": 900 },
+            { "id": "run-newest", "bot": "data-bot", "status": "awaiting_approval", "kind": "sub", "updated_at_ms": 1000 },
+        ]);
+        apply_sessions(&mut s, v.as_array().expect("sessions array"));
+        // `peer` folds in from the summary; mains have none.
+        assert_eq!(
+            s.session("peer-legacy").unwrap().peer.as_deref(),
+            Some("launch-bot")
+        );
+        assert_eq!(s.session("main-new").unwrap().peer, None);
+        // Runs are not chats: the sub session was not folded in at all.
+        assert!(s.session("run-newest").is_none());
+
+        // Awaiting approval wins — even a legacy peer session, even over a
+        // newer main and the newest chat.
+        open_bot(&mut s, "data-bot");
+        assert_eq!(s.sel, Sel::Session("peer-legacy".into()));
+
+        // Paused-for-approval counts as awaiting too.
+        {
+            let ses = s.session_mut("peer-legacy").unwrap();
+            ses.status = "paused".into();
+            ses.paused_reason = Some("needs_approval".into());
+        }
+        open_bot(&mut s, "data-bot");
+        assert_eq!(s.sel, Sel::Session("peer-legacy".into()));
+
+        // Once answered, the newest non-peer main wins (not the peer, not
+        // the newer chat).
+        {
+            let ses = s.session_mut("peer-legacy").unwrap();
+            ses.status = "idle".into();
+            ses.paused_reason = None;
+        }
+        open_bot(&mut s, "data-bot");
+        assert_eq!(s.sel, Sel::Session("main-new".into()));
+    }
+
+    #[test]
     fn sending_in_bottom_chat_bumps_it_to_top_of_chats() {
         fn row_y(r: &Runtime<State>, key: &str) -> f32 {
             r.elements()
@@ -18242,6 +19430,10 @@ mod tests {
             ("bash {\"command\":\"ls\"}", Expr::Command),
             ("frobnicate {}", Expr::Command),
             ("http {\"url\":\"https://x.dev\"}", Expr::Web),
+            ("fetch {\"url\":\"https://x.dev\"}", Expr::Web),
+            ("websearch {\"query\":\"rust\"}", Expr::Search),
+            ("web_search {\"query\":\"rust\"}", Expr::Search),
+            ("search {\"pattern\":\"x\"}", Expr::Reading),
             ("mcp__gh__issues {}", Expr::Mcp),
             ("delegate {\"task\":\"x\"}", Expr::Delegate),
             ("job {\"action\":\"list\"}", Expr::Delegate),
@@ -18570,7 +19762,12 @@ mod tests {
     /// swells, edit's page hops, read's eyes sweep, reply dots type.
     #[test]
     fn chat_face_differs_and_moves_per_running_tool_kind() {
-        let cases: [(Option<&str>, &str, &str); 10] = [
+        let cases: [(Option<&str>, &str, &str); 11] = [
+            (
+                Some("websearch {\"query\":\"x\"}"),
+                "search",
+                "avatar-prop/launch-bot/search/lens",
+            ),
             (
                 Some("mcp__github__list_issues {}"),
                 "mcp",
@@ -18662,6 +19859,76 @@ mod tests {
         }
     }
 
+    /// Web search has its own face, distinct from http's globe, and only
+    /// while the `websearch` call is the one EXECUTING: queued behind
+    /// another call, finished, or left over from a stopped run it is not.
+    #[test]
+    fn websearch_face_only_while_executing_and_distinct_from_http() {
+        let user = |k: &str| Item::User {
+            key: k.into(),
+            turn: k.into(),
+            text: "go".into(),
+            reactions: Vec::new(),
+        };
+        let search = "websearch {\"query\":\"rust gui\"}";
+        let mut ses = Session::default();
+        ses.bot = "b".into();
+        ses.status = "running".into();
+        ses.items = vec![user("msg/u1"), t_tool("tool/s", search, None)];
+        assert_eq!(session_expr(&ses), Expr::Search);
+        assert_eq!(activity_expr("running", &[&ses]), Expr::Search);
+        // http executing: the globe, not the magnifier.
+        ses.items = vec![
+            user("msg/u1"),
+            t_tool("tool/h", "http {\"url\":\"https://x.dev\"}", None),
+        ];
+        assert_eq!(session_expr(&ses), Expr::Web);
+        assert_ne!(Expr::Web.slug(), Expr::Search.slug());
+        // Queued behind an executing http call: still the globe.
+        ses.items.push(t_tool("tool/s", search, None));
+        assert_eq!(session_expr(&ses), Expr::Web);
+        // Finished search: no longer drives the face.
+        ses.items = vec![user("msg/u1"), t_tool("tool/s", search, Some(true))];
+        assert_eq!(session_expr(&ses), Expr::Thinking);
+        // Stale row from an older run: the new run thinks.
+        ses.items = vec![
+            user("msg/u1"),
+            t_tool("tool/s", search, None),
+            user("msg/u2"),
+        ];
+        assert_eq!(session_expr(&ses), Expr::Thinking);
+        // Stopped / idle session: settles to idle.
+        ses.items = vec![user("msg/u1"), t_tool("tool/s", search, None)];
+        ses.status = "idle".into();
+        assert_eq!(session_expr(&ses), Expr::Idle);
+        assert_eq!(activity_expr("idle", &[&ses]), Expr::Idle);
+
+        // Rendered: the search face mounts lens + result lines, no globe,
+        // and the lines light up while the lens sweeps.
+        let mut r = chat_running(Some(search), false);
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/search/lens").is_some());
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/web/ripple").is_none());
+        let a = latest_face_el(&r, "avatar-prop/launch-bot/search/hit-0").unwrap();
+        let mut lit = false;
+        for _ in 0..20 {
+            r.frame(1.0 / 30.0);
+            let b = latest_face_el(&r, "avatar-prop/launch-bot/search/hit-0").unwrap();
+            lit |= (a.1 - b.1).abs() > 0.2;
+        }
+        assert!(lit, "result line never lit up: {a:?}");
+        let r = chat_running(Some("http {\"url\":\"https://x.dev\"}"), false);
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/web/ripple").is_some());
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/search/lens").is_none());
+        // Finishing the search run settles the face: no search prop left.
+        let mut r = chat_running(Some(search), false);
+        finish_live_run(&mut r);
+        for _ in 0..30 {
+            r.frame(1.0 / 30.0);
+        }
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/search/lens").is_none());
+        assert_eq!(session_expr(r.state.cur().unwrap()), Expr::Idle);
+    }
+
     /// Reduce Motion: the prop and halo hold their calm first beat (two
     /// samples identical), and a finished run shows no settle burst.
     #[test]
@@ -18673,6 +19940,15 @@ mod tests {
                 "edit {\"path\":\"a\"}",
                 "avatar-prop/launch-bot/editing/page",
             ),
+            (
+                "websearch {\"query\":\"x\"}",
+                "avatar-prop/launch-bot/search/lens",
+            ),
+            (
+                "websearch {\"query\":\"x\"}",
+                "avatar-prop/launch-bot/search/hit-1",
+            ),
+            ("websearch {\"query\":\"x\"}", "eyes/launch-bot"),
         ] {
             let mut r = chat_running(Some(label), true);
             let a = latest_face_el(&r, mover).expect("prop mounted under RM");

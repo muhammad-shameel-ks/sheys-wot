@@ -11,7 +11,10 @@ pub mod memory;
 pub mod react;
 pub mod safe_bash;
 pub mod secret;
+pub mod sessions;
 pub mod skill;
+pub mod websearch;
+pub mod wots;
 
 use std::path::{Component, Path, PathBuf};
 
@@ -37,6 +40,10 @@ pub struct ToolCtx {
     pub delegator: Option<delegate::DelegateCtx>,
     /// Present when the wot may run commands in the background.
     pub background: Option<background::BgCtx>,
+    /// Present when live wot/session state is available (adds the `wots` tool).
+    pub wots: Option<wots::WotsCtx>,
+    /// Present when the wot may recall its own past sessions.
+    pub sessions: Option<sessions::SessionsCtx>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +131,13 @@ pub trait Tool: Send + Sync {
     fn risk(&self, _args: &Value, _workspace: &Path) -> Risk {
         Risk::Other
     }
+
+    /// Like [`Tool::risk`], but the caller also knows whether the session has
+    /// global access (quick chats), which frees reads outside the workspace.
+    /// Tools that care (bash) override this; the rest inherit `risk`.
+    fn risk_for(&self, args: &Value, workspace: &Path, _global_access: bool) -> Risk {
+        self.risk(args, workspace)
+    }
     /// Whether this call is safe to run concurrently with other parallel-safe calls in the same
     /// batch (no shared mutable side effects and no interactive user prompt).
     fn is_parallel_safe(&self, _args: &Value, _workspace: &Path) -> bool {
@@ -133,6 +147,13 @@ pub trait Tool: Send + Sync {
     /// call is its own decision (adding an MCP server) say no.
     fn session_approvable(&self, _args: &Value) -> bool {
         true
+    }
+    /// Vault secrets this call would use from the tool's own configuration
+    /// (not from its arguments — `secrets_in_call` covers those). The agent
+    /// gate merges both, so configured-secret tools (websearch) get the same
+    /// guardian/approval treatment as `{{secret:..}}` calls.
+    fn secret_names(&self, _args: &Value) -> Vec<String> {
+        Vec::new()
     }
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult>;
 }
