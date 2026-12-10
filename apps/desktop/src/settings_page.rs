@@ -1144,6 +1144,7 @@ fn segmented(key: &str, options: &[(&str, &str, bool)], setter: fn(&mut State, &
                     .radius(15.0)
                     .fill(c(BUBBLE_BOT))
                     .matched(format!("{key}/selection"))
+                    .matched_in_place()
                     .matched_motion(motion::SNAP),
             );
         }
@@ -1438,6 +1439,7 @@ fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
                 .radius(10.0)
                 .fill(c(BUBBLE_BOT))
                 .matched("settings-rail-selection")
+                .matched_in_place()
                 .matched_motion(motion::SNAP),
         );
     }
