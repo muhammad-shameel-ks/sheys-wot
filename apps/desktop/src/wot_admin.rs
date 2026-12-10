@@ -140,6 +140,7 @@ fn save(s: &mut State) {
                         accent,
                         shape,
                         agents_md: body.clone(),
+                        model_role_default: String::new(),
                     });
                 }
             }
