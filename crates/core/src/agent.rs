@@ -116,7 +116,8 @@ pub struct AgentConfig {
     pub delegator: Option<crate::tools::delegate::DelegateCtx>,
     /// Lets the wot run commands in the background (adds the `task` tool, enables bash `background`).
     pub background: Option<crate::tools::background::BgCtx>,
-    /// Live state of the wots sharing this daemon (adds the read-only `wots` tool).
+    /// Live state of the wots sharing this daemon (adds the `wots` tool;
+    /// creating a wot is withheld in unattended runs).
     pub wots: Option<crate::tools::wots::WotsCtx>,
     /// Lets the wot recall its own past sessions (adds the read-only `sessions` tool).
     pub sessions: Option<crate::tools::sessions::SessionsCtx>,
@@ -392,6 +393,7 @@ fn pattern_key(tool: &str, pattern: &str) -> String {
 ///   `session_approvable` override says every call is its own decision —
 ///   except secret-bearing calls, handled by the caller;
 /// - job `create`/`delete` actions (one approval at creation, by design);
+/// - wot `create` (a human approves every new wot, card in hand);
 /// - secret `request` (already preempts the gate entirely upstream; listed
 ///   here so the family is complete and cannot drift).
 fn force_user_family(
@@ -406,6 +408,7 @@ fn force_user_family(
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
     tool == "mcp"
         || (tool == "job" && matches!(action, "create" | "delete"))
+        || (tool == "wots" && action == "create")
         || (tool == "secret" && action == "request")
         || !tool_session_approvable
 }
@@ -930,7 +933,10 @@ impl Agent {
                     t = t.with(Box::new(crate::tools::delegate::DelegateTool));
                 }
                 if cfg.wots.is_some() {
-                    t = t.with(Box::new(crate::tools::wots::WotsTool));
+                    // Nobody watches an unattended run, so creation is withheld there.
+                    t = t.with(Box::new(crate::tools::wots::WotsTool {
+                        allow_create: !cfg.unattended,
+                    }));
                 }
                 if cfg.sessions.is_some() {
                     t = t.with(Box::new(crate::tools::sessions::SessionsTool));
@@ -2920,6 +2926,11 @@ mod tests {
         assert!(f("mcp", json!({"action": "add"}), false, false));
         assert!(f("job", json!({"action": "create"}), false, true));
         assert!(f("job", json!({"action": "delete"}), false, true));
+        // Even if the tool's session_approvable were to change, creating a
+        // wot stays a human card (and is also non-session-approvable).
+        assert!(f("wots", json!({"action": "create"}), false, true));
+        assert!(f("wots", json!({"action": "create"}), false, false));
+        assert!(!f("wots", json!({"action": "list"}), false, true));
         assert!(!f("job", json!({"action": "pause"}), false, true));
         assert!(!f("job", json!({"action": "list"}), false, true));
         assert!(f("secret", json!({"action": "request"}), false, true));
