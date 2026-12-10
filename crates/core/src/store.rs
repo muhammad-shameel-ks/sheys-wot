@@ -27,6 +27,21 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// One of a single bot's sessions, for the `sessions` tool's `list` action.
+/// Unlike [`SessionSummary`] (the UI list), the title is the first user
+/// message's first line for every kind, and counts are included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotSession {
+    pub id: SessionId,
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub status: SessionStatus,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub event_count: u64,
+    pub user_message_count: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Appended {
     pub seq: u64,
@@ -578,6 +593,55 @@ impl Store {
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
+
+    /// One bot's sessions only, newest first — the privacy boundary for the
+    /// `sessions` tool lives here (and in its ownership check before reads):
+    /// `bot` is enforced in SQL, never taken from the caller of the tool.
+    /// `kind` narrows to one stored kind (`chat`/`sub`/`job`); `None` = all.
+    pub fn list_sessions_for(
+        &self,
+        bot: &BotId,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BotSession>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.status, s.kind, s.created_ms, s.updated_ms,
+                    (SELECT json_extract(e.payload, '$.text') FROM events e
+                      WHERE e.session_id = s.id AND e.kind = 'user_message'
+                      ORDER BY e.seq LIMIT 1),
+                    (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id),
+                    (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id
+                      AND e.kind = 'user_message')
+             FROM sessions s
+             WHERE s.bot = ?1 AND (?2 IS NULL OR s.kind = ?2)
+             ORDER BY s.updated_ms DESC, s.id DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                bot.0,
+                kind,
+                i64::try_from(limit.clamp(1, 500)).unwrap_or(50)
+            ],
+            |r| {
+                Ok(BotSession {
+                    id: SessionId(r.get(0)?),
+                    status: status_from_str(&r.get::<_, String>(1)?),
+                    kind: r.get(2)?,
+                    created_ms: r.get(3)?,
+                    updated_ms: r.get(4)?,
+                    title: r
+                        .get::<_, Option<String>>(5)?
+                        .map(|t| chat_title(&t))
+                        .filter(|t| !t.is_empty()),
+                    event_count: r.get::<_, i64>(6)? as u64,
+                    user_message_count: r.get::<_, i64>(7)? as u64,
+                })
+            },
+        )?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
 }
 
 #[cfg(test)]
@@ -625,6 +689,49 @@ mod tests {
         assert!(s.delete_session(&empty).unwrap());
         assert!(!s.delete_session(&empty).unwrap());
         assert!(s.snapshot(&empty).is_err());
+    }
+
+    #[test]
+    fn list_sessions_for_is_bot_scoped_with_titles_and_counts() {
+        let s = Store::open_in_memory().unwrap();
+        let ada = BotId("ada".into());
+        let bob = BotId("bob".into());
+        let mine = s.create_session(&ada, None).unwrap();
+        let theirs = s.create_session(&bob, None).unwrap();
+        s.append(
+            &mine,
+            &SessionEvent::UserMessage {
+                turn: TurnId::new(),
+                text: "  plan the migration\nsecond line".into(),
+            },
+            None,
+        )
+        .unwrap();
+        s.append(&mine, &SessionEvent::Resumed, None).unwrap();
+        s.append(
+            &theirs,
+            &SessionEvent::UserMessage {
+                turn: TurnId::new(),
+                text: "bob only".into(),
+            },
+            None,
+        )
+        .unwrap();
+
+        let got = s.list_sessions_for(&ada, None, 10).unwrap();
+        assert_eq!(got.len(), 1, "bob's session is not ada's: {got:?}");
+        assert_eq!(got[0].id, mine);
+        assert_eq!(got[0].title.as_deref(), Some("plan the migration"));
+        assert_eq!(got[0].event_count, 2);
+        assert_eq!(got[0].user_message_count, 1);
+        assert!(got[0].created_ms > 0 && got[0].updated_ms >= got[0].created_ms);
+
+        s.set_session_kind(&mine, "chat").unwrap();
+        assert_eq!(s.list_sessions_for(&ada, Some("sub"), 10).unwrap().len(), 0);
+        assert_eq!(
+            s.list_sessions_for(&ada, Some("chat"), 10).unwrap().len(),
+            1
+        );
     }
 
     #[test]
