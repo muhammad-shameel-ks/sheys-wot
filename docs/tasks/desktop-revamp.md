@@ -72,3 +72,25 @@ Motion tokens in `main.rs`: `motion::INSTANT/SNAP/POP/MORPH/SETTLE/REFLOW` and p
 - Sidebar: KEEP CURRENT sidebar — both round-1 sidebar variants rejected.
   Round-2 fixes for the current shell (scroll/pinned Settings, one `+`,
   header overflow menu) are in `docs/tasks/round2-review.md`.
+
+## UI brief for builders
+
+- Screens: Sidebar current-fixed shell; Messages A chat (centred relay notice); Memory B compact hairline rows; Settings A rail + grouped segmented — full law in `docs/design.md`.
+- Tokens: existing `main.rs` constants only, no new hex; sole promotion `SWITCH_ON_TRACK #5a5a5a`; reading type 13/13.5/14/15 only.
+- Parts: matched-pill segmented control, label-above dropdown pill + floating popover, grouped hairline cards/rows, drawn-shape 16px nav icons, kind/state/sender chips, centred relay notice, approval inline card, single-slot composer (Mic/Send/Stop), pinned footer save bar, Library icon row, daemon banner.
+- States: every control rest/hover/pressed/focus/disabled; every screen loading/empty/error/success; chat streaming/queued/thinking/paused/approval; settings clean/dirty/saving/saved; daemon offline/connected.
+- Motion: `SNAP/POP/MORPH/SETTLE/REFLOW` + `enter_rise/enter_card/enter_snap` helpers only, loops paced `.fps(30)`, every inventoried part animates, `tx.animated()` on live mounts, Reduce Motion static variants.
+- Avoid: global accent colour (per-wot `ACCENTS` only in that wot's context), text/card walls, dot-as-icon bullets, emoji/glyph icons, specimen scaffolding in shipped UI, placeholder-as-value, dead controls.
+
+## Build debts
+
+- B17b measured 3-line clamp at real row width (all widths incl. <800px and 200% text, long tokens whole-or-broken by layout) — `library.rs` memory.
+- B12 true hover/focus-within reveal for share/Forget, 150ms SNAP opacity; Show all/less + Undo stay pinned — `library.rs` memory.
+- B20/M13/S25 neutral focus rings (search pill, composer field + 36px slot offset 2px, settings pills/segments/switches/rail) — `library.rs` memory; `main.rs` chat/composer/sidebar; `settings_page.rs` settings.
+- M13 composer slot derivation Mic→Send→Stop from draft/running, filmed empty→typed→running — `main.rs` composer.
+- M16 live thinking verb + elapsed from run-status event, `tx.animated()` live-mount enters, RM on/off crops — `main.rs` chat.
+- S23 dedicated numeric tokens field in State with real comma-grouped value; shake only on invalid submit/edit-exit (RM: crossfade) — `settings_page.rs` settings (State in `main.rs`).
+- S26b promote `SWITCH_ON_TRACK #5a5a5a` (+ hover `#616161`) to named constants, thumb contrast ≥5:1 both states — `main.rs` token constants.
+- S25 disabled-dropdown specimen + live group-enter/RM films via `tx.animated()` — `settings_page.rs` settings.
+- SB26b height query for full labelled Library/Workspace rows ≥1100px + live films (scroll-pin, selection, menu/search/banner enters, delete→Undo, hero float, RM static hero) — `main.rs` sidebar.
+- SB29/SB30 13px Library icon-row labels fitting the 5-cell row + one locked destination word (MCP) in icon row and menus — `main.rs` sidebar.
