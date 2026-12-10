@@ -25,9 +25,10 @@ use wot_core::skills::{self, Skills};
 use wot_core::skills_review;
 use wot_core::store::StoreError;
 use wot_protocol::{
-    ApprovalMode, BotId, BotInfo, DreamSummary, EffortChoice, ErrorCode, GoWindow, MemoryBlockInfo,
-    MemoryFact, MemoryMessage, MemoryStats, Op, Role, SessionEvent, SessionId, SessionSnapshot,
-    SessionStatus, SessionSummary, SessionUsage, SkillChange, SkillInfo, TurnId, TurnOptions,
+    ApprovalDecision, ApprovalMode, BotId, BotInfo, DreamSummary, EffortChoice, ErrorCode,
+    GoWindow, MemoryBlockInfo, MemoryFact, MemoryMessage, MemoryStats, Op, Role, SessionEvent,
+    SessionId, SessionSnapshot, SessionStatus, SessionSummary, SessionUsage, SkillChange,
+    SkillInfo, TurnId, TurnOptions,
 };
 
 use wot_core::tools::wots::{SessionMeta, WotInfo, WotStatus, WotsProvider};
@@ -1032,7 +1033,35 @@ impl Daemon {
                 Ok(Reply::Ack)
             }
             Op::Approve { approval, decision } => {
-                self.approvals.resolve(&approval, decision);
+                if self.approvals.resolve(&approval, decision) {
+                    return Ok(Reply::Ack);
+                }
+                // No live waiter: the turn that asked may already have
+                // been cancelled (its agent appends the resolution on
+                // the cancel path, but older/orphaned pendings can
+                // remain in the log). If the approval is still pending
+                // in some session's log, resolve it there so the card
+                // clears instead of orphaning forever. A duplicate
+                // ApprovalResolved is a fold no-op, so racing the
+                // agent's own append here is harmless.
+                let store = self.journal.store();
+                for summary in store.list_sessions()? {
+                    if store
+                        .pending_approvals(&summary.id)?
+                        .iter()
+                        .any(|p| p.id == approval)
+                    {
+                        self.journal.append(
+                            &summary.id,
+                            &SessionEvent::ApprovalResolved {
+                                approval: approval.clone(),
+                                approved: decision != ApprovalDecision::Deny,
+                            },
+                            None,
+                        )?;
+                        break;
+                    }
+                }
                 Ok(Reply::Ack)
             }
             Op::Cancel { session } => {
