@@ -222,10 +222,219 @@ enum CallFlow {
     Cancelled,
     /// An unattended run needs the owner and cannot go on (the detail says why).
     Blocked(String),
+    /// The guardian blocked three calls in a row in this run; pause the run
+    /// (the detail says why) instead of letting the model keep probing.
+    GuardianDenied(String),
 }
 
-/// Tools a user approved "for this session", keyed by session.
+/// Tools a user approved "for this session", keyed by session. Entries are
+/// pattern keys (see [`session_pattern`]), never bare tool names alone for
+/// the tools that derive a narrower pattern.
 pub type AllowList = Arc<Mutex<HashMap<SessionId, HashSet<String>>>>;
+
+/// Bare interpreters/wrappers: a session approval must never cover every
+/// later use of these by name alone, so their pattern is the full command.
+const BARE_INTERPRETERS: &[&str] = &[
+    "python", "python2", "python3", "bash", "sh", "zsh", "node", "nodejs", "deno", "bun", "ruby",
+    "perl", "php", "env", "sudo", "curl", "wget", "xargs",
+];
+
+/// Split a shell command into words for pattern derivation: whitespace
+/// separates, single/double quotes group (and are dropped). Backslash
+/// escapes the next char inside double quotes only. Deliberately much
+/// simpler than a real shell lexer — it only has to find the command word
+/// and an optional plain subcommand word.
+fn shell_words(cmd: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in cmd.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c.is_whitespace() {
+                    if !cur.is_empty() {
+                        words.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// A token that can extend a bash pattern as a subcommand word: starts with
+/// a letter/underscore and holds only word chars, `-`, `+`, `.` — never a
+/// flag (`-la`), an assignment (`A=1`), a path, or shell punctuation.
+fn is_plain_word(tok: &str) -> bool {
+    let mut chars = tok.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    tok.chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '.'))
+}
+
+/// The display pattern "approve for session" would cover for one call,
+/// derived server-side from (tool, args) — never from client input. Also
+/// the basis of the stored match key (see [`pattern_key`]); the protocol
+/// field carries this display form only.
+///
+/// - `bash`: first token, plus the second token when it is a plain
+///   subcommand word (`cargo test`, `git status`; `ls -la` -> `ls`).
+///   Bare interpreters/wrappers ([`BARE_INTERPRETERS`]) get the full
+///   whitespace-normalized command instead: approving `python3 a.py`
+///   must not approve every later python3 invocation.
+/// - `write`/`edit`: the target path's parent directory (`.` at the root).
+/// - `http`: `METHOD host` (method upper-cased, default GET).
+/// - `mcp__<server>__<tool>`: the full tool name (already specific).
+/// - anything else: the tool name.
+fn session_pattern(tool: &str, args: &Value) -> Option<String> {
+    if tool.starts_with("mcp__") {
+        return Some(tool.to_owned());
+    }
+    match tool {
+        "bash" => {
+            let cmd = args.get("command").and_then(Value::as_str)?;
+            let words = shell_words(cmd);
+            let first = words.first()?;
+            let base = first.rsplit('/').next().unwrap_or(first);
+            if BARE_INTERPRETERS.contains(&base) {
+                let normalized = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+                if normalized.is_empty() {
+                    None
+                } else {
+                    Some(normalized)
+                }
+            } else if words.get(1).is_some_and(|w| is_plain_word(w)) {
+                Some(format!("{first} {}", words[1]))
+            } else {
+                Some(first.clone())
+            }
+        }
+        "write" | "edit" => {
+            let path = args.get("path").and_then(Value::as_str)?;
+            let parent = std::path::Path::new(path).parent();
+            match parent {
+                Some(p) if !p.as_os_str().is_empty() => Some(p.to_string_lossy().into_owned()),
+                _ => Some(".".to_owned()),
+            }
+        }
+        "http" => {
+            let method = args
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            let url = args.get("url").and_then(Value::as_str)?;
+            let host = http_host(url)?;
+            Some(format!("{method} {host}"))
+        }
+        _ => Some(tool.to_owned()),
+    }
+}
+
+/// Extract the host from a URL-ish string for the http pattern: scheme
+/// stripped when present, then up to the first `/`, `?`, `#` or port `:`.
+/// `None` for anything without a plausible host (whitespace, empty).
+fn http_host(url: &str) -> Option<String> {
+    let rest = match url.split_once("://") {
+        Some((_, after)) => after,
+        None => url,
+    };
+    let host = rest
+        .split(['/', '?', '#', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// The stored allow-list key for a derived pattern: tool-scoped so equal
+/// display strings from different tools never collide.
+fn pattern_key(tool: &str, pattern: &str) -> String {
+    format!("{tool}\u{1f}{pattern}")
+}
+
+/// The one place that decides which calls always get a human card (never
+/// the attended-auto guardian tier, never a session approval):
+///
+/// - MCP-server management (`mcp` tool) and any tool whose
+///   `session_approvable` override says every call is its own decision —
+///   except secret-bearing calls, handled by the caller;
+/// - job `create`/`delete` actions (one approval at creation, by design);
+/// - secret `request` (already preempts the gate entirely upstream; listed
+///   here so the family is complete and cannot drift).
+fn force_user_family(
+    tool: &str,
+    args: &Value,
+    holds_secrets: bool,
+    tool_session_approvable: bool,
+) -> bool {
+    if holds_secrets {
+        return false;
+    }
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+    tool == "mcp"
+        || (tool == "job" && matches!(action, "create" | "delete"))
+        || (tool == "secret" && action == "request")
+        || !tool_session_approvable
+}
+
+/// Consecutive guardian denies inside the current run, counted from the
+/// run's loaded log: a `blocked` review increments; any other verdict
+/// (`allowed`/`asked`/`timed_out`) or a successful tool call resets. The
+/// run starts at the last `UserMessage`/`Resumed` before the newest event.
+fn consecutive_guardian_denies(log: &[(u64, SessionEvent)]) -> usize {
+    let start = log
+        .iter()
+        .rposition(|(_, e)| matches!(e, SessionEvent::UserMessage { .. } | SessionEvent::Resumed))
+        .map_or(0, |i| i + 1);
+    let mut n = 0usize;
+    for (_, e) in &log[start..] {
+        match e {
+            SessionEvent::GuardianReview { verdict, .. } => {
+                if verdict == "blocked" {
+                    n += 1;
+                } else {
+                    n = 0;
+                }
+            }
+            SessionEvent::ToolCallFinished { ok: true, .. } => n = 0,
+            _ => {}
+        }
+    }
+    n
+}
 
 /// A session log held in memory for one run: loaded once by `run_steps`, then
 /// kept current by recording every event this run appends (`append_logged`).
@@ -982,6 +1191,16 @@ impl Agent {
                 )?;
                 return Ok(StepResult::Done(TurnOutcome::Paused));
             }
+            CallFlow::GuardianDenied(detail) => {
+                self.append_logged(
+                    session,
+                    log,
+                    SessionEvent::Paused {
+                        reason: PauseReason::GuardianDenied { detail },
+                    },
+                )?;
+                return Ok(StepResult::Done(TurnOutcome::Paused));
+            }
         }
         Ok(StepResult::Continue)
     }
@@ -1126,21 +1345,56 @@ impl Agent {
         Ok(CallFlow::Proceed)
     }
 
-    fn is_allowed(&self, session: &SessionId, tool: &str) -> bool {
+    /// Whether this exact pattern key was approved for the session.
+    fn is_allowed(&self, session: &SessionId, key: &str) -> bool {
         self.session_allow
             .lock()
             .expect("allow-list mutex poisoned")
             .get(session)
-            .is_some_and(|s| s.contains(tool))
+            .is_some_and(|s| s.contains(key))
     }
 
-    fn allow(&self, session: &SessionId, tool: &str) {
+    fn allow(&self, session: &SessionId, key: &str) {
         self.session_allow
             .lock()
             .expect("allow-list mutex poisoned")
             .entry(session.clone())
             .or_default()
-            .insert(tool.to_owned());
+            .insert(key.to_owned());
+    }
+
+    /// Record a guardian block as a failed tool call, then apply the denial
+    /// circuit-breaker: three guardian denies in a row within this run pause
+    /// it (`PauseReason::GuardianDenied`) instead of letting the model probe
+    /// for a way through. Below the limit the run continues with the error.
+    async fn finish_guardian_block(
+        &self,
+        session: &SessionId,
+        turn: &TurnId,
+        id: &ToolCallId,
+        reason: &str,
+        log: &mut Log,
+    ) -> Result<CallFlow, AgentError> {
+        self.append_logged(
+            session,
+            log,
+            SessionEvent::ToolCallFinished {
+                turn: turn.clone(),
+                call: id.clone(),
+                ok: false,
+                output: format!(
+                    "blocked by the guardian: {reason}. Choose a materially safer \
+                     alternative or stop; do not retry the same call."
+                ),
+            },
+        )?;
+        if consecutive_guardian_denies(log) >= 3 {
+            return Ok(CallFlow::GuardianDenied(format!(
+                "the guardian blocked 3 calls in a row (last: {reason}); paused so it \
+                 cannot keep probing. Resume to continue."
+            )));
+        }
+        Ok(CallFlow::Proceed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1203,20 +1457,36 @@ impl Agent {
             }
         }
         let holds_secrets = !used.is_empty();
-        // A secret-using call is never "free" by risk alone (yolo excepted, which
-        // skips the guardian and the card entirely).
+        let risk = tool.risk_for(&args, &self.cfg.workspace, self.cfg.global_access);
+        let tool_session_approvable = tool.session_approvable(&args);
+        let force_user = force_user_family(name, &args, holds_secrets, tool_session_approvable);
+        // Pattern-scoped session approval: the key is derived here, on the
+        // server, from (tool, args); the client only ever sees the display.
+        let pattern = session_pattern(name, &args);
+        let pkey = pattern.as_ref().map(|p| pattern_key(name, p));
+        let session_pattern_ok =
+            tool_session_approvable && !holds_secrets && !force_user && pkey.is_some();
+        let pattern_allowed =
+            session_pattern_ok && pkey.as_ref().is_some_and(|k| self.is_allowed(session, k));
+        // Unattended invariant: a run has nobody to show a card to, so a
+        // secret-bearing call is guardian-decided even when the effective
+        // mode is Yolo — the gate enforces it here, not just the daemon's
+        // mode forcing. (Attended yolo is unchanged: it still skips both
+        // the guardian and the card for secrets.)
+        let unattended_secret = self.cfg.unattended && holds_secrets;
+        // A secret-using call is never "free" by risk alone (attended yolo
+        // excepted, which skips the guardian and the card entirely).
         let free = matches!(
-            (
-                self.cfg.approval,
-                tool.risk_for(&args, &self.cfg.workspace, self.cfg.global_access)
-            ),
+            (self.cfg.approval, risk),
             (ApprovalPolicy::Yolo, _)
                 | (_, Risk::ReadOnly)
                 | (ApprovalPolicy::Auto, Risk::WorkspaceWrite)
-        ) && (!holds_secrets || self.cfg.approval == ApprovalPolicy::Yolo);
+        ) && (!holds_secrets
+            || (self.cfg.approval == ApprovalPolicy::Yolo && !unattended_secret));
+        let approval_summary = tool.approval_summary(&args);
         let mut guardian_ok = false;
         let mut guardian_concern = None;
-        if holds_secrets && self.cfg.approval != ApprovalPolicy::Yolo {
+        if holds_secrets && (self.cfg.approval != ApprovalPolicy::Yolo || unattended_secret) {
             match self
                 .guardian_gate(session, name, &args, &used, &id, cancel, log)
                 .await?
@@ -1224,28 +1494,54 @@ impl Agent {
                 Gate::Skip => {}
                 Gate::Allow => guardian_ok = true,
                 Gate::Block(reason) => {
-                    self.append_logged(
-                        session,
-                        log,
-                        finished(false, format!("blocked by the guardian: {reason}")),
-                    )?;
-                    return Ok(CallFlow::Proceed);
+                    return self
+                        .finish_guardian_block(session, turn, &id, &reason, log)
+                        .await;
                 }
                 Gate::Ask(reason) => guardian_concern = Some(reason),
                 Gate::Cancelled => return Ok(CallFlow::Cancelled),
             }
         }
-        let mut needs_approval = if guardian_ok
-            || free
-            || (self.is_allowed(session, name) && !holds_secrets && tool.session_approvable(&args))
+        // Attended-auto guardian tier: in `auto` mode an `Other`-risk,
+        // non-secret call that has no free pass (risk/mode or an approved
+        // session pattern) and is not a force-user family goes to the
+        // guardian before any card — allow runs it, deny is a tool error
+        // (three in a row pauses the run), ask/timeout shows the card.
+        // Unattended runs keep their own guardian branch below, so they
+        // are never reviewed twice; `ask` never reaches here (card first,
+        // guardian only for autonomous secrets above).
+        if !self.cfg.unattended
+            && self.cfg.approval == ApprovalPolicy::Auto
+            && risk == Risk::Other
+            && !holds_secrets
+            && !force_user
+            && !free
+            && !pattern_allowed
+            && approval_summary.is_some()
         {
+            match self
+                .guardian_check(session, name, &args, Vec::new(), &id, cancel, log)
+                .await?
+            {
+                Gate::Allow => guardian_ok = true,
+                Gate::Block(reason) => {
+                    return self
+                        .finish_guardian_block(session, turn, &id, &reason, log)
+                        .await;
+                }
+                Gate::Ask(reason) => guardian_concern = Some(reason),
+                // `guardian_check` never skips; handled for exhaustiveness.
+                Gate::Skip => {}
+                Gate::Cancelled => return Ok(CallFlow::Cancelled),
+            }
+        }
+        let mut needs_approval = if guardian_ok || free || pattern_allowed {
             None
         } else {
-            tool.approval_summary(&args)
-                .map(|s| match &guardian_concern {
-                    Some(why) => format!("Guardian wants your OK: {why}\n{s}"),
-                    None => s,
-                })
+            approval_summary.map(|s| match &guardian_concern {
+                Some(why) => format!("Guardian wants your OK: {why}\n{s}"),
+                None => s,
+            })
         };
         // Unattended: nobody can be asked. The guardian decides; if it is not sure, the run stops.
         if self.cfg.unattended
@@ -1262,12 +1558,9 @@ impl Agent {
                 {
                     Gate::Allow => None,
                     Gate::Block(reason) => {
-                        self.append_logged(
-                            session,
-                            log,
-                            finished(false, format!("blocked by the guardian: {reason}")),
-                        )?;
-                        return Ok(CallFlow::Proceed);
+                        return self
+                            .finish_guardian_block(session, turn, &id, &reason, log)
+                            .await;
                     }
                     Gate::Ask(reason) => Some(reason),
                     Gate::Skip => Some("it needs approval".into()),
@@ -1301,9 +1594,16 @@ impl Agent {
                 call: id.clone(),
                 tool: name.to_owned(),
                 summary,
-                // Exactly what the server honors below: the tool allows it and
-                // the call carries no secret. Clients hide "For session" else.
-                session_approvable: tool.session_approvable(&args) && !holds_secrets,
+                // Exactly what the server honors below: the tool allows it,
+                // the call carries no secret, it is not a force-user family,
+                // and a pattern could be derived. Clients hide "For
+                // session" (and its pattern label) otherwise.
+                session_approvable: session_pattern_ok,
+                session_pattern: if session_pattern_ok {
+                    pattern.clone()
+                } else {
+                    None
+                },
             };
             self.append_logged(
                 session,
@@ -1334,10 +1634,10 @@ impl Agent {
                 return Ok(CallFlow::Proceed);
             }
             if decision == ApprovalDecision::ApproveForSession
-                && !holds_secrets
-                && tool.session_approvable(&args)
+                && session_pattern_ok
+                && let Some(k) = &pkey
             {
-                self.allow(session, name);
+                self.allow(session, k);
             }
         }
 
@@ -1441,7 +1741,11 @@ impl Agent {
         Ok(match review.verdict {
             crate::guardian::Verdict::Allow => Gate::Allow,
             crate::guardian::Verdict::Deny => Gate::Block(review.reason),
-            crate::guardian::Verdict::Ask => Gate::Ask(review.reason),
+            // A timeout is gated exactly like Ask (card, or pause when
+            // unattended) — only the logged verdict string distinguishes it.
+            crate::guardian::Verdict::Ask | crate::guardian::Verdict::TimedOut => {
+                Gate::Ask(review.reason)
+            }
         })
     }
 
@@ -1945,6 +2249,486 @@ mod tests {
         assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
         assert_eq!(approver.0.load(Ordering::SeqCst), 1);
         assert!(h.dir.path().join("b").exists());
+    }
+
+    /// A guardian reply as one scripted model response (the same fake backend
+    /// serves the model steps and the guardian reviews, in order).
+    fn judge(verdict: &str, reason: &str) -> Result<Vec<LlmEvent>, LlmError> {
+        say(&format!(r#"{{"verdict":"{verdict}","reason":"{reason}"}}"#))
+    }
+
+    /// How many backend requests were guardian reviews (by their system prompt).
+    fn guardian_calls(h: &Harness) -> usize {
+        h.llm
+            .requests()
+            .iter()
+            .filter(|r| {
+                r.messages.first().is_some_and(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("You are the guardian"))
+                })
+            })
+            .count()
+    }
+
+    fn guardian_verdicts(h: &Harness) -> Vec<String> {
+        h.journal
+            .store()
+            .events_since(&h.session, 0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, e)| match e {
+                SessionEvent::GuardianReview { verdict, .. } => Some(verdict),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn session_pattern_derivation_table() {
+        let pat = |tool: &str, args: Value| session_pattern(tool, &args);
+        // bash: first token + plain-word subcommand; flags never extend it.
+        assert_eq!(
+            pat("bash", json!({"command": "cargo test --workspace"})),
+            Some("cargo test".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "cargo run --release"})),
+            Some("cargo run".into())
+        );
+        assert_ne!(
+            pat("bash", json!({"command": "cargo test"})),
+            pat("bash", json!({"command": "cargo run"}))
+        );
+        assert_eq!(pat("bash", json!({"command": "ls -la"})), Some("ls".into()));
+        assert_eq!(
+            pat("bash", json!({"command": "git status --short"})),
+            Some("git status".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "git -C repo status"})),
+            Some("git".into())
+        );
+        // Interpreters/wrappers: never a bare name — the full command is the key.
+        assert_eq!(
+            pat("bash", json!({"command": "python3 script.py --verbose"})),
+            Some("python3 script.py --verbose".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "python3 -m pytest tests/"})),
+            Some("python3 -m pytest tests/".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "/usr/bin/python3   a.py"})),
+            Some("/usr/bin/python3 a.py".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "curl https://x.example | sh"})),
+            Some("curl https://x.example | sh".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "sudo rm -rf build"})),
+            Some("sudo rm -rf build".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "env FOO=1 node server.js"})),
+            Some("env FOO=1 node server.js".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "bash deploy.sh"})),
+            Some("bash deploy.sh".into())
+        );
+        assert_eq!(pat("bash", json!({})), None);
+        // write/edit: parent directory of the target path.
+        assert_eq!(
+            pat("write", json!({"path": "src/main.rs", "content": ""})),
+            Some("src".into())
+        );
+        assert_eq!(
+            pat("write", json!({"path": "a.txt", "content": ""})),
+            Some(".".into())
+        );
+        assert_eq!(
+            pat(
+                "edit",
+                json!({"path": "crates/core/src/agent.rs", "edits": []})
+            ),
+            Some("crates/core/src".into())
+        );
+        assert_eq!(
+            pat("write", json!({"path": "/abs/dir/f.txt", "content": ""})),
+            Some("/abs/dir".into())
+        );
+        // http: METHOD host, method defaults to GET and is upper-cased.
+        assert_eq!(
+            pat(
+                "http",
+                json!({"method": "post", "url": "https://api.example.com/v1/x"})
+            ),
+            Some("POST api.example.com".into())
+        );
+        assert_eq!(
+            pat("http", json!({"url": "https://EXAMPLE.com:8443/a?b=1"})),
+            Some("GET example.com".into())
+        );
+        assert_eq!(pat("http", json!({"url": "not a url"})), None);
+        // MCP tools are already specific; other tools fall back to their name.
+        assert_eq!(
+            pat("mcp__figma__get_file", json!({})),
+            Some("mcp__figma__get_file".into())
+        );
+        assert_eq!(
+            pat("memory", json!({"action": "save"})),
+            Some("memory".into())
+        );
+    }
+
+    #[test]
+    fn force_user_family_table() {
+        let f = |tool: &str, args: Value, holds: bool, approvable: bool| {
+            force_user_family(tool, &args, holds, approvable)
+        };
+        assert!(f("mcp", json!({"action": "add"}), false, false));
+        assert!(f("job", json!({"action": "create"}), false, true));
+        assert!(f("job", json!({"action": "delete"}), false, true));
+        assert!(!f("job", json!({"action": "pause"}), false, true));
+        assert!(!f("job", json!({"action": "list"}), false, true));
+        assert!(f("secret", json!({"action": "request"}), false, true));
+        assert!(!f("secret", json!({"action": "list"}), false, true));
+        assert!(!f("bash", json!({"command": "rm a"}), false, true));
+        assert!(f("custom", json!({}), false, false));
+        // Secret-bearing calls keep guardian semantics, never the family skip.
+        assert!(!f("bash", json!({"command": "rm a"}), true, false));
+        assert!(!f("mcp", json!({"action": "add"}), true, false));
+    }
+
+    #[tokio::test]
+    async fn session_approval_grants_the_same_pattern_only() {
+        struct Recording {
+            seen: Mutex<Vec<(Option<String>, bool)>>,
+        }
+        impl Approver for Recording {
+            fn decide<'a>(
+                &'a self,
+                approval: &'a PendingApproval,
+            ) -> BoxFuture<'a, ApprovalDecision> {
+                self.seen.lock().unwrap().push((
+                    approval.session_pattern.clone(),
+                    approval.session_approvable,
+                ));
+                Box::pin(async { ApprovalDecision::ApproveForSession })
+            }
+        }
+        let approver = Arc::new(Recording {
+            seen: Mutex::new(Vec::new()),
+        });
+        let h = harness(
+            vec![
+                call("c1", "bash", json!({"command": "touch a"})),
+                call("c2", "bash", json!({"command": "touch a"})),
+                call("c3", "bash", json!({"command": "touch b"})),
+                say("ok"),
+            ],
+            approver.clone(),
+            |_| {},
+        );
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(
+            approver.seen.lock().unwrap().as_slice(),
+            [
+                (Some("touch a".to_owned()), true),
+                (Some("touch b".to_owned()), true),
+            ],
+            "the repeat of the approved pattern needs no card; a new pattern asks"
+        );
+        assert!(h.dir.path().join("a").exists());
+        assert!(h.dir.path().join("b").exists());
+    }
+
+    #[tokio::test]
+    async fn auto_guardian_allow_runs_without_a_card() {
+        let h = harness(
+            vec![
+                call("c1", "bash", json!({"command": "rm a"})),
+                judge("allow", "the task asked for it"),
+                say("done"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            |c| c.approval = ApprovalPolicy::Auto,
+        );
+        std::fs::write(h.dir.path().join("a"), "x").unwrap();
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(guardian_calls(&h), 1);
+        assert_eq!(guardian_verdicts(&h), ["allowed"]);
+        assert!(!h.kinds().contains(&"approval_requested".to_owned()));
+        assert!(!h.dir.path().join("a").exists(), "the allowed call ran");
+    }
+
+    #[tokio::test]
+    async fn auto_guardian_deny_is_a_tool_error_and_the_run_continues() {
+        let h = harness(
+            vec![
+                call("c1", "bash", json!({"command": "rm a"})),
+                judge("deny", "deleting things the task never mentioned"),
+                say("understood, stopping there"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            |c| c.approval = ApprovalPolicy::Auto,
+        );
+        std::fs::write(h.dir.path().join("a"), "x").unwrap();
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(guardian_verdicts(&h), ["blocked"]);
+        assert!(h.dir.path().join("a").exists(), "the denied call never ran");
+        let out = h.llm.requests()[2]
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .clone()
+            .unwrap();
+        assert!(out.contains("blocked by the guardian"), "{out}");
+        assert!(out.contains("materially safer alternative"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn auto_guardian_ask_falls_back_to_the_card() {
+        let h = harness(
+            vec![
+                call("c1", "bash", json!({"command": "rm a"})),
+                judge("ask", "not sure this is wanted"),
+                say("done"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |c| c.approval = ApprovalPolicy::Auto,
+        );
+        std::fs::write(h.dir.path().join("a"), "x").unwrap();
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        assert!(events.iter().any(|(_, e)| matches!(
+            e,
+            SessionEvent::ApprovalRequested { approval }
+                if approval.summary.starts_with("Guardian wants your OK")
+        )));
+        assert!(!h.dir.path().join("a").exists(), "the approved call ran");
+    }
+
+    #[tokio::test]
+    async fn ask_mode_never_reaches_the_auto_guardian_tier() {
+        let h = harness(
+            vec![call("c1", "bash", json!({"command": "rm a"})), say("done")],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |_| {},
+        );
+        std::fs::write(h.dir.path().join("a"), "x").unwrap();
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(guardian_calls(&h), 0, "ask mode cards first, no guardian");
+        assert_eq!(
+            h.kinds()
+                .iter()
+                .filter(|k| *k == "approval_requested")
+                .count(),
+            1
+        );
+        assert!(!h.dir.path().join("a").exists());
+    }
+
+    #[tokio::test]
+    async fn force_user_family_bypasses_the_auto_guardian() {
+        use std::path::Path;
+
+        struct DecisiveTool;
+        impl crate::tools::Tool for DecisiveTool {
+            fn name(&self) -> &str {
+                "decisive"
+            }
+            fn spec(&self) -> crate::llm::ToolSpec {
+                crate::llm::ToolSpec {
+                    name: "decisive".into(),
+                    description: "test tool".into(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+            fn approval_summary(&self, _: &Value) -> Option<String> {
+                Some("do the decisive thing".into())
+            }
+            fn risk(&self, _: &Value, _: &Path) -> Risk {
+                Risk::Other
+            }
+            // Every call is its own decision: a force-user family by override.
+            fn session_approvable(&self, _: &Value) -> bool {
+                false
+            }
+            fn call<'a>(
+                &'a self,
+                _: &'a ToolCtx,
+                _: Value,
+            ) -> BoxFuture<'a, crate::tools::ToolResult> {
+                Box::pin(async { crate::tools::ToolResult::ok("ran") })
+            }
+        }
+
+        let mut h = harness(
+            vec![call("c1", "decisive", json!({})), say("done")],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |c| c.approval = ApprovalPolicy::Auto,
+        );
+        h.agent.tools = ToolRegistry::standard().with(Box::new(DecisiveTool));
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(
+            guardian_calls(&h),
+            0,
+            "force-user families skip the guardian"
+        );
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        let (approvable, pattern) = events
+            .iter()
+            .find_map(|(_, e)| match e {
+                SessionEvent::ApprovalRequested { approval } => Some((
+                    approval.session_approvable,
+                    approval.session_pattern.clone(),
+                )),
+                _ => None,
+            })
+            .expect("the card was shown directly");
+        assert!(!approvable && pattern.is_none());
+    }
+
+    #[tokio::test]
+    async fn three_guardian_denies_in_a_row_pause_the_run() {
+        let deny = || judge("deny", "no");
+        let h = harness(
+            vec![
+                call("c1", "bash", json!({"command": "rm a"})),
+                deny(),
+                call("c2", "bash", json!({"command": "rm a"})),
+                deny(),
+                call("c3", "bash", json!({"command": "rm a"})),
+                deny(),
+                call("c4", "bash", json!({"command": "rm a"})),
+                say("never reached"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            |c| c.approval = ApprovalPolicy::Auto,
+        );
+        std::fs::write(h.dir.path().join("a"), "x").unwrap();
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Paused);
+        assert_eq!(guardian_verdicts(&h), ["blocked", "blocked", "blocked"]);
+        assert!(h.dir.path().join("a").exists());
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        assert!(events.iter().any(|(_, e)| matches!(
+            e,
+            SessionEvent::Paused {
+                reason: PauseReason::GuardianDenied { detail }
+            } if detail.contains("3 calls in a row")
+        )));
+        assert_eq!(h.status(), SessionStatus::Paused);
+    }
+
+    #[tokio::test]
+    async fn a_guardian_allow_resets_the_denial_counter() {
+        let deny = || judge("deny", "no");
+        let h = harness(
+            vec![
+                call("c1", "bash", json!({"command": "rm a"})),
+                deny(),
+                call("c2", "bash", json!({"command": "rm a"})),
+                deny(),
+                call("c3", "bash", json!({"command": "rm a"})),
+                judge("allow", "the task asked for it"),
+                call("c4", "bash", json!({"command": "rm a"})),
+                deny(),
+                call("c5", "bash", json!({"command": "rm a"})),
+                deny(),
+                say("done"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            |c| c.approval = ApprovalPolicy::Auto,
+        );
+        std::fs::write(h.dir.path().join("a"), "x").unwrap();
+        // 2 denies, an allow (runs), 2 denies: never 3 in a row, so no pause.
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(guardian_verdicts(&h).len(), 5);
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        assert!(!events.iter().any(|(_, e)| matches!(
+            e,
+            SessionEvent::Paused {
+                reason: PauseReason::GuardianDenied { .. }
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn unattended_secret_calls_are_guardian_decided_even_in_yolo() {
+        fn vault_tweak(autonomous: bool) -> impl FnOnce(&mut AgentConfig) {
+            move |c: &mut AgentConfig| {
+                let vault = Arc::new(crate::vault::Vault::open(TempDir::new().path().join("v")));
+                vault
+                    .set(
+                        "t",
+                        "TOK",
+                        "sekret-value",
+                        &crate::vault::Policy {
+                            description: "test token".into(),
+                            autonomous,
+                            hosts: vec!["example.com".into()],
+                        },
+                        1,
+                    )
+                    .unwrap();
+                c.vault = Some(crate::vault::VaultCtx {
+                    vault,
+                    bot: "t".into(),
+                });
+                c.unattended = true;
+                c.approval = ApprovalPolicy::Yolo;
+            }
+        }
+        let call_secret = || {
+            call(
+                "c1",
+                "bash",
+                json!({"command": "touch used", "secrets": ["TOK"]}),
+            )
+        };
+
+        // Autonomous + guardian allow: runs, guardian consulted despite yolo.
+        let h = harness(
+            vec![call_secret(), judge("allow", "fits the task"), say("done")],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            vault_tweak(true),
+        );
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(guardian_calls(&h), 1);
+        assert!(!h.kinds().contains(&"approval_requested".to_owned()));
+        assert!(h.dir.path().join("used").exists());
+
+        // Guardian ask in an unattended run: pause needing approval, no card.
+        let h = harness(
+            vec![call_secret(), judge("ask", "unsure"), say("never")],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            vault_tweak(true),
+        );
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Paused);
+        assert_eq!(guardian_calls(&h), 1);
+        assert!(!h.dir.path().join("used").exists());
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        assert!(events.iter().any(|(_, e)| matches!(
+            e,
+            SessionEvent::Paused {
+                reason: PauseReason::NeedsApproval { .. }
+            }
+        )));
+
+        // Non-autonomous secret unattended: no guardian free-pass either.
+        let h = harness(
+            vec![call_secret(), say("never")],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            vault_tweak(false),
+        );
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Paused);
+        assert_eq!(guardian_calls(&h), 0);
+        assert!(!h.dir.path().join("used").exists());
     }
 
     #[tokio::test]

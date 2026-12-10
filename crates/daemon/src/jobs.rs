@@ -367,9 +367,11 @@ impl Daemon {
                         RunStatus::Blocked,
                         format!("blocked, needs the owner: {detail}"),
                     ),
-                    Some(PauseReason::Stuck { detail } | PauseReason::SpendCap { detail }) => {
-                        (RunStatus::Incomplete, detail)
-                    }
+                    Some(
+                        PauseReason::Stuck { detail }
+                        | PauseReason::SpendCap { detail }
+                        | PauseReason::GuardianDenied { detail },
+                    ) => (RunStatus::Incomplete, detail),
                     _ => (RunStatus::Incomplete, "paused".into()),
                 }
             }
