@@ -297,6 +297,13 @@ pub struct SettingsState {
     pub status_error: bool,
     /// Show the "Saved" pill until the next open or segmented change.
     pub saved_flash: bool,
+    /// Danger zone: the inline wipe confirm panel is expanded.
+    pub wipe_open: bool,
+    /// Danger zone: the typed confirmation (must equal `DELETE` exactly).
+    pub wipe_text: TextEdit,
+    /// Danger zone: a wipe op is in flight; confirm shows progress and
+    /// ignores further presses until the ack (or an error) lands.
+    pub wipe_busy: bool,
 }
 
 impl Default for SettingsState {
@@ -329,6 +336,9 @@ impl Default for SettingsState {
             status: String::new(),
             status_error: false,
             saved_flash: false,
+            wipe_open: false,
+            wipe_text: TextEdit::new(""),
+            wipe_busy: false,
         }
     }
 }
@@ -495,6 +505,10 @@ pub(crate) fn reload_saved_defaults(s: &mut State) {
 /// [`reload_saved_defaults`]).
 pub fn on_open(s: &mut State) {
     s.settings.saved_flash = false;
+    // The danger zone always starts closed and untyped on a fresh open.
+    s.settings.wipe_open = false;
+    s.settings.wipe_text = TextEdit::new("");
+    s.settings.wipe_busy = false;
     reload_saved_defaults(s);
 }
 
@@ -588,6 +602,64 @@ fn revert_settings(s: &mut State) {
     s.settings.status.clear();
     s.settings.status_error = false;
     s.settings.saved_flash = false;
+}
+
+// ---------------------------------------------------------------- danger zone
+//
+// Debug reset (`Op::WipeAllData`): the one irreversible action in the app.
+// The confirm panel demands the exact word `DELETE` typed into its field
+// before the confirm button enables; Cancel sends nothing. A confirmed
+// wipe is tracked in `State.pending` under kind `wipe_all`, and the ack
+// fold in `main.rs` resets the local app state (see `reset_after_wipe`).
+
+/// The exact confirmation word for the danger-zone wipe.
+pub(crate) const WIPE_CONFIRM_WORD: &str = "DELETE";
+
+/// What the wipe deletes, stated plainly (also the daemon's scope).
+pub(crate) const WIPE_DELETED_COPY: &str = "Deletes every wot and its workspace, memories and skills; all sessions (wot chats, quick chats with their scratch folders, and sub-agent/job transcripts); jobs and run history; background task logs; shared memory and skills; each wot's MCP config; and every vault secret. This cannot be undone.";
+
+/// What the wipe deliberately keeps, so a debug reset never forces a
+/// re-login: credentials and config-dir settings live outside the data dir.
+pub(crate) const WIPE_KEPT_COPY: &str = "Kept: your sign-in and API credentials and config-dir settings (global MCP servers, model settings), so you don't have to sign in again. The built-in Default wot reappears fresh afterwards.";
+
+/// The confirm button is armed only by the exact word (case-sensitive,
+/// no trimming) — pure so the button state and the send guard share it.
+pub(crate) fn wipe_confirm_ready(text: &str) -> bool {
+    text == WIPE_CONFIRM_WORD
+}
+
+/// Open the inline confirm panel (nothing is sent).
+pub(crate) fn open_wipe(s: &mut State) {
+    s.settings.wipe_open = true;
+}
+
+/// Close the confirm panel, forget the typed word, send nothing.
+pub(crate) fn cancel_wipe(s: &mut State) {
+    s.settings.wipe_open = false;
+    s.settings.wipe_text = TextEdit::new("");
+    s.settings.wipe_busy = false;
+}
+
+/// Send the wipe op exactly once: guarded by the typed word and the busy
+/// flag, tracked in `pending` so the ack reset knows it is ours. A failed
+/// send (offline/demo) reports in the footer status and sends nothing.
+pub(crate) fn confirm_wipe(s: &mut State) {
+    if s.settings.wipe_busy || !wipe_confirm_ready(&s.settings.wipe_text.text) {
+        return;
+    }
+    let req_id = s.next_req();
+    if send_op_with_id(
+        s,
+        req_id.clone(),
+        serde_json::json!({ "type": "wipe_all_data" }),
+    ) {
+        s.pending
+            .insert(req_id, ("wipe_all".to_string(), String::new()));
+        s.settings.wipe_busy = true;
+    } else {
+        s.settings.status = "Couldn't reach wotd — nothing was deleted.".to_string();
+        s.settings.status_error = true;
+    }
 }
 
 // ---------------------------------------------------------------- setters
@@ -2260,6 +2332,141 @@ fn global_group() -> El {
     )
 }
 
+/// Danger-zone pill button: red outline, quiet fill; truly disabled (no
+/// role, no handler) while `enabled` is false.
+fn wipe_pill(key: &str, label: &str, enabled: bool, filled: bool, on_press: fn(&mut State)) -> El {
+    let mut btn = el()
+        .key(key.to_string())
+        .h(36.0)
+        .px(16.0)
+        .center()
+        .radius(18.0)
+        .border(1.5, c(RED))
+        .fill(c(if filled && enabled { RED } else { SURFACE2 }))
+        .motion(motion::SNAP);
+    if enabled {
+        btn = btn
+            .role("button")
+            .label(label.to_string())
+            .hover_fill(c(if filled { RED } else { SURFACE }))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .on_press(on_press);
+    }
+    btn.child(
+        text(label.to_string())
+            .font(body(13.5, 600.0))
+            .color(c(if enabled && filled {
+                APP_BG
+            } else if enabled {
+                RED
+            } else {
+                TEXT3
+            })),
+    )
+}
+
+/// The danger zone (General tab, bottom): red-outline debug card. The
+/// opener only expands the inline confirm panel; the typed word arms
+/// the confirm button, and Cancel sends nothing.
+fn danger_group(s: &State) -> El {
+    let st = &s.settings;
+    let mut card = col()
+        .key("settings-danger-zone")
+        .w_full()
+        .radius(12.0)
+        .fill(c(SURFACE))
+        .border(1.5, c(RED))
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .transition(enter_snap())
+        .child(
+            text("Debug: delete everything".to_string())
+                .key("settings-danger-title")
+                .font(body(13.5, 600.0))
+                .color(c(RED)),
+        )
+        .child(wrap("settings-danger-deleted", WIPE_DELETED_COPY))
+        .child(wrap("settings-danger-kept", WIPE_KEPT_COPY));
+    if st.wipe_open {
+        let ready = wipe_confirm_ready(&st.wipe_text.text) && !st.wipe_busy;
+        let confirm_label = if st.wipe_busy {
+            "Deleting\u{2026}"
+        } else {
+            "Delete everything"
+        };
+        let mut panel = col()
+            .key("settings-wipe-panel")
+            .w_full()
+            .gap(8.0)
+            .mt(4.0)
+            .transition(enter_snap())
+            .child(wrap(
+                "settings-wipe-explain",
+                "This permanently deletes all of the above right now. Type DELETE to confirm.",
+            ));
+        panel = panel.child(
+            text_field(
+                "settings-wipe-text",
+                &st.wipe_text,
+                "Type DELETE to confirm",
+                "DELETE",
+                |stt: &mut State| &mut stt.settings.wipe_text,
+            )
+            .mt(2.0),
+        );
+        panel = panel.child(
+            row()
+                .key("settings-wipe-actions")
+                .w_full()
+                .gap(8.0)
+                .mt(2.0)
+                .child(wipe_pill(
+                    "settings-wipe-cancel",
+                    "Cancel",
+                    !st.wipe_busy,
+                    false,
+                    cancel_wipe,
+                ))
+                .child(wipe_pill(
+                    "settings-wipe-confirm",
+                    confirm_label,
+                    ready,
+                    true,
+                    confirm_wipe,
+                )),
+        );
+        card = card.child(panel);
+    } else {
+        card = card.child(
+            row()
+                .key("settings-wipe-open-row")
+                .w_full()
+                .mt(4.0)
+                .child(wipe_pill(
+                    "settings-wipe-open",
+                    "Delete all bots, sessions and data\u{2026}",
+                    true,
+                    false,
+                    open_wipe,
+                )),
+        );
+    }
+    col()
+        .key("settings-danger-group")
+        .w_full()
+        .gap(6.0)
+        .transition(enter_snap())
+        .child(
+            text("Danger zone".to_string())
+                .key("settings-danger-heading")
+                .font(body(13.0, 600.0))
+                .color(c(TEXT2)),
+        )
+        .child(card)
+}
+
 /// Footer controls are enabled only while dirty and not mid-save (S-B2):
 /// clean (or saving) renders them truly disabled — no button role, no
 /// press handler, no hover/press feedback — in the dimmed token colours.
@@ -2505,10 +2712,12 @@ pub fn view(s: &State) -> El {
             "compaction" => inner.child(compaction_group(s).mt(16.0)),
             "embeddings" => inner.child(embeddings_group(s).mt(16.0)),
             "basics" => inner.child(basics_group(s).mt(16.0)),
-            // General: defaults summary, then the Global prompt editor.
+            // General: defaults summary, the Global prompt editor, then
+            // the danger zone at the very bottom.
             _ => inner
                 .child(general_group(s).mt(16.0))
-                .child(global_group().mt(20.0)),
+                .child(global_group().mt(20.0))
+                .child(danger_group(s).mt(20.0)),
         };
     }
 
@@ -2962,6 +3171,93 @@ mod tests {
         // covers "xlarge" -> None).
         let weird = fields_from_doc(&json!({ "default_effort": "turbo" }));
         assert_eq!(weird.default_effort, None);
+    }
+
+    #[test]
+    fn wipe_confirm_word_is_exact_and_case_sensitive() {
+        assert!(wipe_confirm_ready("DELETE"));
+        for no in [
+            "", "delete", "Delete", " DELETE", "DELETE ", "DELET", "DELETEE", "DE LETE",
+        ] {
+            assert!(!wipe_confirm_ready(no), "{no:?} must not arm the wipe");
+        }
+        assert_eq!(WIPE_CONFIRM_WORD, "DELETE");
+    }
+
+    #[test]
+    fn wipe_copy_states_the_full_scope_and_what_is_kept() {
+        // Deleted: every category the daemon actually erases.
+        for needle in [
+            "every wot",
+            "memories and skills",
+            "all sessions",
+            "quick chats",
+            "jobs and run history",
+            "background task logs",
+            "shared memory and skills",
+            "MCP config",
+            "vault secret",
+            "cannot be undone",
+        ] {
+            assert!(
+                WIPE_DELETED_COPY.contains(needle),
+                "deleted copy lacks {needle:?}"
+            );
+        }
+        // Kept: sign-in/credentials and config-dir settings, named plainly,
+        // plus the fresh builtin wot coming back.
+        for needle in [
+            "sign-in",
+            "credentials",
+            "config-dir settings",
+            "Default wot reappears fresh",
+        ] {
+            assert!(
+                WIPE_KEPT_COPY.contains(needle),
+                "kept copy lacks {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_wipe_closes_clears_and_sends_nothing() {
+        let mut s = demo_state();
+        s.settings.wipe_open = true;
+        s.settings.wipe_text = TextEdit::new("DELETE");
+        let seq_before = s.req_seq;
+        cancel_wipe(&mut s);
+        assert!(!s.settings.wipe_open);
+        assert_eq!(s.settings.wipe_text.text, "");
+        assert!(!s.settings.wipe_busy);
+        assert_eq!(s.req_seq, seq_before, "cancel must not send any op");
+        assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn confirm_wipe_without_the_word_or_offline_sends_nothing() {
+        // Wrong word: the guard returns before any send attempt.
+        let mut s = demo_state();
+        s.settings.wipe_open = true;
+        s.settings.wipe_text = TextEdit::new("delete");
+        let seq_before = s.req_seq;
+        confirm_wipe(&mut s);
+        assert_eq!(s.req_seq, seq_before, "wrong word: no send attempted");
+        assert!(!s.settings.wipe_busy);
+
+        // Right word but no daemon (demo/offline writer): one attempt,
+        // no pending entry, busy cleared, footer status explains.
+        let mut s = demo_state();
+        s.settings.wipe_open = true;
+        s.settings.wipe_text = TextEdit::new("DELETE");
+        confirm_wipe(&mut s);
+        assert!(s.pending.is_empty(), "nothing in flight");
+        assert!(!s.settings.wipe_busy, "offline confirm must not stick busy");
+        assert!(
+            s.settings.status.contains("nothing was deleted"),
+            "status: {}",
+            s.settings.status
+        );
+        assert!(s.settings.status_error);
     }
 
     #[test]

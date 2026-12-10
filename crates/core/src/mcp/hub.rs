@@ -480,6 +480,14 @@ impl Hub {
         self.bots.lock().expect("mcp hub poisoned").remove(bot);
     }
 
+    /// Debug reset: drop every connection and pending sign-in. Dropping a
+    /// connection ends its server process; the next `ensure` reconnects
+    /// whatever the (kept) global config still declares.
+    pub fn wipe(&self) {
+        self.bots.lock().expect("mcp hub poisoned").clear();
+        self.pending.lock().expect("pending poisoned").clear();
+    }
+
     /// Drop every connection (daemon shutdown).
     pub fn shutdown(&self) {
         self.bots.lock().expect("mcp hub poisoned").clear();
