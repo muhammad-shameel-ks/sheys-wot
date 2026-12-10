@@ -19,6 +19,7 @@
 
 use crate::{BORDER2, MENTION, TEXT, TEXT2, body, c};
 use rune::{Color, El, TextStyle, col, el, row, text};
+use std::collections::HashMap;
 
 /// Colour for inline code spans.
 const CODE_COLOR: &str = "#7ee0c3";
@@ -348,38 +349,98 @@ fn span_style(span: &Span, base_color: Color, style: TextStyle) -> (TextStyle, C
     (st, colr)
 }
 
+#[allow(dead_code)] // kept for non-chat surfaces; chat uses the cached path
 pub fn render_inline(source: &str, base_color: Color, style: TextStyle) -> El {
+    render_inline_spans(&parse_spans(source), base_color, style)
+}
+
+fn render_inline_spans(spans: &[Span], base_color: Color, style: TextStyle) -> El {
     let mut out = row().key("md-inline").w_full().flex_wrap().gap(0.0);
-    let spans = parse_spans(source);
     if spans.is_empty() {
         // Keep an empty paragraph's line height, as rich_text's " " did.
         return out.child(text(" ".to_string()).font(style).color(base_color).shrink());
     }
     for span in spans {
-        let (st, colr) = span_style(&span, base_color, style);
-        out = out.child(text(span.text).font(st).color(colr).shrink());
+        let (st, colr) = span_style(span, base_color, style);
+        out = out.child(text(span.text.clone()).font(st).color(colr).shrink());
     }
     out
 }
 
+/// Cache key for a parsed assistant message: item key + text length +
+/// FNV-1a hash of the bytes. Same key+len+hash reuses the parse;
+/// mutated text (edit/rewrite) misses and reparses once.
+pub(crate) type MdKey = (String, usize, u64);
+
+pub(crate) fn md_key(item_key: &str, source: &str) -> MdKey {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in source.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (item_key.to_string(), source.len(), h)
+}
+
+/// A parsed message: blocks plus, per inline text, its word spans.
+/// Building `El`s from this still clones span strings (elements own
+/// their text), but skips `parse_blocks` + the `Vec<char>` span parse
+/// on every rebuild. Shared via `Arc` from the `State` cache.
+#[derive(Debug)]
+pub(crate) struct ParsedMd {
+    blocks: Vec<Block>,
+    spans: HashMap<String, Vec<Span>>,
+}
+
+impl ParsedMd {
+    pub(crate) fn parse(source: &str) -> Self {
+        let blocks = parse_blocks(source);
+        let mut spans: HashMap<String, Vec<Span>> = HashMap::new();
+        for block in &blocks {
+            match block {
+                Block::Heading(_, t) | Block::Para(t) | Block::Quote(t) => {
+                    spans.entry(t.clone()).or_insert_with(|| parse_spans(t));
+                }
+                Block::List(items) => {
+                    for item in items {
+                        spans.entry(item.clone()).or_insert_with(|| parse_spans(item));
+                    }
+                }
+                Block::Code(_) | Block::Rule => {}
+            }
+        }
+        Self { blocks, spans }
+    }
+
+    fn spans_for(&self, text: &str) -> &[Span] {
+        self.spans.get(text).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+}
+
+#[allow(dead_code)] // kept for non-chat surfaces; chat uses the cached path
 pub fn render_markdown(source: &str) -> El {
+    render_markdown_parsed(&ParsedMd::parse(source))
+}
+
+pub(crate) fn render_markdown_parsed(parsed: &ParsedMd) -> El {
     let mut out = col().key("md").w_full().gap(8.0);
-    for (idx, block) in parse_blocks(source).into_iter().enumerate() {
+    for (idx, block) in parsed.blocks.iter().enumerate() {
         let el_block = match block {
             Block::Heading(level, text) => {
-                let size = HEADING_SIZES[(level.max(1) as usize - 1).min(HEADING_SIZES.len() - 1)];
-                render_inline(&text, c(TEXT), body(size, 600.0))
+                let size =
+                    HEADING_SIZES[((*level).max(1) as usize - 1).min(HEADING_SIZES.len() - 1)];
+                render_inline_spans(parsed.spans_for(text), c(TEXT), body(size, 600.0))
                     .key(format!("md-h{idx}"))
                     .mt(4.0)
             }
             Block::Para(text) => {
-                render_inline(&text, c(TEXT), body(15.0, 400.0)).key(format!("md-p{idx}"))
+                render_inline_spans(parsed.spans_for(text), c(TEXT), body(15.0, 400.0))
+                    .key(format!("md-p{idx}"))
             }
             Block::Code(code) => {
                 let code = if code.is_empty() {
                     " ".to_string()
                 } else {
-                    code
+                    code.clone()
                 };
                 col()
                     .key(format!("md-code{idx}"))
@@ -398,7 +459,7 @@ pub fn render_markdown(source: &str) -> El {
             }
             Block::List(items) => {
                 let mut list = col().key(format!("md-list{idx}")).w_full().gap(4.0);
-                for (j, item) in items.into_iter().enumerate() {
+                for (j, item) in items.iter().enumerate() {
                     list = list.child(
                         row()
                             .key(format!("md-li{idx}-{j}"))
@@ -411,7 +472,11 @@ pub fn render_markdown(source: &str) -> El {
                                     .fill(c(MENTION))
                                     .mt(6.0),
                             )
-                            .child(render_inline(&item, c(TEXT), body(15.0, 400.0))),
+                            .child(render_inline_spans(
+                                parsed.spans_for(item),
+                                c(TEXT),
+                                body(15.0, 400.0),
+                            )),
                     );
                 }
                 list
@@ -421,7 +486,11 @@ pub fn render_markdown(source: &str) -> El {
                 .w_full()
                 .gap(10.0)
                 .child(el().key("md-qbar").w(2.0).h_full().fill(c(MENTION)))
-                .child(render_inline(&text, c(TEXT2), body(15.0, 400.0))),
+                .child(render_inline_spans(
+                    parsed.spans_for(text),
+                    c(TEXT2),
+                    body(15.0, 400.0),
+                )),
             Block::Rule => el()
                 .key(format!("md-rule{idx}"))
                 .w_full()
@@ -512,6 +581,26 @@ mod tests {
         assert!(spans.iter().all(|s| !s.text.contains("https")));
         assert!(spans.iter().all(|s| !s.text.contains('[')));
         assert_eq!(texts(&spans), ["see ", "wot ", "docs", " now"]);
+    }
+
+    #[test]
+    fn md_key_same_text_hits_mutated_text_misses() {
+        let a = md_key("msg/t1", "**hi** there");
+        assert_eq!(a, md_key("msg/t1", "**hi** there"));
+        assert_ne!(a, md_key("msg/t1", "**hi** there!"));
+        // Same length, different bytes: the hash distinguishes them.
+        assert_ne!(md_key("msg/t1", "aaaa"), md_key("msg/t1", "aaab"));
+        assert_ne!(a, md_key("msg/t2", "**hi** there"));
+    }
+
+    #[test]
+    fn parsed_md_reuses_block_and_span_parse() {
+        let src = "# T\n\n**hi** there\n\n- one @x\n- two";
+        let p = ParsedMd::parse(src);
+        assert_eq!(p.blocks, parse_blocks(src));
+        assert_eq!(p.spans_for("**hi** there"), parse_spans("**hi** there").as_slice());
+        assert_eq!(p.spans_for("one @x"), parse_spans("one @x").as_slice());
+        assert!(p.spans_for("absent").is_empty());
     }
 
     #[test]
