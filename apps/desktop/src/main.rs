@@ -269,6 +269,18 @@ struct Session {
     /// `turn_completed` arrival. Drives the action-row relative time;
     /// absent keys omit the time word.
     msg_ts: HashMap<String, i64>,
+    /// Cumulative provider spend: snapshot `spend` at subscribe, then
+    /// every live `usage` delta added on.
+    spend_in: u64,
+    spend_out: u64,
+    spend_cached: u64,
+    /// A snapshot spend or live `usage` delta has reported numbers
+    /// (demo/never-reported sessions render `— not reported`).
+    spend_seen: bool,
+    /// The daemon/core usage record (snapshot `usage`), kept live by
+    /// deltas: run tokens reset per run, counters per tool start,
+    /// compaction savings per `compacted`, context = last prompt size.
+    usage: Option<SessionUsageData>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -315,6 +327,17 @@ struct State {
     /// non-empty list): don't re-ask. An empty/error reply (or a failed
     /// send) clears it so the next panel/Basics open retries.
     pub models_requested: bool,
+    /// OpenCode Go usage (`Op::GetGoUsage` reply, folded in the
+    /// `go_usage` arm): last successful windows + fetch stamp, the
+    /// last error kind/message (windows stay as the stale value), and
+    /// the in-flight/ever-fetched flags for the panel's
+    /// `Checking…` → stale → fresh states.
+    go_windows: Vec<GoWindowData>,
+    go_fetched_at_ms: i64,
+    go_error: Option<String>,
+    go_error_message: Option<String>,
+    go_loading: bool,
+    go_fetched_once: bool,
     sessions: Vec<Session>,
     selected_bot: String,
     draft_bot: String,
@@ -1456,6 +1479,12 @@ fn demo_state() -> State {
         bots,
         models: Vec::new(),
         models_requested: false,
+        go_windows: Vec::new(),
+        go_fetched_at_ms: 0,
+        go_error: None,
+        go_error_message: None,
+        go_loading: false,
+        go_fetched_once: false,
         sessions: vec![launch, demo_chat],
         selected_bot: "launch-bot".into(),
         draft_bot: "launch-bot".into(),
@@ -1581,6 +1610,20 @@ fn request_models(s: &mut State) {
     s.models_requested = true;
     if !send_op(s, serde_json::json!({ "type": "list_models" })) {
         s.models_requested = false;
+    }
+}
+
+/// Ask the daemon for the OpenCode Go windows when the usage panel
+/// opens. Deduped while in flight; a failed send clears the flag so
+/// the next open retries. The previous windows (if any) stay up as
+/// the stale value while the refetch runs.
+fn request_go_usage(s: &mut State) {
+    if s.go_loading {
+        return;
+    }
+    s.go_loading = true;
+    if !send_op(s, serde_json::json!({ "type": "get_go_usage" })) {
+        s.go_loading = false;
     }
 }
 
@@ -2110,6 +2153,15 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
                 .collect()
         })
         .unwrap_or_default();
+    // Spend + usage record (absent on older daemons: spend zeros and
+    // no record, deltas then accrue from live events only).
+    if let Some(sp) = snap.get("spend") {
+        ses.spend_in = get(sp, "input_tokens").as_u64().unwrap_or(0);
+        ses.spend_out = get(sp, "output_tokens").as_u64().unwrap_or(0);
+        ses.spend_cached = get(sp, "cached_tokens").as_u64().unwrap_or(0);
+        ses.spend_seen = true;
+    }
+    ses.usage = parse_session_usage(get(snap, "usage"));
     match s.session_mut(&id) {
         Some(x) => *x = ses,
         None => s.sessions.push(ses),
@@ -2141,6 +2193,9 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
         "user_message" => {
             let turn = id_str(get(&ev, "turn"));
             let text = get_str(&ev, "text");
+            if let Some(u) = ses.usage.as_mut() {
+                u.run_tokens = 0; // a new run starts (stuck::run_tokens boundary)
+            }
             if let Some((t, tx)) = &suppress_snapshot {
                 if *t == turn && *tx == text {
                     suppressed_hit = true;
@@ -2219,6 +2274,18 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 output: String::new(),
                 guardian: None,
             });
+            if let Some(u) = ses.usage.as_mut() {
+                u.tool_calls = u.tool_calls.saturating_add(1);
+                if tool == "skill" {
+                    u.skill_calls = u.skill_calls.saturating_add(1);
+                }
+                if let Some(srv) = mcp_server_of(&tool) {
+                    u.mcp_calls = u.mcp_calls.saturating_add(1);
+                    if !u.mcp_servers.iter().any(|x| x == srv) {
+                        u.mcp_servers.push(srv.to_string());
+                    }
+                }
+            }
             ses.status = "running".into();
         }
         "tool_call_finished" => {
@@ -2388,6 +2455,13 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
         "compacted" => {
             let before = get(&ev, "tokens_before").as_u64().unwrap_or(0);
             let after = get(&ev, "tokens_after").as_u64().unwrap_or(0);
+            if let Some(u) = ses.usage.as_mut() {
+                let saved = before.saturating_sub(after);
+                u.compaction_saved_total =
+                    Some(u.compaction_saved_total.unwrap_or(0).saturating_add(saved));
+                u.compaction_last_before = Some(before);
+                u.compaction_last_after = Some(after);
+            }
             let frames = get(&ev, "frames").as_array().map(|a| a.len()).unwrap_or(0);
             ses.items.push(Item::Notice {
                 key: format!("notice/compact-{seq}"),
@@ -2431,6 +2505,27 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
         "resumed" => {
             ses.paused_reason = None;
             ses.status = "running".into();
+            if let Some(u) = ses.usage.as_mut() {
+                u.run_tokens = 0; // resume starts a fresh run
+            }
+        }
+        "usage" => {
+            let sp = get(&ev, "spend");
+            let (inp, out, cached) = (
+                get(sp, "input_tokens").as_u64().unwrap_or(0),
+                get(sp, "output_tokens").as_u64().unwrap_or(0),
+                get(sp, "cached_tokens").as_u64().unwrap_or(0),
+            );
+            ses.spend_in = ses.spend_in.saturating_add(inp);
+            ses.spend_out = ses.spend_out.saturating_add(out);
+            ses.spend_cached = ses.spend_cached.saturating_add(cached);
+            ses.spend_seen = true;
+            let u = ses.usage.get_or_insert_with(SessionUsageData::default);
+            u.run_tokens = u.run_tokens.saturating_add(inp).saturating_add(out);
+            if inp > 0 {
+                // Last reported prompt size (the fold's context fallback).
+                u.context_tokens = Some(inp);
+            }
         }
         "turn_completed" => {
             ses.status = "idle".into();
@@ -2581,6 +2676,49 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     })
                     .collect();
                 s.models_requested = !s.models.is_empty();
+            }
+            true
+        }
+        "go_usage" => {
+            s.go_loading = false;
+            s.go_fetched_once = true;
+            let err = get_str(msg, "error");
+            let err_msg = get_str(msg, "message");
+            if err.is_empty() {
+                s.go_error = None;
+                s.go_error_message = None;
+                s.go_fetched_at_ms = get_i64(msg, "fetched_at_ms");
+                let now = now_ms();
+                s.go_windows = get(msg, "windows")
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|w| {
+                                let resets_at = get_str(w, "resets_at");
+                                GoWindowData {
+                                    key: get_str(w, "key"),
+                                    percent: get(w, "percent")
+                                        .as_f64()
+                                        .unwrap_or(0.0)
+                                        .round()
+                                        .max(0.0)
+                                        as u64,
+                                    status: get_str(w, "status"),
+                                    reset_text: go_reset_text(&resets_at, now),
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            } else {
+                // Keep the previous windows + fetch stamp as the stale
+                // value; only the error kind/message update.
+                s.go_error = Some(err);
+                s.go_error_message = if err_msg.is_empty() {
+                    None
+                } else {
+                    Some(err_msg)
+                };
             }
             true
         }
@@ -7050,6 +7188,9 @@ fn open_panel(s: &mut State, key: &str) {
     if key == MODELS_PANEL_KEY {
         request_models(s);
     }
+    if key == USAGE_PANEL_KEY {
+        request_go_usage(s);
+    }
 }
 
 fn close_panels(s: &mut State) {
@@ -7166,10 +7307,75 @@ fn recall_last_user(s: &mut State, strip_trigger: bool) {
     s.popup_dismissed = None;
 }
 
-/// Usage counts derived ONLY from folded transcript items: tool
-/// calls by first label token (`skill`, `mcp__<server>__<tool>`),
-/// user/assistant message counts. No token fields exist in the
-/// desktop fold today, so context/session tokens stay `None`.
+/// The daemon/core usage record for a session (protocol
+/// `SessionUsage`), folded from snapshot `usage` and kept live by
+/// deltas in `apply_delta`.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+struct SessionUsageData {
+    context_tokens: Option<u64>,
+    window: Option<u64>,
+    window_source: Option<String>,
+    compaction_threshold: Option<u64>,
+    run_tokens: u64,
+    guard_cap: Option<u64>,
+    tool_calls: u64,
+    skill_calls: u64,
+    mcp_calls: u64,
+    mcp_servers: Vec<String>,
+    compaction_saved_total: Option<u64>,
+    compaction_last_before: Option<u64>,
+    compaction_last_after: Option<u64>,
+}
+
+/// One OpenCode Go window as folded from a `go_usage` reply: the
+/// reported percent (rounded for display; the bar may still render
+/// full for a rate-limited window), provider status, and the reset
+/// label precomputed at fold time (`resets in …` / weekday / date).
+#[derive(Default, Debug, Clone, PartialEq)]
+struct GoWindowData {
+    key: String,
+    percent: u64,
+    status: String,
+    reset_text: String,
+}
+
+/// Parse a snapshot `usage` object; `None` when absent (older daemon).
+fn parse_session_usage(v: &serde_json::Value) -> Option<SessionUsageData> {
+    let obj = v.as_object()?;
+    let num = |k: &str| obj.get(k).and_then(|x| x.as_u64());
+    Some(SessionUsageData {
+        context_tokens: num("context_tokens"),
+        window: num("window"),
+        window_source: obj
+            .get("window_source")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        compaction_threshold: num("compaction_threshold"),
+        run_tokens: num("run_tokens").unwrap_or(0),
+        guard_cap: num("guard_cap"),
+        tool_calls: num("tool_calls").unwrap_or(0),
+        skill_calls: num("skill_calls").unwrap_or(0),
+        mcp_calls: num("mcp_calls").unwrap_or(0),
+        mcp_servers: obj
+            .get("mcp_servers")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        compaction_saved_total: num("compaction_saved_total"),
+        compaction_last_before: num("compaction_last_before"),
+        compaction_last_after: num("compaction_last_after"),
+    })
+}
+
+/// Usage figures for the panel: item-derived counts (tool calls by
+/// first label token, message counts) as the base — replaced by the
+/// daemon/core record's counters when one exists — plus session
+/// spend and the record's context/compaction fields. Anything
+/// unreported stays `None` and renders `—`, never an estimate.
 #[derive(Default, Debug, PartialEq, Eq)]
 struct UsageStats {
     tool_calls: usize,
@@ -7179,6 +7385,18 @@ struct UsageStats {
     user_msgs: usize,
     assistant_msgs: usize,
     context_tokens: Option<u64>,
+    context_window: Option<u64>,
+    context_threshold: Option<u64>,
+    next_compaction: Option<u64>,
+    session_in: Option<u64>,
+    session_out: Option<u64>,
+    /// Cached tokens: a subset of `session_in`, never added to it.
+    session_cached: Option<u64>,
+    compaction_last_before: Option<u64>,
+    compaction_last_after: Option<u64>,
+    compaction_total_saved: Option<u64>,
+    guard_run: Option<u64>,
+    guard_cap: Option<u64>,
 }
 
 fn mcp_server_of(tool: &str) -> Option<&str> {
@@ -7209,6 +7427,162 @@ fn usage_stats(items: &[Item]) -> UsageStats {
         }
     }
     st
+}
+
+/// Panel stats for one session: item-derived counts overlaid with
+/// the reported spend and the daemon/core usage record when present
+/// (its counters are authoritative over the item-derived ones —
+/// they count the active log post-rewind, like the fold).
+fn usage_stats_for(ses: &Session) -> UsageStats {
+    let mut st = usage_stats(&ses.items);
+    if ses.spend_seen {
+        st.session_in = Some(ses.spend_in);
+        st.session_out = Some(ses.spend_out);
+        st.session_cached = Some(ses.spend_cached);
+    }
+    if let Some(u) = &ses.usage {
+        st.tool_calls = u.tool_calls as usize;
+        st.skill_calls = u.skill_calls as usize;
+        st.mcp_calls = u.mcp_calls as usize;
+        st.mcp_servers = u.mcp_servers.clone();
+        st.context_tokens = u.context_tokens;
+        st.context_window = u.window;
+        st.context_threshold = u.compaction_threshold;
+        st.guard_run = Some(u.run_tokens);
+        st.guard_cap = u.guard_cap;
+        st.compaction_last_before = u.compaction_last_before;
+        st.compaction_last_after = u.compaction_last_after;
+        st.compaction_total_saved = u.compaction_saved_total;
+    }
+    st
+}
+
+/// Comma-grouped token/count display (`184203` -> `184,203`).
+fn usage_num(n: u64) -> String {
+    settings_page::format_tokens(n)
+}
+
+fn usage_num_opt(n: Option<u64>) -> String {
+    match n {
+        Some(n) => usage_num(n),
+        None => "\u{2014}".to_string(),
+    }
+}
+
+/// Compaction threshold for a window: window − reserve, the daemon's
+/// trigger (`CompactionConfig::threshold`); used only when the daemon
+/// record carries no threshold.
+fn compaction_threshold(window: u64) -> Option<u64> {
+    if window == 0 {
+        return None;
+    }
+    let reserve = (window * 15 / 100).max(16_384.min(window / 4));
+    Some(window.saturating_sub(reserve))
+}
+
+/// Days from civil date (Howard Hinnant's algorithm); `m` is 1..12.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * i64::from(mp) + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Civil date from days since the epoch (inverse of `days_from_civil`).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Parse an RFC 3339 timestamp (`2026-12-09T10:00:00Z`, offsets and
+/// fractional seconds tolerated) to epoch milliseconds (UTC).
+fn parse_rfc3339_ms(s: &str) -> Option<i64> {
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.split('-');
+    let y: i64 = d.next()?.parse().ok()?;
+    let mo: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Time part: HH:MM[:SS[.frac]] followed by `Z` or an offset.
+    let t = time.trim_end_matches('Z');
+    let (hms, offset_ms) = if let Some(pos) = t.rfind(['+', '-']) {
+        let (hms, off) = t.split_at(pos);
+        let sign: i64 = if off.starts_with('-') { -1 } else { 1 };
+        let mut o = off[1..].split(':');
+        let oh: i64 = o.next()?.parse().ok()?;
+        let om: i64 = o.next().unwrap_or("0").parse().ok()?;
+        (hms, sign * (oh * 3_600_000 + om * 60_000))
+    } else {
+        (t, 0)
+    };
+    let mut hms = hms.split(':');
+    let hh: i64 = hms.next()?.parse().ok()?;
+    let mm: i64 = hms.next().unwrap_or("0").parse().ok()?;
+    let ss: f64 = hms.next().unwrap_or("0").parse().ok()?;
+    let secs = hh * 3_600 + mm * 60 + ss.floor() as i64;
+    Some(days_from_civil(y, mo, day) * 86_400_000 + secs * 1_000 - offset_ms)
+}
+
+/// `HH:MM` (UTC) for an epoch-ms stamp — the Go panel's
+/// `updated HH:MM` line.
+fn hhmm_utc(ms: i64) -> String {
+    let secs = ms.div_euclid(1_000);
+    let tod = secs.rem_euclid(86_400);
+    format!("{:02}:{:02}", tod / 3_600, (tod % 3_600) / 60)
+}
+
+const WEEKDAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Human reset label for a Go window: relative `resets in …` inside
+/// 48h, then `{Weekday} {HH:MM} UTC` inside a week, then `{Mon} {D}`.
+/// Empty when the provider instant cannot be parsed (no fake text).
+fn go_reset_text(resets_at: &str, now_ms: i64) -> String {
+    let Some(at) = parse_rfc3339_ms(resets_at) else {
+        return String::new();
+    };
+    let diff = at - now_ms;
+    if diff <= 0 {
+        return "resets now".to_string();
+    }
+    let mins = diff / 60_000;
+    if mins < 1 {
+        return "resets in <1m".to_string();
+    }
+    if mins < 60 {
+        return format!("resets in {mins}m");
+    }
+    if mins < 48 * 60 {
+        let (h, m) = (mins / 60, mins % 60);
+        return if m == 0 {
+            format!("resets in {h}h")
+        } else {
+            format!("resets in {h}h {m}m")
+        };
+    }
+    let days = at.div_euclid(86_400_000);
+    if diff < 7 * 86_400_000 {
+        // 1970-01-01 was a Thursday.
+        let weekday = WEEKDAY_NAMES[(days + 4).rem_euclid(7) as usize];
+        return format!("{weekday} {} UTC", hhmm_utc(at));
+    }
+    let (_, month, day) = civil_from_days(days);
+    format!("{} {day}", MONTH_NAMES[(month.clamp(1, 12) - 1) as usize])
 }
 
 fn usage_progress(used: u64, window: u64) -> Option<f32> {
@@ -8022,71 +8396,412 @@ fn models_panel(s: &State) -> Option<El> {
     Some(row().key("models-panel-row").w_full().center().child(card))
 }
 
-/// `/usage` panel (w420 above the composer): rows derived ONLY from
-/// folded session items + loaded settings fields; anything the
-/// desktop fold does not carry renders `—`, never an estimate.
+/// Fixed-column geometry for the U3 usage table (560px panel,
+/// 20px horizontal padding, 520px content: label 168 + gap 16 +
+/// bar 128 + gap 16 + value 192; every value's right edge lands
+/// at panel x540. The panel is CENTRED over the composer
+/// wrapper, like the /models panel — same centre as the composer).
+const USAGE_LABEL_W: f32 = 168.0;
+const USAGE_BAR_W: f32 = 128.0;
+const USAGE_VALUE_W: f32 = 192.0;
+const USAGE_COL_GAP: f32 = 16.0;
+
+/// Semantic bar fill by proximity to the limit — designer
+/// thresholds 60/85: green below 60%, amber 60–84%, red at/over
+/// 85%, so the Context bar turns red exactly at its threshold
+/// tick. Colour is never the only signal: the values/captions
+/// always carry the numbers.
+fn usage_bar_color(frac: f32) -> &'static str {
+    if frac >= 0.85 {
+        RED
+    } else if frac >= 0.60 {
+        AMBER
+    } else {
+        GREEN_OK
+    }
+}
+
+/// Proportional TABULAR value style (13.5 medium, `tnum`) — sans,
+/// never mono.
+fn usage_value_font() -> TextStyle {
+    body(13.5, 500.0).features("'tnum' 1")
+}
+
+/// Label cell (fixed 168): 13.5 medium label + optional 13px
+/// muted sublabel underneath.
+fn usage_label_cell(key: &str, label: &str, sublabel: Option<&str>) -> El {
+    let mut cell = col()
+        .key(key.to_string())
+        .w(USAGE_LABEL_W)
+        .shrink_by(0.0)
+        .child(
+            text(label.to_string())
+                .key(format!("{key}-text"))
+                .font(body(13.5, 500.0))
+                .color(c(TEXT2))
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    if let Some(sub) = sublabel {
+        cell = cell.child(
+            text(sub.to_string())
+                .key(format!("{key}-sublabel"))
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    cell
+}
+
+/// Value cell (fixed 192, right-aligned at the panel edge):
+/// primary lines are 13.5 tabular TEXT, muted lines 13px TEXT3.
+fn usage_value_cell(key: &str, lines: &[(String, bool)]) -> El {
+    let mut cell = col()
+        .key(key.to_string())
+        .w(USAGE_VALUE_W)
+        .items_end()
+        .shrink_by(0.0);
+    for (i, (line, muted)) in lines.iter().enumerate() {
+        let (font, colour) = if *muted {
+            (body(13.0, 400.0), c(TEXT3))
+        } else {
+            (usage_value_font(), c(TEXT))
+        };
+        cell = cell.child(
+            text(line.clone())
+                .key(format!("{key}-line-{i}"))
+                .font(font)
+                .color(colour)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    cell
+}
+
+/// Bar cell (fixed 128): neutral dark track with a semantic fill;
+/// `None` renders a BLANK cell — no empty track pretending to be
+/// 0%. The Context tick is 2×10px brightest, centred at the
+/// threshold fraction, extending 3px above/below the 4px track.
+fn usage_bar_cell(key: &str, frac: Option<f32>, tick: Option<f32>) -> El {
+    let Some(frac) = frac else {
+        return el()
+            .key(key.to_string())
+            .w(USAGE_BAR_W)
+            .h(4.0)
+            .shrink_by(0.0);
+    };
+    let frac = frac.clamp(0.0, 1.0);
+    let mut bar = el()
+        .key(key.to_string())
+        .w(USAGE_BAR_W)
+        .h(4.0)
+        .radius(2.0)
+        .fill(c(SURFACE2))
+        .shrink_by(0.0)
+        .child(
+            el().key(format!("{key}-fill"))
+                .w(USAGE_BAR_W * frac)
+                .h(4.0)
+                .radius(2.0)
+                .fill(c(usage_bar_color(frac))),
+        );
+    if let Some(t) = tick {
+        bar = bar.child(
+            el().key(format!("{key}-tick"))
+                .absolute(USAGE_BAR_W * t.clamp(0.0, 1.0) - 1.0, -3.0)
+                .w(2.0)
+                .h(10.0)
+                .fill(c(TEXT)),
+        );
+    }
+    bar
+}
+
+/// Fixed-column row shell (label/bar/value, gaps 16, centred).
+fn usage_row_shell(key: &str, py: f32) -> El {
+    row()
+        .key(key.to_string())
+        .w_full()
+        .gap(USAGE_COL_GAP)
+        .py(py)
+        .center_y()
+}
+
+/// Simple fixed-column row with a blank bar cell (counts, next
+/// compaction): no track where no denominator exists.
+fn usage_simple_row(key: &str, label: &str, value: String) -> El {
+    usage_row_shell(key, 6.0)
+        .child(usage_label_cell(&format!("{key}-label"), label, None))
+        .child(usage_bar_cell(&format!("{key}-bar"), None, None))
+        .child(usage_value_cell(&format!("{key}-value"), &[(value, false)]))
+}
+
+/// Fixed-column row with a real bar (Guard).
+fn usage_bar_row(key: &str, label: &str, value: String, frac: Option<f32>) -> El {
+    usage_row_shell(key, 8.0)
+        .child(usage_label_cell(&format!("{key}-label"), label, None))
+        .child(usage_bar_cell(&format!("{key}-bar"), frac, None))
+        .child(usage_value_cell(&format!("{key}-value"), &[(value, false)]))
+}
+
+/// Two-liner fixed-column row (session tokens, compaction saved)
+/// with no bar: primary line over a muted 13px line, both
+/// right-aligned on the value edge.
+fn usage_two_line_row(key: &str, label: &str, line1: String, line2: Option<String>) -> El {
+    let mut lines = vec![(line1, false)];
+    if let Some(line2) = line2 {
+        lines.push((line2, true));
+    }
+    usage_row_shell(key, 8.0)
+        .child(usage_label_cell(&format!("{key}-label"), label, None))
+        .child(usage_bar_cell(&format!("{key}-bar"), None, None))
+        .child(usage_value_cell(&format!("{key}-value"), &lines))
+}
+
+/// One OpenCode Go window row: label, fixed-column bar, and a
+/// split value zone — `%` in a fixed 40px right-aligned cell,
+/// then the reset text in a fixed 144px muted cell, so resets
+/// never move with the fill. A rate-limited window renders a
+/// FULL bar (red by the ≥85% rule) with the word `rate-limited`
+/// in the reset cell — but the percent shown stays the REPORTED
+/// one (97% in the limited frame), never a fake 100%.
+fn usage_go_row(
+    key: &str,
+    label: &str,
+    pct: Option<u64>,
+    reset: Option<&str>,
+    status: Option<&str>,
+) -> El {
+    let rate_limited = status == Some("rate-limited");
+    // The bar is full when rate-limited (the status encodes the
+    // limit), but the number stays the reported percent.
+    let frac = match (rate_limited, pct) {
+        (true, Some(_)) => Some(1.0),
+        (_, Some(p)) => Some(p as f32 / 100.0),
+        _ => None,
+    };
+    let pct_text = pct
+        .map(|p| format!("{p}%"))
+        .unwrap_or_else(|| "\u{2014}".to_string());
+    let reset_text = if rate_limited {
+        "rate-limited".to_string()
+    } else {
+        reset.unwrap_or("").to_string()
+    };
+    usage_row_shell(key, 8.0)
+        .child(usage_label_cell(&format!("{key}-label"), label, None))
+        .child(usage_bar_cell(&format!("{key}-bar"), frac, None))
+        .child(
+            row()
+                .key(format!("{key}-value"))
+                .w(USAGE_VALUE_W)
+                .gap(8.0)
+                .center_y()
+                .shrink_by(0.0)
+                .child(
+                    row()
+                        .key(format!("{key}-pct"))
+                        .w(40.0)
+                        .justify_end()
+                        .shrink_by(0.0)
+                        .child(
+                            text(pct_text)
+                                .key(format!("{key}-pct-text"))
+                                .font(usage_value_font())
+                                .color(c(TEXT))
+                                .shrink(),
+                        ),
+                )
+                .child(
+                    text(reset_text)
+                        .key(format!("{key}-reset"))
+                        .w(144.0)
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3))
+                        .shrink_by(0.0)
+                        .truncate(),
+                ),
+        )
+}
+
+/// Sentence-case section heading (`Session` / `OpenCode Go`):
+/// 13px semibold muted, 8px above its block.
+fn usage_section_header(key: &str, label: &str) -> El {
+    row()
+        .key(key.to_string())
+        .w_full()
+        .h(20.0)
+        .mb(8.0)
+        .center_y()
+        .child(
+            text(label.to_string())
+                .key(format!("{key}-label"))
+                .font(body(13.0, 600.0))
+                .color(c(TEXT2)),
+        )
+}
+
+/// `/usage` panel — U3 refined layout (560px fixed-column dense
+/// table, centred over the composer) wired to real sources:
+/// item-derived counts + snapshot spend/`usage` record (core fold +
+/// daemon enrichment, settings as fallback for window/guard) and
+/// the daemon's OpenCode Go windows (`Op::GetGoUsage`, fetched on
+/// open via `open_panel`). Unreported fields render honest `—`
+/// text with a blank bar column, never a fake 0% track or seeded
+/// numbers.
 fn usage_panel(s: &State) -> Option<El> {
     if !s.expanded.contains(USAGE_PANEL_KEY) {
         return None;
     }
-    let stats = s.cur().map(|x| usage_stats(&x.items)).unwrap_or_default();
-    let window = settings_token_value(&s.settings.compaction_window.text);
-    let guard = settings_token_value(&s.settings.guard_max_run_tokens.text);
+    let stats = s.cur().map(usage_stats_for).unwrap_or_default();
     let dash = "\u{2014}";
-    let context_val = match (stats.context_tokens, window) {
-        (Some(u), Some(w)) => format!("{u} / {w}"),
-        (Some(u), None) => u.to_string(),
+    let window = stats
+        .context_window
+        .or_else(|| settings_token_value(&s.settings.compaction_window.text));
+    let threshold = stats
+        .context_threshold
+        .or_else(|| window.and_then(compaction_threshold));
+    let guard_cap = stats
+        .guard_cap
+        .or_else(|| settings_token_value(&s.settings.guard_max_run_tokens.text));
+
+    // Context: used/window, threshold tick on the bar.
+    let (context_val, context_frac, context_tick) = match (stats.context_tokens, window) {
+        (Some(u), Some(w)) => (
+            format!("{} / {}", usage_num(u), usage_num(w)),
+            usage_progress(u, w),
+            threshold.map(|t| t as f32 / w as f32),
+        ),
+        (Some(u), None) => (usage_num(u), None, None),
+        _ => (format!("{dash} unavailable"), None, None),
+    };
+    let context_row = usage_row_shell("usage-row-context", 8.0)
+        .child(usage_label_cell("usage-row-context-label", "Context", None))
+        .child(usage_bar_cell(
+            "usage-context-bar",
+            context_frac,
+            context_tick,
+        ))
+        .child(usage_value_cell(
+            "usage-row-context-value",
+            &[(context_val, false)],
+        ));
+
+    // Next compaction: distance to the threshold, unit attached.
+    let next_val = match (stats.context_tokens, threshold) {
+        (Some(u), Some(t)) => format!("{} tokens", usage_num(t.saturating_sub(u))),
         _ => dash.to_string(),
     };
+
+    // Guard: run/cap bar only when a cap is actually set.
+    let (guard_val, guard_frac) = match (stats.guard_run, guard_cap) {
+        (Some(run), Some(cap)) => (
+            format!("{} / {} tokens", usage_num(run), usage_num(cap)),
+            usage_progress(run, cap),
+        ),
+        (None, Some(cap)) => (format!("{dash} / {} tokens", usage_num(cap)), None),
+        _ => ("no cap".to_string(), None),
+    };
+
+    // Session tokens: two-liner on the value edge. Cached is a
+    // subset of in — stated in words, never summed into a total.
+    let session_row = if stats.session_in.is_none()
+        && stats.session_out.is_none()
+        && stats.session_cached.is_none()
+    {
+        usage_two_line_row(
+            "usage-row-session-tokens",
+            "Session tokens",
+            format!("{dash} not reported"),
+            None,
+        )
+    } else {
+        usage_two_line_row(
+            "usage-row-session-tokens",
+            "Session tokens",
+            format!(
+                "in {} \u{00b7} out {}",
+                usage_num_opt(stats.session_in),
+                usage_num_opt(stats.session_out)
+            ),
+            Some(format!(
+                "{} cached \u{00b7} part of in",
+                usage_num_opt(stats.session_cached)
+            )),
+        )
+    };
+
+    // Compaction saved: last before → after over the running total.
+    let compaction_row = if stats.compaction_last_before.is_none()
+        && stats.compaction_last_after.is_none()
+        && stats.compaction_total_saved.is_none()
+    {
+        usage_two_line_row(
+            "usage-row-compaction-saved",
+            "Compaction saved",
+            dash.to_string(),
+            None,
+        )
+    } else {
+        let line1 =
+            if stats.compaction_last_before.is_some() || stats.compaction_last_after.is_some() {
+                Some(format!(
+                    "last {} \u{2192} {}",
+                    usage_num_opt(stats.compaction_last_before),
+                    usage_num_opt(stats.compaction_last_after)
+                ))
+            } else {
+                None
+            };
+        let line2 = stats
+            .compaction_total_saved
+            .map(|t| format!("total saved {} tokens", usage_num(t)));
+        match (line1, line2) {
+            (Some(l1), l2) => {
+                usage_two_line_row("usage-row-compaction-saved", "Compaction saved", l1, l2)
+            }
+            (None, Some(l2)) => {
+                usage_two_line_row("usage-row-compaction-saved", "Compaction saved", l2, None)
+            }
+            (None, None) => unreachable!("guarded by the all-None branch above"),
+        }
+    };
+
+    // Counts: bare counter values (daemon record when present,
+    // otherwise the item-derived counts — both real folds).
+    let skills_val = format!("{} calls", usage_num(stats.skill_calls as u64));
+    let tools_val = usage_num(stats.tool_calls as u64);
     let mcp_val = if stats.mcp_calls == 0 {
         "0".to_string()
+    } else if stats.mcp_servers.len() == 1 || stats.mcp_servers.len() == 2 {
+        format!(
+            "{} calls \u{00b7} {}",
+            usage_num(stats.mcp_calls as u64),
+            stats.mcp_servers.join(", ")
+        )
+    } else if stats.mcp_servers.len() > 2 {
+        format!(
+            "{} calls \u{00b7} {} servers",
+            usage_num(stats.mcp_calls as u64),
+            stats.mcp_servers.len()
+        )
     } else {
-        let shown: Vec<&str> = stats
-            .mcp_servers
-            .iter()
-            .take(2)
-            .map(|x| x.as_str())
-            .collect();
-        let mut v = format!("{} calls \u{00b7} {}", stats.mcp_calls, shown.join(", "));
-        if stats.mcp_servers.len() > 2 {
-            v.push_str(&format!(" +{}", stats.mcp_servers.len() - 2));
-        }
-        v
+        format!("{} calls", usage_num(stats.mcp_calls as u64))
     };
-    let rows: [(NavIcon, &str, String); 8] = [
-        (NavIcon::Memory, "Context", context_val),
-        (NavIcon::Jobs, "Session tokens", dash.to_string()),
-        (
-            NavIcon::Skills,
-            "Skills used",
-            format!("{} calls", stats.skill_calls),
-        ),
-        (NavIcon::Mcp, "MCP used", mcp_val),
-        (
-            NavIcon::Overflow,
-            "Tool calls",
-            stats.tool_calls.to_string(),
-        ),
-        (
-            NavIcon::Persona,
-            "Messages",
-            format!("{} + {}", stats.user_msgs, stats.assistant_msgs),
-        ),
-        (NavIcon::Chevron, "Next compaction", dash.to_string()),
-        (
-            NavIcon::Secrets,
-            "Guard cap",
-            guard
-                .map(|g| format!("{g} tokens"))
-                .unwrap_or_else(|| dash.to_string()),
-        ),
-    ];
+
     let mut card = col()
         .key("usage-panel")
-        .w(420.0)
-        .px(6.0)
-        .py(6.0)
-        .radius(12.0)
+        .w(560.0)
+        .shrink()
+        .px(20.0)
+        .py(16.0)
+        .radius(16.0)
         .fill(c(SURFACE))
         .border(1.0, c(BORDER2))
         .transition(enter_snap())
@@ -8095,11 +8810,12 @@ fn usage_panel(s: &State) -> Option<El> {
             row()
                 .key("usage-header")
                 .w_full()
-                .px(8.0)
+                .mb(4.0)
                 .center_y()
                 .child(
                     text("Usage".to_string())
-                        .font(body(13.0, 600.0))
+                        .key("usage-title")
+                        .font(body(14.0, 600.0))
                         .color(c(TEXT))
                         .grow(1.0),
                 )
@@ -8108,59 +8824,132 @@ fn usage_panel(s: &State) -> Option<El> {
                     "usage-close-icon",
                     USAGE_PANEL_KEY,
                 )),
-        );
-    for (i, (icon, label, value)) in rows.iter().enumerate() {
-        if i > 0 {
-            card = card.child(hairline_el(&format!("usage-div-{i}"), BORDER));
+        )
+        .child(usage_section_header("usage-section-session", "Session").mt(12.0))
+        .child(context_row)
+        .child(usage_simple_row(
+            "usage-row-next-compaction",
+            "Next compaction",
+            next_val,
+        ))
+        .child(usage_bar_row(
+            "usage-row-guard",
+            "Guard",
+            guard_val,
+            guard_frac,
+        ))
+        .child(session_row)
+        .child(compaction_row)
+        .child(usage_simple_row(
+            "usage-row-skills-used",
+            "Skills used",
+            skills_val,
+        ))
+        .child(usage_simple_row("usage-row-mcp-used", "MCP used", mcp_val))
+        .child(usage_simple_row(
+            "usage-row-tool-calls",
+            "Tool calls",
+            tools_val,
+        ))
+        .child(usage_simple_row(
+            "usage-row-messages",
+            "Messages",
+            format!(
+                "{} + {}",
+                usage_num(stats.user_msgs as u64),
+                usage_num(stats.assistant_msgs as u64)
+            ),
+        ))
+        .child(hairline_el("usage-div-go", BORDER).mt(12.0).mb(12.0))
+        .child(usage_section_header("usage-section-go", "OpenCode Go"));
+
+    // Go: the daemon's windows in the fixed columns (stale value
+    // kept while a refetch fails, with its `updated HH:MM` stamp),
+    // the `Checking…` skeleton on the first fetch, or one honest
+    // unavailable line — never empty tracks at 0%.
+    if !s.go_windows.is_empty() {
+        let rank = |key: &str| match key {
+            "rolling" => 0,
+            "weekly" => 1,
+            "monthly" => 2,
+            _ => 3,
+        };
+        let mut windows: Vec<&GoWindowData> = s.go_windows.iter().collect();
+        windows.sort_by_key(|w| rank(&w.key));
+        for w in windows {
+            let label = match w.key.as_str() {
+                "rolling" => "5-hour",
+                "weekly" => "Weekly",
+                "monthly" => "Monthly",
+                other => other,
+            };
+            card = card.child(usage_go_row(
+                &format!("usage-row-go-{}", w.key),
+                label,
+                Some(w.percent),
+                Some(w.reset_text.as_str()),
+                Some(w.status.as_str()),
+            ));
         }
-        let r = row()
-            .key(format!("usage-row-{label}"))
-            .w_full()
-            .h(36.0)
-            .px(8.0)
-            .gap(8.0)
-            .center_y()
-            .child(nav_icon(*icon, &format!("usage-icon-{label}"), TEXT3))
-            .child(
-                text(label.to_string())
-                    .font(body(13.0, 500.0))
-                    .color(c(TEXT))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(
-                text(value.clone())
-                    .font(body(13.0, 600.0))
-                    .color(c(TEXT))
-                    .shrink(),
-            );
-        card = card.child(r);
-        if *label == "Context" {
-            if let (Some(u), Some(w)) = (stats.context_tokens, window) {
-                if let Some(frac) = usage_progress(u, w) {
-                    card = card.child(
-                        el().key("usage-context-bar")
-                            .w_full()
-                            .h(4.0)
-                            .ml(32.0)
-                            .mr(8.0)
-                            .radius(2.0)
-                            .fill(c(SURFACE2))
-                            .child(
-                                el().key("usage-context-fill")
-                                    .w(200.0 * frac)
-                                    .h(4.0)
-                                    .radius(2.0)
-                                    .fill(c(TEXT3)),
-                            ),
-                    );
-                }
+        if s.go_fetched_at_ms > 0 {
+            let stamp = if s.go_error.is_some() {
+                format!(
+                    "updated {} \u{00b7} refresh failed",
+                    hhmm_utc(s.go_fetched_at_ms)
+                )
+            } else {
+                format!("updated {}", hhmm_utc(s.go_fetched_at_ms))
+            };
+            card = card.child(usage_go_unavailable_row(&stamp));
+        }
+    } else if s.go_loading {
+        card = card.child(usage_go_unavailable_row("Checking\u{2026}"));
+    } else if let Some(kind) = s.go_error.as_deref() {
+        let line = match kind {
+            "invalid_key" => {
+                "Go usage unavailable \u{00b7} key rejected (run wot login)".to_string()
             }
-        }
+            "no_subscription" => {
+                "Go usage unavailable \u{00b7} no active Go subscription".to_string()
+            }
+            _ => match s.go_error_message.as_deref() {
+                Some(m) if !m.is_empty() => format!("Go usage unavailable \u{00b7} {m}"),
+                _ => "Go usage unavailable \u{00b7} could not reach OpenCode Go".to_string(),
+            },
+        };
+        card = card.child(usage_go_unavailable_row(&line));
+    } else {
+        card = card.child(usage_go_unavailable_row("Go usage unavailable"));
     }
-    Some(row().key("usage-panel-row").w_full().center().child(card))
+    Some(
+        row().key("usage-panel-row").w_full().center().child(
+            row()
+                .key("usage-panel-align")
+                .w_full()
+                .max_w(720.0)
+                .justify_center()
+                .child(card),
+        ),
+    )
+}
+
+/// The single muted Go line when no window is resolved (or the
+/// `updated HH:MM` stamp under stale windows).
+fn usage_go_unavailable_row(line: &str) -> El {
+    row()
+        .key("usage-row-go-unavailable")
+        .w_full()
+        .py(8.0)
+        .center_y()
+        .child(
+            text(line.to_string())
+                .key("usage-go-unavailable-text")
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
 }
 
 /// Floating centre pill (the only bot identity in active chat): the
@@ -12485,6 +13274,250 @@ mod tests {
         assert_eq!(s.cur().unwrap().status, "running", "turn not stopped");
         assert!(s.draft.text.is_empty());
         assert_eq!(s.error_note, "", "recall error path not taken");
+    }
+
+    fn element_text(r: &Runtime<State>, key: &str) -> Option<String> {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .and_then(|e| e.text)
+    }
+
+    /// Give the demo-launch session a full live usage record + spend
+    /// (the numbers the v3 demo seeded, now arriving via the fold).
+    fn seed_live_usage(s: &mut State) {
+        let ses = s.session_mut("demo-launch").expect("demo session");
+        ses.spend_in = 1_284_910;
+        ses.spend_out = 96_442;
+        ses.spend_cached = 812_003;
+        ses.spend_seen = true;
+        ses.usage = Some(SessionUsageData {
+            context_tokens: Some(184_203),
+            window: Some(256_000),
+            window_source: Some("model".into()),
+            compaction_threshold: Some(217_600),
+            run_tokens: 41_208,
+            guard_cap: Some(120_000),
+            tool_calls: 187,
+            skill_calls: 14,
+            mcp_calls: 23,
+            mcp_servers: vec!["github".into(), "figma".into()],
+            compaction_saved_total: Some(1_204_880),
+            compaction_last_before: Some(212_400),
+            compaction_last_after: Some(48_100),
+        });
+    }
+
+    #[test]
+    fn usage_panel_fixed_columns_and_limited_bar() {
+        use serde_json::json;
+        let mut r = rt();
+        seed_live_usage(&mut r.state);
+        apply_message(
+            &mut r.state,
+            &json!({"type":"go_usage","req_id":"g1","windows":[
+                {"key":"rolling","percent":23.0,"status":"ok","resets_at":"2026-12-09T10:00:00Z"},
+                {"key":"weekly","percent":61.0,"status":"ok","resets_at":"2026-12-14T00:00:00Z"},
+                {"key":"monthly","percent":74.0,"status":"ok","resets_at":null}],
+                "fetched_at_ms":1767225600000i64,"error":null,"message":null}),
+        );
+        open_panel(&mut r.state, USAGE_PANEL_KEY);
+        r.frame(0.0);
+        assert!(has_key(&r, "usage-panel"), "panel mounted");
+        assert!(has_key(&r, "usage-section-session"), "Session head");
+        assert!(has_key(&r, "usage-section-go"), "OpenCode Go head");
+        assert!(has_key(&r, "usage-context-bar-tick"), "threshold tick");
+        // Count rows have no bar fill at all (blank bar column).
+        assert!(!has_key(&r, "usage-row-tool-calls-bar-fill"));
+        let panel = keyed_rect(&r, "usage-panel").expect("panel rect");
+        assert!((panel[2] - 560.0).abs() < 1.0, "panel w {}", panel[2]);
+        // Centred over the composer wrapper (not right-flush):
+        // panel centre x == wrapper centre x.
+        let align = keyed_rect(&r, "usage-panel-align").expect("align wrapper");
+        let panel_cx = panel[0] + panel[2] / 2.0;
+        let align_cx = align[0] + align[2] / 2.0;
+        assert!(
+            (panel_cx - align_cx).abs() < 1.0,
+            "panel cx {panel_cx} vs wrapper cx {align_cx}"
+        );
+        assert!(
+            panel[3] < 660.0,
+            "panel h {} fits the 800pt frame",
+            panel[3]
+        );
+        // Fixed 128px bar column: context fill 92px (184,203/256,000).
+        let ctx = keyed_rect(&r, "usage-context-bar-fill").expect("context fill");
+        assert!((ctx[2] - 92.0).abs() < 2.0, "context fill w {}", ctx[2]);
+        let monthly = keyed_rect(&r, "usage-row-go-monthly-bar-fill").expect("monthly fill");
+        assert!(
+            (monthly[2] - 95.0).abs() < 2.0,
+            "monthly fill w {}",
+            monthly[2]
+        );
+        // Limited: monthly bar is FULL (128px) while the displayed
+        // percent stays the REPORTED 97% (never 100%), with the word
+        // `rate-limited` in the reset cell.
+        let mut r2 = rt();
+        seed_live_usage(&mut r2.state);
+        apply_message(
+            &mut r2.state,
+            &json!({"type":"go_usage","req_id":"g2","windows":[
+                {"key":"monthly","percent":97.0,"status":"rate-limited","resets_at":null}],
+                "fetched_at_ms":1767225600000i64,"error":null,"message":null}),
+        );
+        open_panel(&mut r2.state, USAGE_PANEL_KEY);
+        r2.frame(0.0);
+        let lf = keyed_rect(&r2, "usage-row-go-monthly-bar-fill").expect("limited fill");
+        assert!((lf[2] - 128.0).abs() < 1.0, "limited fill w {}", lf[2]);
+        assert_eq!(
+            element_text(&r2, "usage-row-go-monthly-pct-text").as_deref(),
+            Some("97%")
+        );
+        assert_eq!(
+            element_text(&r2, "usage-row-go-monthly-reset").as_deref(),
+            Some("rate-limited")
+        );
+    }
+
+    #[test]
+    fn snapshot_and_deltas_fold_spend_and_usage() {
+        use serde_json::json;
+        let mut s = demo_state();
+        apply_message(
+            &mut s,
+            &json!({"type":"snapshot","seq":5,"session":{
+                "id":"s1","bot":"b1","status":"idle","messages":[],"pending_approvals":[],
+                "spend":{"input_tokens":1000,"output_tokens":200,"cached_tokens":300,"cost_micro_usd":0},
+                "usage":{"context_tokens":900,"window":128000,"window_source":"model",
+                    "compaction_threshold":108800,"run_tokens":150,"guard_cap":null,
+                    "tool_calls":2,"skill_calls":1,"mcp_calls":0,"mcp_servers":[],
+                    "compaction_saved_total":null,"compaction_last_before":null,"compaction_last_after":null}}}),
+        );
+        {
+            let ses = s.session_mut("s1").expect("snapshot session");
+            assert_eq!(
+                (ses.spend_in, ses.spend_out, ses.spend_cached),
+                (1000, 200, 300)
+            );
+            assert!(ses.spend_seen);
+            assert_eq!(ses.usage.as_ref().unwrap().run_tokens, 150);
+        }
+        let usage_delta = |seq: u64, inp: u64, out: u64| {
+            json!({"type":"delta","seq":seq,"session":"s1","event":
+                {"type":"usage","turn":"t9","spend":{"input_tokens":inp,"output_tokens":out,"cached_tokens":0,"cost_micro_usd":0}}})
+        };
+        apply_message(&mut s, &usage_delta(6, 50, 25));
+        apply_message(
+            &mut s,
+            &json!({"type":"delta","seq":7,"session":"s1","event":
+                {"type":"user_message","turn":"t2","text":"hi"}}),
+        );
+        apply_message(&mut s, &usage_delta(8, 40, 10));
+        let ses = s.session_mut("s1").expect("session");
+        assert_eq!(ses.spend_in, 1090, "snapshot + live usage deltas");
+        let u = ses.usage.as_ref().unwrap();
+        assert_eq!(u.run_tokens, 50, "user_message resets the run");
+        assert_eq!(u.context_tokens, Some(40), "last reported prompt size");
+        let st = usage_stats_for(ses);
+        assert_eq!(st.session_in, Some(1090));
+        assert_eq!(st.session_out, Some(235));
+        assert_eq!(st.context_window, Some(128_000));
+        assert_eq!(st.guard_run, Some(50));
+    }
+
+    #[test]
+    fn go_usage_panel_states() {
+        use serde_json::json;
+        // First fetch in flight: the Checking… skeleton.
+        let mut r = rt();
+        r.state.go_loading = true;
+        open_panel(&mut r.state, USAGE_PANEL_KEY);
+        r.frame(0.0);
+        assert_eq!(
+            element_text(&r, "usage-go-unavailable-text").as_deref(),
+            Some("Checking\u{2026}")
+        );
+        // Exact error lines per kind.
+        for (kind, message, want) in [
+            (
+                "invalid_key",
+                "",
+                "Go usage unavailable \u{00b7} key rejected (run wot login)",
+            ),
+            (
+                "no_subscription",
+                "OpenCode Go subscription required.",
+                "Go usage unavailable \u{00b7} no active Go subscription",
+            ),
+            (
+                "unavailable",
+                "usage is only available on opencode.ai",
+                "Go usage unavailable \u{00b7} usage is only available on opencode.ai",
+            ),
+        ] {
+            let mut r = rt();
+            apply_message(
+                &mut r.state,
+                &json!({"type":"go_usage","req_id":"g","windows":[],
+                    "fetched_at_ms":0,"error":kind,"message":message}),
+            );
+            open_panel(&mut r.state, USAGE_PANEL_KEY);
+            r.frame(0.0);
+            assert_eq!(
+                element_text(&r, "usage-go-unavailable-text").as_deref(),
+                Some(want),
+                "kind {kind}"
+            );
+        }
+        // Success, then a failed refetch: stale windows stay, with
+        // the `updated HH:MM · refresh failed` stamp.
+        let mut r = rt();
+        apply_message(
+            &mut r.state,
+            &json!({"type":"go_usage","req_id":"g1","windows":[
+                {"key":"monthly","percent":74.0,"status":"ok","resets_at":null}],
+                "fetched_at_ms":1767225600000i64,"error":null,"message":null}),
+        );
+        apply_message(
+            &mut r.state,
+            &json!({"type":"go_usage","req_id":"g2","windows":[],
+                "fetched_at_ms":0,"error":"unavailable","message":"could not reach OpenCode Go"}),
+        );
+        open_panel(&mut r.state, USAGE_PANEL_KEY);
+        r.frame(0.0);
+        assert_eq!(
+            element_text(&r, "usage-row-go-monthly-pct-text").as_deref(),
+            Some("74%"),
+            "stale window survives the failed refetch"
+        );
+        let stamp = element_text(&r, "usage-go-unavailable-text").unwrap_or_default();
+        assert!(
+            stamp.contains("updated 00:00") && stamp.contains("refresh failed"),
+            "stale stamp: {stamp}"
+        );
+    }
+
+    #[test]
+    fn go_reset_text_and_rfc3339() {
+        let now = parse_rfc3339_ms("2026-12-09T08:00:00Z").unwrap();
+        assert_eq!(
+            go_reset_text("2026-12-09T10:10:00Z", now),
+            "resets in 2h 10m"
+        );
+        assert_eq!(go_reset_text("2026-12-09T08:30:00Z", now), "resets in 30m");
+        assert_eq!(go_reset_text("2026-12-12T10:00:00Z", now), "Sat 10:00 UTC");
+        assert_eq!(go_reset_text("2026-12-25T00:00:00Z", now), "Dec 25");
+        assert_eq!(go_reset_text("garbage", now), "");
+        assert_eq!(
+            parse_rfc3339_ms("2026-12-09T10:00:00+02:00"),
+            parse_rfc3339_ms("2026-12-09T08:00:00Z")
+        );
+        assert_eq!(
+            hhmm_utc(parse_rfc3339_ms("2026-12-09T10:05:00Z").unwrap()),
+            "10:05"
+        );
+        assert_eq!(civil_from_days(days_from_civil(2026, 12, 9)), (2026, 12, 9));
+        assert_eq!(civil_from_days(days_from_civil(2024, 2, 29)), (2024, 2, 29));
     }
 
     #[test]
