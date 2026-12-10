@@ -3197,7 +3197,7 @@ async fn the_wot_chooses_the_sub_agents_model_effort_and_tools() {
     assert_eq!(sub.model, "cheap-model");
     let mut names: Vec<&str> = sub.tools.iter().map(|t| t.name.as_str()).collect();
     names.sort();
-    assert_eq!(names, ["memory", "read", "skill"]);
+    assert_eq!(names, ["memory", "read", "sessions", "skill"]);
     assert!(main_tools > names.len());
     assert_eq!(
         format!("{:?}", sub.reasoning_effort),
