@@ -30,8 +30,10 @@ use wot_protocol::{
     SessionStatus, SessionSummary, SessionUsage, SkillChange, SkillInfo, TurnId, TurnOptions,
 };
 
+use wot_core::tools::wots::{SessionMeta, WotInfo, WotStatus, WotsProvider};
+
 use crate::approvals::ApprovalHub;
-use crate::bots::{BotError, Bots, parse_mention};
+use crate::bots::{BotError, Bots, leading_mention, parse_mention, valid_name};
 
 const MAX_MESSAGE_BYTES: usize = 200 * 1024;
 /// Consecutive wot-to-wot messages allowed before the chain is cut (a human message resets it).
@@ -270,6 +272,37 @@ fn go_windows_of(report: &opencode::UsageReport) -> Vec<GoWindow> {
     .collect()
 }
 
+/// What the `wots` tool uses to reach the daemon's live roster and sessions.
+struct WotsHandle(std::sync::Weak<Daemon>);
+
+impl WotsProvider for WotsHandle {
+    fn list(&self) -> Vec<WotInfo> {
+        self.0.upgrade().map(|d| d.wot_infos()).unwrap_or_default()
+    }
+
+    fn status(&self, caller: &str, bot: &str) -> WotStatus {
+        match self.0.upgrade() {
+            Some(d) => d.wot_status(caller, bot),
+            None => WotStatus {
+                name: bot.to_owned(),
+                exists: false,
+                is_default: false,
+                workspace: None,
+                running_sessions: 0,
+                total_sessions: 0,
+                latest: None,
+            },
+        }
+    }
+
+    fn sessions(&self, caller: &str, bot: &str, limit: usize) -> Vec<SessionMeta> {
+        self.0
+            .upgrade()
+            .map(|d| d.wot_sessions(caller, bot, limit))
+            .unwrap_or_default()
+    }
+}
+
 impl Daemon {
     pub fn new(
         journal: Arc<Journal>,
@@ -397,6 +430,92 @@ impl Daemon {
                 id: BotId(name),
             })
             .collect()
+    }
+
+    /// Live roster for the `wots` tool: wots on disk, plus names that only
+    /// survive in old sessions (a wot whose directory was deleted).
+    fn wot_infos(&self) -> Vec<WotInfo> {
+        let default = self.default_bot();
+        let mut out: Vec<WotInfo> = self
+            .bots
+            .list()
+            .into_iter()
+            .map(|(name, _)| WotInfo {
+                is_default: name == default,
+                exists: true,
+                workspace: Some(self.bots.dir(&name).to_string_lossy().into_owned()),
+                name,
+            })
+            .collect();
+        let known: HashSet<String> = out.iter().map(|w| w.name.clone()).collect();
+        if let Ok(sessions) = self.journal.store().list_sessions() {
+            let mut gone: Vec<String> = sessions
+                .into_iter()
+                .map(|s| s.bot.0)
+                .filter(|b| !known.contains(b))
+                .collect();
+            gone.sort();
+            gone.dedup();
+            out.extend(gone.into_iter().map(|name| WotInfo {
+                is_default: false,
+                exists: false,
+                workspace: None,
+                name,
+            }));
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Recent sessions of one wot, newest first. A chat's title is its opening
+    /// message, so it is only handed out when `caller` is that wot itself.
+    fn wot_sessions(&self, caller: &str, bot: &str, limit: usize) -> Vec<SessionMeta> {
+        let running: HashSet<SessionId> = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        self.journal
+            .store()
+            .list_sessions()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.bot.0 == bot)
+            .take(limit)
+            .map(|s| SessionMeta {
+                status: if running.contains(&s.id) {
+                    "running".into()
+                } else {
+                    serde_json::to_value(s.status)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default()
+                },
+                title: if caller == bot { s.title.clone() } else { None },
+                id: s.id.0.clone(),
+                kind: s.kind.clone(),
+                bot: s.bot.0.clone(),
+                updated_at_ms: s.updated_at_ms,
+            })
+            .collect()
+    }
+
+    fn wot_status(&self, caller: &str, bot: &str) -> WotStatus {
+        let exists = self.bots.exists(bot);
+        let sessions = self.wot_sessions(caller, bot, usize::MAX);
+        let running_sessions = sessions.iter().filter(|s| s.status == "running").count();
+        let total_sessions = sessions.len();
+        WotStatus {
+            is_default: exists && bot == self.default_bot(),
+            workspace: exists.then(|| self.bots.dir(bot).to_string_lossy().into_owned()),
+            latest: sessions.into_iter().next(),
+            running_sessions,
+            total_sessions,
+            exists,
+            name: bot.to_owned(),
+        }
     }
 
     /// Everything except `Hello` / `Subscribe` / `Unsubscribe`, which need connection state.
@@ -1607,6 +1726,12 @@ impl Daemon {
             hub: self.mcp.clone(),
             bot: bot.0.clone(),
         });
+        // Read-only live roster/session state, for attended and unattended
+        // runs alike; the caller's identity is its own bot, from here.
+        cfg.wots = Some(wot_core::tools::wots::WotsCtx {
+            provider: Arc::new(WotsHandle(self.me.clone())),
+            bot: bot.0.clone(),
+        });
         cfg.vault = Some(wot_core::vault::VaultCtx {
             vault: self.vault.clone(),
             bot: bot.0.clone(),
@@ -1943,7 +2068,8 @@ impl Daemon {
                  and then you can report back to the user once it answers.\n\
                  - A message that starts with `From @name:` was sent by that teammate. To answer it, start your reply with `@name`.\n\
                  - A reply that does not start with a mention is a normal reply to the user. \
-                 Only message a teammate when you need something from it, and stop once the matter is resolved.",
+                 Only message a teammate when you need something from it, and stop once the matter is resolved.\n\
+                 - Memory and transcripts may be stale — check live state with the `wots` tool before answering about other wots or their sessions.",
                 others.join(", ")
             ));
         }
@@ -2040,6 +2166,29 @@ impl Daemon {
             return;
         };
         let Some((target, body)) = parse_mention(&last.text, |n| self.bots.exists(n)) else {
+            // A leading @mention of a wot that does not exist is a dropped
+            // delivery (the wot was deleted, or never existed). Say so in the
+            // sender's own session — a `TurnFailed` note, the same visible
+            // mechanism the hop limit uses — instead of dropping it silently.
+            // History ignores `TurnFailed`, so the prompt is unchanged.
+            if let Some((name, _)) = leading_mention(&last.text)
+                && name != snapshot.bot.0
+                && valid_name(&name)
+            {
+                tracing::warn!(%session, target = %name, "wot message not delivered: no such wot");
+                let _ = self.journal.append(
+                    session,
+                    &SessionEvent::TurnFailed {
+                        turn: last.turn.clone(),
+                        message: format!(
+                            "message to @{name} was not delivered: @{name} does not exist — \
+                             never existed or was deleted; I can't confirm which. \
+                             Check with the `wots` tool."
+                        ),
+                    },
+                    None,
+                );
+            }
             return;
         };
         if target == snapshot.bot.0 {

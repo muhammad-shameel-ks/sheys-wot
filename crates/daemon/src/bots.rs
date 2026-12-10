@@ -123,14 +123,20 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// Returns the lowercase name and the message body with the mention (and a following `:` or `,`)
 /// removed. `None` if there is no leading mention, the wot is unknown, or the body is empty.
 pub fn parse_mention(text: &str, known: impl Fn(&str) -> bool) -> Option<(String, String)> {
+    let (name, body) = leading_mention(text)?;
+    known(&name).then_some((name, body))
+}
+
+/// A leading `@name` and its body, whether or not that wot exists. `None` if
+/// there is no leading mention or the body is empty. Used to notice a message
+/// addressed to a wot that does not exist (deleted, or never there) instead
+/// of dropping it silently.
+pub fn leading_mention(text: &str) -> Option<(String, String)> {
     let rest = text.trim_start().strip_prefix('@')?;
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         .unwrap_or(rest.len());
     let name = rest[..end].to_ascii_lowercase();
-    if !known(&name) {
-        return None;
-    }
     let body = rest[end..].trim_start_matches([':', ',']).trim().to_owned();
     (!body.is_empty()).then_some((name, body))
 }
@@ -172,6 +178,13 @@ mod tests {
             None,
             "prefix is not a match"
         );
+        // The bare leading mention does not consult `known`.
+        assert_eq!(
+            leading_mention("@zed: hi there"),
+            Some(("zed".into(), "hi there".into()))
+        );
+        assert_eq!(leading_mention("hi @zed"), None, "not at the start");
+        assert_eq!(leading_mention("@zed"), None, "empty body");
     }
 
     #[test]

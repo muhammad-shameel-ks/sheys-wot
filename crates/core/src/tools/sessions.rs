@@ -632,6 +632,7 @@ mod tests {
             jobs: None,
             delegator: None,
             background: None,
+            wots: None,
             sessions: Some(SessionsCtx {
                 journal: f.journal.clone(),
                 bot: bot.into(),
@@ -1085,6 +1086,7 @@ mod tests {
             jobs: None,
             delegator: None,
             background: None,
+            wots: None,
             sessions: None,
         };
         let r = run(&bare, json!({"action":"list"})).await;

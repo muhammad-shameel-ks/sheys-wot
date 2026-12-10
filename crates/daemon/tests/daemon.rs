@@ -1118,6 +1118,83 @@ async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
     assert_eq!(env.llm.requests().len(), 3);
     let first_system = env.llm.requests()[0].messages[0].content.clone().unwrap();
     assert!(first_system.contains("like teammates"));
+    assert!(
+        first_system.contains(
+            "Memory and transcripts may be stale — check live state with the `wots` tool \
+             before answering about other wots or their sessions."
+        ),
+        "prompt tells wots to check live state: {first_system}"
+    );
+}
+
+#[tokio::test]
+async fn wots_tool_reports_live_status_of_a_created_bot() {
+    let env = start(vec![
+        call("c1", "wots", json!({"action": "status", "bot": "ada"})),
+        say("ada exists"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(
+        &mut c,
+        &s,
+        "is ada still there?",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    let events = env.daemon.journal().store().events_since(&s, 0).unwrap();
+    let output = events.iter().find_map(|(_, e)| match e {
+        SessionEvent::ToolCallFinished { output, .. } => Some(output.clone()),
+        _ => None,
+    });
+    let output = output.expect("the wots tool ran");
+    assert!(output.contains("@ada — exists"), "{output}");
+    assert!(output.contains("0 running session(s)"), "{output}");
+    assert!(output.contains("0 session(s) total"), "{output}");
+}
+
+#[tokio::test]
+async fn a_reply_mentioning_a_missing_wot_leaves_a_visible_note() {
+    let env = start(vec![say("@zed are you there?")]).await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "ask zed please", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    // route_reply runs after the turn completes.
+    let noted = || {
+        env.daemon
+            .journal()
+            .store()
+            .events_since(&s, 0)
+            .unwrap()
+            .iter()
+            .any(|(_, e)| {
+                matches!(e, SessionEvent::TurnFailed { message, .. }
+                    if message.contains("@zed") && message.contains("was not delivered"))
+            })
+    };
+    eventually("the sender is told the message was not delivered", noted).await;
+    // And no session was opened for the missing wot.
+    assert!(
+        env.daemon
+            .journal()
+            .store()
+            .list_sessions()
+            .unwrap()
+            .iter()
+            .all(|x| x.bot.0 != "zed")
+    );
 }
 
 #[tokio::test]
