@@ -1,4 +1,5 @@
-//! The `wots` tool: live state about the wots sharing this daemon.
+//! The `wots` tool: live state about the wots sharing this daemon, and — in
+//! attended runs only — creating a new wot at the user's request.
 //!
 //! Memory and transcripts can be stale (a wot may have been deleted since),
 //! so this reads the daemon's current roster and session list. The caller's
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
-use super::{Risk, Tool, ToolCtx, ToolResult};
+use super::{Risk, Tool, ToolCtx, ToolResult, bound};
 use crate::llm::ToolSpec;
 
 /// One wot in the roster.
@@ -57,6 +58,10 @@ pub trait WotsProvider: Send + Sync {
     fn list(&self) -> Vec<WotInfo>;
     fn status(&self, caller: &str, bot: &str) -> WotStatus;
     fn sessions(&self, caller: &str, bot: &str, limit: usize) -> Vec<SessionMeta>;
+    /// Create a new persisted wot called `name` with persona `agents_md`.
+    /// Never overwrites: an existing name is an error, as is an invalid one
+    /// (with the naming rule spelled out so the model can retry).
+    fn create(&self, caller: &str, name: &str, agents_md: &str) -> Result<(), String>;
 }
 
 #[derive(Clone)]
@@ -99,7 +104,52 @@ fn render_session(s: &SessionMeta, show_title: bool) -> String {
     )
 }
 
-pub struct WotsTool;
+/// The naming rule for a new wot, spelled out anywhere the model needs it
+/// to retry after an invalid name.
+const NAME_RULE: &str = "1-32 characters: a-z, 0-9, '-' or '_', starting with a letter or digit";
+
+fn action_of(args: &Value) -> &str {
+    args.get("action").and_then(Value::as_str).unwrap_or("")
+}
+
+/// A wot name as the model may type it: `@`-prefixed and mixed-case input is
+/// normalised the same way `status`/`sessions` targets are.
+fn normalize_name(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('@')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// The `AGENTS.md` for a wot created through this tool: the caller's persona
+/// verbatim when given, else the standard template built from `description`
+/// (or `a helper wot` when none is given).
+fn compose_agents_md(caller: &str, name: &str, description: &str, persona: &str) -> String {
+    if !persona.trim().is_empty() {
+        return persona.to_owned();
+    }
+    let description = {
+        let d = description.trim();
+        if d.is_empty() { "a helper wot" } else { d }
+    };
+    format!(
+        "# @{name}\n\nYou are @{name}, a wot created by @{caller} at the user's request.\n\n\
+         ## Purpose\n{description}\n\n\
+         ## Working notes\n\
+         - You share memory with other wots only when you choose to save a memory as shared \
+         (plus the shared USER.md note); keep facts about your own tasks private.\n\
+         - To reach another wot, start your reply with @name on its own line, e.g. \
+         `@name Can you check X?` — only a reply that *starts* with a mention is delivered, \
+         and the whole reply goes to that wot.\n\
+         - Check live state with `wots list|status|sessions` before saying who exists.\n"
+    )
+}
+
+pub struct WotsTool {
+    /// Creation is an attended-only act: nobody is watching an unattended
+    /// run to approve it, so it is withheld there (a tool error, not a card).
+    pub allow_create: bool,
+}
 
 impl Tool for WotsTool {
     fn name(&self) -> &str {
@@ -107,37 +157,90 @@ impl Tool for WotsTool {
     }
 
     fn spec(&self) -> ToolSpec {
+        let (actions, create_desc): (Vec<&str>, &str) = if self.allow_create {
+            (
+                vec!["list", "status", "sessions", "create"],
+                "`create` makes a new persisted wot when the user asks for one: give a \
+                 lowercase-hyphenated `name` and optionally a one-line `description` or a \
+                 full `persona` (its AGENTS.md). The user approves it with a card first, \
+                 and an existing name is never overwritten. ",
+            )
+        } else {
+            (vec!["list", "status", "sessions"], "")
+        };
         ToolSpec {
             name: "wots".into(),
-            description: "Check the live state of the wots on this daemon. Use this before \
-                answering about another wot or its sessions — memory may be stale (a wot may \
-                have been deleted since). `list` shows every wot and whether it exists; \
-                `status` shows one wot (exists or not, running sessions, latest session); \
-                `sessions` shows recent sessions (titles only for your own sessions). \
-                `bot` defaults to yourself."
-                .into(),
+            description: format!(
+                "Check the live state of the wots on this daemon. Use this before \
+                 answering about another wot or its sessions — memory may be stale (a wot may \
+                 have been deleted since). `list` shows every wot and whether it exists; \
+                 `status` shows one wot (exists or not, running sessions, latest session); \
+                 `sessions` shows recent sessions (titles only for your own sessions). \
+                 {create_desc}`bot` defaults to yourself."
+            ),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "status", "sessions"]},
+                    "action": {"type": "string", "enum": actions},
                     "bot": {"type": "string", "description": "status / sessions: which wot (default: you)"},
-                    "limit": {"type": "integer", "description": "sessions: how many to show (default 10, max 50)"}
+                    "limit": {"type": "integer", "description": "sessions: how many to show (default 10, max 50)"},
+                    "name": {"type": "string", "description": "create: the new wot's name (lowercase-hyphenated, e.g. `nova`) — required"},
+                    "description": {"type": "string", "description": "create: one line on what the new wot is for"},
+                    "persona": {"type": "string", "description": "create: full AGENTS.md persona, used verbatim instead of the description template"}
                 },
                 "required": ["action"]
             }),
         }
     }
 
-    fn risk(&self, _: &Value, _: &Path) -> Risk {
-        Risk::ReadOnly
+    fn risk(&self, args: &Value, _: &Path) -> Risk {
+        if action_of(args) == "create" {
+            Risk::Other
+        } else {
+            Risk::ReadOnly
+        }
     }
 
-    fn is_parallel_safe(&self, _: &Value, _: &Path) -> bool {
-        true
+    fn is_parallel_safe(&self, args: &Value, _: &Path) -> bool {
+        action_of(args) != "create"
     }
 
-    fn approval_summary(&self, _: &Value) -> Option<String> {
-        None
+    /// Every creation is its own decision: the card shows the new wot's name
+    /// and persona/description, and "approve for session" never covers it.
+    fn session_approvable(&self, args: &Value) -> bool {
+        action_of(args) != "create"
+    }
+
+    fn approval_summary(&self, args: &Value) -> Option<String> {
+        if !self.allow_create || action_of(args) != "create" {
+            return None;
+        }
+        let name = normalize_name(args.get("name").and_then(Value::as_str).unwrap_or(""));
+        let display = if name.is_empty() {
+            "?".to_owned()
+        } else {
+            format!("@{name}")
+        };
+        let persona = args.get("persona").and_then(Value::as_str).unwrap_or("");
+        let description = args
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let detail = if !persona.trim().is_empty() {
+            format!(
+                "Create a new wot {display} with this persona (its AGENTS.md):\n{}",
+                persona.trim()
+            )
+        } else if !description.trim().is_empty() {
+            format!(
+                "Create a new wot {display} — purpose: {} (a standard helper persona \
+                 will be generated from it)",
+                description.trim()
+            )
+        } else {
+            format!("Create a new wot {display} (a helper wot)")
+        };
+        Some(bound(&detail, 1500))
     }
 
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult> {
@@ -247,6 +350,37 @@ impl Tool for WotsTool {
                         format!("@{bot}: {NOT_FOUND}. Orphaned sessions:\n{body}")
                     })
                 }
+                "create" => {
+                    if !self.allow_create {
+                        return ToolResult::err(
+                            "creating wots is not available in unattended runs — a user must \
+                             ask for it in a chat they are watching, and approves it there",
+                        );
+                    }
+                    let name =
+                        normalize_name(args.get("name").and_then(Value::as_str).unwrap_or(""));
+                    if name.is_empty() {
+                        return ToolResult::err(format!(
+                            "create: `name` is required — give the new wot a name \
+                             ({NAME_RULE}); suggest a lowercase-hyphenated name such as \
+                             `my-helper`"
+                        ));
+                    }
+                    let description = args
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let persona = args.get("persona").and_then(Value::as_str).unwrap_or("");
+                    let agents_md = compose_agents_md(&caller, &name, description, persona);
+                    match c.provider.create(&caller, &name, &agents_md) {
+                        Ok(()) => ToolResult::ok(format!(
+                            "created @{name}. It appears in `wots list` and in the sidebar. \
+                             To reach it, start a reply with @{name} (e.g. `@{name} hello`); \
+                             the user can also open it directly."
+                        )),
+                        Err(e) => ToolResult::err(e),
+                    }
+                }
                 other => ToolResult::err(format!("unknown action `{other}`")),
             }
         })
@@ -264,6 +398,8 @@ mod tests {
     /// so the tests prove the tool (not just the provider) strips them.
     struct Fake {
         calls: Mutex<Vec<(String, String, usize)>>,
+        /// (caller, name, agents_md) for every successful create.
+        created: Mutex<Vec<(String, String, String)>>,
     }
 
     fn sess(id: &str, bot: &str, kind: Option<&str>, title: Option<&str>) -> SessionMeta {
@@ -333,11 +469,49 @@ mod tests {
                 _ => Vec::new(),
             }
         }
+
+        fn create(&self, caller: &str, name: &str, agents_md: &str) -> Result<(), String> {
+            // Mirror the daemon's naming rule and never-overwrite behaviour.
+            let valid = {
+                let mut chars = name.chars();
+                chars
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                    && name.len() <= 32
+                    && chars.all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'
+                    })
+            };
+            if !valid {
+                return Err(format!(
+                    "invalid wot name `{name}`: a wot name is {NAME_RULE} — suggest a \
+                     lowercase-hyphenated name such as `my-helper` and retry"
+                ));
+            }
+            let taken = matches!(name, "ada" | "bob")
+                || self
+                    .created
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, n, _)| n == name);
+            if taken {
+                return Err(format!(
+                    "a wot named @{name} already exists — pick another name"
+                ));
+            }
+            self.created
+                .lock()
+                .unwrap()
+                .push((caller.into(), name.into(), agents_md.into()));
+            Ok(())
+        }
     }
 
     fn ctx(d: &TempDir) -> (ToolCtx, Arc<Fake>) {
         let fake = Arc::new(Fake {
             calls: Mutex::new(Vec::new()),
+            created: Mutex::new(Vec::new()),
         });
         (
             ToolCtx {
@@ -359,14 +533,45 @@ mod tests {
     }
 
     async fn run(c: &ToolCtx, args: Value) -> ToolResult {
-        WotsTool.call(c, args).await
+        WotsTool { allow_create: true }.call(c, args).await
     }
 
     #[test]
-    fn it_is_read_only_and_parallel_safe() {
-        assert_eq!(WotsTool.risk(&json!({}), Path::new("/")), Risk::ReadOnly);
-        assert!(WotsTool.is_parallel_safe(&json!({}), Path::new("/")));
-        assert_eq!(WotsTool.approval_summary(&json!({})), None);
+    fn risk_parallel_and_session_approval_by_action() {
+        let t = WotsTool { allow_create: true };
+        for action in ["list", "status", "sessions"] {
+            let a = json!({"action": action});
+            assert_eq!(t.risk(&a, Path::new("/")), Risk::ReadOnly, "{action}");
+            assert!(t.is_parallel_safe(&a, Path::new("/")), "{action}");
+            assert!(t.session_approvable(&a), "{action}");
+            assert_eq!(t.approval_summary(&a), None, "{action}");
+        }
+        let create =
+            json!({"action": "create", "name": "nova", "description": "researches compilers"});
+        assert_eq!(t.risk(&create, Path::new("/")), Risk::Other);
+        assert!(!t.is_parallel_safe(&create, Path::new("/")));
+        assert!(
+            !t.session_approvable(&create),
+            "every creation gets its own card"
+        );
+        let summary = t.approval_summary(&create).expect("a card summary");
+        assert!(summary.contains("@nova"), "{summary}");
+        assert!(
+            summary.contains("researches compilers"),
+            "the card shows the description: {summary}"
+        );
+        let persona =
+            json!({"action": "create", "name": "@Nova", "persona": "# Nova\nWrites verse."});
+        let summary = t.approval_summary(&persona).expect("a card summary");
+        assert!(summary.contains("@nova"), "name normalised: {summary}");
+        assert!(summary.contains("Writes verse"), "{summary}");
+        // Withheld creation shows no card at all, so the gate never asks —
+        // the call itself returns the unattended error.
+        let unattended = WotsTool {
+            allow_create: false,
+        };
+        assert_eq!(unattended.approval_summary(&create), None);
+        assert_eq!(unattended.risk(&create, Path::new("/")), Risk::Other);
     }
 
     #[tokio::test]
@@ -460,6 +665,104 @@ mod tests {
                 .iter()
                 .any(|(caller, bot, n)| caller == "ada" && bot == "bob" && *n == 50)
         );
+    }
+
+    #[tokio::test]
+    async fn create_from_a_description_composes_the_template_persona() {
+        let d = TempDir::new();
+        let (c, fake) = ctx(&d);
+        let r = run(
+            &c,
+            json!({"action": "create", "name": "nova", "description": "researches compilers"}),
+        )
+        .await;
+        assert!(r.ok, "{}", r.output);
+        assert!(r.output.contains("created @nova"), "{}", r.output);
+        assert!(r.output.contains("@nova"), "{}", r.output);
+        let created = fake.created.lock().unwrap().clone();
+        assert_eq!(created.len(), 1);
+        let (caller, name, md) = &created[0];
+        assert_eq!((caller.as_str(), name.as_str()), ("ada", "nova"));
+        assert!(md.starts_with("# @nova"), "{md}");
+        assert!(md.contains("created by @ada"), "{md}");
+        assert!(md.contains("## Purpose\nresearches compilers"), "{md}");
+        assert!(md.contains("## Working notes"), "{md}");
+        assert!(
+            md.contains("Check live state with `wots list|status|sessions`"),
+            "{md}"
+        );
+
+        // No description: the helper default fills the Purpose section.
+        let r = run(&c, json!({"action": "create", "name": "helper"})).await;
+        assert!(r.ok, "{}", r.output);
+        let created = fake.created.lock().unwrap().clone();
+        assert!(created[1].2.contains("a helper wot"), "{}", created[1].2);
+    }
+
+    #[tokio::test]
+    async fn create_with_a_persona_uses_it_verbatim() {
+        let d = TempDir::new();
+        let (c, fake) = ctx(&d);
+        let persona = "# Poet\n\nWrites verse, always in rhyme.\n";
+        let r = run(
+            &c,
+            json!({"action": "create", "name": "poet", "persona": persona, "description": "ignored"}),
+        )
+        .await;
+        assert!(r.ok, "{}", r.output);
+        let created = fake.created.lock().unwrap().clone();
+        assert_eq!(created[0].2, persona, "the persona is used verbatim");
+    }
+
+    #[tokio::test]
+    async fn create_rejects_invalid_and_duplicate_names() {
+        let d = TempDir::new();
+        let (c, fake) = ctx(&d);
+
+        let r = run(&c, json!({"action": "create", "name": "Bad Name!"})).await;
+        assert!(!r.ok, "{}", r.output);
+        assert!(r.output.contains("1-32 characters"), "{}", r.output);
+        assert!(
+            r.output.contains("lowercase-hyphenated"),
+            "actionable retry hint: {}",
+            r.output
+        );
+
+        let r = run(&c, json!({"action": "create"})).await;
+        assert!(
+            !r.ok && r.output.contains("`name` is required"),
+            "{}",
+            r.output
+        );
+
+        let r = run(&c, json!({"action": "create", "name": "ada"})).await;
+        assert!(!r.ok, "{}", r.output);
+        assert!(r.output.contains("already exists"), "{}", r.output);
+        assert!(fake.created.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_is_refused_when_withheld_for_unattended_runs() {
+        let d = TempDir::new();
+        let (c, fake) = ctx(&d);
+        let tool = WotsTool {
+            allow_create: false,
+        };
+        let r = tool
+            .call(
+                &c,
+                json!({"action": "create", "name": "nova", "description": "x"}),
+            )
+            .await;
+        assert!(!r.ok, "{}", r.output);
+        assert!(r.output.contains("unattended"), "{}", r.output);
+        assert!(
+            fake.created.lock().unwrap().is_empty(),
+            "the provider is never called"
+        );
+        // Reads still work in the same configuration.
+        let r = tool.call(&c, json!({"action": "list"})).await;
+        assert!(r.ok && r.output.contains("@ada"), "{}", r.output);
     }
 
     #[tokio::test]
