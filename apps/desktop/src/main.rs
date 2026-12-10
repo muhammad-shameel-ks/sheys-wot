@@ -4655,8 +4655,8 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .center_y()
         .child(
             el().key("user-avatar")
-                .size(32.0, 32.0)
-                .radius(16.0)
+                .size(28.0, 28.0)
+                .radius(14.0)
                 .fill(c(SURFACE2))
                 .center()
                 .shrink()
