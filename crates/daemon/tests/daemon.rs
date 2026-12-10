@@ -896,8 +896,11 @@ async fn ask_mode_runs_read_only_commands_without_asking() {
 async fn auto_mode_skips_edits_but_still_asks_for_other_commands() {
     let env = start(vec![
         call("c1", "write", json!({"path": "a", "content": "1"})),
+        // `touch` writes inside the workspace: free in auto (WorkspaceWrite tier).
         call("c2", "bash", json!({"command": "touch b"})),
-        call("c3", "bash", json!({"command": "ls"})),
+        // Deletion stays Other: still asks, even in auto.
+        call("c3", "bash", json!({"command": "rm a"})),
+        call("c4", "bash", json!({"command": "ls"})),
         say("done"),
     ])
     .await;
@@ -910,9 +913,9 @@ async fn auto_mode_skips_edits_but_still_asks_for_other_commands() {
     };
     send(&mut c, &s, "go", "k", opts).await.unwrap();
     let events = drain(&mut c, ApprovalDecision::Deny).await;
-    assert_eq!(approval_count(&events), 1, "only `touch b` should ask");
-    assert!(env.ws.join("a").exists(), "workspace edit ran unasked");
-    assert!(!env.ws.join("b").exists(), "denied command did not run");
+    assert_eq!(approval_count(&events), 1, "only `rm a` should ask");
+    assert!(env.ws.join("a").exists(), "denied `rm a` did not run");
+    assert!(env.ws.join("b").exists(), "workspace touch ran unasked");
 }
 
 #[tokio::test]
@@ -3004,8 +3007,14 @@ async fn script_jobs_run_without_ai_and_record_the_outcome() {
 }
 
 async fn risky_job(judge: &str, then: &str) -> (Env, wot_protocol::RunInfo) {
+    // `install` is not in the classifier's workspace-write tier, so the call is
+    // Other and the guardian decides (a plain `touch` would now run unasked).
     let env = start(vec![
-        call("c1", "bash", json!({"command": "touch made-by-job"})),
+        call(
+            "c1",
+            "bash",
+            json!({"command": "install /dev/null made-by-job"}),
+        ),
         say(judge),
         say(then),
     ])
@@ -3274,7 +3283,7 @@ async fn the_wot_chooses_the_sub_agents_model_effort_and_tools() {
     assert_eq!(sub.model, "cheap-model");
     let mut names: Vec<&str> = sub.tools.iter().map(|t| t.name.as_str()).collect();
     names.sort();
-    assert_eq!(names, ["memory", "read", "skill"]);
+    assert_eq!(names, ["memory", "read", "sessions", "skill"]);
     assert!(main_tools > names.len());
     assert_eq!(
         format!("{:?}", sub.reasoning_effort),

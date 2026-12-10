@@ -125,12 +125,20 @@ impl Tool for BashTool {
     }
 
     fn risk(&self, args: &Value, workspace: &Path) -> Risk {
+        self.risk_for(args, workspace, false)
+    }
+
+    fn risk_for(&self, args: &Value, workspace: &Path, global_access: bool) -> Risk {
         if uses_secrets(args) {
             return Risk::Other; // a command holding credentials is never "read-only"
         }
         match args.get("command").and_then(Value::as_str) {
-            Some(cmd) if super::safe_bash::is_read_only(cmd, workspace) => Risk::ReadOnly,
-            _ => Risk::Other,
+            Some(cmd) => match super::safe_bash::classify_for(cmd, workspace, global_access) {
+                super::safe_bash::BashTier::ReadOnly => Risk::ReadOnly,
+                super::safe_bash::BashTier::WorkspaceWrite => Risk::WorkspaceWrite,
+                super::safe_bash::BashTier::NotSafe => Risk::Other,
+            },
+            None => Risk::Other,
         }
     }
 
@@ -287,6 +295,74 @@ mod tests {
     use super::*;
     use crate::tools::testutil::TempDir;
 
+    #[test]
+    fn risk_uses_classifier_tiers() {
+        let d = TempDir::new();
+        let ws = d.path();
+        let risk = |cmd: &str| BashTool.risk(&json!({"command": cmd}), ws);
+        assert_eq!(risk("ls -la"), Risk::ReadOnly);
+        assert_eq!(risk("cat src/main.rs"), Risk::ReadOnly);
+        assert_eq!(risk("cargo test"), Risk::WorkspaceWrite);
+        assert_eq!(risk("mkdir build/out"), Risk::WorkspaceWrite);
+        assert_eq!(risk("cp a.txt b.txt"), Risk::WorkspaceWrite);
+        assert_eq!(risk("ls > out.txt"), Risk::WorkspaceWrite);
+        assert_eq!(risk("rm -rf build"), Risk::Other);
+        assert_eq!(risk("git commit -m x"), Risk::Other);
+        assert_eq!(risk("cargo add serde"), Risk::Other);
+        // Secrets force Other whatever the command looks like.
+        assert_eq!(
+            BashTool.risk(&json!({"command": "ls", "secrets": ["API_KEY"]}), ws),
+            Risk::Other
+        );
+        assert_eq!(
+            BashTool.risk(
+                &json!({"command": "cargo test", "secrets": ["API_KEY"]}),
+                ws
+            ),
+            Risk::Other
+        );
+    }
+
+    #[test]
+    fn risk_global_access_reads_outside_like_the_read_tool() {
+        let d = TempDir::new();
+        let ws = d.path();
+        let outside = TempDir::new();
+        let abs = outside
+            .path()
+            .join("real.txt")
+            .to_string_lossy()
+            .into_owned();
+        // Without global access an outside read asks first…
+        assert_eq!(
+            BashTool.risk(&json!({"command": format!("cat {abs}")}), ws),
+            Risk::Other
+        );
+        // …but a quick chat (global access) reads freely, like the read tool.
+        assert_eq!(
+            BashTool.risk_for(&json!({"command": format!("cat {abs}")}), ws, true),
+            Risk::ReadOnly
+        );
+        assert_eq!(
+            BashTool.risk_for(&json!({"command": "ls ~/proj"}), ws, true),
+            Risk::ReadOnly
+        );
+        // Writes outside the scratch workspace still ask, exactly as fs.rs.
+        assert_eq!(
+            BashTool.risk_for(&json!({"command": "touch ~/x"}), ws, true),
+            Risk::Other
+        );
+        assert_eq!(
+            BashTool.risk_for(&json!({"command": "mkdir local"}), ws, true),
+            Risk::WorkspaceWrite
+        );
+        // Secrets still force Other under global access.
+        assert_eq!(
+            BashTool.risk_for(&json!({"command": "ls", "secrets": ["K"]}), ws, true),
+            Risk::Other
+        );
+    }
+
     #[tokio::test]
     async fn runs_in_workspace_and_reports_exit() {
         let d = TempDir::new();
@@ -298,6 +374,7 @@ mod tests {
             delegator: None,
             background: None,
             wots: None,
+            sessions: None,
             memory: None,
         };
         let r = BashTool
@@ -325,6 +402,7 @@ mod tests {
             delegator: None,
             background: None,
             wots: None,
+            sessions: None,
             memory: None,
         };
         let r = BashTool.call(&c, json!({"command": "env"})).await;
@@ -353,6 +431,7 @@ mod tests {
             delegator: None,
             background: None,
             wots: None,
+            sessions: None,
             memory: None,
         };
         let r = BashTool
@@ -378,6 +457,7 @@ mod tests {
             delegator: None,
             background: None,
             wots: None,
+            sessions: None,
             memory: None,
         };
         let started = std::time::Instant::now();

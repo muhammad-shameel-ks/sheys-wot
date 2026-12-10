@@ -1684,6 +1684,15 @@ impl Daemon {
             embedder: self.embedder(),
             read_only: false,
         });
+        // Past-session recall for every kind, attended or not: the bot comes
+        // from this session's row (`bot` above), never from the model, and
+        // the tool is read-only, so unattended runs may use it safely. It is
+        // set outside the run-kind branch below on purpose.
+        cfg.sessions = Some(wot_core::tools::sessions::SessionsCtx {
+            journal: self.journal.clone(),
+            bot: bot.0.clone(),
+            messages: Some(self.memory.clone()),
+        });
         if let Some(first) = cfg.models.first() {
             cfg.compaction = Some(settings.compaction_for(first));
         }
