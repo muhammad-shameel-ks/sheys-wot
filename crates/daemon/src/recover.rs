@@ -91,6 +91,7 @@ mod tests {
                     tool: "bash".into(),
                     summary: "rm -rf".into(),
                     session_approvable: true,
+                    session_pattern: Some("rm -rf".into()),
                 },
             },
             None,

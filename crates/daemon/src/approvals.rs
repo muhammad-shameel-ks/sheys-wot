@@ -108,6 +108,7 @@ mod tests {
             tool: "bash".into(),
             summary: "ls".into(),
             session_approvable: true,
+            session_pattern: Some("cargo test".into()),
         }
     }
 

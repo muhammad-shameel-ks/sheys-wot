@@ -133,11 +133,22 @@ impl Tool for BashTool {
             return Risk::Other; // a command holding credentials is never "read-only"
         }
         match args.get("command").and_then(Value::as_str) {
-            Some(cmd) => match super::safe_bash::classify_for(cmd, workspace, global_access) {
-                super::safe_bash::BashTier::ReadOnly => Risk::ReadOnly,
-                super::safe_bash::BashTier::WorkspaceWrite => Risk::WorkspaceWrite,
-                super::safe_bash::BashTier::NotSafe => Risk::Other,
-            },
+            // The vault directory is excluded outright: no bash read or write
+            // may touch it, even with global access or through a symlink —
+            // the classifier canonicalizes paths before comparing.
+            Some(cmd) => {
+                let vault = crate::paths::data_dir().join("vault");
+                match super::safe_bash::classify_with_exclusions(
+                    cmd,
+                    workspace,
+                    global_access,
+                    &[vault],
+                ) {
+                    super::safe_bash::BashTier::ReadOnly => Risk::ReadOnly,
+                    super::safe_bash::BashTier::WorkspaceWrite => Risk::WorkspaceWrite,
+                    super::safe_bash::BashTier::NotSafe => Risk::Other,
+                }
+            }
             None => Risk::Other,
         }
     }
@@ -360,6 +371,60 @@ mod tests {
         assert_eq!(
             BashTool.risk_for(&json!({"command": "ls", "secrets": ["K"]}), ws, true),
             Risk::Other
+        );
+    }
+
+    #[test]
+    fn risk_covers_wrappers_shell_c_and_secret_paths() {
+        let d = TempDir::new();
+        let ws = d.path();
+        let risk = |cmd: &str| BashTool.risk(&json!({"command": cmd}), ws);
+        assert_eq!(risk("timeout 5 ls"), Risk::ReadOnly);
+        assert_eq!(risk("bash -c 'cargo test && ls'"), Risk::WorkspaceWrite);
+        assert_eq!(risk("bash -c 'ls; rm -rf x'"), Risk::Other);
+        assert_eq!(risk("sudo ls"), Risk::Other);
+        assert_eq!(risk("cat .env"), Risk::Other);
+        assert_eq!(risk("cat .env.example"), Risk::ReadOnly);
+        // Secret paths stay Other under global access too.
+        assert_eq!(
+            BashTool.risk_for(&json!({"command": "cat /home/u/.env"}), ws, true),
+            Risk::Other
+        );
+        // The vault directory is excluded outright, whatever the filename.
+        let vault_file = crate::paths::data_dir().join("vault").join("innocent.txt");
+        if vault_file.is_absolute() {
+            let cmd = format!("cat {}", vault_file.display());
+            assert_eq!(
+                BashTool.risk_for(&json!({"command": cmd}), ws, true),
+                Risk::Other
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn risk_follows_symlinks_out_of_the_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let ws = TempDir::new();
+        let outside = TempDir::new();
+        std::fs::write(outside.path().join("real.txt"), "x").unwrap();
+        symlink(outside.path(), ws.path().join("link")).unwrap();
+        let real = ws.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("file.txt"), "x").unwrap();
+        symlink(&real, ws.path().join("inlink")).unwrap();
+
+        let risk = |cmd: &str| BashTool.risk(&json!({"command": cmd}), ws.path());
+        // A workspace symlink out of the workspace demotes reads and writes…
+        assert_eq!(risk("cat link/real.txt"), Risk::Other);
+        assert_eq!(risk("touch link/new.txt"), Risk::Other);
+        // …an in-workspace symlink to a subdirectory does not…
+        assert_eq!(risk("cat inlink/file.txt"), Risk::ReadOnly);
+        // …and global access frees the ordinary outside read again.
+        assert_eq!(
+            BashTool.risk_for(&json!({"command": "cat link/real.txt"}), ws.path(), true),
+            Risk::ReadOnly
         );
     }
 

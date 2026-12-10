@@ -304,6 +304,16 @@ pub struct SettingsState {
     /// Danger zone: a wipe op is in flight; confirm shows progress and
     /// ignores further presses until the ack (or an error) lands.
     pub wipe_busy: bool,
+    /// Model-options cache (F10): computed once per (models
+    /// generation, current-model text) by `ensure_model_options` in
+    /// poll, instead of the O(n²) dedup+clone per view. The gen
+    /// counter bumps on every recompute (tests assert steady polls
+    /// are cache hits).
+    pub model_opts_cache: Vec<String>,
+    pub model_opts_key_gen: u64,
+    pub model_opts_key_current: String,
+    pub model_opts_valid: bool,
+    pub model_opts_cache_gen: u64,
 }
 
 impl Default for SettingsState {
@@ -339,6 +349,11 @@ impl Default for SettingsState {
             wipe_open: false,
             wipe_text: TextEdit::new(""),
             wipe_busy: false,
+            model_opts_cache: Vec::new(),
+            model_opts_key_gen: 0,
+            model_opts_key_current: String::new(),
+            model_opts_valid: false,
+            model_opts_cache_gen: 0,
         }
     }
 }
@@ -987,6 +1002,46 @@ fn model_options(current: &str, known: &[ModelEntry]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Poll-time model-options cache (F10): recompute only when the
+/// models generation or the current-model text changed. Called from
+/// `main::poll` only on the Settings page; the view reads the cache
+/// (and builds the dropdown menu only when open).
+pub fn ensure_model_options(s: &mut State) {
+    let current = s.settings.default_model.text.trim().to_string();
+    if s.settings.model_opts_valid
+        && s.settings.model_opts_key_gen == s.models_gen
+        && s.settings.model_opts_key_current == current
+    {
+        return;
+    }
+    let opts = model_options(&s.settings.default_model.text, &s.models);
+    let mgen = s.models_gen;
+    let st = &mut s.settings;
+    st.model_opts_cache = opts;
+    st.model_opts_key_gen = mgen;
+    st.model_opts_key_current = current;
+    st.model_opts_valid = true;
+    st.model_opts_cache_gen = st.model_opts_cache_gen.wrapping_add(1);
+}
+
+/// Whether the cached model options match the current inputs.
+fn model_opts_fresh(s: &State) -> bool {
+    s.settings.model_opts_valid
+        && s.settings.model_opts_key_gen == s.models_gen
+        && s.settings.model_opts_key_current == s.settings.default_model.text.trim()
+}
+
+/// Options for the view: the poll cache when fresh, else a direct
+/// compute (a view rendered before any poll). Only the open-menu
+/// path clones the cached strings.
+fn model_options_for_view(s: &State) -> Vec<String> {
+    if model_opts_fresh(s) {
+        s.settings.model_opts_cache.clone()
+    } else {
+        model_options(&s.settings.default_model.text, &s.models)
+    }
 }
 
 fn model_display(current: &str) -> String {
@@ -1687,10 +1742,24 @@ fn segmented_block(
 fn effort_block(s: &State, key: &str, summary: &str, options: &[EffortOption]) -> El {
     if options.len() > 4 {
         let selected = options.iter().find(|o| o.active).unwrap_or(&options[0]);
-        let menu_opts: Vec<(String, String)> = options
-            .iter()
-            .map(|o| (o.value.clone(), o.label.clone()))
-            .collect();
+        // F10: the menu (and its option clones) only build when open;
+        // `dropdown_pill` mounts it solely in that state anyway.
+        let open = s.expanded.contains(EFFORT_MENU_OPEN);
+        let menu = if open {
+            let menu_opts: Vec<(String, String)> = options
+                .iter()
+                .map(|o| (o.value.clone(), o.label.clone()))
+                .collect();
+            Some(dropdown_menu(
+                "settings-effort-menu",
+                &menu_opts,
+                &selected.value,
+                set_effort,
+                EFFORT_MENU_OPEN,
+            ))
+        } else {
+            None
+        };
         let enabled = dropdown_pill_enabled(options.len(), s.settings.saving);
         let control = dropdown_pill(
             "settings-val-effort",
@@ -1698,15 +1767,9 @@ fn effort_block(s: &State, key: &str, summary: &str, options: &[EffortOption]) -
             &selected.label,
             None,
             EFFORT_MENU_OPEN,
-            s.expanded.contains(EFFORT_MENU_OPEN),
+            open,
             enabled,
-            Some(dropdown_menu(
-                "settings-effort-menu",
-                &menu_opts,
-                &selected.value,
-                set_effort,
-                EFFORT_MENU_OPEN,
-            )),
+            menu,
         );
         labelled_block(key, "Effort", summary, control)
     } else {
@@ -1881,26 +1944,33 @@ fn web_search_block(s: &State) -> El {
         .find(|(v, _)| *v == current)
         .map(|(_, l)| *l)
         .unwrap_or("Auto (free chain)");
-    let menu_opts: Vec<(String, String)> = opts
-        .iter()
-        .map(|(v, l)| (v.to_string(), l.to_string()))
-        .collect();
-    let enabled = dropdown_pill_enabled(menu_opts.len(), st.saving);
-    let picker = dropdown_pill(
-        "settings-val-web-search",
-        "Web search",
-        value,
-        None,
-        WEB_SEARCH_MENU_OPEN,
-        s.expanded.contains(WEB_SEARCH_MENU_OPEN),
-        enabled,
+    // F10: menu options build only when the menu is open.
+    let open = s.expanded.contains(WEB_SEARCH_MENU_OPEN);
+    let menu = if open {
+        let menu_opts: Vec<(String, String)> = opts
+            .iter()
+            .map(|(v, l)| (v.to_string(), l.to_string()))
+            .collect();
         Some(dropdown_menu(
             "settings-web-search-menu",
             &menu_opts,
             current,
             set_web_search_provider,
             WEB_SEARCH_MENU_OPEN,
-        )),
+        ))
+    } else {
+        None
+    };
+    let enabled = dropdown_pill_enabled(opts.len(), st.saving);
+    let picker = dropdown_pill(
+        "settings-val-web-search",
+        "Web search",
+        value,
+        None,
+        WEB_SEARCH_MENU_OPEN,
+        open,
+        enabled,
+        menu,
     );
     col()
         .key("settings-web-search-block")
@@ -1944,12 +2014,32 @@ fn web_search_block(s: &State) -> El {
 /// (rail filter), so the keys are shared safely.
 fn default_model_field(s: &State) -> El {
     let st = &s.settings;
-    let model_opts: Vec<(String, String)> = model_options(&st.default_model.text, &s.models)
-        .into_iter()
-        .map(|m| (m.clone(), m))
-        .collect();
+    // F10: options come from the poll-maintained cache (no per-view
+    // O(n²) dedup); the menu clones them only when open. When closed,
+    // only the cached count feeds the enabled check.
+    let open = s.expanded.contains(MODEL_MENU_OPEN);
     let model_value = model_display(&st.default_model.text);
-    let model_enabled = dropdown_pill_enabled(model_opts.len(), st.saving);
+    let opts_len = if model_opts_fresh(s) {
+        st.model_opts_cache.len()
+    } else {
+        model_options(&st.default_model.text, &s.models).len()
+    };
+    let model_enabled = dropdown_pill_enabled(opts_len, st.saving);
+    let menu = if open {
+        let model_opts: Vec<(String, String)> = model_options_for_view(s)
+            .into_iter()
+            .map(|m| (m.clone(), m))
+            .collect();
+        Some(dropdown_menu(
+            "settings-model-menu",
+            &model_opts,
+            &model_value,
+            pick_model,
+            MODEL_MENU_OPEN,
+        ))
+    } else {
+        None
+    };
     col()
         .key("settings-field-model")
         .grow(1.0)
@@ -1968,15 +2058,9 @@ fn default_model_field(s: &State) -> El {
                 &model_value,
                 None,
                 MODEL_MENU_OPEN,
-                s.expanded.contains(MODEL_MENU_OPEN),
+                open,
                 model_enabled,
-                Some(dropdown_menu(
-                    "settings-model-menu",
-                    &model_opts,
-                    &model_value,
-                    pick_model,
-                    MODEL_MENU_OPEN,
-                )),
+                menu,
             )
             .mt(6.0),
         )
@@ -1995,14 +2079,28 @@ fn default_wot_field(s: &State) -> El {
         .or_else(|| s.bots.iter().find(|b| b.id == s.default_bot()));
     let wot_value = default_wot_value(s);
     let wot_blob = current_bot.map(|b| avatar(b, 18.0, 0, false));
-    let wot_opts: Vec<(String, String)> = s
-        .bots
-        .iter()
-        .map(|b| (b.id.clone(), prettify(&b.id)))
-        .collect();
+    // F10: wot options (id + prettified label clones) build only when
+    // the menu is open; the count for `enabled` is the roster length.
+    let open = s.expanded.contains(WOT_MENU_OPEN);
     let wot_selected = current_bot.map(|b| b.id.clone()).unwrap_or_default();
+    let menu = if open {
+        let wot_opts: Vec<(String, String)> = s
+            .bots
+            .iter()
+            .map(|b| (b.id.clone(), prettify(&b.id)))
+            .collect();
+        Some(dropdown_menu(
+            "settings-wot-menu",
+            &wot_opts,
+            &wot_selected,
+            pick_wot,
+            WOT_MENU_OPEN,
+        ))
+    } else {
+        None
+    };
     // Disabled on a real field until wots load: no bots, nothing to pick.
-    let wot_enabled = dropdown_pill_enabled(wot_opts.len(), st.saving);
+    let wot_enabled = dropdown_pill_enabled(s.bots.len(), st.saving);
     col()
         .key("settings-field-wot")
         .grow(1.0)
@@ -2021,15 +2119,9 @@ fn default_wot_field(s: &State) -> El {
                 &wot_value,
                 wot_blob,
                 WOT_MENU_OPEN,
-                s.expanded.contains(WOT_MENU_OPEN),
+                open,
                 wot_enabled,
-                Some(dropdown_menu(
-                    "settings-wot-menu",
-                    &wot_opts,
-                    &wot_selected,
-                    pick_wot,
-                    WOT_MENU_OPEN,
-                )),
+                menu,
             )
             .mt(6.0),
         )
