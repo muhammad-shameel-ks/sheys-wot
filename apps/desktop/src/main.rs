@@ -778,6 +778,10 @@ struct State {
     connected: bool,
     demo: bool,
     error_note: String,
+    /// Poll-clock stamp of when `error_note` was set: the chat banner
+    /// is transient (retired by `poll` after `ERROR_NOTE_TTL`, and
+    /// cleared on send/session switch) instead of sticking forever.
+    error_note_at: f64,
     inbox: Arc<Mutex<VecDeque<serde_json::Value>>>,
     writer: Arc<Mutex<Option<UnixStream>>>,
     req_seq: u64,
@@ -2996,6 +3000,7 @@ fn demo_state() -> State {
         connected: false,
         demo: true,
         error_note: String::new(),
+        error_note_at: 0.0,
         inbox: Arc::new(Mutex::new(VecDeque::new())),
         writer: Arc::new(Mutex::new(None)),
         req_seq: 0,
@@ -4406,7 +4411,7 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.secrets_admin = secrets_page::SecretsState::default();
     s.wot_admin = wot_admin::WotAdminState::default();
     s.demo = false;
-    s.error_note = "Everything deleted. Fresh start.".to_string();
+    set_error_note(s, "Everything deleted. Fresh start.");
     list_all(s);
 }
 
@@ -4630,7 +4635,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             changed
         }
         "error" => {
-            s.error_note = get_str(msg, "message");
+            set_error_note(s, get_str(msg, "message"));
             // A failed wipe must unbusy the danger zone and say so where
             // the user is looking (the Settings footer, not just chat).
             let req = get_str(msg, "req_id");
@@ -4694,9 +4699,24 @@ fn apply_message_owned(s: &mut State, mut msg: serde_json::Value) -> bool {
     apply_message(s, &msg)
 }
 
+/// Show the red chat error banner once: stamped with the poll clock
+/// so `poll` retires it after `ERROR_NOTE_TTL`. It used to render
+/// forever until some later error replaced it (the reported stuck
+/// "wotd: Everything deleted…" line after a debug wipe).
+fn set_error_note(s: &mut State, text: impl Into<String>) {
+    s.error_note = text.into();
+    s.error_note_at = s.clock_t;
+}
+
+const ERROR_NOTE_TTL: f64 = 6.0;
+
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     s.clock_t = t;
     let mut changed = false;
+    if !s.error_note.is_empty() && t - s.error_note_at >= ERROR_NOTE_TTL {
+        s.error_note.clear();
+        changed = true;
+    }
     // Demo reply (offline seed stays alive).
     if let Some((at, text)) = s.demo_reply.clone() {
         if t >= at {
@@ -4943,6 +4963,7 @@ fn awaiting_approval_session(s: &State, bot_id: &str) -> Option<String> {
 }
 
 fn open_bot(s: &mut State, bot_id: &str) {
+    s.error_note.clear();
     s.selected_bot = bot_id.to_string();
     s.draft_bot = bot_id.to_string();
     s.editing = None;
@@ -4999,6 +5020,7 @@ fn open_bot(s: &mut State, bot_id: &str) {
 }
 
 fn new_chat(s: &mut State) {
+    s.error_note.clear();
     s.draft_bot = if s.selected_bot.is_empty() {
         s.default_bot()
     } else {
@@ -5023,6 +5045,7 @@ fn new_chat(s: &mut State) {
 /// Open any session by id (chat or a sub/job run transcript from the Jobs page),
 /// subscribing if needed; the snapshot/deltas fill it in.
 fn open_session_by_id(s: &mut State, id: &str) {
+    s.error_note.clear();
     if s.session(id).is_none() {
         let mut ses = Session::default();
         ses.id = id.to_string();
@@ -5168,7 +5191,7 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                 s.recall_back = None;
             }
             Sel::Draft => {
-                s.error_note = "Nothing to compact yet.".into();
+                set_error_note(s, "Nothing to compact yet.");
             }
         }
         return;
@@ -5271,6 +5294,8 @@ fn send_current(s: &mut State, tx: &mut Tx) {
     s.popup_dismissed = None;
     s.recall_back = None;
     s.draft.clear();
+    // A sent message retires any stale error banner with it.
+    s.error_note.clear();
     // Send scroll anchor (Claude-style): arm, then land the new user row
     // at the top of the transcript once it exists (demo: now; live: when
     // the daemon's `user_message` / snapshot folds it in `poll`).
@@ -9298,16 +9323,24 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
                 .color(c(AMBER)),
         )
         .child(
-            text(format!("{} — vault it", sec.name))
-                .mt(6.0)
-                .font(body(16.0, 600.0))
-                .color(c("#ffffff")),
+            wrap_text(
+                &format!("secret-title/{}", sec.id),
+                &format!("{} — vault it", sec.name),
+                c("#ffffff"),
+                body(16.0, 600.0),
+                None,
+            )
+            .mt(6.0),
         )
         .child(
-            text(sec.description.clone())
-                .mt(3.0)
-                .font(body(13.0, 400.0))
-                .color(c(TEXT2)),
+            wrap_text(
+                &format!("secret-desc/{}", sec.id),
+                &sec.description,
+                c(TEXT2),
+                body(13.0, 400.0),
+                None,
+            )
+            .mt(3.0),
         )
         .child(row().mt(10.0).child(field))
         .child(
@@ -10375,7 +10408,7 @@ fn recall_merge(draft: &str, recalled: &str) -> String {
 /// recalled text. No user message yet: honest status, draft kept.
 fn recall_last_user(s: &mut State, strip_trigger: bool) {
     let Some(text) = s.cur().and_then(|x| recall_target(&x.items, 0)) else {
-        s.error_note = "No message to recall yet".into();
+        set_error_note(s, "No message to recall yet");
         return;
     };
     let merged = if strip_trigger {
@@ -22639,6 +22672,78 @@ mod tests {
         s.sel = Sel::Draft;
         s.draft_bot = "launch-bot".into();
         assert!(!bot_row_selected(&s, "launch-bot"));
+    }
+
+    #[test]
+    fn error_note_banner_expires_and_clears_on_switch() {
+        // Regression: the red chat error banner (e.g. the wipe's
+        // "Everything deleted. Fresh start.") rendered forever until
+        // some later error replaced it. It now retires after the TTL
+        // and clears immediately on session switch.
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| set_error_note(s, "Everything deleted. Fresh start."));
+        r.frame(1.0 / 60.0);
+        assert!(r.find("error-note").is_some(), "banner shows once");
+        for _ in 0..400 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("error-note").is_none(),
+            "banner retired after the TTL"
+        );
+        assert!(r.state.error_note.is_empty());
+        // A fresh note also clears at once on session switch.
+        r.update(|s, _| set_error_note(s, "boom"));
+        assert!(!r.state.error_note.is_empty());
+        r.update(|s, _| open_bot(s, "data-bot"));
+        assert!(r.state.error_note.is_empty(), "switch clears the banner");
+    }
+
+    #[test]
+    fn secret_card_long_description_wraps_inside_the_card() {
+        // Regression (screenshot): the description was a plain text()
+        // with no wrap constraint, so one long line ran straight
+        // across/over the card edge. It renders via wrap_text now.
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.secrets.push(SecretReq {
+                    id: "sec1".into(),
+                    name: "TEST_API_KEY".into(),
+                    description: "A throwaway test key, to verify the vault works end to end. Type any dummy value — it is stored privately and I can use it but never read it back. Nothing will be shown here.".into(),
+                    hosts: vec!["api.example.com".into()],
+                });
+            }
+            s.secret_drafts
+                .push(("sec1".into(), TextEdit::new("")));
+        });
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.find("secret-desc/sec1").is_some(),
+            "description renders through the wrapping path"
+        );
+        let els = r.elements();
+        assert!(
+            !els.iter().any(|e| e
+                .text
+                .as_deref()
+                .is_some_and(|t| t.starts_with("A throwaway test key, to verify"))
+                && e.text.as_deref().is_some_and(|t| t.chars().count() > 60)),
+            "description is not one overflowing line"
+        );
+        let joined: String = els
+            .iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text.as_deref())
+            .collect::<Vec<_>>()
+            .concat();
+        assert!(
+            joined.contains("Nothing will be shown here"),
+            "full description still renders (wrapped)"
+        );
     }
 
     #[test]
