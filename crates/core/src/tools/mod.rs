@@ -160,6 +160,9 @@ pub trait Tool: Send + Sync {
 
 pub struct ToolRegistry {
     tools: Vec<Box<dyn Tool>>,
+    /// Built-in specs are static per registry: cache the shared list so a
+    /// per-step request does not rebuild every tool's JSON schema.
+    specs_cache: std::sync::Mutex<Option<std::sync::Arc<Vec<ToolSpec>>>>,
 }
 
 impl ToolRegistry {
@@ -172,22 +175,32 @@ impl ToolRegistry {
                 Box::new(bash::BashTool),
                 Box::new(react::ReactTool),
             ],
+            specs_cache: std::sync::Mutex::new(None),
         }
     }
 
     /// Add a tool (used for tools that depend on per-wot configuration).
     pub fn with(mut self, tool: Box<dyn Tool>) -> Self {
         self.tools.push(tool);
+        *self.specs_cache.lock().expect("specs cache poisoned") = None;
         self
     }
 
     /// Keep only the named tools (a sub-agent's allowlist).
     pub fn retain(&mut self, names: &[String]) {
         self.tools.retain(|t| names.iter().any(|n| n == t.name()));
+        *self.specs_cache.lock().expect("specs cache poisoned") = None;
     }
 
-    pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools.iter().map(|t| t.spec()).collect()
+    pub fn specs(&self) -> std::sync::Arc<Vec<ToolSpec>> {
+        let mut cache = self.specs_cache.lock().expect("specs cache poisoned");
+        if let Some(s) = cache.as_ref() {
+            return s.clone();
+        }
+        let built: std::sync::Arc<Vec<ToolSpec>> =
+            std::sync::Arc::new(self.tools.iter().map(|t| t.spec()).collect());
+        *cache = Some(built.clone());
+        built
     }
 
     pub fn get(&self, name: &str) -> Option<&dyn Tool> {

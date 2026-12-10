@@ -728,9 +728,33 @@ impl MemoryStore {
             }
         }
 
+        // One bulk fetch for every candidate instead of a mutex +
+        // prepare + query per hit (`get` in a loop, up to ~100x). The
+        // `bot IN (?, '*')` filter is the same one `get` applies.
+        let by_id: std::collections::HashMap<i64, Memory> = if fused.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let placeholders = fused.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT {MEMORY_COLS} FROM memories WHERE id IN ({placeholders}) AND bot IN (?, '*')"
+            );
+            let conn = self.conn();
+            let mut stmt = conn.prepare(&sql)?;
+            let mut params: Vec<rusqlite::types::Value> = fused
+                .iter()
+                .map(|(id, _)| rusqlite::types::Value::Integer(*id))
+                .collect();
+            params.push(rusqlite::types::Value::Text(bot.to_owned()));
+            let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), row_to_memory)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|m| (m.id, m))
+                .collect()
+        };
+
         let mut hits = Vec::with_capacity(fused.len());
         for (id, rrf) in fused {
-            let Some(m) = self.get(bot, id)? else {
+            let Some(m) = by_id.get(&id).cloned() else {
                 continue;
             };
             let reference = m.last_used_ms.map_or(m.updated_ms, |u| u.max(m.updated_ms));
@@ -1305,5 +1329,54 @@ mod tests {
         let s = MemoryStore::open(&path).unwrap();
         assert_eq!(s.search("ada", "milk", &q(3), T0).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bulk_fetch_preserves_ranking_and_bot_scope() {
+        // Many candidates: the bulk `id IN (...)` fetch must return the
+        // same fused ranking (importance breaks the BM25/RRF ties here,
+        // id desc breaks score ties) and never another wot's rows.
+        let s = store();
+        let mut expected: Vec<i64> = Vec::new();
+        for i in 0..30i64 {
+            let importance = u8::try_from(i % 5 + 1).unwrap();
+            let id = s
+                .add(
+                    "ada",
+                    NewMemory {
+                        text: format!("commonword deploy note number {i}"),
+                        importance: Some(importance),
+                        ..NewMemory::default()
+                    },
+                    T0,
+                )
+                .unwrap()
+                .id;
+            expected.push(id);
+        }
+        s.add("bob", fact("commonword bob private deploy note"), T0)
+            .unwrap();
+        let hits = s.search("ada", "commonword deploy", &q(50), T0).unwrap();
+        assert_eq!(hits.len(), 30, "every candidate fetched: {:?}", ids(&hits));
+        assert!(hits.iter().all(|h| h.memory.bot == "ada"));
+        // Scores are ordered descending (id desc on ties, as before).
+        for w in hits.windows(2) {
+            assert!(
+                w[0].score > w[1].score
+                    || (w[0].score == w[1].score && w[0].memory.id > w[1].memory.id),
+                "ordering broken: {:?} then {:?}",
+                (w[0].memory.id, w[0].score),
+                (w[1].memory.id, w[1].score)
+            );
+        }
+        // Importance-5 notes lead (importance scales the fused score).
+        assert_eq!(hits[0].memory.importance, 5);
+        let top: Vec<i64> = hits
+            .iter()
+            .filter(|h| h.memory.importance == 5)
+            .map(|h| h.memory.id)
+            .collect();
+        assert_eq!(top.len(), 6);
+        assert!(top.iter().all(|id| expected.contains(id)));
     }
 }
