@@ -222,16 +222,646 @@ enum CallFlow {
     Cancelled,
     /// An unattended run needs the owner and cannot go on (the detail says why).
     Blocked(String),
+    /// The guardian blocked three calls in a row in this run; pause the run
+    /// (the detail says why) instead of letting the model keep probing.
+    GuardianDenied(String),
 }
 
-/// Tools a user approved "for this session", keyed by session.
+/// Tools a user approved "for this session", keyed by session. Entries are
+/// pattern keys (see [`session_pattern`]), never bare tool names alone for
+/// the tools that derive a narrower pattern.
 pub type AllowList = Arc<Mutex<HashMap<SessionId, HashSet<String>>>>;
+
+/// Bare interpreters/wrappers: a session approval must never cover every
+/// later use of these by name alone, so their pattern is the full command.
+const BARE_INTERPRETERS: &[&str] = &[
+    "python", "python2", "python3", "bash", "sh", "zsh", "node", "nodejs", "deno", "bun", "ruby",
+    "perl", "php", "env", "sudo", "curl", "wget", "xargs",
+];
+
+/// Split a shell command into words for pattern derivation: whitespace
+/// separates, single/double quotes group (and are dropped). Backslash
+/// escapes the next char inside double quotes only. Deliberately much
+/// simpler than a real shell lexer — it only has to find the command word
+/// and an optional plain subcommand word.
+fn shell_words(cmd: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in cmd.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c.is_whitespace() {
+                    if !cur.is_empty() {
+                        words.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// A token that can extend a bash pattern as a subcommand word: starts with
+/// a letter/underscore and holds only word chars, `-`, `+`, `.` — never a
+/// flag (`-la`), an assignment (`A=1`), a path, or shell punctuation.
+fn is_plain_word(tok: &str) -> bool {
+    let mut chars = tok.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    tok.chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '.'))
+}
+
+/// The display pattern "approve for session" would cover for one call,
+/// derived server-side from (tool, args) — never from client input. Also
+/// the basis of the stored match key (see [`pattern_key`]); the protocol
+/// field carries this display form only.
+///
+/// - `bash`: first token, plus the second token when it is a plain
+///   subcommand word (`cargo test`, `git status`; `ls -la` -> `ls`).
+///   Bare interpreters/wrappers ([`BARE_INTERPRETERS`]) get the full
+///   whitespace-normalized command instead: approving `python3 a.py`
+///   must not approve every later python3 invocation.
+/// - `write`/`edit`: the target path's parent directory (`.` at the root).
+/// - `http`: `METHOD host` (method upper-cased, default GET).
+/// - `mcp__<server>__<tool>`: the full tool name (already specific).
+/// - anything else: the tool name.
+fn session_pattern(tool: &str, args: &Value) -> Option<String> {
+    if tool.starts_with("mcp__") {
+        return Some(tool.to_owned());
+    }
+    match tool {
+        "bash" => {
+            let cmd = args.get("command").and_then(Value::as_str)?;
+            let words = shell_words(cmd);
+            let first = words.first()?;
+            let base = first.rsplit('/').next().unwrap_or(first);
+            if BARE_INTERPRETERS.contains(&base) {
+                let normalized = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+                if normalized.is_empty() {
+                    None
+                } else {
+                    Some(normalized)
+                }
+            } else if words.get(1).is_some_and(|w| is_plain_word(w)) {
+                Some(format!("{first} {}", words[1]))
+            } else {
+                Some(first.clone())
+            }
+        }
+        "write" | "edit" => {
+            let path = args.get("path").and_then(Value::as_str)?;
+            let parent = std::path::Path::new(path).parent();
+            match parent {
+                Some(p) if !p.as_os_str().is_empty() => Some(p.to_string_lossy().into_owned()),
+                _ => Some(".".to_owned()),
+            }
+        }
+        "http" => {
+            let method = args
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            let url = args.get("url").and_then(Value::as_str)?;
+            let host = http_host(url)?;
+            Some(format!("{method} {host}"))
+        }
+        _ => Some(tool.to_owned()),
+    }
+}
+
+/// Extract the host from a URL-ish string for the http pattern: scheme
+/// stripped when present, then up to the first `/`, `?`, `#` or port `:`.
+/// `None` for anything without a plausible host (whitespace, empty).
+fn http_host(url: &str) -> Option<String> {
+    let rest = match url.split_once("://") {
+        Some((_, after)) => after,
+        None => url,
+    };
+    let host = rest
+        .split(['/', '?', '#', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// The stored allow-list key for a derived pattern: tool-scoped so equal
+/// display strings from different tools never collide.
+fn pattern_key(tool: &str, pattern: &str) -> String {
+    format!("{tool}\u{1f}{pattern}")
+}
+
+/// The one place that decides which calls always get a human card (never
+/// the attended-auto guardian tier, never a session approval):
+///
+/// - MCP-server management (`mcp` tool) and any tool whose
+///   `session_approvable` override says every call is its own decision —
+///   except secret-bearing calls, handled by the caller;
+/// - job `create`/`delete` actions (one approval at creation, by design);
+/// - secret `request` (already preempts the gate entirely upstream; listed
+///   here so the family is complete and cannot drift).
+fn force_user_family(
+    tool: &str,
+    args: &Value,
+    holds_secrets: bool,
+    tool_session_approvable: bool,
+) -> bool {
+    if holds_secrets {
+        return false;
+    }
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+    tool == "mcp"
+        || (tool == "job" && matches!(action, "create" | "delete"))
+        || (tool == "secret" && action == "request")
+        || !tool_session_approvable
+}
+
+/// Consecutive guardian denies inside the current run, counted from the
+/// run's loaded log: a `blocked` review increments; any other verdict
+/// (`allowed`/`asked`/`timed_out`) or a successful tool call resets. The
+/// run starts at the last `UserMessage`/`Resumed` before the newest event.
+fn consecutive_guardian_denies(log: &[(u64, SessionEvent)]) -> usize {
+    let start = log
+        .iter()
+        .rposition(|(_, e)| matches!(e, SessionEvent::UserMessage { .. } | SessionEvent::Resumed))
+        .map_or(0, |i| i + 1);
+    let mut n = 0usize;
+    for (_, e) in &log[start..] {
+        match e {
+            SessionEvent::GuardianReview { verdict, .. } => {
+                if verdict == "blocked" {
+                    n += 1;
+                } else {
+                    n = 0;
+                }
+            }
+            SessionEvent::ToolCallFinished { ok: true, .. } => n = 0,
+            _ => {}
+        }
+    }
+    n
+}
 
 /// A session log held in memory for one run: loaded once by `run_steps`, then
 /// kept current by recording every event this run appends (`append_logged`).
 /// Steps, compaction checks, the stuck guard and the guardian all read this
 /// instead of reloading the whole log from the store several times per step.
-type Log = Vec<(u64, SessionEvent)>;
+///
+/// It also carries the run digest: an incremental fold of the log updated
+/// once per appended event (`push_logged`), so the per-step context-token
+/// estimate and stuck check are O(1)-ish instead of re-walking the whole
+/// log several times per step. The fold is built over the active
+/// (post-rewind) view at load, continued per append, and rebuilt only at
+/// compaction/shake/rewind boundaries (events that rewrite earlier
+/// history) — one full walk per run start, plus one per such boundary.
+struct RunLog {
+    events: Vec<(u64, SessionEvent)>,
+    system_len: usize,
+    // --- incremental `compact::context_tokens` state ---
+    tok_total: u64,
+    tok_pending_text: usize,
+    tok_pending_calls: usize,
+    tok_pending_call_tokens: u64,
+    tok_unresolved: Vec<String>,
+    tok_last_user_len: Option<usize>,
+    tok_shaken: HashSet<String>,
+    /// Last Usage (input+output) after the last Compacted/Shaken.
+    tok_usage: Option<u64>,
+    tok_after_usage: u64,
+    tok_dirty: bool,
+    // --- incremental stuck-guard state ---
+    guard: crate::stuck::GuardDigest,
+    guard_dirty: bool,
+    #[cfg(test)]
+    tok_rebuilds: usize,
+}
+
+type Log = RunLog;
+
+impl std::ops::Deref for RunLog {
+    type Target = [(u64, SessionEvent)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.events
+    }
+}
+
+struct TokenFold {
+    total: u64,
+    pending_text: usize,
+    pending_calls: usize,
+    pending_call_tokens: u64,
+    unresolved: Vec<String>,
+    last_user_len: Option<usize>,
+    shaken: HashSet<String>,
+    usage: Option<u64>,
+    after: u64,
+}
+
+impl RunLog {
+    fn new(events: Vec<(u64, SessionEvent)>, system: &str) -> Self {
+        let mut log = Self {
+            events,
+            system_len: system.len(),
+            tok_total: 0,
+            tok_pending_text: 0,
+            tok_pending_calls: 0,
+            tok_pending_call_tokens: 0,
+            tok_unresolved: Vec::new(),
+            tok_last_user_len: None,
+            tok_shaken: HashSet::new(),
+            tok_usage: None,
+            tok_after_usage: 0,
+            tok_dirty: false,
+            guard: crate::stuck::GuardDigest::default(),
+            guard_dirty: false,
+            #[cfg(test)]
+            tok_rebuilds: 0,
+        };
+        log.rebuild_all();
+        log
+    }
+
+    fn rebuild_all(&mut self) {
+        let fold = {
+            let active = crate::state::active_view(&self.events);
+            Self::compute_tokens(&active, self.system_len)
+        };
+        self.apply_tokens(fold);
+        self.rebuild_guard();
+    }
+
+    fn rebuild_guard(&mut self) {
+        let guard = {
+            let active = crate::state::active_view(&self.events);
+            let mut guard = crate::stuck::GuardDigest::default();
+            for (_, e) in active.iter() {
+                guard.observe(e);
+            }
+            guard
+        };
+        self.guard = guard;
+        self.guard_dirty = false;
+    }
+
+    #[allow(unused_assignments)] // final flush/close resets are never read back
+    fn compute_tokens(active: &[(u64, SessionEvent)], system_len: usize) -> TokenFold {
+        use crate::compact::{FRAME_TOKENS, estimate_tokens};
+        let last_compaction = active
+            .iter()
+            .rev()
+            .find_map(|(_, e)| matches!(e, SessionEvent::Compacted { .. }).then_some(e));
+        let mut total = estimate_tokens(system_len) + 4;
+        let (first_kept, mut last_user_len) = match last_compaction {
+            Some(SessionEvent::Compacted {
+                method,
+                summary,
+                frames,
+                first_kept_seq,
+                ..
+            }) => {
+                let len = crate::history::compacted_intro(*method).len() + 2 + summary.len();
+                total += estimate_tokens(len) + 4 + frames.len() as u64 * FRAME_TOKENS;
+                (*first_kept_seq, Some(len))
+            }
+            _ => (0, None),
+        };
+        let shaken_refs: HashSet<&str> = active
+            .iter()
+            .filter_map(|(_, e)| match e {
+                SessionEvent::Shaken { calls, .. } => Some(calls.iter().map(|c| c.0.as_str())),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let shaken_owned: HashSet<String> = shaken_refs.iter().map(|s| (*s).to_owned()).collect();
+        let mut pending_text = 0usize;
+        let mut pending_calls = 0usize;
+        let mut pending_call_tokens = 0u64;
+        let mut unresolved: Vec<String> = Vec::new();
+        macro_rules! flush_pending {
+            () => {
+                if pending_text > 0 || pending_calls > 0 {
+                    total += estimate_tokens(pending_text) + pending_call_tokens + 4;
+                    last_user_len = None;
+                    pending_text = 0;
+                    pending_calls = 0;
+                    pending_call_tokens = 0;
+                }
+            };
+        }
+        macro_rules! close_unresolved {
+            () => {
+                for _ in 0..unresolved.len() {
+                    total += estimate_tokens(crate::history::INTERRUPTED.len()) + 4;
+                    last_user_len = None;
+                }
+                unresolved.clear();
+            };
+        }
+        for (seq, ev) in active {
+            if *seq < first_kept {
+                continue;
+            }
+            match ev {
+                SessionEvent::UserMessage { text, .. } => {
+                    flush_pending!();
+                    close_unresolved!();
+                    total += estimate_tokens(text.len()) + 4;
+                    last_user_len = Some(text.len());
+                }
+                SessionEvent::MemoryRecalled { text, .. }
+                | SessionEvent::SkillsChanged { text, .. } => {
+                    if let Some(cur) = last_user_len {
+                        let new_len = cur + 2 + text.len();
+                        total += estimate_tokens(new_len) - estimate_tokens(cur);
+                        last_user_len = Some(new_len);
+                    }
+                }
+                SessionEvent::Resumed => {
+                    flush_pending!();
+                    close_unresolved!();
+                }
+                SessionEvent::AssistantTextDelta { text, .. } => {
+                    if pending_calls > 0 {
+                        flush_pending!();
+                    }
+                    pending_text += text.len();
+                }
+                SessionEvent::ToolCallStarted {
+                    call, tool, args, ..
+                } => {
+                    let args_len = match args {
+                        Value::String(raw) => raw.len(),
+                        v => v.to_string().len(),
+                    };
+                    pending_calls += 1;
+                    pending_call_tokens += estimate_tokens(tool.len() + args_len);
+                    unresolved.push(call.0.clone());
+                }
+                SessionEvent::AssistantMessageDone { .. } => flush_pending!(),
+                SessionEvent::ToolCallFinished { call, output, .. } => {
+                    flush_pending!();
+                    unresolved.retain(|id| id != &call.0);
+                    let len = if shaken_refs.contains(call.0.as_str()) {
+                        crate::history::SHAKE_STUB.len()
+                    } else {
+                        output.len()
+                    };
+                    total += estimate_tokens(len) + 4;
+                    last_user_len = None;
+                }
+                _ => {}
+            }
+        }
+        // Usage suffix: last Usage after the last Compacted/Shaken, plus
+        // the event tokens appended after it (as `context_tokens` does).
+        let mut usage: Option<u64> = None;
+        let mut after: u64 = 0;
+        for (_, ev) in active {
+            match ev {
+                SessionEvent::Compacted { .. } | SessionEvent::Shaken { .. } => {
+                    usage = None;
+                    after = 0;
+                }
+                SessionEvent::Usage { spend, .. } => {
+                    usage = Some(spend.input_tokens.saturating_add(spend.output_tokens));
+                    after = 0;
+                }
+                _ => {
+                    if usage.is_some() {
+                        after += crate::compact::event_tokens(ev, &shaken_owned);
+                    }
+                }
+            }
+        }
+        TokenFold {
+            total,
+            pending_text,
+            pending_calls,
+            pending_call_tokens,
+            unresolved,
+            last_user_len,
+            shaken: shaken_owned,
+            usage,
+            after,
+        }
+    }
+
+    fn apply_tokens(&mut self, fold: TokenFold) {
+        #[cfg(test)]
+        {
+            self.tok_rebuilds += 1;
+        }
+        self.tok_total = fold.total;
+        self.tok_pending_text = fold.pending_text;
+        self.tok_pending_calls = fold.pending_calls;
+        self.tok_pending_call_tokens = fold.pending_call_tokens;
+        self.tok_unresolved = fold.unresolved;
+        self.tok_last_user_len = fold.last_user_len;
+        self.tok_shaken = fold.shaken;
+        self.tok_usage = fold.usage;
+        self.tok_after_usage = fold.after;
+        self.tok_dirty = false;
+    }
+
+    fn ensure_tokens(&mut self) {
+        if self.tok_dirty {
+            let fold = {
+                let active = crate::state::active_view(&self.events);
+                Self::compute_tokens(&active, self.system_len)
+            };
+            self.apply_tokens(fold);
+        }
+    }
+
+    fn ensure_guard(&mut self) {
+        if self.guard_dirty {
+            self.rebuild_guard();
+        }
+    }
+
+    /// `compact::context_tokens(system, events)` for this log, from the
+    /// incremental fold (rebuilding only after a boundary event).
+    fn context_tokens(&mut self) -> u64 {
+        use crate::compact::estimate_tokens;
+        self.ensure_tokens();
+        let mut built = self.tok_total;
+        if self.tok_pending_text > 0 || self.tok_pending_calls > 0 {
+            built += estimate_tokens(self.tok_pending_text) + self.tok_pending_call_tokens + 4;
+        }
+        built += self.tok_unresolved.len() as u64
+            * (estimate_tokens(crate::history::INTERRUPTED.len()) + 4);
+        match self.tok_usage {
+            Some(u) => built.max(u + self.tok_after_usage),
+            None => built,
+        }
+    }
+
+    fn guard_detect(&mut self) -> Option<String> {
+        self.ensure_guard();
+        self.guard.detect()
+    }
+
+    fn guard_run_tokens(&mut self) -> u64 {
+        self.ensure_guard();
+        self.guard.run_tokens()
+    }
+
+    /// Append one committed event, updating both folds once.
+    fn push_logged(&mut self, seq: u64, ev: SessionEvent) {
+        self.observe_token(&ev);
+        self.observe_guard(&ev);
+        self.events.push((seq, ev));
+    }
+
+    fn observe_guard(&mut self, ev: &SessionEvent) {
+        if self.guard_dirty {
+            return;
+        }
+        if matches!(ev, SessionEvent::Rewound { .. }) {
+            self.guard_dirty = true;
+            return;
+        }
+        self.guard.observe(ev);
+    }
+
+    fn tok_flush(&mut self) {
+        use crate::compact::estimate_tokens;
+        if self.tok_pending_text > 0 || self.tok_pending_calls > 0 {
+            self.tok_total +=
+                estimate_tokens(self.tok_pending_text) + self.tok_pending_call_tokens + 4;
+            self.tok_last_user_len = None;
+            self.tok_pending_text = 0;
+            self.tok_pending_calls = 0;
+            self.tok_pending_call_tokens = 0;
+        }
+    }
+
+    fn tok_close(&mut self) {
+        use crate::compact::estimate_tokens;
+        for _ in 0..self.tok_unresolved.len() {
+            self.tok_total += estimate_tokens(crate::history::INTERRUPTED.len()) + 4;
+            self.tok_last_user_len = None;
+        }
+        self.tok_unresolved.clear();
+    }
+
+    fn observe_token(&mut self, ev: &SessionEvent) {
+        use crate::compact::estimate_tokens;
+        if self.tok_dirty {
+            return;
+        }
+        match ev {
+            // These rewrite earlier history: the fold cannot be patched
+            // locally, so the next query rebuilds it from the active log.
+            SessionEvent::Compacted { .. }
+            | SessionEvent::Shaken { .. }
+            | SessionEvent::Rewound { .. } => {
+                self.tok_dirty = true;
+                self.tok_usage = None;
+                self.tok_after_usage = 0;
+                return;
+            }
+            _ => {}
+        }
+        match ev {
+            SessionEvent::UserMessage { text, .. } => {
+                self.tok_flush();
+                self.tok_close();
+                self.tok_total += estimate_tokens(text.len()) + 4;
+                self.tok_last_user_len = Some(text.len());
+            }
+            SessionEvent::MemoryRecalled { text, .. }
+            | SessionEvent::SkillsChanged { text, .. } => {
+                if let Some(cur) = self.tok_last_user_len {
+                    let new_len = cur + 2 + text.len();
+                    self.tok_total += estimate_tokens(new_len) - estimate_tokens(cur);
+                    self.tok_last_user_len = Some(new_len);
+                }
+            }
+            SessionEvent::Resumed => {
+                self.tok_flush();
+                self.tok_close();
+            }
+            SessionEvent::AssistantTextDelta { text, .. } => {
+                if self.tok_pending_calls > 0 {
+                    self.tok_flush();
+                }
+                self.tok_pending_text += text.len();
+            }
+            SessionEvent::ToolCallStarted {
+                call, tool, args, ..
+            } => {
+                let args_len = match args {
+                    Value::String(raw) => raw.len(),
+                    v => v.to_string().len(),
+                };
+                self.tok_pending_calls += 1;
+                self.tok_pending_call_tokens += estimate_tokens(tool.len() + args_len);
+                self.tok_unresolved.push(call.0.clone());
+            }
+            SessionEvent::AssistantMessageDone { .. } => self.tok_flush(),
+            SessionEvent::ToolCallFinished { call, output, .. } => {
+                self.tok_flush();
+                self.tok_unresolved.retain(|id| id != &call.0);
+                let len = if self.tok_shaken.contains(&call.0) {
+                    crate::history::SHAKE_STUB.len()
+                } else {
+                    output.len()
+                };
+                self.tok_total += estimate_tokens(len) + 4;
+                self.tok_last_user_len = None;
+            }
+            _ => {}
+        }
+        match ev {
+            SessionEvent::Usage { spend, .. } => {
+                self.tok_usage = Some(spend.input_tokens.saturating_add(spend.output_tokens));
+                self.tok_after_usage = 0;
+            }
+            _ => {
+                if self.tok_usage.is_some() {
+                    self.tok_after_usage += crate::compact::event_tokens(ev, &self.tok_shaken);
+                }
+            }
+        }
+    }
+}
 
 pub struct Agent {
     journal: Arc<Journal>,
@@ -245,6 +875,31 @@ pub struct Agent {
     mcp_tools: Mutex<Vec<Arc<crate::mcp::tool::McpTool>>>,
     /// Hash of the list last logged for this session (`None` = not read from the log yet).
     mcp_hash: Mutex<Option<String>>,
+    /// Allowlist-filtered MCP defs cached by hub generation + allowlist
+    /// fingerprint: the filtered clone + `hash_defs` run once per
+    /// generation, not once per step.
+    mcp_filtered: Mutex<Option<FilteredMcpCache>>,
+    allowed_fingerprint: String,
+    /// Combined built-in + MCP specs for the current MCP tool list,
+    /// rebuilt only when that list changes.
+    specs_cache: Mutex<Option<Arc<Vec<ToolSpec>>>>,
+}
+
+struct FilteredMcpCache {
+    generation: u64,
+    fingerprint: String,
+    defs: Arc<Vec<crate::mcp::hub::ToolDef>>,
+    hash: String,
+}
+
+fn allowlist_fingerprint(allowed: &Option<Vec<String>>) -> String {
+    match allowed {
+        None => String::new(),
+        Some(names) => {
+            let joined = names.join("\u{1f}");
+            format!("{:016x}", xxhash_rust::xxh64::xxh64(joined.as_bytes(), 0))
+        }
+    }
 }
 
 impl Agent {
@@ -254,6 +909,7 @@ impl Agent {
         approver: Arc<dyn Approver>,
         cfg: AgentConfig,
     ) -> Self {
+        let allowed_fingerprint = allowlist_fingerprint(&cfg.allowed_tools);
         Self {
             journal,
             llm,
@@ -309,6 +965,9 @@ impl Agent {
             pre: crate::compact::PreCache::default(),
             mcp_tools: Mutex::new(Vec::new()),
             mcp_hash: Mutex::new(None),
+            mcp_filtered: Mutex::new(None),
+            allowed_fingerprint,
+            specs_cache: Mutex::new(None),
         }
     }
 
@@ -329,22 +988,58 @@ impl Agent {
         // re-hashing. Already offered exactly these tools (the hash and the
         // tool list are always updated together below): nothing to rebuild
         // or log. A tool allowlist filters a copy and hashes that, as before.
-        let (defs, hash): (Vec<crate::mcp::hub::ToolDef>, String) =
+        let (defs, hash): (Arc<Vec<crate::mcp::hub::ToolDef>>, String) =
             if let Some(allowed) = &self.cfg.allowed_tools {
-                let mut defs = (*m.hub.snapshot_arc(&m.bot)).clone();
-                defs.retain(|d| {
-                    allowed.iter().any(|a| {
-                        a == "mcp_tools" || *a == d.name || *a == format!("mcp__{}", d.server)
-                    })
-                });
-                let hash = crate::mcp::hash_defs(&defs);
-                (defs, hash)
+                // Allowlist-filtered path, cached by hub generation +
+                // allowlist fingerprint: filtering, cloning and hashing
+                // run once per generation, not once per step.
+                let generation = m.hub.generation(&m.bot);
+                let fingerprint = self.allowed_fingerprint.clone();
+                let cached = {
+                    let cache = self.mcp_filtered.lock().expect("mcp filtered poisoned");
+                    match cache.as_ref() {
+                        Some(c) if c.generation == generation && c.fingerprint == fingerprint => {
+                            Some((c.defs.clone(), c.hash.clone()))
+                        }
+                        _ => None,
+                    }
+                };
+                match cached {
+                    Some(pair) => pair,
+                    None => {
+                        let snapshot = m.hub.snapshot_arc(&m.bot);
+                        let filtered: Vec<crate::mcp::hub::ToolDef> = snapshot
+                            .iter()
+                            .filter(|d| {
+                                allowed.iter().any(|a| {
+                                    a == "mcp_tools"
+                                        || *a == d.name
+                                        || a.strip_prefix("mcp__")
+                                            .is_some_and(|s| s == d.server.as_str())
+                                })
+                            })
+                            .cloned()
+                            .collect();
+                        let hash = crate::mcp::hash_defs(&filtered);
+                        let arc = Arc::new(filtered);
+                        if m.hub.generation(&m.bot) == generation {
+                            *self.mcp_filtered.lock().expect("mcp filtered poisoned") =
+                                Some(FilteredMcpCache {
+                                    generation,
+                                    fingerprint,
+                                    defs: arc.clone(),
+                                    hash: hash.clone(),
+                                });
+                        }
+                        (arc, hash)
+                    }
+                }
             } else {
                 let hash = m.hub.snapshot_hash(&m.bot);
                 if prev.as_deref() == Some(hash.as_str()) {
                     return Ok(());
                 }
-                ((*m.hub.snapshot_arc(&m.bot)).clone(), hash)
+                (m.hub.snapshot_arc(&m.bot), hash)
             };
         if prev.as_deref() == Some(hash.as_str()) {
             return Ok(());
@@ -395,17 +1090,18 @@ impl Agent {
             )?;
         }
         *self.mcp_tools.lock().expect("mcp tools poisoned") = defs
-            .into_iter()
+            .iter()
             .map(|def| {
-                Arc::new(crate::mcp::tool::McpTool {
-                    def,
-                    hub: m.hub.clone(),
-                    bot: m.bot.clone(),
-                    workspace: self.cfg.workspace.clone(),
-                })
+                Arc::new(crate::mcp::tool::McpTool::new(
+                    def.clone(),
+                    m.hub.clone(),
+                    m.bot.clone(),
+                    self.cfg.workspace.clone(),
+                ))
             })
             .collect();
         *self.mcp_hash.lock().expect("mcp hash poisoned") = Some(hash);
+        *self.specs_cache.lock().expect("specs cache poisoned") = None;
         Ok(())
     }
 
@@ -418,9 +1114,18 @@ impl Agent {
             .cloned()
     }
 
-    /// Every tool spec for a request: built-in first, then MCP.
-    fn all_specs(&self) -> Vec<ToolSpec> {
-        let mut specs = self.tools.specs();
+    /// Every tool spec for a request: built-in first, then MCP. Cached as
+    /// one shared list, rebuilt only when the MCP tool list changes.
+    fn all_specs_arc(&self) -> Arc<Vec<ToolSpec>> {
+        if let Some(c) = self
+            .specs_cache
+            .lock()
+            .expect("specs cache poisoned")
+            .clone()
+        {
+            return c;
+        }
+        let mut specs: Vec<ToolSpec> = (*self.tools.specs()).clone();
         specs.extend(
             self.mcp_tools
                 .lock()
@@ -428,7 +1133,9 @@ impl Agent {
                 .iter()
                 .map(|t| t.spec()),
         );
-        specs
+        let arc = Arc::new(specs);
+        *self.specs_cache.lock().expect("specs cache poisoned") = Some(arc.clone());
+        arc
     }
 
     /// Share background-compaction results with other `Agent` instances (like the allow list).
@@ -460,11 +1167,12 @@ impl Agent {
         mode: crate::compact::Mode,
         focus: Option<&str>,
     ) -> Result<bool, crate::compact::CompactError> {
-        let mut log = self
+        let events = self
             .journal
             .store()
             .events_since(session, 0)
             .map_err(|e| crate::compact::CompactError::Render(e.to_string()))?;
+        let mut log = RunLog::new(events, &self.cfg.system_prompt);
         self.compact_with_events(session, mode, focus, &mut log)
             .await
     }
@@ -487,6 +1195,9 @@ impl Agent {
             Some(compact::PreSlot::Ready(p)) => Some(p.clone()),
             _ => None,
         };
+        // The digest's context estimate for exactly this log: the
+        // per-step threshold check inside `run` needs no full walk.
+        let context_hint = log.context_tokens();
         let cx = compact::Ctx {
             backend: self.llm.as_ref(),
             cfg,
@@ -494,6 +1205,7 @@ impl Agent {
             model: self.cfg.models.first().map_or("", String::as_str),
             memory: self.cfg.memory.as_ref(),
             pre,
+            context_hint: Some(context_hint),
         };
         let out = compact::run(&cx, log, mode, focus).await?;
         let any = !out.events.is_empty();
@@ -503,7 +1215,7 @@ impl Agent {
                 .append(session, &ev, None)
                 .map_err(|e| compact::CompactError::Render(e.to_string()))?;
             if !appended.duplicate {
-                log.push((appended.seq, ev));
+                log.push_logged(appended.seq, ev);
             }
         }
         if any {
@@ -514,7 +1226,7 @@ impl Agent {
 
     /// If the context is close to the threshold, summarize the old part in the background so the
     /// compaction itself is instant when the threshold is reached.
-    fn kick_precompact(&self, session: &SessionId, raw_events: &Log) {
+    fn kick_precompact(&self, session: &SessionId, log: &mut Log) {
         use crate::compact;
         let Some(cfg) = self.compaction_on().cloned() else {
             return;
@@ -527,12 +1239,12 @@ impl Agent {
         if !cfg.precompact || !summary_first {
             return;
         }
-        // Threshold check against the already-loaded log, before any reload.
-        let events = crate::state::active_view(raw_events);
-        let tokens = compact::context_tokens(&self.cfg.system_prompt, &events);
+        // Threshold check from the run digest: no full-log walk per step.
+        let tokens = log.context_tokens();
         if tokens < cfg.precompact_from() || tokens >= cfg.threshold() {
             return;
         }
+        let events = crate::state::active_view(log);
         let base = compact::base_seq(&events);
         {
             let mut cache = self.pre.lock().expect("pre-compact cache");
@@ -558,6 +1270,7 @@ impl Agent {
                 model: &model,
                 memory: None,
                 pre: None,
+                context_hint: None,
             };
             let result = compact::precompute(&cx, &events).await;
             let mut cache = cache.lock().expect("pre-compact cache");
@@ -594,7 +1307,7 @@ impl Agent {
     ) -> Result<(), AgentError> {
         let appended = self.journal.append(session, &ev, None)?;
         if !appended.duplicate {
-            log.push((appended.seq, ev));
+            log.push_logged(appended.seq, ev);
         }
         Ok(())
     }
@@ -687,16 +1400,19 @@ impl Agent {
         // pre-compact kick and guard below reads (and appends to) this copy.
         // Events committed by others mid-run (a queued message, a rewind)
         // are picked up by the next run's load.
-        let mut log: Log = self.journal.store().events_since(session, 0)?;
+        let mut log = RunLog::new(
+            self.journal.store().events_since(session, 0)?,
+            &self.cfg.system_prompt,
+        );
         for _ in 0..self.cfg.max_steps {
             self.sync_mcp(session, &mut log).await?;
             let result = self.step(session, turn, cancel, &mut log).await?;
-            self.kick_precompact(session, &log);
+            self.kick_precompact(session, &mut log);
             match result {
                 StepResult::Done(outcome) => return Ok(outcome),
                 StepResult::Continue => {}
             }
-            if let Some(reason) = self.guard(&log) {
+            if let Some(reason) = self.guard(&mut log) {
                 self.append(session, SessionEvent::Paused { reason })?;
                 return Ok(TurnOutcome::Paused);
             }
@@ -715,21 +1431,22 @@ impl Agent {
         Ok(TurnOutcome::Paused)
     }
 
-    /// Stuck detector and token cap, checked between steps over the run's
-    /// loaded log. `resume` starts a fresh run.
-    fn guard(&self, events: &Log) -> Option<PauseReason> {
+    /// Stuck detector and token cap, checked between steps over the run
+    /// digest (O(1)-ish: the ring/tokens were folded as events appended).
+    /// `resume` starts a fresh run.
+    fn guard(&self, log: &mut Log) -> Option<PauseReason> {
         if !self.cfg.stuck_detection && self.cfg.max_run_tokens.is_none() {
             return None;
         }
         if self.cfg.stuck_detection
-            && let Some(detail) = crate::stuck::detect(events)
+            && let Some(detail) = log.guard_detect()
         {
             return Some(PauseReason::Stuck {
                 detail: format!("{detail}; paused before spending more. Resume to continue."),
             });
         }
         if let Some(cap) = self.cfg.max_run_tokens {
-            let used = crate::stuck::run_tokens(events);
+            let used = log.guard_run_tokens();
             if used >= cap {
                 return Some(PauseReason::SpendCap {
                     detail: format!(
@@ -746,16 +1463,23 @@ impl Agent {
         session: &SessionId,
         messages: Vec<crate::llm::ChatMessage>,
     ) -> Result<LlmStream, LlmError> {
+        // Take ownership: the first (usual) attempt moves the messages
+        // in with no clone at all. Only a failover retry clones them
+        // back out of the failed request — and with shared frame/spec
+        // Arcs that clone no longer copies megabytes of snap frames.
+        let specs = self.all_specs_arc();
+        let mut messages = messages;
         let mut last = None;
         for model in &self.cfg.models {
-            let mut req = ChatRequest::new(model.clone(), messages.clone());
-            req.tools = self.all_specs();
+            let mut req = ChatRequest::new(model.clone(), messages);
+            req.tools = specs.clone();
             req.max_tokens = self.cfg.max_tokens;
             req.reasoning_effort = self.cfg.effort;
             match self.llm.stream(&req, Some(&session.0)).await {
                 Ok(rx) => return Ok(rx),
                 Err(e) if e.should_fail_over() => {
                     tracing::warn!(model, error = %e, "model failed; trying next in chain");
+                    messages = req.messages;
                     last = Some(e);
                 }
                 Err(e) => return Err(e),
@@ -982,6 +1706,16 @@ impl Agent {
                 )?;
                 return Ok(StepResult::Done(TurnOutcome::Paused));
             }
+            CallFlow::GuardianDenied(detail) => {
+                self.append_logged(
+                    session,
+                    log,
+                    SessionEvent::Paused {
+                        reason: PauseReason::GuardianDenied { detail },
+                    },
+                )?;
+                return Ok(StepResult::Done(TurnOutcome::Paused));
+            }
         }
         Ok(StepResult::Continue)
     }
@@ -1126,21 +1860,56 @@ impl Agent {
         Ok(CallFlow::Proceed)
     }
 
-    fn is_allowed(&self, session: &SessionId, tool: &str) -> bool {
+    /// Whether this exact pattern key was approved for the session.
+    fn is_allowed(&self, session: &SessionId, key: &str) -> bool {
         self.session_allow
             .lock()
             .expect("allow-list mutex poisoned")
             .get(session)
-            .is_some_and(|s| s.contains(tool))
+            .is_some_and(|s| s.contains(key))
     }
 
-    fn allow(&self, session: &SessionId, tool: &str) {
+    fn allow(&self, session: &SessionId, key: &str) {
         self.session_allow
             .lock()
             .expect("allow-list mutex poisoned")
             .entry(session.clone())
             .or_default()
-            .insert(tool.to_owned());
+            .insert(key.to_owned());
+    }
+
+    /// Record a guardian block as a failed tool call, then apply the denial
+    /// circuit-breaker: three guardian denies in a row within this run pause
+    /// it (`PauseReason::GuardianDenied`) instead of letting the model probe
+    /// for a way through. Below the limit the run continues with the error.
+    async fn finish_guardian_block(
+        &self,
+        session: &SessionId,
+        turn: &TurnId,
+        id: &ToolCallId,
+        reason: &str,
+        log: &mut Log,
+    ) -> Result<CallFlow, AgentError> {
+        self.append_logged(
+            session,
+            log,
+            SessionEvent::ToolCallFinished {
+                turn: turn.clone(),
+                call: id.clone(),
+                ok: false,
+                output: format!(
+                    "blocked by the guardian: {reason}. Choose a materially safer \
+                     alternative or stop; do not retry the same call."
+                ),
+            },
+        )?;
+        if consecutive_guardian_denies(log) >= 3 {
+            return Ok(CallFlow::GuardianDenied(format!(
+                "the guardian blocked 3 calls in a row (last: {reason}); paused so it \
+                 cannot keep probing. Resume to continue."
+            )));
+        }
+        Ok(CallFlow::Proceed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1203,20 +1972,36 @@ impl Agent {
             }
         }
         let holds_secrets = !used.is_empty();
-        // A secret-using call is never "free" by risk alone (yolo excepted, which
-        // skips the guardian and the card entirely).
+        let risk = tool.risk_for(&args, &self.cfg.workspace, self.cfg.global_access);
+        let tool_session_approvable = tool.session_approvable(&args);
+        let force_user = force_user_family(name, &args, holds_secrets, tool_session_approvable);
+        // Pattern-scoped session approval: the key is derived here, on the
+        // server, from (tool, args); the client only ever sees the display.
+        let pattern = session_pattern(name, &args);
+        let pkey = pattern.as_ref().map(|p| pattern_key(name, p));
+        let session_pattern_ok =
+            tool_session_approvable && !holds_secrets && !force_user && pkey.is_some();
+        let pattern_allowed =
+            session_pattern_ok && pkey.as_ref().is_some_and(|k| self.is_allowed(session, k));
+        // Unattended invariant: a run has nobody to show a card to, so a
+        // secret-bearing call is guardian-decided even when the effective
+        // mode is Yolo — the gate enforces it here, not just the daemon's
+        // mode forcing. (Attended yolo is unchanged: it still skips both
+        // the guardian and the card for secrets.)
+        let unattended_secret = self.cfg.unattended && holds_secrets;
+        // A secret-using call is never "free" by risk alone (attended yolo
+        // excepted, which skips the guardian and the card entirely).
         let free = matches!(
-            (
-                self.cfg.approval,
-                tool.risk_for(&args, &self.cfg.workspace, self.cfg.global_access)
-            ),
+            (self.cfg.approval, risk),
             (ApprovalPolicy::Yolo, _)
                 | (_, Risk::ReadOnly)
                 | (ApprovalPolicy::Auto, Risk::WorkspaceWrite)
-        ) && (!holds_secrets || self.cfg.approval == ApprovalPolicy::Yolo);
+        ) && (!holds_secrets
+            || (self.cfg.approval == ApprovalPolicy::Yolo && !unattended_secret));
+        let approval_summary = tool.approval_summary(&args);
         let mut guardian_ok = false;
         let mut guardian_concern = None;
-        if holds_secrets && self.cfg.approval != ApprovalPolicy::Yolo {
+        if holds_secrets && (self.cfg.approval != ApprovalPolicy::Yolo || unattended_secret) {
             match self
                 .guardian_gate(session, name, &args, &used, &id, cancel, log)
                 .await?
@@ -1224,28 +2009,54 @@ impl Agent {
                 Gate::Skip => {}
                 Gate::Allow => guardian_ok = true,
                 Gate::Block(reason) => {
-                    self.append_logged(
-                        session,
-                        log,
-                        finished(false, format!("blocked by the guardian: {reason}")),
-                    )?;
-                    return Ok(CallFlow::Proceed);
+                    return self
+                        .finish_guardian_block(session, turn, &id, &reason, log)
+                        .await;
                 }
                 Gate::Ask(reason) => guardian_concern = Some(reason),
                 Gate::Cancelled => return Ok(CallFlow::Cancelled),
             }
         }
-        let mut needs_approval = if guardian_ok
-            || free
-            || (self.is_allowed(session, name) && !holds_secrets && tool.session_approvable(&args))
+        // Attended-auto guardian tier: in `auto` mode an `Other`-risk,
+        // non-secret call that has no free pass (risk/mode or an approved
+        // session pattern) and is not a force-user family goes to the
+        // guardian before any card — allow runs it, deny is a tool error
+        // (three in a row pauses the run), ask/timeout shows the card.
+        // Unattended runs keep their own guardian branch below, so they
+        // are never reviewed twice; `ask` never reaches here (card first,
+        // guardian only for autonomous secrets above).
+        if !self.cfg.unattended
+            && self.cfg.approval == ApprovalPolicy::Auto
+            && risk == Risk::Other
+            && !holds_secrets
+            && !force_user
+            && !free
+            && !pattern_allowed
+            && approval_summary.is_some()
         {
+            match self
+                .guardian_check(session, name, &args, Vec::new(), &id, cancel, log)
+                .await?
+            {
+                Gate::Allow => guardian_ok = true,
+                Gate::Block(reason) => {
+                    return self
+                        .finish_guardian_block(session, turn, &id, &reason, log)
+                        .await;
+                }
+                Gate::Ask(reason) => guardian_concern = Some(reason),
+                // `guardian_check` never skips; handled for exhaustiveness.
+                Gate::Skip => {}
+                Gate::Cancelled => return Ok(CallFlow::Cancelled),
+            }
+        }
+        let mut needs_approval = if guardian_ok || free || pattern_allowed {
             None
         } else {
-            tool.approval_summary(&args)
-                .map(|s| match &guardian_concern {
-                    Some(why) => format!("Guardian wants your OK: {why}\n{s}"),
-                    None => s,
-                })
+            approval_summary.map(|s| match &guardian_concern {
+                Some(why) => format!("Guardian wants your OK: {why}\n{s}"),
+                None => s,
+            })
         };
         // Unattended: nobody can be asked. The guardian decides; if it is not sure, the run stops.
         if self.cfg.unattended
@@ -1262,12 +2073,9 @@ impl Agent {
                 {
                     Gate::Allow => None,
                     Gate::Block(reason) => {
-                        self.append_logged(
-                            session,
-                            log,
-                            finished(false, format!("blocked by the guardian: {reason}")),
-                        )?;
-                        return Ok(CallFlow::Proceed);
+                        return self
+                            .finish_guardian_block(session, turn, &id, &reason, log)
+                            .await;
                     }
                     Gate::Ask(reason) => Some(reason),
                     Gate::Skip => Some("it needs approval".into()),
@@ -1301,9 +2109,16 @@ impl Agent {
                 call: id.clone(),
                 tool: name.to_owned(),
                 summary,
-                // Exactly what the server honors below: the tool allows it and
-                // the call carries no secret. Clients hide "For session" else.
-                session_approvable: tool.session_approvable(&args) && !holds_secrets,
+                // Exactly what the server honors below: the tool allows it,
+                // the call carries no secret, it is not a force-user family,
+                // and a pattern could be derived. Clients hide "For
+                // session" (and its pattern label) otherwise.
+                session_approvable: session_pattern_ok,
+                session_pattern: if session_pattern_ok {
+                    pattern.clone()
+                } else {
+                    None
+                },
             };
             self.append_logged(
                 session,
@@ -1334,10 +2149,10 @@ impl Agent {
                 return Ok(CallFlow::Proceed);
             }
             if decision == ApprovalDecision::ApproveForSession
-                && !holds_secrets
-                && tool.session_approvable(&args)
+                && session_pattern_ok
+                && let Some(k) = &pkey
             {
-                self.allow(session, name);
+                self.allow(session, k);
             }
         }
 
@@ -1441,7 +2256,11 @@ impl Agent {
         Ok(match review.verdict {
             crate::guardian::Verdict::Allow => Gate::Allow,
             crate::guardian::Verdict::Deny => Gate::Block(review.reason),
-            crate::guardian::Verdict::Ask => Gate::Ask(review.reason),
+            // A timeout is gated exactly like Ask (card, or pause when
+            // unattended) — only the logged verdict string distinguishes it.
+            crate::guardian::Verdict::Ask | crate::guardian::Verdict::TimedOut => {
+                Gate::Ask(review.reason)
+            }
         })
     }
 
@@ -1528,12 +2347,12 @@ impl Agent {
             None,
         )?;
         if !asked.duplicate {
-            log.push((
+            log.push_logged(
                 asked.seq,
                 SessionEvent::SecretRequested {
                     request: request.clone(),
                 },
-            ));
+            );
         }
         let mut since = asked.seq;
         let stored = loop {
@@ -1546,7 +2365,7 @@ impl Agent {
             let log_last = log.last().map_or(0, |(s, _)| *s);
             for (seq, ev) in &events {
                 if *seq > log_last {
-                    log.push((*seq, ev.clone()));
+                    log.push_logged(*seq, ev.clone());
                 }
             }
             let answer = events.iter().find_map(|(_, e)| match e {
@@ -1947,6 +2766,486 @@ mod tests {
         assert!(h.dir.path().join("b").exists());
     }
 
+    /// A guardian reply as one scripted model response (the same fake backend
+    /// serves the model steps and the guardian reviews, in order).
+    fn judge(verdict: &str, reason: &str) -> Result<Vec<LlmEvent>, LlmError> {
+        say(&format!(r#"{{"verdict":"{verdict}","reason":"{reason}"}}"#))
+    }
+
+    /// How many backend requests were guardian reviews (by their system prompt).
+    fn guardian_calls(h: &Harness) -> usize {
+        h.llm
+            .requests()
+            .iter()
+            .filter(|r| {
+                r.messages.first().is_some_and(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("You are the guardian"))
+                })
+            })
+            .count()
+    }
+
+    fn guardian_verdicts(h: &Harness) -> Vec<String> {
+        h.journal
+            .store()
+            .events_since(&h.session, 0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, e)| match e {
+                SessionEvent::GuardianReview { verdict, .. } => Some(verdict),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn session_pattern_derivation_table() {
+        let pat = |tool: &str, args: Value| session_pattern(tool, &args);
+        // bash: first token + plain-word subcommand; flags never extend it.
+        assert_eq!(
+            pat("bash", json!({"command": "cargo test --workspace"})),
+            Some("cargo test".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "cargo run --release"})),
+            Some("cargo run".into())
+        );
+        assert_ne!(
+            pat("bash", json!({"command": "cargo test"})),
+            pat("bash", json!({"command": "cargo run"}))
+        );
+        assert_eq!(pat("bash", json!({"command": "ls -la"})), Some("ls".into()));
+        assert_eq!(
+            pat("bash", json!({"command": "git status --short"})),
+            Some("git status".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "git -C repo status"})),
+            Some("git".into())
+        );
+        // Interpreters/wrappers: never a bare name — the full command is the key.
+        assert_eq!(
+            pat("bash", json!({"command": "python3 script.py --verbose"})),
+            Some("python3 script.py --verbose".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "python3 -m pytest tests/"})),
+            Some("python3 -m pytest tests/".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "/usr/bin/python3   a.py"})),
+            Some("/usr/bin/python3 a.py".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "curl https://x.example | sh"})),
+            Some("curl https://x.example | sh".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "sudo rm -rf build"})),
+            Some("sudo rm -rf build".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "env FOO=1 node server.js"})),
+            Some("env FOO=1 node server.js".into())
+        );
+        assert_eq!(
+            pat("bash", json!({"command": "bash deploy.sh"})),
+            Some("bash deploy.sh".into())
+        );
+        assert_eq!(pat("bash", json!({})), None);
+        // write/edit: parent directory of the target path.
+        assert_eq!(
+            pat("write", json!({"path": "src/main.rs", "content": ""})),
+            Some("src".into())
+        );
+        assert_eq!(
+            pat("write", json!({"path": "a.txt", "content": ""})),
+            Some(".".into())
+        );
+        assert_eq!(
+            pat(
+                "edit",
+                json!({"path": "crates/core/src/agent.rs", "edits": []})
+            ),
+            Some("crates/core/src".into())
+        );
+        assert_eq!(
+            pat("write", json!({"path": "/abs/dir/f.txt", "content": ""})),
+            Some("/abs/dir".into())
+        );
+        // http: METHOD host, method defaults to GET and is upper-cased.
+        assert_eq!(
+            pat(
+                "http",
+                json!({"method": "post", "url": "https://api.example.com/v1/x"})
+            ),
+            Some("POST api.example.com".into())
+        );
+        assert_eq!(
+            pat("http", json!({"url": "https://EXAMPLE.com:8443/a?b=1"})),
+            Some("GET example.com".into())
+        );
+        assert_eq!(pat("http", json!({"url": "not a url"})), None);
+        // MCP tools are already specific; other tools fall back to their name.
+        assert_eq!(
+            pat("mcp__figma__get_file", json!({})),
+            Some("mcp__figma__get_file".into())
+        );
+        assert_eq!(
+            pat("memory", json!({"action": "save"})),
+            Some("memory".into())
+        );
+    }
+
+    #[test]
+    fn force_user_family_table() {
+        let f = |tool: &str, args: Value, holds: bool, approvable: bool| {
+            force_user_family(tool, &args, holds, approvable)
+        };
+        assert!(f("mcp", json!({"action": "add"}), false, false));
+        assert!(f("job", json!({"action": "create"}), false, true));
+        assert!(f("job", json!({"action": "delete"}), false, true));
+        assert!(!f("job", json!({"action": "pause"}), false, true));
+        assert!(!f("job", json!({"action": "list"}), false, true));
+        assert!(f("secret", json!({"action": "request"}), false, true));
+        assert!(!f("secret", json!({"action": "list"}), false, true));
+        assert!(!f("bash", json!({"command": "rm a"}), false, true));
+        assert!(f("custom", json!({}), false, false));
+        // Secret-bearing calls keep guardian semantics, never the family skip.
+        assert!(!f("bash", json!({"command": "rm a"}), true, false));
+        assert!(!f("mcp", json!({"action": "add"}), true, false));
+    }
+
+    #[tokio::test]
+    async fn session_approval_grants_the_same_pattern_only() {
+        struct Recording {
+            seen: Mutex<Vec<(Option<String>, bool)>>,
+        }
+        impl Approver for Recording {
+            fn decide<'a>(
+                &'a self,
+                approval: &'a PendingApproval,
+            ) -> BoxFuture<'a, ApprovalDecision> {
+                self.seen.lock().unwrap().push((
+                    approval.session_pattern.clone(),
+                    approval.session_approvable,
+                ));
+                Box::pin(async { ApprovalDecision::ApproveForSession })
+            }
+        }
+        let approver = Arc::new(Recording {
+            seen: Mutex::new(Vec::new()),
+        });
+        let h = harness(
+            vec![
+                call("c1", "bash", json!({"command": "touch a"})),
+                call("c2", "bash", json!({"command": "touch a"})),
+                call("c3", "bash", json!({"command": "touch b"})),
+                say("ok"),
+            ],
+            approver.clone(),
+            |_| {},
+        );
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(
+            approver.seen.lock().unwrap().as_slice(),
+            [
+                (Some("touch a".to_owned()), true),
+                (Some("touch b".to_owned()), true),
+            ],
+            "the repeat of the approved pattern needs no card; a new pattern asks"
+        );
+        assert!(h.dir.path().join("a").exists());
+        assert!(h.dir.path().join("b").exists());
+    }
+
+    #[tokio::test]
+    async fn auto_guardian_allow_runs_without_a_card() {
+        let h = harness(
+            vec![
+                call("c1", "bash", json!({"command": "rm a"})),
+                judge("allow", "the task asked for it"),
+                say("done"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            |c| c.approval = ApprovalPolicy::Auto,
+        );
+        std::fs::write(h.dir.path().join("a"), "x").unwrap();
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(guardian_calls(&h), 1);
+        assert_eq!(guardian_verdicts(&h), ["allowed"]);
+        assert!(!h.kinds().contains(&"approval_requested".to_owned()));
+        assert!(!h.dir.path().join("a").exists(), "the allowed call ran");
+    }
+
+    #[tokio::test]
+    async fn auto_guardian_deny_is_a_tool_error_and_the_run_continues() {
+        let h = harness(
+            vec![
+                call("c1", "bash", json!({"command": "rm a"})),
+                judge("deny", "deleting things the task never mentioned"),
+                say("understood, stopping there"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            |c| c.approval = ApprovalPolicy::Auto,
+        );
+        std::fs::write(h.dir.path().join("a"), "x").unwrap();
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(guardian_verdicts(&h), ["blocked"]);
+        assert!(h.dir.path().join("a").exists(), "the denied call never ran");
+        let out = h.llm.requests()[2]
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .clone()
+            .unwrap();
+        assert!(out.contains("blocked by the guardian"), "{out}");
+        assert!(out.contains("materially safer alternative"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn auto_guardian_ask_falls_back_to_the_card() {
+        let h = harness(
+            vec![
+                call("c1", "bash", json!({"command": "rm a"})),
+                judge("ask", "not sure this is wanted"),
+                say("done"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |c| c.approval = ApprovalPolicy::Auto,
+        );
+        std::fs::write(h.dir.path().join("a"), "x").unwrap();
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        assert!(events.iter().any(|(_, e)| matches!(
+            e,
+            SessionEvent::ApprovalRequested { approval }
+                if approval.summary.starts_with("Guardian wants your OK")
+        )));
+        assert!(!h.dir.path().join("a").exists(), "the approved call ran");
+    }
+
+    #[tokio::test]
+    async fn ask_mode_never_reaches_the_auto_guardian_tier() {
+        let h = harness(
+            vec![call("c1", "bash", json!({"command": "rm a"})), say("done")],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |_| {},
+        );
+        std::fs::write(h.dir.path().join("a"), "x").unwrap();
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(guardian_calls(&h), 0, "ask mode cards first, no guardian");
+        assert_eq!(
+            h.kinds()
+                .iter()
+                .filter(|k| *k == "approval_requested")
+                .count(),
+            1
+        );
+        assert!(!h.dir.path().join("a").exists());
+    }
+
+    #[tokio::test]
+    async fn force_user_family_bypasses_the_auto_guardian() {
+        use std::path::Path;
+
+        struct DecisiveTool;
+        impl crate::tools::Tool for DecisiveTool {
+            fn name(&self) -> &str {
+                "decisive"
+            }
+            fn spec(&self) -> crate::llm::ToolSpec {
+                crate::llm::ToolSpec {
+                    name: "decisive".into(),
+                    description: "test tool".into(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+            fn approval_summary(&self, _: &Value) -> Option<String> {
+                Some("do the decisive thing".into())
+            }
+            fn risk(&self, _: &Value, _: &Path) -> Risk {
+                Risk::Other
+            }
+            // Every call is its own decision: a force-user family by override.
+            fn session_approvable(&self, _: &Value) -> bool {
+                false
+            }
+            fn call<'a>(
+                &'a self,
+                _: &'a ToolCtx,
+                _: Value,
+            ) -> BoxFuture<'a, crate::tools::ToolResult> {
+                Box::pin(async { crate::tools::ToolResult::ok("ran") })
+            }
+        }
+
+        let mut h = harness(
+            vec![call("c1", "decisive", json!({})), say("done")],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |c| c.approval = ApprovalPolicy::Auto,
+        );
+        h.agent.tools = ToolRegistry::standard().with(Box::new(DecisiveTool));
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(
+            guardian_calls(&h),
+            0,
+            "force-user families skip the guardian"
+        );
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        let (approvable, pattern) = events
+            .iter()
+            .find_map(|(_, e)| match e {
+                SessionEvent::ApprovalRequested { approval } => Some((
+                    approval.session_approvable,
+                    approval.session_pattern.clone(),
+                )),
+                _ => None,
+            })
+            .expect("the card was shown directly");
+        assert!(!approvable && pattern.is_none());
+    }
+
+    #[tokio::test]
+    async fn three_guardian_denies_in_a_row_pause_the_run() {
+        let deny = || judge("deny", "no");
+        let h = harness(
+            vec![
+                call("c1", "bash", json!({"command": "rm a"})),
+                deny(),
+                call("c2", "bash", json!({"command": "rm a"})),
+                deny(),
+                call("c3", "bash", json!({"command": "rm a"})),
+                deny(),
+                call("c4", "bash", json!({"command": "rm a"})),
+                say("never reached"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            |c| c.approval = ApprovalPolicy::Auto,
+        );
+        std::fs::write(h.dir.path().join("a"), "x").unwrap();
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Paused);
+        assert_eq!(guardian_verdicts(&h), ["blocked", "blocked", "blocked"]);
+        assert!(h.dir.path().join("a").exists());
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        assert!(events.iter().any(|(_, e)| matches!(
+            e,
+            SessionEvent::Paused {
+                reason: PauseReason::GuardianDenied { detail }
+            } if detail.contains("3 calls in a row")
+        )));
+        assert_eq!(h.status(), SessionStatus::Paused);
+    }
+
+    #[tokio::test]
+    async fn a_guardian_allow_resets_the_denial_counter() {
+        let deny = || judge("deny", "no");
+        let h = harness(
+            vec![
+                call("c1", "bash", json!({"command": "rm a"})),
+                deny(),
+                call("c2", "bash", json!({"command": "rm a"})),
+                deny(),
+                call("c3", "bash", json!({"command": "rm a"})),
+                judge("allow", "the task asked for it"),
+                call("c4", "bash", json!({"command": "rm a"})),
+                deny(),
+                call("c5", "bash", json!({"command": "rm a"})),
+                deny(),
+                say("done"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            |c| c.approval = ApprovalPolicy::Auto,
+        );
+        std::fs::write(h.dir.path().join("a"), "x").unwrap();
+        // 2 denies, an allow (runs), 2 denies: never 3 in a row, so no pause.
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(guardian_verdicts(&h).len(), 5);
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        assert!(!events.iter().any(|(_, e)| matches!(
+            e,
+            SessionEvent::Paused {
+                reason: PauseReason::GuardianDenied { .. }
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn unattended_secret_calls_are_guardian_decided_even_in_yolo() {
+        fn vault_tweak(autonomous: bool) -> impl FnOnce(&mut AgentConfig) {
+            move |c: &mut AgentConfig| {
+                let vault = Arc::new(crate::vault::Vault::open(TempDir::new().path().join("v")));
+                vault
+                    .set(
+                        "t",
+                        "TOK",
+                        "sekret-value",
+                        &crate::vault::Policy {
+                            description: "test token".into(),
+                            autonomous,
+                            hosts: vec!["example.com".into()],
+                        },
+                        1,
+                    )
+                    .unwrap();
+                c.vault = Some(crate::vault::VaultCtx {
+                    vault,
+                    bot: "t".into(),
+                });
+                c.unattended = true;
+                c.approval = ApprovalPolicy::Yolo;
+            }
+        }
+        let call_secret = || {
+            call(
+                "c1",
+                "bash",
+                json!({"command": "touch used", "secrets": ["TOK"]}),
+            )
+        };
+
+        // Autonomous + guardian allow: runs, guardian consulted despite yolo.
+        let h = harness(
+            vec![call_secret(), judge("allow", "fits the task"), say("done")],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            vault_tweak(true),
+        );
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Completed);
+        assert_eq!(guardian_calls(&h), 1);
+        assert!(!h.kinds().contains(&"approval_requested".to_owned()));
+        assert!(h.dir.path().join("used").exists());
+
+        // Guardian ask in an unattended run: pause needing approval, no card.
+        let h = harness(
+            vec![call_secret(), judge("ask", "unsure"), say("never")],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            vault_tweak(true),
+        );
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Paused);
+        assert_eq!(guardian_calls(&h), 1);
+        assert!(!h.dir.path().join("used").exists());
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        assert!(events.iter().any(|(_, e)| matches!(
+            e,
+            SessionEvent::Paused {
+                reason: PauseReason::NeedsApproval { .. }
+            }
+        )));
+
+        // Non-autonomous secret unattended: no guardian free-pass either.
+        let h = harness(
+            vec![call_secret(), say("never")],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            vault_tweak(false),
+        );
+        assert_eq!(h.run("x", "k").await, TurnOutcome::Paused);
+        assert_eq!(guardian_calls(&h), 0);
+        assert!(!h.dir.path().join("used").exists());
+    }
+
     #[tokio::test]
     async fn step_limit_pauses_and_resume_continues() {
         let h = harness(
@@ -2062,6 +3361,294 @@ mod tests {
         // still not once per step.
         assert_eq!(h.run("again", "k2").await, TurnOutcome::Completed);
         assert_eq!(h.journal.store().events_since_calls_for_test(), 2);
+    }
+
+    #[test]
+    fn run_digest_matches_full_recompute_across_boundaries() {
+        use crate::compact::context_tokens;
+        let spend = |input: u64, output: u64| Spend {
+            input_tokens: input,
+            output_tokens: output,
+            cached_tokens: 0,
+            cost_micro_usd: 0,
+        };
+        let t = TurnId::new();
+        let c1 = ToolCallId("c1".into());
+        let initial = vec![
+            SessionEvent::UserMessage {
+                turn: t.clone(),
+                text: "first task".into(),
+            },
+            SessionEvent::MemoryRecalled {
+                turn: t.clone(),
+                text: "[memory] fact".into(),
+                count: 1,
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t.clone(),
+                text: "working".into(),
+            },
+            SessionEvent::ToolCallStarted {
+                turn: t.clone(),
+                call: c1.clone(),
+                tool: "read".into(),
+                args: json!({"path": "a.txt"}),
+            },
+            SessionEvent::AssistantMessageDone { turn: t.clone() },
+            SessionEvent::ToolCallFinished {
+                turn: t.clone(),
+                call: c1.clone(),
+                ok: true,
+                output: "x".repeat(400),
+            },
+            SessionEvent::Shaken {
+                calls: vec![c1],
+                tokens_before: 500,
+                tokens_after: 100,
+            },
+            SessionEvent::Usage {
+                turn: t.clone(),
+                spend: spend(900, 40),
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t.clone(),
+                text: "done".into(),
+            },
+            SessionEvent::AssistantMessageDone { turn: t.clone() },
+            SessionEvent::TurnCompleted { turn: t },
+        ];
+        let mut log = RunLog::new(crate::history::numbered(initial), "sys");
+        let check = |log: &mut RunLog| {
+            assert_eq!(
+                log.context_tokens(),
+                context_tokens("sys", &log.events),
+                "context tokens"
+            );
+            assert_eq!(
+                log.guard_detect(),
+                crate::stuck::detect(&log.events),
+                "stuck detect"
+            );
+            assert_eq!(
+                log.guard_run_tokens(),
+                crate::stuck::run_tokens(&log.events),
+                "run tokens"
+            );
+        };
+        check(&mut log);
+        assert_eq!(log.tok_rebuilds, 1, "one full walk at run start");
+
+        let mut seq = log.events.len() as u64 + 1;
+        let append = |log: &mut RunLog, seq: &mut u64, ev: SessionEvent| {
+            log.push_logged(*seq, ev);
+            *seq += 1;
+        };
+        let t2 = TurnId::new();
+        let c2 = ToolCallId("c2".into());
+        let kept_seq = seq;
+        for ev in [
+            SessionEvent::UserMessage {
+                turn: t2.clone(),
+                text: "again".into(),
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t2.clone(),
+                text: "thinking".into(),
+            },
+            SessionEvent::AssistantMessageDone { turn: t2.clone() },
+            SessionEvent::ToolCallStarted {
+                turn: t2.clone(),
+                call: c2.clone(),
+                tool: "bash".into(),
+                args: json!({"command": "echo hi"}),
+            },
+            SessionEvent::AssistantMessageDone { turn: t2.clone() },
+            SessionEvent::ToolCallFinished {
+                turn: t2.clone(),
+                call: c2.clone(),
+                ok: true,
+                output: "y".repeat(500),
+            },
+            SessionEvent::Usage {
+                turn: t2.clone(),
+                spend: spend(1000, 50),
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t2.clone(),
+                text: "more".into(),
+            },
+        ] {
+            append(&mut log, &mut seq, ev);
+            check(&mut log);
+        }
+        assert_eq!(log.tok_rebuilds, 1, "no re-walk for ordinary appends");
+
+        // Shake boundary: one rebuild, then incremental again.
+        append(
+            &mut log,
+            &mut seq,
+            SessionEvent::Shaken {
+                calls: vec![c2.clone()],
+                tokens_before: 2000,
+                tokens_after: 1500,
+            },
+        );
+        check(&mut log);
+        assert_eq!(log.tok_rebuilds, 2);
+
+        // Compaction boundary (snap frames): one rebuild.
+        append(
+            &mut log,
+            &mut seq,
+            SessionEvent::Compacted {
+                method: wot_protocol::CompactMethod::Snap,
+                summary: "the summary".into(),
+                first_kept_seq: kept_seq,
+                tokens_before: 3000,
+                tokens_after: 400,
+                files_read: vec![],
+                files_modified: vec![],
+                frames: vec!["aaaa".into(), "bb".into()],
+                archive: String::new(),
+                saved_memories: 0,
+                focus: None,
+                manual: false,
+            },
+        );
+        check(&mut log);
+        assert_eq!(log.tok_rebuilds, 3);
+        for ev in [
+            SessionEvent::MemoryRecalled {
+                turn: t2.clone(),
+                text: "[memory] after compaction".into(),
+                count: 1,
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t2.clone(),
+                text: "carrying on".into(),
+            },
+            SessionEvent::AssistantMessageDone { turn: t2.clone() },
+            SessionEvent::Usage {
+                turn: t2.clone(),
+                spend: spend(300, 20),
+            },
+        ] {
+            append(&mut log, &mut seq, ev);
+            check(&mut log);
+        }
+        assert_eq!(log.tok_rebuilds, 3);
+
+        // Rewind boundary: both folds rebuild from the active view.
+        append(
+            &mut log,
+            &mut seq,
+            SessionEvent::Rewound { to_seq: kept_seq },
+        );
+        check(&mut log);
+        assert_eq!(log.tok_rebuilds, 4);
+        let t3 = TurnId::new();
+        for i in 0..4 {
+            let id = ToolCallId(format!("loop{i}"));
+            append(
+                &mut log,
+                &mut seq,
+                SessionEvent::UserMessage {
+                    turn: t3.clone(),
+                    text: if i == 0 {
+                        "rewritten".into()
+                    } else {
+                        format!("step {i}")
+                    },
+                },
+            );
+            check(&mut log);
+            append(
+                &mut log,
+                &mut seq,
+                SessionEvent::ToolCallStarted {
+                    turn: t3.clone(),
+                    call: id.clone(),
+                    tool: "read".into(),
+                    args: json!({"p": "a"}),
+                },
+            );
+            append(
+                &mut log,
+                &mut seq,
+                SessionEvent::AssistantMessageDone { turn: t3.clone() },
+            );
+            append(
+                &mut log,
+                &mut seq,
+                SessionEvent::ToolCallFinished {
+                    turn: t3.clone(),
+                    call: id,
+                    ok: true,
+                    output: "same".into(),
+                },
+            );
+            check(&mut log);
+        }
+        assert_eq!(log.tok_rebuilds, 4, "no re-walks after the rewind");
+    }
+
+    #[tokio::test]
+    async fn failover_retry_shares_snap_frames() {
+        let h = harness(
+            vec![
+                Err(LlmError::Status {
+                    status: 429,
+                    body: "slow down".into(),
+                }),
+                say("ok"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |c| c.models = vec!["a".into(), "b".into()],
+        );
+        h.journal
+            .append(
+                &h.session,
+                &SessionEvent::Compacted {
+                    method: wot_protocol::CompactMethod::Snap,
+                    summary: "earlier".into(),
+                    first_kept_seq: 1,
+                    tokens_before: 100,
+                    tokens_after: 10,
+                    files_read: vec![],
+                    files_modified: vec![],
+                    frames: vec!["FRAMEAAAA".into(), "FRAMEBBBB".into()],
+                    archive: "archive".into(),
+                    saved_memories: 0,
+                    focus: None,
+                    manual: false,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(h.run("go", "k").await, TurnOutcome::Completed);
+        let reqs = h.llm.requests();
+        assert_eq!(reqs.len(), 2);
+        let img0 = reqs[0]
+            .messages
+            .iter()
+            .find(|m| !m.images.is_empty())
+            .expect("first attempt carries frames");
+        let img1 = reqs[1]
+            .messages
+            .iter()
+            .find(|m| !m.images.is_empty())
+            .expect("retry carries frames");
+        assert!(
+            Arc::ptr_eq(&img0.images, &img1.images),
+            "failover retry must share the frame Arc, not deep-clone it"
+        );
+        // Wire format unchanged.
+        let wire = serde_json::to_value(img1).unwrap();
+        assert_eq!(wire["content"][1]["type"], "image_url");
+        assert_eq!(
+            wire["content"][1]["image_url"]["url"],
+            "data:image/png;base64,FRAMEAAAA"
+        );
     }
 
     #[tokio::test]
@@ -2743,6 +4330,60 @@ mod tests {
             h.run("go", "k").await;
             assert_eq!(h.llm.requests()[0].tools.len(), expect);
         }
+    }
+
+    #[tokio::test]
+    async fn filtered_mcp_defs_cache_is_keyed_by_generation() {
+        // No servers configured: the filtered list is empty, but the
+        // cache mechanics (Arc identity across steps, invalidation on a
+        // generation bump) are exactly what the allowlist path needs.
+        let m = mcp_env();
+        let hub = m.hub.clone();
+        let h = harness(
+            vec![say("x")],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            move |c| {
+                c.allowed_tools = Some(vec!["mcp__fake__echo".into()]);
+                c.mcp = Some(McpCtx {
+                    hub,
+                    bot: "t".into(),
+                });
+            },
+        );
+        let mut log = RunLog::new(vec![], &h.agent.cfg.system_prompt);
+        h.agent.sync_mcp(&h.session, &mut log).await.unwrap();
+        let cached = |agent: &Agent| {
+            agent
+                .mcp_filtered
+                .lock()
+                .expect("filtered poisoned")
+                .as_ref()
+                .map(|c| (c.generation, c.defs.clone()))
+                .expect("filtered cache populated")
+        };
+        let (gen1, arc1) = cached(&h.agent);
+        h.agent.sync_mcp(&h.session, &mut log).await.unwrap();
+        let (gen2, arc2) = cached(&h.agent);
+        assert_eq!(gen1, gen2);
+        assert!(
+            Arc::ptr_eq(&arc1, &arc2),
+            "unchanged generation reuses the same filtered Arc"
+        );
+        // Specs are likewise one shared list across steps.
+        let specs1 = h.agent.all_specs_arc();
+        let specs2 = h.agent.all_specs_arc();
+        assert!(Arc::ptr_eq(&specs1, &specs2));
+
+        // A hub refresh bumps the generation: the next sync rebuilds.
+        let hub = h.agent.cfg.mcp.as_ref().unwrap().hub.clone();
+        hub.refresh("t", h.dir.path(), false).await;
+        h.agent.sync_mcp(&h.session, &mut log).await.unwrap();
+        let (gen3, arc3) = cached(&h.agent);
+        assert!(gen3 > gen1, "generation bumped by refresh");
+        assert!(
+            !Arc::ptr_eq(&arc1, &arc3),
+            "generation bump invalidates the filtered Arc"
+        );
     }
 
     fn fake_args(name: &str, scope: &str) -> Value {

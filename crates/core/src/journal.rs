@@ -36,8 +36,15 @@ impl Journal {
         idempotency_key: Option<&str>,
     ) -> Result<Appended> {
         let appended = self.store.append(session, event, idempotency_key)?;
-        if !appended.duplicate {
-            // No receivers is fine.
+        if !appended.duplicate && self.tx.receiver_count() > 0 {
+            // Only deep-clone when someone can receive it. With zero
+            // receivers this is not a lost event: the daemon's subscribe
+            // path (crates/daemon/src/server.rs) registers its live
+            // receiver *before* reading the log, then either sends a
+            // snapshot (`since_seq: None`) or replays missed seqs from
+            // the store (`replay`), dropping live duplicates by seq.
+            // Events committed while nobody is subscribed are therefore
+            // recovered from the durable log on the next subscribe.
             let _ = self.tx.send(Committed {
                 session: session.clone(),
                 seq: appended.seq,
@@ -67,5 +74,28 @@ mod tests {
         let got = rx.recv().await.unwrap();
         assert_eq!(got.seq, 1);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn zero_receiver_append_persists_and_late_subscriber_gets_new_events() {
+        let j = Journal::new(Store::open_in_memory().unwrap());
+        let id = j.store().create_session(&BotId("b".into()), None).unwrap();
+        // No subscribers: the append must still persist (the subscribe
+        // path recovers it from the store by snapshot/replay-by-seq).
+        j.append(
+            &id,
+            &SessionEvent::UserMessage {
+                turn: wot_protocol::TurnId::new(),
+                text: "before anyone listened".into(),
+            },
+            None,
+        )
+        .unwrap();
+        let stored = j.store().events_since(&id, 0).unwrap();
+        assert_eq!(stored.len(), 1);
+        let mut rx = j.subscribe();
+        j.append(&id, &SessionEvent::Resumed, None).unwrap();
+        let got = rx.recv().await.unwrap();
+        assert_eq!(got.seq, 2, "only post-subscribe events arrive live");
     }
 }
