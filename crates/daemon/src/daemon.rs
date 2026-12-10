@@ -30,8 +30,10 @@ use wot_protocol::{
     SessionStatus, SessionSummary, SessionUsage, SkillChange, SkillInfo, TurnId, TurnOptions,
 };
 
+use wot_core::tools::wots::{SessionMeta, WotInfo, WotStatus, WotsProvider};
+
 use crate::approvals::ApprovalHub;
-use crate::bots::{BotError, Bots, parse_mention};
+use crate::bots::{BotError, Bots, leading_mention, parse_mention, valid_name};
 
 const MAX_MESSAGE_BYTES: usize = 200 * 1024;
 /// Consecutive wot-to-wot messages allowed before the chain is cut (a human message resets it).
@@ -217,6 +219,10 @@ pub struct Daemon {
     pub(crate) running: Mutex<HashMap<SessionId, CancellationToken>>,
     /// Per-turn options of queued messages (in memory; a restart falls back to the defaults).
     queue_options: Mutex<HashMap<(SessionId, String), TurnOptions>>,
+    /// Hop count of queued bot-to-bot messages, beside `queue_options`:
+    /// restored as the session's hop when the message drains, so a queued
+    /// hop still counts toward `MAX_HOPS`. Human messages have no entry.
+    queue_hops: Mutex<HashMap<(SessionId, String), u32>>,
     /// Queued message that must run next, set by "send immediately" while the turn is stopping.
     urgent: Mutex<HashMap<SessionId, String>>,
     /// Last OpenCode Go usage fetch and when it landed (`Op::GetGoUsage`
@@ -316,6 +322,37 @@ fn go_windows_of(report: &opencode::UsageReport) -> Vec<GoWindow> {
     .collect()
 }
 
+/// What the `wots` tool uses to reach the daemon's live roster and sessions.
+struct WotsHandle(std::sync::Weak<Daemon>);
+
+impl WotsProvider for WotsHandle {
+    fn list(&self) -> Vec<WotInfo> {
+        self.0.upgrade().map(|d| d.wot_infos()).unwrap_or_default()
+    }
+
+    fn status(&self, caller: &str, bot: &str) -> WotStatus {
+        match self.0.upgrade() {
+            Some(d) => d.wot_status(caller, bot),
+            None => WotStatus {
+                name: bot.to_owned(),
+                exists: false,
+                is_default: false,
+                workspace: None,
+                running_sessions: 0,
+                total_sessions: 0,
+                latest: None,
+            },
+        }
+    }
+
+    fn sessions(&self, caller: &str, bot: &str, limit: usize) -> Vec<SessionMeta> {
+        self.0
+            .upgrade()
+            .map(|d| d.wot_sessions(caller, bot, limit))
+            .unwrap_or_default()
+    }
+}
+
 impl Daemon {
     pub fn new(
         journal: Arc<Journal>,
@@ -386,6 +423,7 @@ impl Daemon {
             precompact: wot_core::compact::PreCache::default(),
             running: Mutex::new(HashMap::new()),
             queue_options: Mutex::new(HashMap::new()),
+            queue_hops: Mutex::new(HashMap::new()),
             urgent: Mutex::new(HashMap::new()),
             go_usage_cache: Mutex::new(None),
             shutdown: CancellationToken::new(),
@@ -444,6 +482,92 @@ impl Daemon {
                 id: BotId(name),
             })
             .collect()
+    }
+
+    /// Live roster for the `wots` tool: wots on disk, plus names that only
+    /// survive in old sessions (a wot whose directory was deleted).
+    fn wot_infos(&self) -> Vec<WotInfo> {
+        let default = self.default_bot();
+        let mut out: Vec<WotInfo> = self
+            .bots
+            .list()
+            .into_iter()
+            .map(|(name, _)| WotInfo {
+                is_default: name == default,
+                exists: true,
+                workspace: Some(self.bots.dir(&name).to_string_lossy().into_owned()),
+                name,
+            })
+            .collect();
+        let known: HashSet<String> = out.iter().map(|w| w.name.clone()).collect();
+        if let Ok(sessions) = self.journal.store().list_sessions() {
+            let mut gone: Vec<String> = sessions
+                .into_iter()
+                .map(|s| s.bot.0)
+                .filter(|b| !known.contains(b))
+                .collect();
+            gone.sort();
+            gone.dedup();
+            out.extend(gone.into_iter().map(|name| WotInfo {
+                is_default: false,
+                exists: false,
+                workspace: None,
+                name,
+            }));
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Recent sessions of one wot, newest first. A chat's title is its opening
+    /// message, so it is only handed out when `caller` is that wot itself.
+    fn wot_sessions(&self, caller: &str, bot: &str, limit: usize) -> Vec<SessionMeta> {
+        let running: HashSet<SessionId> = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        self.journal
+            .store()
+            .list_sessions()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.bot.0 == bot)
+            .take(limit)
+            .map(|s| SessionMeta {
+                status: if running.contains(&s.id) {
+                    "running".into()
+                } else {
+                    serde_json::to_value(s.status)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default()
+                },
+                title: if caller == bot { s.title.clone() } else { None },
+                id: s.id.0.clone(),
+                kind: s.kind.clone(),
+                bot: s.bot.0.clone(),
+                updated_at_ms: s.updated_at_ms,
+            })
+            .collect()
+    }
+
+    fn wot_status(&self, caller: &str, bot: &str) -> WotStatus {
+        let exists = self.bots.exists(bot);
+        let sessions = self.wot_sessions(caller, bot, usize::MAX);
+        let running_sessions = sessions.iter().filter(|s| s.status == "running").count();
+        let total_sessions = sessions.len();
+        WotStatus {
+            is_default: exists && bot == self.default_bot(),
+            workspace: exists.then(|| self.bots.dir(bot).to_string_lossy().into_owned()),
+            latest: sessions.into_iter().next(),
+            running_sessions,
+            total_sessions,
+            exists,
+            name: bot.to_owned(),
+        }
     }
 
     /// Everything except `Hello` / `Subscribe` / `Unsubscribe`, which need connection state.
@@ -707,6 +831,10 @@ impl Daemon {
                 self.queue_options
                     .lock()
                     .expect("queue options poisoned")
+                    .remove(&(session.clone(), id.clone()));
+                self.queue_hops
+                    .lock()
+                    .expect("queue hops poisoned")
                     .remove(&(session.clone(), id.clone()));
                 if self.queued(&session)?.iter().any(|q| q.id == id) {
                     self.journal
@@ -1638,6 +1766,15 @@ impl Daemon {
             embedder: self.embedder(),
             read_only: false,
         });
+        // Past-session recall for every kind, attended or not: the bot comes
+        // from this session's row (`bot` above), never from the model, and
+        // the tool is read-only, so unattended runs may use it safely. It is
+        // set outside the run-kind branch below on purpose.
+        cfg.sessions = Some(wot_core::tools::sessions::SessionsCtx {
+            journal: self.journal.clone(),
+            bot: bot.0.clone(),
+            messages: Some(self.memory.clone()),
+        });
         if let Some(first) = cfg.models.first() {
             cfg.compaction = Some(settings.compaction_for(first));
         }
@@ -1669,6 +1806,12 @@ impl Daemon {
         }
         cfg.mcp = Some(wot_core::agent::McpCtx {
             hub: self.mcp.clone(),
+            bot: bot.0.clone(),
+        });
+        // Read-only live roster/session state, for attended and unattended
+        // runs alike; the caller's identity is its own bot, from here.
+        cfg.wots = Some(wot_core::tools::wots::WotsCtx {
+            provider: Arc::new(WotsHandle(self.me.clone())),
             bot: bot.0.clone(),
         });
         cfg.vault = Some(wot_core::vault::VaultCtx {
@@ -1857,12 +2000,18 @@ impl Daemon {
         let Some(next) = next else {
             return;
         };
+        let queued_key = (session.clone(), next.id.clone());
         let options = self
             .queue_options
             .lock()
             .expect("queue options poisoned")
-            .remove(&(session.clone(), next.id.clone()))
+            .remove(&queued_key)
             .unwrap_or_default();
+        let queued_hop = self
+            .queue_hops
+            .lock()
+            .expect("queue hops poisoned")
+            .remove(&queued_key);
         let prepared = self
             .llm
             .backend()
@@ -1871,6 +2020,17 @@ impl Daemon {
         let (backend, cfg) = match prepared {
             Ok(p) => p,
             Err(e) => {
+                // Nothing was dequeued: put the per-message state back.
+                self.queue_options
+                    .lock()
+                    .expect("queue options poisoned")
+                    .insert(queued_key.clone(), options);
+                if let Some(hop) = queued_hop {
+                    self.queue_hops
+                        .lock()
+                        .expect("queue hops poisoned")
+                        .insert(queued_key, hop);
+                }
                 tracing::warn!(%session, error = %e.message, "queued message stays queued");
                 return;
             }
@@ -1883,7 +2043,18 @@ impl Daemon {
             },
             None,
         );
-        self.hops.lock().expect("hops poisoned").remove(session);
+        // A queued bot message keeps its hop count; a human message resets it.
+        match queued_hop {
+            Some(hop) => {
+                self.hops
+                    .lock()
+                    .expect("hops poisoned")
+                    .insert(session.clone(), hop);
+            }
+            None => {
+                self.hops.lock().expect("hops poisoned").remove(session);
+            }
+        }
         let work = Work::Send {
             text: next.text.clone(),
             key: next.id.clone(),
@@ -1892,7 +2063,17 @@ impl Daemon {
             .spawn_turn(session.clone(), work, backend, cfg)
             .is_err()
         {
-            // Another turn took the slot first: put the message back.
+            // Another turn took the slot first: put the message back, hop included.
+            self.queue_options
+                .lock()
+                .expect("queue options poisoned")
+                .insert(queued_key.clone(), options);
+            if let Some(hop) = queued_hop {
+                self.queue_hops
+                    .lock()
+                    .expect("queue hops poisoned")
+                    .insert(queued_key, hop);
+            }
             let _ = self.journal.append(
                 session,
                 &SessionEvent::MessageQueued {
@@ -2008,7 +2189,8 @@ impl Daemon {
                  and then you can report back to the user once it answers.\n\
                  - A message that starts with `From @name:` was sent by that teammate. To answer it, start your reply with `@name`.\n\
                  - A reply that does not start with a mention is a normal reply to the user. \
-                 Only message a teammate when you need something from it, and stop once the matter is resolved.",
+                 Only message a teammate when you need something from it, and stop once the matter is resolved.\n\
+                 - Memory and transcripts may be stale — check live state with the `wots` tool before answering about other wots or their sessions.",
                 others.join(", ")
             ));
         }
@@ -2024,7 +2206,48 @@ impl Daemon {
         self.compose_prompt(bot, session, &format!("# You are @{bot}"), &body)
     }
 
-    /// Hand `body` from session `from` to wot `to`, starting a turn there.
+    /// Queue a bot-to-bot delivery behind the target's current turn, keeping its hop
+    /// count beside `queue_options` so `drain_queue` restores it instead of resetting
+    /// the chain like a human message. The queue starts only once nothing is running
+    /// and the session is neither paused nor awaiting approval — those stay queued
+    /// until the user resumes or answers.
+    fn enqueue_bot_message(
+        self: &Arc<Self>,
+        target: &SessionId,
+        text: String,
+        key: String,
+        hop: u32,
+    ) -> Result<(), OpError> {
+        self.queue_hops
+            .lock()
+            .expect("queue hops poisoned")
+            .insert((target.clone(), key.clone()), hop);
+        self.journal
+            .append(target, &SessionEvent::MessageQueued { id: key, text }, None)
+            .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
+        // The turn may have ended while we were queueing; then nothing else would start it.
+        let running = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .contains_key(target);
+        let waiting_on_user = self
+            .journal
+            .store()
+            .snapshot(target)
+            .is_ok_and(|(snap, _)| {
+                !snap.pending_approvals.is_empty()
+                    || snap.status == SessionStatus::AwaitingApproval
+                    || snap.status == SessionStatus::Paused
+            });
+        if !running && !waiting_on_user {
+            self.drain_queue(target, false);
+        }
+        Ok(())
+    }
+
+    /// Hand `body` from session `from` to wot `to`, starting a turn there (or queueing
+    /// behind its current turn — see `enqueue_bot_message`).
     fn deliver(
         self: &Arc<Self>,
         from: &SessionId,
@@ -2058,8 +2281,13 @@ impl Daemon {
             ));
         }
 
-        // Replying to whoever opened our session goes back to that session; otherwise reuse the
-        // session this sender already has with the target, or open a new one.
+        // Replying to whoever opened our session goes back to that session. Otherwise deliver
+        // into the target's main (user-visible) session — creating one (origin-less, so it
+        // *is* the main) when the target has none — so a turn that needs approval waits where
+        // the user can see and answer it, not in a hidden per-sender peer session.
+        // Trade-off: replies from that main then go to the sender bot's main, not back into a
+        // quick chat the exchange started in; reply-to-origin applies only when the origin
+        // session's bot is the target (e.g. a legacy peer session replying to its opener).
         let store = self.journal.store();
         let origin = store.session_origin(from)?;
         let reply_target = match origin {
@@ -2068,25 +2296,53 @@ impl Daemon {
         };
         let target = match reply_target {
             Some(t) => t,
-            None => match store.find_peer_session(to, from)? {
+            None => match store.find_main_session(to)? {
                 Some(t) => t,
                 None => {
                     let dir = self.bots.dir(&to.0);
-                    store.create_session_from(to, Some(&dir.to_string_lossy()), Some(from))?
+                    store.create_session_from(to, Some(&dir.to_string_lossy()), None)?
                 }
             },
         };
 
         let cfg = self.turn_config(&target, &TurnOptions::default())?;
+        let text = format!("From @{from_bot}: {body}");
+        let key = TurnId::new().to_string();
+        // Never interrupt and never drop: while the target is running, has messages
+        // queued, is paused, or is awaiting approval, the delivery waits in its queue.
+        let (snapshot, _) = store.snapshot(&target)?;
+        let blocked = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .contains_key(&target)
+            || !snapshot.queue.is_empty()
+            || !snapshot.pending_approvals.is_empty()
+            || snapshot.status == SessionStatus::AwaitingApproval
+            || snapshot.status == SessionStatus::Paused;
+        if blocked {
+            self.enqueue_bot_message(&target, text, key, hop)?;
+            return Ok(target);
+        }
         self.hops
             .lock()
             .expect("hops poisoned")
             .insert(target.clone(), hop);
-        let text = format!("From @{from_bot}: {body}");
-        let key = TurnId::new().to_string();
-        if let Err(e) = self.spawn_turn(target.clone(), Work::Send { text, key }, backend, cfg) {
+        if self
+            .spawn_turn(
+                target.clone(),
+                Work::Send {
+                    text: text.clone(),
+                    key: key.clone(),
+                },
+                backend,
+                cfg,
+            )
+            .is_err()
+        {
+            // Another turn took the slot first: queue the delivery instead of dropping it.
             self.hops.lock().expect("hops poisoned").remove(&target);
-            return Err(e);
+            self.enqueue_bot_message(&target, text, key, hop)?;
         }
         Ok(target)
     }
@@ -2103,6 +2359,29 @@ impl Daemon {
             return;
         };
         let Some((target, body)) = parse_mention(&last_text, |n| self.bots.exists(n)) else {
+            // A leading @mention of a wot that does not exist is a dropped
+            // delivery (the wot was deleted, or never existed). Say so in the
+            // sender's own session — a `TurnFailed` note, the same visible
+            // mechanism the hop limit uses — instead of dropping it silently.
+            // History ignores `TurnFailed`, so the prompt is unchanged.
+            if let Some((name, _)) = leading_mention(&last_text)
+                && name != bot.0
+                && valid_name(&name)
+            {
+                tracing::warn!(%session, target = %name, "wot message not delivered: no such wot");
+                let _ = self.journal.append(
+                    session,
+                    &SessionEvent::TurnFailed {
+                        turn: TurnId::new(),
+                        message: format!(
+                            "message to @{name} was not delivered: @{name} does not exist — \
+                             never existed or was deleted; I can't confirm which. \
+                             Check with the `wots` tool."
+                        ),
+                    },
+                    None,
+                );
+            }
             return;
         };
         if target == bot.0 {

@@ -25,6 +25,19 @@ pub fn next_status(current: SessionStatus, event: &SessionEvent) -> SessionStatu
 
 /// Filter out events superseded by `SessionEvent::Rewound` entries, keeping chronological order.
 pub fn active_events(events: &[(u64, SessionEvent)]) -> Vec<(u64, SessionEvent)> {
+    active_view(events).into_owned()
+}
+
+/// Borrowing [`active_events`]: when the log has no `Rewound`, the input is
+/// returned as-is (no per-event clones of strings/frames); only a log that
+/// actually rewinds pays for the owned, filtered copy. Same output either way.
+pub fn active_view(events: &[(u64, SessionEvent)]) -> std::borrow::Cow<'_, [(u64, SessionEvent)]> {
+    if !events
+        .iter()
+        .any(|(_, e)| matches!(e, SessionEvent::Rewound { .. }))
+    {
+        return std::borrow::Cow::Borrowed(events);
+    }
     let mut active: Vec<(u64, SessionEvent)> = Vec::with_capacity(events.len());
     for (seq, ev) in events {
         if let SessionEvent::Rewound { to_seq } = ev {
@@ -33,7 +46,7 @@ pub fn active_events(events: &[(u64, SessionEvent)]) -> Vec<(u64, SessionEvent)>
             active.push((*seq, ev.clone()));
         }
     }
-    active
+    std::borrow::Cow::Owned(active)
 }
 
 /// Fold events (oldest first, sequential 1..) into a snapshot.
@@ -322,6 +335,33 @@ mod tests {
     use wot_protocol::{ApprovalId, ToolCallId, TurnId};
 
     #[test]
+    fn active_view_borrows_without_a_rewind_and_filters_with_one() {
+        let t = TurnId::new();
+        let ev = |text: &str| SessionEvent::UserMessage {
+            turn: t.clone(),
+            text: text.into(),
+        };
+        let plain = vec![(1, ev("a")), (2, ev("b"))];
+        match active_view(&plain) {
+            std::borrow::Cow::Borrowed(slice) => {
+                assert!(std::ptr::eq(slice, plain.as_slice()), "no clones made")
+            }
+            std::borrow::Cow::Owned(_) => panic!("expected a borrowed view"),
+        }
+
+        let rewound = vec![
+            (1, ev("keep")),
+            (2, ev("drop")),
+            (3, SessionEvent::Rewound { to_seq: 1 }),
+            (4, ev("after")),
+        ];
+        let view = active_view(&rewound);
+        let seqs: Vec<u64> = view.iter().map(|(s, _)| *s).collect();
+        assert_eq!(seqs, [1, 4]);
+        assert_eq!(view.as_ref(), active_events(&rewound).as_slice());
+    }
+
+    #[test]
     fn folds_a_turn() {
         let turn = TurnId::new();
         let approval = PendingApproval {
@@ -330,6 +370,7 @@ mod tests {
             call: ToolCallId::new(),
             tool: "bash".into(),
             summary: "ls".into(),
+            session_approvable: true,
         };
         let events = vec![
             SessionEvent::UserMessage {

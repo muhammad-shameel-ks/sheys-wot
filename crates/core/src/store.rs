@@ -30,6 +30,21 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 /// A snapshot, its `seq`, and the parsed log it was folded from.
 pub type SnapshotWithEvents = (SessionSnapshot, u64, Vec<(u64, SessionEvent)>);
 
+/// One of a single bot's sessions, for the `sessions` tool's `list` action.
+/// Unlike [`SessionSummary`] (the UI list), the title is the first user
+/// message's first line for every kind, and counts are included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotSession {
+    pub id: SessionId,
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub status: SessionStatus,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub event_count: u64,
+    pub user_message_count: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Appended {
     pub seq: u64,
@@ -39,6 +54,10 @@ pub struct Appended {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// Test-only count of full-log loads (`events_since`), so perf tests can
+    /// assert the agent loop loads the log once per run, not once per step.
+    #[cfg(test)]
+    events_since_calls: std::sync::atomic::AtomicUsize,
 }
 
 const SCHEMA: &str = "
@@ -191,6 +210,8 @@ impl Store {
         migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            #[cfg(test)]
+            events_since_calls: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -406,7 +427,25 @@ impl Store {
             .map(SessionId))
     }
 
+    /// The wot's main (user-visible) session: the newest ordinary session —
+    /// no kind (not a quick chat or a sub/job run) and no origin (not a
+    /// legacy peer session another wot opened). Bot-to-bot deliveries land
+    /// here so the user can open the chat they already see (and approve).
+    pub fn find_main_session(&self, bot: &BotId) -> Result<Option<SessionId>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id FROM sessions WHERE bot = ?1 AND kind IS NULL AND origin IS NULL ORDER BY updated_ms DESC, id DESC LIMIT 1",
+                params![bot.0],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(SessionId))
+    }
+
     /// The session `bot` already has with `origin` as its sender, if any.
+    /// Legacy peer sessions from before bot-to-bot deliveries moved to the
+    /// target's main session; routing no longer creates or reuses these.
     pub fn find_peer_session(&self, bot: &BotId, origin: &SessionId) -> Result<Option<SessionId>> {
         Ok(self
             .conn()
@@ -500,6 +539,9 @@ impl Store {
         session: &SessionId,
         since: u64,
     ) -> Result<Vec<(u64, SessionEvent)>> {
+        #[cfg(test)]
+        self.events_since_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self
             .events_since_timed(session, since)?
             .into_iter()
@@ -538,6 +580,13 @@ impl Store {
             out.push((seq as u64, ts_ms, serde_json::from_str(&payload)?));
         }
         Ok(out)
+    }
+
+    /// Test-only: how many `events_since` loads this store has served.
+    #[cfg(test)]
+    pub fn events_since_calls_for_test(&self) -> usize {
+        self.events_since_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Highest `seq` in the session's log (0 when empty).
@@ -688,6 +737,55 @@ impl Store {
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
+
+    /// One bot's sessions only, newest first — the privacy boundary for the
+    /// `sessions` tool lives here (and in its ownership check before reads):
+    /// `bot` is enforced in SQL, never taken from the caller of the tool.
+    /// `kind` narrows to one stored kind (`chat`/`sub`/`job`); `None` = all.
+    pub fn list_sessions_for(
+        &self,
+        bot: &BotId,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BotSession>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.status, s.kind, s.created_ms, s.updated_ms,
+                    (SELECT json_extract(e.payload, '$.text') FROM events e
+                      WHERE e.session_id = s.id AND e.kind = 'user_message'
+                      ORDER BY e.seq LIMIT 1),
+                    (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id),
+                    (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id
+                      AND e.kind = 'user_message')
+             FROM sessions s
+             WHERE s.bot = ?1 AND (?2 IS NULL OR s.kind = ?2)
+             ORDER BY s.updated_ms DESC, s.id DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                bot.0,
+                kind,
+                i64::try_from(limit.clamp(1, 500)).unwrap_or(50)
+            ],
+            |r| {
+                Ok(BotSession {
+                    id: SessionId(r.get(0)?),
+                    status: status_from_str(&r.get::<_, String>(1)?),
+                    kind: r.get(2)?,
+                    created_ms: r.get(3)?,
+                    updated_ms: r.get(4)?,
+                    title: r
+                        .get::<_, Option<String>>(5)?
+                        .map(|t| chat_title(&t))
+                        .filter(|t| !t.is_empty()),
+                    event_count: r.get::<_, i64>(6)? as u64,
+                    user_message_count: r.get::<_, i64>(7)? as u64,
+                })
+            },
+        )?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
 }
 
 #[cfg(test)]
@@ -735,6 +833,99 @@ mod tests {
         assert!(s.delete_session(&empty).unwrap());
         assert!(!s.delete_session(&empty).unwrap());
         assert!(s.snapshot(&empty).is_err());
+    }
+
+    #[test]
+    fn find_main_session_ignores_chats_runs_and_peer_origins_and_picks_newest() {
+        let s = Store::open_in_memory().unwrap();
+        let other = BotId("other".into());
+
+        // None -> the caller creates a main, which then is found.
+        assert_eq!(s.find_main_session(&bot()).unwrap(), None);
+
+        // Everything that is not a main: a quick chat, sub/job runs, and a
+        // peer session another wot opened (origin set).
+        let chat = s
+            .create_chat_session(&bot(), Path::new("/data/chats"))
+            .unwrap();
+        let sub = s.create_session(&bot(), None).unwrap();
+        s.set_session_kind(&sub, "sub").unwrap();
+        let job = s.create_session(&bot(), None).unwrap();
+        s.set_session_kind(&job, "job").unwrap();
+        let sender = s.create_session(&other, None).unwrap();
+        let peer = s.create_session_from(&bot(), None, Some(&sender)).unwrap();
+        let _ = (chat, sub, job, peer);
+        assert_eq!(
+            s.find_main_session(&bot()).unwrap(),
+            None,
+            "chats, runs and peer-origin sessions are not mains"
+        );
+
+        let main = s.create_session(&bot(), None).unwrap();
+        assert_eq!(s.find_main_session(&bot()).unwrap(), Some(main.clone()));
+
+        // Newest updated wins (stamps set directly: creation order can land
+        // in the same millisecond).
+        let newer = s.create_session(&bot(), None).unwrap();
+        {
+            let conn = s.conn();
+            conn.execute(
+                "UPDATE sessions SET updated_ms = 100 WHERE id = ?1",
+                params![main.0],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sessions SET updated_ms = 200 WHERE id = ?1",
+                params![newer.0],
+            )
+            .unwrap();
+        }
+        assert_eq!(s.find_main_session(&bot()).unwrap(), Some(newer));
+        // Another wot's main is its own.
+        assert_eq!(s.find_main_session(&other).unwrap(), Some(sender));
+    }
+
+    #[test]
+    fn list_sessions_for_is_bot_scoped_with_titles_and_counts() {
+        let s = Store::open_in_memory().unwrap();
+        let ada = BotId("ada".into());
+        let bob = BotId("bob".into());
+        let mine = s.create_session(&ada, None).unwrap();
+        let theirs = s.create_session(&bob, None).unwrap();
+        s.append(
+            &mine,
+            &SessionEvent::UserMessage {
+                turn: TurnId::new(),
+                text: "  plan the migration\nsecond line".into(),
+            },
+            None,
+        )
+        .unwrap();
+        s.append(&mine, &SessionEvent::Resumed, None).unwrap();
+        s.append(
+            &theirs,
+            &SessionEvent::UserMessage {
+                turn: TurnId::new(),
+                text: "bob only".into(),
+            },
+            None,
+        )
+        .unwrap();
+
+        let got = s.list_sessions_for(&ada, None, 10).unwrap();
+        assert_eq!(got.len(), 1, "bob's session is not ada's: {got:?}");
+        assert_eq!(got[0].id, mine);
+        assert_eq!(got[0].title.as_deref(), Some("plan the migration"));
+        assert_eq!(got[0].event_count, 2);
+        assert_eq!(got[0].user_message_count, 1);
+        assert!(got[0].created_ms > 0 && got[0].updated_ms >= got[0].created_ms);
+
+        s.set_session_kind(&mine, "chat").unwrap();
+        assert_eq!(s.list_sessions_for(&ada, Some("sub"), 10).unwrap().len(), 0);
+        assert_eq!(
+            s.list_sessions_for(&ada, Some("chat"), 10).unwrap().len(),
+            1
+        );
     }
 
     #[test]
