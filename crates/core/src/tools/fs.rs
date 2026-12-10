@@ -314,6 +314,7 @@ mod tests {
             jobs: None,
             delegator: None,
             background: None,
+            wots: None,
             sessions: None,
             memory: None,
         }

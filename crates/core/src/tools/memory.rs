@@ -397,6 +397,7 @@ mod tests {
             jobs: None,
             delegator: None,
             background: None,
+            wots: None,
             sessions: None,
             memory: Some(MemoryCtx {
                 store: Arc::new(MemoryStore::open_in_memory().unwrap()),
@@ -575,6 +576,7 @@ mod tests {
             jobs: None,
             delegator: None,
             background: None,
+            wots: None,
             sessions: None,
             memory: None,
         };
