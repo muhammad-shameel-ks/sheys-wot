@@ -1526,14 +1526,24 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
             });
         }
         "mcp_tools_changed" => {
-            let added = get(&ev, "added").as_array().map(|a| a.len()).unwrap_or(0);
-            let removed = get(&ev, "removed").as_array().map(|a| a.len()).unwrap_or(0);
-            ses.items.push(Item::Notice {
-                key: format!("notice/mcp-{seq}"),
-                kind: "mcp".into(),
-                title: format!("MCP tools changed (+{added} −{removed})"),
-                detail: String::new(),
+            // Legacy logs carry a fake first-sync baseline event before any
+            // activity; hide it. A genuine change after activity still shows.
+            let has_activity = ses.items.iter().any(|it| {
+                matches!(
+                    it,
+                    Item::Assistant { .. } | Item::Tool { .. } | Item::Relay { .. }
+                )
             });
+            if has_activity {
+                let added = get(&ev, "added").as_array().map(|a| a.len()).unwrap_or(0);
+                let removed = get(&ev, "removed").as_array().map(|a| a.len()).unwrap_or(0);
+                ses.items.push(Item::Notice {
+                    key: format!("notice/mcp-{seq}"),
+                    kind: "mcp".into(),
+                    title: format!("MCP tools changed (+{added} −{removed})"),
+                    detail: String::new(),
+                });
+            }
         }
         "skill_learned" => {
             let name = get_str(&ev, "name");
@@ -8065,6 +8075,53 @@ mod tests {
         assert!(matches!(
             ses.items.last(),
             Some(Item::Relay { sender, text, .. }) if sender == "data-bot" && text == "numbers are in"
+        ));
+    }
+
+    #[test]
+    fn mcp_baseline_notice_hidden_until_activity() {
+        use serde_json::json;
+        fn fresh() -> State {
+            let mut s = demo_state();
+            s.sessions.clear();
+            let mut ses = Session::default();
+            ses.id = "s1".into();
+            ses.bot = "default".into();
+            s.sessions.push(ses);
+            s
+        }
+        fn delta(seq: u64, event: serde_json::Value) -> serde_json::Value {
+            json!({ "type": "delta", "seq": seq, "session": "s1", "event": event })
+        }
+        let mcp = || {
+            json!({ "type": "mcp_tools_changed", "added": ["a", "b"], "removed": [] })
+        };
+        // Legacy baseline shape: user, mcp(+2), assistant -> no mcp notice.
+        let mut s = fresh();
+        apply_delta(&mut s, &delta(1, json!({ "type": "user_message", "turn": "t1", "text": "hi" })));
+        apply_delta(&mut s, &delta(2, mcp()));
+        apply_delta(
+            &mut s,
+            &delta(3, json!({ "type": "assistant_text_delta", "turn": "t1", "text": "hello" })),
+        );
+        let ses = s.session("s1").expect("session");
+        assert!(
+            !ses.items.iter().any(|it| matches!(it, Item::Notice { kind, .. } if kind == "mcp")),
+            "{:?}",
+            ses.items
+        );
+        // Genuine mid-session change: user, assistant, mcp -> notice shows.
+        let mut s = fresh();
+        apply_delta(&mut s, &delta(1, json!({ "type": "user_message", "turn": "t1", "text": "hi" })));
+        apply_delta(
+            &mut s,
+            &delta(2, json!({ "type": "assistant_text_delta", "turn": "t1", "text": "hello" })),
+        );
+        apply_delta(&mut s, &delta(3, mcp()));
+        let ses = s.session("s1").expect("session");
+        assert!(matches!(
+            ses.items.last(),
+            Some(Item::Notice { kind, title, .. }) if kind == "mcp" && title == "MCP tools changed (+2 −0)"
         ));
     }
 

@@ -307,8 +307,11 @@ impl Agent {
         let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
         let hash = crate::mcp::hash_defs(&defs);
         let prev = self.mcp_hash.lock().expect("mcp hash poisoned").clone();
-        let (prev_hash, prev_names) = match prev {
-            Some(h) => (
+        // `None` = no baseline for this session yet (fresh session, nothing in
+        // the journal): the first sync establishes it silently below instead
+        // of logging every configured tool as newly added.
+        let baseline: Option<(String, Vec<String>)> = match prev {
+            Some(h) => Some((
                 h,
                 self.mcp_tools
                     .lock()
@@ -316,22 +319,21 @@ impl Agent {
                     .iter()
                     .map(|t| t.def.name.clone())
                     .collect(),
-            ),
+            )),
             None => {
                 let events = self.journal.store().events_since(session, 0)?;
-                events
-                    .iter()
-                    .rev()
-                    .find_map(|(_, e)| match e {
-                        SessionEvent::McpToolsChanged { hash, tools, .. } => {
-                            Some((hash.clone(), tools.clone()))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_default()
+                events.iter().rev().find_map(|(_, e)| match e {
+                    SessionEvent::McpToolsChanged { hash, tools, .. } => {
+                        Some((hash.clone(), tools.clone()))
+                    }
+                    _ => None,
+                })
             }
         };
-        if prev_hash != hash && !(prev_hash.is_empty() && defs.is_empty()) {
+        if let Some((prev_hash, prev_names)) = &baseline
+            && *prev_hash != hash
+            && !(prev_hash.is_empty() && defs.is_empty())
+        {
             self.append(
                 session,
                 SessionEvent::McpToolsChanged {
@@ -2224,7 +2226,11 @@ mod tests {
         assert!(names.contains(&"mcp__fake__echo"));
         let kinds = h.kinds();
         assert_eq!(kinds[0], "user_message");
-        assert!(kinds.contains(&"mcp_tools_changed".to_owned()));
+        // First sync on a fresh session is a silent baseline, not a change.
+        assert!(
+            !kinds.contains(&"mcp_tools_changed".to_owned()),
+            "{kinds:?}"
+        );
         // the server vouches for itself but is not trusted, so the call asked first
         assert!(
             kinds.contains(&"approval_requested".to_owned()),
