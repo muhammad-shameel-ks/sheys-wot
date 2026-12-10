@@ -315,6 +315,10 @@ enum SecretState {
 pub struct WebSearchTool {
     pub config: WebSearchConfig,
     transport: Arc<dyn SearchTransport>,
+    /// `Mcp-Session-Id` per MCP URL, so repeat searches skip the
+    /// initialize + initialized round-trips (3 POSTs per call before).
+    /// A 404 on a cached session evicts and re-initializes once.
+    mcp_sessions: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl WebSearchTool {
@@ -322,11 +326,16 @@ impl WebSearchTool {
         Self {
             config,
             transport: Arc::new(ReqwestTransport),
+            mcp_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
     pub fn with_transport(config: WebSearchConfig, transport: Arc<dyn SearchTransport>) -> Self {
-        Self { config, transport }
+        Self {
+            config,
+            transport,
+            mcp_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
     /// Whether a configured secret could be spent by this tool at all.
@@ -428,18 +437,36 @@ impl WebSearchTool {
         serde_json::from_str(&resp.body).map_err(|_| "unparseable response".to_string())
     }
 
-    /// One MCP round-trip: initialize → session id → initialized → tools/call.
-    /// Handles both SSE (`text/event-stream` `data:` lines) and plain JSON.
-    async fn mcp_call(&self, url: &str, tool: &str, arguments: Value) -> Result<Value, String> {
-        let accept = || {
-            vec![
-                ("Content-Type".into(), "application/json".into()),
-                (
-                    "Accept".into(),
-                    "application/json, text/event-stream".into(),
-                ),
-            ]
-        };
+    fn mcp_accept_headers() -> Vec<(String, String)> {
+        vec![
+            ("Content-Type".into(), "application/json".into()),
+            (
+                "Accept".into(),
+                "application/json, text/event-stream".into(),
+            ),
+        ]
+    }
+
+    fn cached_mcp_session(&self, url: &str) -> Option<String> {
+        self.mcp_sessions
+            .lock()
+            .expect("mcp session cache poisoned")
+            .get(url)
+            .cloned()
+    }
+
+    fn evict_mcp_session(&self, url: &str, session: &str) {
+        let mut cache = self
+            .mcp_sessions
+            .lock()
+            .expect("mcp session cache poisoned");
+        if cache.get(url).is_some_and(|s| s == session) {
+            cache.remove(url);
+        }
+    }
+
+    /// initialize → session id → initialized, cached per URL on success.
+    async fn mcp_initialize(&self, url: &str) -> Result<String, String> {
         let init = json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {
@@ -448,15 +475,31 @@ impl WebSearchTool {
             }
         });
         let resp = self
-            .send(self.request("POST", url.into(), accept(), Some(init)))
+            .send(self.request("POST", url.into(), Self::mcp_accept_headers(), Some(init)))
             .await?;
         let session = resp
             .header("mcp-session-id")
             .map(str::to_owned)
             .ok_or_else(|| "MCP server gave no session id".to_string())?;
-        let mut h = accept();
+        let mut h = Self::mcp_accept_headers();
         h.push(("Mcp-Session-Id".into(), session.clone()));
         let _ = self.send(initialized_req(&h, url)).await;
+        self.mcp_sessions
+            .lock()
+            .expect("mcp session cache poisoned")
+            .insert(url.to_owned(), session.clone());
+        Ok(session)
+    }
+
+    async fn mcp_tools_call(
+        &self,
+        url: &str,
+        session: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<Value, String> {
+        let mut h = Self::mcp_accept_headers();
+        h.push(("Mcp-Session-Id".into(), session.to_owned()));
         let call = json!({
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": {"name": tool, "arguments": arguments}
@@ -470,6 +513,33 @@ impl WebSearchTool {
             .find(|m| m.get("result").is_some())
             .ok_or_else(|| "MCP server returned no result".to_string())?;
         Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// One MCP round-trip. Reuses the cached session when one exists;
+    /// a 404 (expired/forgotten session) evicts it and retries once
+    /// with a fresh initialize. Handles both SSE (`text/event-stream`
+    /// `data:` lines) and plain JSON.
+    async fn mcp_call(&self, url: &str, tool: &str, arguments: Value) -> Result<Value, String> {
+        match self.cached_mcp_session(url) {
+            Some(session) => {
+                match self
+                    .mcp_tools_call(url, &session, tool, arguments.clone())
+                    .await
+                {
+                    Ok(v) => Ok(v),
+                    Err(e) if e == "HTTP 404" => {
+                        self.evict_mcp_session(url, &session);
+                        let fresh = self.mcp_initialize(url).await?;
+                        self.mcp_tools_call(url, &fresh, tool, arguments).await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            None => {
+                let session = self.mcp_initialize(url).await?;
+                self.mcp_tools_call(url, &session, tool, arguments).await
+            }
+        }
     }
 
     async fn attempt(
@@ -1735,6 +1805,114 @@ mod tests {
             .call(&ctx, json!({"query": "x", "recency": "decade"}))
             .await;
         assert!(!r.ok && r.output.contains("recency"));
+    }
+
+    #[tokio::test]
+    async fn mcp_session_is_initialized_once_across_searches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let d = TempDir::new();
+        let inits = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inits_c = inits.clone();
+        let calls_c = calls.clone();
+        let fake = FakeTransport::new(move |req: &HttpRequest| {
+            if !req.url.starts_with("https://mcp.parallel.ai") {
+                return resp(503, "unexpected");
+            }
+            let body = req.body.as_deref().unwrap_or("");
+            if body.contains("tools/call") {
+                calls_c.fetch_add(1, Ordering::SeqCst);
+                assert!(
+                    req.headers
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("mcp-session-id") && v == "s1"),
+                    "cached session id sent: {:?}",
+                    req.headers
+                );
+                resp(
+                    200,
+                    "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"results\\\":[{\\\"url\\\":\\\"https://x.dev\\\",\\\"title\\\":\\\"X\\\",\\\"excerpts\\\":[\\\"hi\\\"]}]}\"}]}}\n\n",
+                )
+            } else if body.contains("\"initialize\"") && !body.contains("initialized") {
+                inits_c.fetch_add(1, Ordering::SeqCst);
+                HttpResponse {
+                    status: 200,
+                    headers: vec![("mcp-session-id".into(), "s1".into())],
+                    body: "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n"
+                        .into(),
+                }
+            } else {
+                HttpResponse {
+                    status: 202,
+                    headers: vec![],
+                    body: String::new(),
+                }
+            }
+        });
+        let tool = WebSearchTool::with_transport(config("parallel"), fake);
+        let ctx = ctx_no_vault(&d);
+        for q in ["one", "two"] {
+            let r = tool.call(&ctx, json!({"query": q})).await;
+            assert!(r.ok, "{}", r.output);
+        }
+        assert_eq!(inits.load(Ordering::SeqCst), 1, "initialize ran once");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn mcp_session_reinitializes_once_on_404() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let d = TempDir::new();
+        let inits = Arc::new(AtomicUsize::new(0));
+        let expire_s1 = Arc::new(AtomicBool::new(false));
+        let inits_c = inits.clone();
+        let expire_c = expire_s1.clone();
+        let fake = FakeTransport::new(move |req: &HttpRequest| {
+            if !req.url.starts_with("https://mcp.parallel.ai") {
+                return resp(503, "unexpected");
+            }
+            let body = req.body.as_deref().unwrap_or("");
+            let session = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id"))
+                .map(|(_, v)| v.as_str());
+            if body.contains("tools/call") {
+                if session == Some("s1") && expire_c.load(Ordering::SeqCst) {
+                    return resp(404, "no such session");
+                }
+                resp(
+                    200,
+                    "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"results\\\":[{\\\"url\\\":\\\"https://x.dev\\\",\\\"title\\\":\\\"X\\\",\\\"excerpts\\\":[\\\"hi\\\"]}]}\"}]}}\n\n",
+                )
+            } else if body.contains("\"initialize\"") && !body.contains("initialized") {
+                let n = inits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                HttpResponse {
+                    status: 200,
+                    headers: vec![("mcp-session-id".into(), format!("s{n}"))],
+                    body: "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n"
+                        .into(),
+                }
+            } else {
+                HttpResponse {
+                    status: 202,
+                    headers: vec![],
+                    body: String::new(),
+                }
+            }
+        });
+        let tool = WebSearchTool::with_transport(config("parallel"), fake);
+        let ctx = ctx_no_vault(&d);
+        let r = tool.call(&ctx, json!({"query": "one"})).await;
+        assert!(r.ok, "{}", r.output);
+        expire_s1.store(true, Ordering::SeqCst);
+        let r = tool.call(&ctx, json!({"query": "two"})).await;
+        assert!(r.ok, "{}", r.output);
+        assert_eq!(
+            inits.load(Ordering::SeqCst),
+            2,
+            "stale session re-initialized exactly once"
+        );
     }
 
     #[test]
