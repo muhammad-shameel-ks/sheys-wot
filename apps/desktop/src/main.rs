@@ -292,6 +292,13 @@ struct Session {
     /// bump never moves a chat backwards. 0 = unknown (older daemon/demo).
     updated_at_ms: i64,
     items: Vec<Item>,
+    /// Client transcript window: index into `items` of the first row
+    /// the view builds. `apply_snapshot` snaps it to the last user
+    /// boundary at/before `len − TRANSCRIPT_WINDOW_ITEMS` (0 = full),
+    /// so a long chat builds only the tail; `expand_earlier` walks it
+    /// backwards in steps. Payload/parse are unchanged — the full
+    /// `items` vec stays in memory, only rendering is windowed.
+    visible_from: usize,
     approvals: Vec<Approval>,
     secrets: Vec<SecretReq>,
     queue: Vec<QueuedMsg>,
@@ -519,6 +526,12 @@ struct State {
     /// cell mutates outside state tracking, so nothing else rebuilds
     /// the view when the reader scrolls up or lands at the bottom.
     jump_latest_visible: bool,
+    /// Auto-expand latch for the transcript window: set when a
+    /// manual scroll-to-top auto-expands (`maybe_auto_expand_earlier`),
+    /// cleared once the reported offset leaves the near-top band (or
+    /// the session changes). Stops successive polls expanding step
+    /// after step before the anchor glide's programmatic reports land.
+    earlier_auto_latched: bool,
     /// Last reported transcript scroll position (offset/max/source),
     /// fed by its `on_scroll_offset` observer (the only scroller
     /// observer that cannot touch state, hence the shared cell). The
@@ -1004,8 +1017,9 @@ fn tool_expr(label: &str) -> Expr {
 /// pending row is usually still queued; and a row left unfinished by an
 /// older stopped/failed run must never drive a later run's face or verb.
 fn running_tool_label(ses: &Session) -> Option<&str> {
-    let start = latest_run_start(&ses.items)?;
-    ses.items[start..].iter().find_map(|it| match it {
+    let window = window_items(ses);
+    let start = latest_run_start(window)?;
+    window[start..].iter().find_map(|it| match it {
         Item::Tool {
             ok: None, label, ..
         } => Some(label.as_str()),
@@ -1021,7 +1035,9 @@ fn executing_tool_index(ses: &Session) -> Option<usize> {
     if ses.status != "running" {
         return None;
     }
-    let start = latest_run_start(&ses.items)?;
+    // Absolute index (callers compare against absolute group ranges),
+    // derived over the rendered window.
+    let start = window_from(ses) + latest_run_start(window_items(ses))?;
     (start..ses.items.len()).find(|&i| matches!(ses.items[i], Item::Tool { ok: None, .. }))
 }
 
@@ -1031,7 +1047,7 @@ fn executing_tool_index(ses: &Session) -> Option<usize> {
 fn tool_pending_live(ses: &Session, idx: usize) -> bool {
     ses.status == "running"
         && matches!(ses.items.get(idx), Some(Item::Tool { ok: None, .. }))
-        && latest_run_start(&ses.items).is_some_and(|r| idx >= r)
+        && latest_run_start(window_items(ses)).is_some_and(|r| idx >= window_from(ses) + r)
 }
 
 /// What a running session is doing: its running tool, else streaming
@@ -2124,6 +2140,7 @@ fn demo_state() -> State {
         tail_far_prev: None,
         jump_latest_pending: false,
         jump_latest_visible: false,
+        earlier_auto_latched: false,
         scroll_pos: Arc::new(Mutex::new(rune::ScrollPos::default())),
         search_open: false,
         search: TextEdit::new(""),
@@ -2724,6 +2741,10 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
             push_notice(&mut ses, n, messages.len());
         }
     }
+    // Transcript window (client-only lazy render): a snapshot rebuild
+    // re-snaps to the tail window; live appends after it never move the
+    // start, and `expand_earlier` walks it back on demand.
+    ses.visible_from = transcript_window_start(&ses.items, TRANSCRIPT_WINDOW_ITEMS);
     ses.approvals = get(snap, "pending_approvals")
         .as_array()
         .map(|a| {
@@ -3607,6 +3628,12 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    // Transcript-window auto-expand: a manual scroll into the near-top
+    // band loads the next earlier step (latched + programmatic-gated
+    // inside; see `maybe_auto_expand_earlier`).
+    if maybe_auto_expand_earlier(s, tx) {
+        changed = true;
+    }
     // Idle ticks with &mut State, every cycle (cheap expiry checks
     // inside): Memory pending-forget flush (B-C1/OQ1 — library owns the
     // logic, this is only the call) and deferred chat-delete flush
@@ -4138,6 +4165,7 @@ fn messages_viewport_layout(st: &mut State, rect: [f32; 4], tx: &mut Tx) {
         // dispatches a mount's first report before this layout handler,
         // and resetting it would erase that report's prev value.
         st.spacer_deflated = false;
+        st.earlier_auto_latched = false;
         st.messages_viewport_h = Some(h);
         if measured_viewport_h(Some(h)).is_some() {
             tx.scroll_key_to(BOTTOM_SPACER_KEY, h);
@@ -4210,6 +4238,240 @@ fn try_send_anchor(s: &mut State, tx: &mut Tx) {
         tx.scroll_key_to(format!("urow/{key}"), SEND_ANCHOR_GAP);
         s.send_anchor = None;
     }
+}
+
+// ---------------------------------------------------------------- transcript window
+//
+// Client-only lazy rendering: `Session.visible_from` bounds the slice the
+// view builds. The daemon payload and the parsed `items` vec are unchanged;
+// only the built `El` subtree is capped, so a long chat mounts ~one window
+// (plus chrome) instead of every row's markdown spans.
+
+/// Items kept in the initial tail window (and per expand step).
+const TRANSCRIPT_WINDOW_ITEMS: usize = 60;
+/// One `expand_earlier` step, in items before the user-boundary snap.
+const LOAD_EARLIER_STEP_ITEMS: usize = 60;
+/// Re-anchor gap after an expansion: the previously-first row lands this
+/// far below the viewport top — the sentinel button's own height, so the
+/// row the reader was looking at stays put when earlier rows insert above.
+const LOAD_EARLIER_ANCHOR_GAP: f32 = 32.0;
+/// Near-top band (reported scroll offset) that auto-expands the window on
+/// manual scroll. Kept inside the sentinel pill's own height band so the
+/// pill stays pressable while the reader is merely approaching the top;
+/// only arriving essentially at the very top auto-expands.
+const LOAD_EARLIER_NEAR_TOP_OFFSET: f32 = 16.0;
+
+/// Snap `target` down to the greatest user-item index at/before it, or 0
+/// when no user item sits there (the full transcript then renders).
+fn snap_window_to_user(items: &[Item], target: usize) -> usize {
+    if target == 0 || items.is_empty() {
+        return 0;
+    }
+    let upper = target.min(items.len() - 1);
+    (0..=upper)
+        .rev()
+        .find(|&i| matches!(items[i], Item::User { .. }))
+        .unwrap_or(0)
+}
+
+/// Initial window start for a transcript of `items.len()`: the last user
+/// boundary at/before `len − keep` (snapping down keeps the turn that
+/// straddles the cut whole, so the window holds at least `keep` items
+/// unless no user boundary exists, or the transcript already fits).
+fn transcript_window_start(items: &[Item], keep: usize) -> usize {
+    if items.len() <= keep {
+        return 0;
+    }
+    snap_window_to_user(items, items.len() - keep)
+}
+
+/// Next window start after expanding backwards `step` items from `from`:
+/// the previous user boundary at/before `from − step`, or 0 at the top.
+/// Always < `from` when `from > 0` and `step > 0`; 0 is a fixed point.
+fn expanded_window_start(items: &[Item], from: usize, step: usize) -> usize {
+    let from = from.min(items.len());
+    if from == 0 || step == 0 {
+        return from;
+    }
+    snap_window_to_user(items, from - step.min(from))
+}
+
+/// Clamped window start for a session (a stale `visible_from` past the
+/// end — items rebuilt shorter — reads as the empty/full boundary).
+fn window_from(ses: &Session) -> usize {
+    ses.visible_from.min(ses.items.len())
+}
+
+/// The slice the transcript view builds for `ses`.
+fn window_items(ses: &Session) -> &[Item] {
+    &ses.items[window_from(ses)..]
+}
+
+/// Window-relative index of absolute `idx` (enter-delay stagger, run
+/// scans); saturates for an index before the window.
+fn window_rel_idx(ses: &Session, idx: usize) -> usize {
+    idx.saturating_sub(window_from(ses))
+}
+
+/// Element key of the row `message_view`/`tool_group_view` builds for an
+/// item — the anchor target for the row currently first in the window.
+fn item_row_key(item: &Item) -> String {
+    match item {
+        Item::Date(d) => format!("date/{d}"),
+        Item::User { key, .. } => format!("urow/{key}"),
+        Item::Assistant { key, .. } => format!("arow/{key}"),
+        Item::Relay { key, .. } => key.clone(),
+        Item::Tool { key, .. } => key.clone(),
+        Item::Notice { key, .. } => format!("nrow/{key}"),
+    }
+}
+
+/// Whether the reported scroll offset sits at the bottom landing: the
+/// padded guard position `max − spacer − 16` (the stream column's bottom
+/// padding), with the jump-button's 1.5 pt epsilon. A deflated spacer
+/// (height 0) and a transcript that fits the viewport (`max` 0) both read
+/// as at-bottom.
+fn scroll_at_bottom(s: &State) -> bool {
+    let spacer_h = if s.spacer_deflated && s.send_anchor.is_none() {
+        0.0
+    } else {
+        bottom_spacer_height(s.messages_viewport_h)
+    };
+    let pos = s.scroll_pos.lock().map(|g| *g).unwrap_or_default();
+    pos.offset[1] >= pos.max[1] - spacer_h - 16.0 - 1.5
+}
+
+/// Whether a send anchor is armed for the session currently shown (an
+/// unbound anchor applies everywhere; one bound to another session does
+/// not block this transcript's expands).
+fn send_anchor_pending_for_current(s: &State) -> bool {
+    let Some((_, bound, _)) = &s.send_anchor else {
+        return false;
+    };
+    match bound {
+        None => true,
+        Some(id) => s.cur().is_some_and(|x| &x.id == id),
+    }
+}
+
+/// Expand the current session's transcript window one step backwards and
+/// re-anchor in the same `Tx`, so the reader's place does not jump when
+/// earlier rows insert above it. While a send anchor for this session is
+/// pending the expansion yields entirely (that glide owns the viewport).
+/// When pinned at the bottom the re-anchor targets the bottom spacer's
+/// guard landing instead of the first-old row: the guard landing has
+/// already detached stick-bottom, so an insertion above would otherwise
+/// leave the numeric offset unchanged while the latest rows slide a
+/// window-height below the viewport.
+fn expand_earlier(s: &mut State, tx: &mut Tx) {
+    let pinned = scroll_at_bottom(s);
+    let yield_to_send_anchor = send_anchor_pending_for_current(s);
+    let first_old_key = {
+        let Some(ses) = s.cur_mut() else {
+            return;
+        };
+        let from = window_from(ses);
+        if from == 0 {
+            return;
+        }
+        let first_old_key = item_row_key(&ses.items[from]);
+        let new_from = expanded_window_start(&ses.items, from, LOAD_EARLIER_STEP_ITEMS);
+        if new_from == from {
+            return;
+        }
+        ses.visible_from = new_from;
+        first_old_key
+    };
+    if yield_to_send_anchor {
+        return;
+    }
+    if pinned {
+        let guard_vh =
+            measured_viewport_h(s.messages_viewport_h).unwrap_or(BOTTOM_SPACER_FALLBACK_VIEWPORT_H);
+        tx.scroll_key_to(BOTTOM_SPACER_KEY, guard_vh);
+    } else {
+        tx.scroll_key_to(first_old_key, LOAD_EARLIER_ANCHOR_GAP);
+    }
+}
+
+/// Auto-expand trigger, run from `poll`: a manual scroll into the
+/// near-top band expands one window step (re-anchored by
+/// `expand_earlier`). Programmatic motion (anchor glides, stick landings)
+/// never fires it, the bottom landing never fires it, and the latch holds
+/// it to one step per arrival at the top — the anchor glide reports
+/// programmatic offsets, and the latch clears only once the reported
+/// offset leaves the band. Returns true when the window moved.
+fn maybe_auto_expand_earlier(s: &mut State, tx: &mut Tx) -> bool {
+    if s.page != Page::Chat {
+        return false;
+    }
+    let Some(cur_id) = s.cur().map(|x| x.id.clone()) else {
+        return false;
+    };
+    let Some(ses) = s.cur() else {
+        return false;
+    };
+    if window_from(ses) == 0 {
+        s.earlier_auto_latched = false;
+        return false;
+    }
+    // The shared scroll-pos cell is only this session's once its scroller
+    // has laid out; before that it may still carry the previous session.
+    if s.messages_scroller_session.as_deref() != Some(cur_id.as_str()) {
+        return false;
+    }
+    let pos = s.scroll_pos.lock().map(|g| *g).unwrap_or_default();
+    if pos.offset[1] > LOAD_EARLIER_NEAR_TOP_OFFSET {
+        s.earlier_auto_latched = false;
+        return false;
+    }
+    if s.earlier_auto_latched || scroll_was_programmatic(s) || send_anchor_pending_for_current(s) {
+        return false;
+    }
+    if scroll_at_bottom(s) {
+        return false;
+    }
+    let before = ses.visible_from;
+    expand_earlier(s, tx);
+    let moved = s.cur().is_some_and(|x| x.visible_from != before);
+    if moved {
+        s.earlier_auto_latched = true;
+    }
+    moved
+}
+
+/// Quiet sentinel at the top of a windowed transcript: one 32 px pill that
+/// expands the window a step. Auto-expand covers scroll-to-top; the pill
+/// is the discoverable/precise path (and the test handle).
+fn load_earlier_view(sid: &str) -> El {
+    // Left-aligned in the transcript column, never centred: at the top of
+    // the transcript a centred pill would sit under the floating centre
+    // bot pill overlay and could not be pressed.
+    row()
+        .key(format!("load-earlier-row/{sid}"))
+        .w_full()
+        .justify_start()
+        .child(
+            el().key(format!("load-earlier/{sid}"))
+                .role("button")
+                .label("Load earlier messages".to_string())
+                .h(LOAD_EARLIER_ANCHOR_GAP)
+                .px(14.0)
+                .center()
+                .radius(16.0)
+                .fill(c("#1a1a1a"))
+                .border(1.0, c(BORDER3))
+                .hover_fill(c(SURFACE2))
+                .press_scale(0.97)
+                .motion(motion::SNAP)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .on_press(move |st: &mut State, tx: &mut Tx| expand_earlier(st, tx))
+                .child(
+                    text("Load earlier messages".to_string())
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT2)),
+                ),
+        )
 }
 
 /// Stop the current session's running turn (composer Stop slot).
@@ -4835,7 +5097,7 @@ fn action_button(
 /// (real clipboard via `Tx::copy_then`), Like / Dislike toggles and the
 /// muted relative time when the message ts is known.
 fn message_actions_view(s: &State, ses: &Session) -> Option<El> {
-    let texts = latest_run_texts(&ses.items);
+    let texts = latest_run_texts(window_items(ses));
     let (last_key, _) = texts.last()?.clone();
     let copy_text = texts
         .iter()
@@ -6495,7 +6757,7 @@ fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex:
         .motion(motion::REFLOW)
         .transition(enter_snap())
         .enter_in_instant()
-        .enter_delay((idx % 5) as f32 * 0.03)
+        .enter_delay((window_rel_idx(ses, idx) % 5) as f32 * 0.03)
         .child(header);
     if expanded {
         let tool_name = tool_name_of(label);
@@ -6828,7 +7090,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .motion(motion::MORPH)
                 .transition(enter_rise())
                 .enter_in_instant()
-                .enter_delay((idx % 5) as f32 * 0.03);
+                .enter_delay((window_rel_idx(ses, idx) % 5) as f32 * 0.03);
             let mut wrap = el().key("usermsg-wrap");
             if editing {
                 let field = text_input(&s.edit_draft, body(15.0, 400.0))
@@ -6951,7 +7213,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .motion(motion::REFLOW)
                 .transition(enter_rise())
                 .enter_in_instant()
-                .enter_delay((idx % 5) as f32 * 0.03)
+                .enter_delay((window_rel_idx(ses, idx) % 5) as f32 * 0.03)
                 .opacity(if ses.status == "paused" { 0.65 } else { 1.0 });
             let mut body_col = col()
                 .key(format!("abody/{key}"))
@@ -6983,15 +7245,20 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             }
             inner = inner.child(body_col);
             if let Some(worked) = worked_s {
-                if assistant_run_last(&ses.items, idx) {
+                // Run scans run over the rendered window (absolute `idx`
+                // translated), so a window starting mid-transcript closes
+                // runs exactly as the full slice would at its tail.
+                let window = window_items(ses);
+                let rel = idx.checked_sub(window_from(ses));
+                if rel.is_some_and(|r| assistant_run_last(window, r)) {
                     // Tool count inside this run, for the meta tail.
                     let mut tools = 0usize;
-                    let mut i = idx;
+                    let mut i = rel.unwrap();
                     loop {
-                        if matches!(&ses.items[i], Item::Tool { .. }) {
+                        if matches!(&window[i], Item::Tool { .. }) {
                             tools += 1;
                         }
-                        if i == 0 || assistant_run_start(&ses.items, i) {
+                        if i == 0 || assistant_run_start(window, i) {
                             break;
                         }
                         i -= 1;
@@ -7093,7 +7360,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .motion(motion::REFLOW)
                 .transition(enter_rise())
                 .enter_in_instant()
-                .enter_delay((idx % 5) as f32 * 0.03)
+                .enter_delay((window_rel_idx(ses, idx) % 5) as f32 * 0.03)
                 .child(
                     row()
                         .key(format!("relay-divider/{key}"))
@@ -11465,20 +11732,29 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .map(|approval| approval.call.clone())
             .filter(|call| !call.is_empty())
             .collect();
-        let ranges = tool_activity_ranges(&x.items, &approval_calls);
+        // Transcript window: only `items[visible_from..]` builds rows.
+        // Ranges/avatar scans run over that slice (window-relative);
+        // group/step views still receive absolute indices into `x.items`.
+        let vis = window_from(x);
+        let window = &x.items[vis..];
+        let ranges = tool_activity_ranges(window, &approval_calls);
         let range_by_start: HashMap<usize, (usize, usize)> =
             ranges.iter().map(|range| (range.0, *range)).collect();
         // Latest working avatar (design §3): the wot's face once, before
         // the latest run (or before the thinking row while nothing has
         // answered yet). Older runs carry no face.
-        let run_start = latest_run_start(&x.items);
+        let run_start = latest_run_start(window);
         let working = x.status == "running";
         // The face acts out the session's real activity (Expr).
         let face_expr = session_expr(x);
         let chat_bot = s.bot(&x.bot);
-        let mut idx = 0usize;
-        while idx < x.items.len() {
-            if Some(idx) == run_start {
+        if vis > 0 {
+            stream_inner = stream_inner.child(load_earlier_view(&x.id));
+        }
+        let mut rel = 0usize;
+        while rel < window.len() {
+            let idx = vis + rel;
+            if Some(rel) == run_start {
                 stream_inner = stream_inner.child(latest_avatar_view(
                     chat_bot,
                     working,
@@ -11487,9 +11763,10 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     accent_hex,
                 ));
             }
-            if let Some(&(start, end)) = range_by_start.get(&idx) {
-                stream_inner = stream_inner.child(tool_group_view(s, x, start, end, accent_hex));
-                idx = end;
+            if let Some(&(start, end)) = range_by_start.get(&rel) {
+                stream_inner =
+                    stream_inner.child(tool_group_view(s, x, vis + start, vis + end, accent_hex));
+                rel = end;
                 continue;
             }
             let pending_approval = matches!(
@@ -11499,7 +11776,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             if !pending_approval {
                 stream_inner = stream_inner.child(message_view(s, x, &x.items[idx], idx));
             }
-            idx += 1;
+            rel += 1;
         }
         // Quiet action row under the latest finished run only.
         if run_start.is_some() && !working && x.status != "paused" {
@@ -18430,6 +18707,136 @@ mod tests {
     }
 
     #[test]
+    fn transcript_window_start_snaps_down_to_user_boundary() {
+        // Alternating user/assistant, 100 items: target 40 is a user item.
+        let alternating: Vec<Item> = (0..100)
+            .map(|i| {
+                if i % 2 == 0 {
+                    t_user(&format!("msg/u{i}"))
+                } else {
+                    t_asst(&format!("msg/a{i}"), "x")
+                }
+            })
+            .collect();
+        assert_eq!(transcript_window_start(&alternating, 60), 40);
+        // Target 40 is an assistant item: snap down to the user at 38 so
+        // the straddling turn stays whole (window holds 62 items).
+        let sparse: Vec<Item> = (0..100)
+            .map(|i| {
+                if [0usize, 38, 90].contains(&i) {
+                    t_user(&format!("msg/u{i}"))
+                } else {
+                    t_asst(&format!("msg/a{i}"), "x")
+                }
+            })
+            .collect();
+        assert_eq!(transcript_window_start(&sparse, 60), 38);
+        // No user items at all: full transcript renders.
+        let no_user: Vec<Item> = (0..100)
+            .map(|i| t_asst(&format!("msg/a{i}"), "x"))
+            .collect();
+        assert_eq!(transcript_window_start(&no_user, 60), 0);
+        // Already fits (exactly `keep`, fewer, empty): full.
+        assert_eq!(transcript_window_start(&alternating[..60], 60), 0);
+        assert_eq!(transcript_window_start(&alternating[..59], 60), 0);
+        assert_eq!(transcript_window_start(&[], 60), 0);
+    }
+
+    #[test]
+    fn expanded_window_start_steps_to_zero_and_stops() {
+        let alternating: Vec<Item> = (0..500)
+            .map(|i| {
+                if i % 2 == 0 {
+                    t_user(&format!("msg/u{i}"))
+                } else {
+                    t_asst(&format!("msg/a{i}"), "x")
+                }
+            })
+            .collect();
+        let mut from = transcript_window_start(&alternating, 60);
+        assert_eq!(from, 440);
+        while from > 0 {
+            let next = expanded_window_start(&alternating, from, 60);
+            assert!(next < from, "expand always progresses: {from} -> {next}");
+            from = next;
+        }
+        assert_eq!(from, 0);
+        assert_eq!(
+            expanded_window_start(&alternating, 0, 60),
+            0,
+            "0 is a fixed point"
+        );
+        assert_eq!(
+            expanded_window_start(&alternating, 40, 0),
+            40,
+            "a zero step never moves"
+        );
+        // Snap: from 100 the target 40 is an assistant item -> user at 38.
+        let sparse: Vec<Item> = (0..200)
+            .map(|i| {
+                if [0usize, 38, 90].contains(&i) {
+                    t_user(&format!("msg/u{i}"))
+                } else {
+                    t_asst(&format!("msg/a{i}"), "x")
+                }
+            })
+            .collect();
+        assert_eq!(expanded_window_start(&sparse, 100, 60), 38);
+        // No user at/before the target: expand reaches the top (0).
+        let late_user: Vec<Item> = (0..200)
+            .map(|i| {
+                if i == 90 {
+                    t_user("msg/u90")
+                } else {
+                    t_asst(&format!("msg/a{i}"), "x")
+                }
+            })
+            .collect();
+        assert_eq!(expanded_window_start(&late_user, 100, 60), 0);
+    }
+
+    #[test]
+    fn snapshot_fold_sets_the_transcript_window() {
+        use serde_json::json;
+        let mut s = demo_state();
+        let messages: Vec<serde_json::Value> = (0..250)
+            .flat_map(|i| {
+                [
+                    json!({"turn": format!("t{i}"), "role": "user", "text": "q"}),
+                    json!({"turn": format!("t{i}"), "role": "assistant", "text": "a"}),
+                ]
+            })
+            .collect();
+        apply_snapshot(
+            &mut s,
+            &json!({ "id": "demo-launch", "bot": "launch-bot", "status": "idle",
+                "messages": messages, "pending_approvals": [], "notices": [],
+                "pending_secrets": [], "queue": [] }),
+        );
+        let ses = s.session("demo-launch").expect("session");
+        assert_eq!(ses.items.len(), 500);
+        assert_eq!(
+            ses.visible_from, 440,
+            "snapshot snaps to the last user boundary at/before len-60"
+        );
+        assert!(
+            matches!(ses.items[ses.visible_from], Item::User { .. }),
+            "window starts on a user row"
+        );
+        // A short re-snapshot resets to the full transcript.
+        apply_snapshot(
+            &mut s,
+            &json!({ "id": "demo-launch", "bot": "launch-bot", "status": "idle",
+                "messages": [
+                    { "turn": "t1", "role": "user", "text": "hi" },
+                    { "turn": "t1", "role": "assistant", "text": "hello" }
+                ],
+                "pending_approvals": [], "notices": [], "pending_secrets": [], "queue": [] }),
+        );
+        assert_eq!(s.session("demo-launch").expect("session").visible_from, 0);
+    }
+
+    #[test]
     fn bottom_spacer_height_tiers() {
         // Measured viewport: spacer is viewport − the 56 px anchor gap.
         assert_eq!(bottom_spacer_height(Some(800.0)), 744.0);
@@ -18551,6 +18958,23 @@ mod tests {
         keyed_rect(r, BOTTOM_SPACER_KEY).expect("bottom spacer stays mounted")[3]
     }
 
+    /// Load a transcript of `pairs` exchanges into demo-launch behind the
+    /// client window (as `apply_snapshot` would leave it) and settle pinned.
+    fn load_windowed_a(r: &mut Runtime<State>, pairs: usize) {
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.items = long_transcript("a", pairs);
+                ses.visible_from = transcript_window_start(&ses.items, TRANSCRIPT_WINDOW_ITEMS);
+                ses.approvals.clear();
+                ses.secrets.clear();
+                ses.status = "idle".into();
+                ses.streaming_turn = None;
+            }
+            s.sel = Sel::Session("demo-launch".into());
+        });
+        scroll_frames(r);
+    }
+
     /// Load the long transcript into demo-launch and settle pinned.
     fn load_long_a(r: &mut Runtime<State>) {
         r.update(|s, _| {
@@ -18564,6 +18988,242 @@ mod tests {
             s.sel = Sel::Session("demo-launch".into());
         });
         scroll_frames(r);
+    }
+
+    #[test]
+    fn windowed_transcript_renders_sentinel_and_only_window_rows() {
+        let mut r = rt();
+        load_windowed_a(&mut r, 250); // 500 items; window starts at user u220
+        assert_eq!(
+            r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from,
+            440
+        );
+        assert!(
+            has_key(&r, "load-earlier/demo-launch"),
+            "sentinel pill mounted above the window"
+        );
+        assert!(has_key(&r, "urow/msg/a-u220"), "first window row mounted");
+        assert!(
+            !has_key(&r, "urow/msg/a-u219"),
+            "row just above the window is not built"
+        );
+        assert!(
+            !has_key(&r, "urow/msg/a-u0"),
+            "old rows are not built in the windowed view"
+        );
+        assert!(has_key(&r, "msg/a-a249"), "latest reply still mounted");
+
+        // One expand step (the sentinel pill's `on_press` calls this same
+        // `expand_earlier` with its Tx): the window walks back 60 items.
+        r.update(expand_earlier);
+        scroll_frames(&mut r);
+        assert_eq!(
+            r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from,
+            380
+        );
+        assert!(has_key(&r, "urow/msg/a-u219"), "earlier row now built");
+        assert!(has_key(&r, "urow/msg/a-u190"), "new first row built");
+        assert!(!has_key(&r, "urow/msg/a-u189"), "still above the window");
+        assert!(
+            has_key(&r, "load-earlier/demo-launch"),
+            "sentinel remains while earlier rows remain"
+        );
+
+        // Expanding to the top removes the sentinel and builds row zero.
+        for _ in 0..12 {
+            if r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from
+                == 0
+            {
+                break;
+            }
+            r.update(expand_earlier);
+            scroll_frames(&mut r);
+        }
+        assert_eq!(
+            r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from,
+            0
+        );
+        assert!(
+            !has_key(&r, "load-earlier/demo-launch"),
+            "sentinel absent at full transcript"
+        );
+        assert!(has_key(&r, "urow/msg/a-u0"), "first row built at full");
+    }
+
+    #[test]
+    fn expand_earlier_anchors_first_old_row_when_scrolled_up() {
+        let mut r = rt();
+        load_windowed_a(&mut r, 60); // 120 items; window starts at user u30
+        let key = "messages/demo-launch";
+        settle_frames(&mut r, 30);
+        assert_eq!(
+            r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from,
+            60
+        );
+        // Scroll up mid-transcript: stick detached, not at the bottom.
+        wheel_settled(&mut r, key, 400.0, 2);
+        let (mid, _) = scroll_y(&r, key);
+        let guard = guard_landing(&r, key);
+        assert!(
+            mid < guard - 100.0,
+            "scrolled up before expand: mid {mid}, guard {guard}"
+        );
+        let first_old = "urow/msg/a-u30";
+        assert!(has_key(&r, first_old), "first window row mounted");
+
+        r.update(expand_earlier);
+        // Bounded settle for the anchor glide: the previously-first row
+        // lands exactly the sentinel gap below the viewport top.
+        let mut landed = false;
+        for _ in 0..600 {
+            r.frame(1.0 / 60.0);
+            if let (Some(vp), Some(row)) = (keyed_rect(&r, key), keyed_rect(&r, first_old)) {
+                if (row[1] - (vp[1] + LOAD_EARLIER_ANCHOR_GAP)).abs() < 1.5 {
+                    landed = true;
+                    break;
+                }
+            }
+        }
+        assert!(landed, "anchor glide landed the first-old row");
+        let vp = keyed_rect(&r, key).expect("viewport");
+        let row = keyed_rect(&r, first_old).expect("first-old row");
+        assert!(
+            (row[1] - (vp[1] + LOAD_EARLIER_ANCHOR_GAP)).abs() < 1.5,
+            "first-old row preserved at viewport top + gap: row {row:?}, viewport {vp:?}"
+        );
+        assert_eq!(
+            r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from,
+            0,
+            "one 60-step from 60 reaches the top"
+        );
+    }
+
+    #[test]
+    fn expand_earlier_at_pinned_bottom_does_not_yank_viewport() {
+        let mut r = rt();
+        load_windowed_a(&mut r, 60);
+        let key = "messages/demo-launch";
+        settle_frames(&mut r, 30);
+        let (off0, _) = scroll_y(&r, key);
+        let guard0 = guard_landing(&r, key);
+        assert!(
+            (off0 - guard0).abs() < 4.0,
+            "pinned at the guard landing before expand: off {off0}, guard {guard0}"
+        );
+
+        r.update(expand_earlier);
+        scroll_frames(&mut r);
+        settle_frames(&mut r, 60);
+        assert_eq!(
+            r.state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from,
+            0
+        );
+        let (off1, _) = scroll_y(&r, key);
+        let guard1 = guard_landing(&r, key);
+        assert!(
+            (off1 - guard1).abs() < 4.0,
+            "expansion at the bottom followed stick-bottom, no anchor yank: off {off1}, guard {guard1}"
+        );
+        let vp = keyed_rect(&r, key).expect("viewport");
+        let last = keyed_rect(&r, "msg/a-a59").expect("latest reply");
+        assert!(
+            last[1] >= vp[1] - 1.0 && last[1] + last[3] <= vp[1] + vp[3] + 1.0,
+            "latest reply still in viewport after pinned expand: last {last:?}, viewport {vp:?}"
+        );
+        let first_old = keyed_rect(&r, "urow/msg/a-u30").expect("formerly-first row");
+        assert!(
+            first_old[1] + first_old[3] <= vp[1] + 1.0,
+            "formerly-first row stayed above the viewport (not anchored to top): row {first_old:?}, viewport {vp:?}"
+        );
+    }
+
+    #[test]
+    fn manual_scroll_to_top_auto_expands_window() {
+        let mut r = rt();
+        load_windowed_a(&mut r, 120); // 240 items; window starts at user u90
+        let key = "messages/demo-launch";
+        settle_frames(&mut r, 30);
+        let initial = r
+            .state
+            .session("demo-launch")
+            .expect("session")
+            .visible_from;
+        assert_eq!(initial, 180);
+        // Wheel up toward the top (bounded): the manual near-top trigger
+        // must expand at least one step without any pill press.
+        let mut expanded = false;
+        for _ in 0..60 {
+            wheel_settled(&mut r, key, 400.0, 1);
+            let now = r
+                .state
+                .session("demo-launch")
+                .expect("session")
+                .visible_from;
+            if now < initial {
+                expanded = true;
+                break;
+            }
+        }
+        assert!(expanded, "scrolling to the top auto-expanded the window");
+        let now = r
+            .state
+            .session("demo-launch")
+            .expect("session")
+            .visible_from;
+        assert_eq!(now, 120, "exactly one latched step per arrival at top");
+    }
+
+    #[test]
+    fn windowed_element_count_stays_flat_as_transcript_grows() {
+        fn counts(pairs: usize) -> (usize, usize) {
+            let mut r = rt();
+            load_windowed_a(&mut r, pairs);
+            let elements = r.elements();
+            let urows = elements
+                .iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("urow/msg/a-u"))
+                })
+                .count();
+            (elements.len(), urows)
+        }
+        let (small_total, small_urows) = counts(250); // 500 items
+        let (big_total, big_urows) = counts(1000); // 2000 items
+        assert_eq!(small_urows, 30, "500-item session builds one window");
+        assert_eq!(big_urows, 30, "2000-item session builds the same window");
+        assert!(
+            (big_total as i64 - small_total as i64).abs() < 300,
+            "built element count stays ~constant as the transcript grows: \
+             500 items -> {small_total} elements, 2000 items -> {big_total}"
+        );
+        assert!(
+            big_total < 4_000,
+            "2000-item session builds a window, not the transcript: {big_total} elements"
+        );
     }
 
     #[test]
