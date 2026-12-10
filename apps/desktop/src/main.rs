@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 use rune::tok::motion;
 use rune::{
     Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, Key, KeyEvent, LoopSpec, Mark, MarkRange,
-    PillStyle, Pixels, ScrollFade, ScrollSpec, Sequence, Span, TextEdit, TextStyle, Transition, Tx,
-    Waker, auto_grow, col, color, el, row, text, text_input,
+    PillStyle, Pixels, PointerEvent, ScrollFade, ScrollSpec, Sequence, Span, TextEdit, TextStyle,
+    Transition, Tx, Waker, auto_grow, col, color, el, row, text, text_input,
 };
 
 mod jobs_page;
@@ -7453,6 +7453,49 @@ fn settings_row(s: &State) -> El {
         .child(nav_icon(NavIcon::Chevron, "settings-chevron", TEXT3))
 }
 
+/// Expanded-set key for the chat-header overflow (`…`) menu. The
+/// relocated profile menu reuses this key (and `dismiss_keys_outside`
+/// below) rather than open-coding another literal.
+pub(crate) const HEADER_MENU_KEY: &str = "header-menu-open";
+
+/// Non-blocking outside-press dismissal for a popup card, on the
+/// kit's `El::on_any_press` observer (runs before the press's target
+/// actions and cannot cancel them, so a bot-row switch or composer
+/// focus under the press still happens): a press outside the card
+/// (`p.x`/`p.y` are card-local, `p.w`/`p.h` its size) and outside the
+/// caller's `exempt` trigger region runs `close`. Presses inside the
+/// card never close — item presses act and close themselves. The
+/// trigger region must be exempt: observers run before the trigger's
+/// own `on_press` toggle, so dismissing there would close-then-reopen.
+fn dismiss_outside<F, C>(el: El, exempt: F, close: C) -> El
+where
+    F: Fn(PointerEvent) -> bool + 'static,
+    C: Fn(&mut State) + 'static,
+{
+    el.on_any_press(move |s: &mut State, _btn, p, _tx| {
+        if p.x >= 0.0 && p.y >= 0.0 && p.x <= p.w && p.y <= p.h {
+            return;
+        }
+        if exempt(p) {
+            return;
+        }
+        close(s);
+    })
+}
+
+/// `dismiss_outside` for the common case: closing drops `keys` from
+/// `expanded`.
+fn dismiss_keys_outside<F>(el: El, exempt: F, keys: Vec<String>) -> El
+where
+    F: Fn(PointerEvent) -> bool + 'static,
+{
+    dismiss_outside(el, exempt, move |s: &mut State| {
+        for k in &keys {
+            s.expanded.remove(k);
+        }
+    })
+}
+
 /// Chat-header overflow menu (winner): one card of icon+label rows
 /// (Memory, Skills, MCP, Persona) separated by hairlines, POP-entering
 /// when the `…` button toggles it. Every press closes the menu and acts:
@@ -7495,7 +7538,7 @@ fn overflow_menu(persona_bot: &str) -> El {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .on_press(move |st: &mut State| {
-                    st.expanded.remove("header-menu-open");
+                    st.expanded.remove(HEADER_MENU_KEY);
                     match page {
                         Some(p) => st.page = p,
                         None => wot_admin::open_edit(st, &persona_bot),
@@ -7514,7 +7557,15 @@ fn overflow_menu(persona_bot: &str) -> El {
                 ),
         );
     }
-    menu
+    // Outside press closes (non-blocking: the press below still acts).
+    // The `…` trigger sits above the card's right edge (card right =
+    // button right, card top 64 vs button y12..44): exempt that strip
+    // so the button's own toggle is the only closer there.
+    dismiss_keys_outside(
+        menu,
+        |p: PointerEvent| p.x >= p.w - 32.0 && p.y < 0.0,
+        vec![HEADER_MENU_KEY.to_string()],
+    )
 }
 
 /// Expanded-set key for the floating centre-pill bot menu (closed by
@@ -8696,6 +8747,42 @@ fn composer_preview_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
 }
 
+/// App-root Esc fallback (kit `on_key_preview` on the root ancestor;
+/// previews run outermost-first, so this handler sees Esc before the
+/// innermost ones and must defer to them): while a more specific
+/// popup is open on the Chat page (models/usage panel, centre-bot
+/// menu, composer popup) it returns false and the innermost handler
+/// keeps its scoped meaning (models step-2 Esc=Back, centre search
+/// Esc closes, popup Esc dismisses). Otherwise it closes the topmost
+/// open header-menu / settings dropdown — page-aware priority: the
+/// visible page's popup first (settings dropdowns on Settings, the
+/// header menu elsewhere). Returns true = consumed.
+fn root_preview_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if !matches!(ev.key, Key::Escape) {
+        return false;
+    }
+    if s.page == Page::Chat
+        && (panel_is_open(s) || s.expanded.contains(CENTRE_BOT_MENU_KEY) || popup_open(s).is_some())
+    {
+        return false;
+    }
+    let settings_keys = [
+        settings_page::MODEL_MENU_OPEN,
+        settings_page::WOT_MENU_OPEN,
+        settings_page::EFFORT_MENU_OPEN,
+    ];
+    if s.page == Page::Settings {
+        if settings_keys.iter().any(|k| s.expanded.remove(*k)) {
+            return true;
+        }
+        return s.expanded.remove(HEADER_MENU_KEY);
+    }
+    if s.expanded.remove(HEADER_MENU_KEY) {
+        return true;
+    }
+    settings_keys.iter().any(|k| s.expanded.remove(*k))
+}
+
 /// Composer key interceptor (kit `text_input.on_key`): with the popup
 /// open, Up/Down move the selection, Enter accepts ONLY an
 /// arrow-made selection (plain Enter still sends via `on_submit`),
@@ -9052,6 +9139,19 @@ fn composer_popup(s: &State) -> Option<El> {
             }
         }
     }
+    // Outside press dismisses for this query (the Esc semantics,
+    // `popup_dismissed`), non-blocking. The composer field band below
+    // the card (8px gap + bar) is exempt: clicking into the field to
+    // place the caret keeps the popup, unlike a transcript press.
+    let dismissed = trigger_key(&open.query, open.kind);
+    let card = dismiss_outside(
+        card,
+        |p: PointerEvent| p.y > p.h && p.y <= p.h + 64.0 && p.x >= -200.0 && p.x <= p.w + 200.0,
+        move |st: &mut State| {
+            st.popup_dismissed = Some(dismissed.clone());
+            st.popup_sel = None;
+        },
+    );
     Some(
         row()
             .key("composer-popup-row")
@@ -9495,6 +9595,19 @@ fn models_panel(s: &State) -> Option<El> {
             .shrink()
             .min_w(0.0)
             .truncate(),
+    );
+    // Outside press closes both panels (non-blocking). The composer
+    // model label below the card is the trigger: the card is centred
+    // over the 720px composer, and the label's band is the composer's
+    // right portion (centre+60..centre+360, 8px gap + bar centre) —
+    // exempt so the label's own toggle press closes (see its
+    // `on_press`); presses on the field/left of the bar still close.
+    let card = dismiss_outside(
+        card,
+        |p: PointerEvent| {
+            p.y > p.h && p.y <= p.h + 56.0 && p.x >= p.w / 2.0 + 60.0 && p.x <= p.w / 2.0 + 360.0
+        },
+        close_panels,
     );
     Some(row().key("models-panel-row").w_full().center().child(card))
 }
@@ -10024,6 +10137,17 @@ fn usage_panel(s: &State) -> Option<El> {
     } else {
         card = card.child(usage_go_unavailable_row("Go usage unavailable"));
     }
+    // Outside press closes both panels (non-blocking), same exempt
+    // composer-model-label band below the card as `/models` (the card
+    // is centred over the composer); a label press then opens `/models`
+    // via its toggle, which closes this panel in `open_panel`.
+    let card = dismiss_outside(
+        card,
+        |p: PointerEvent| {
+            p.y > p.h && p.y <= p.h + 56.0 && p.x >= p.w / 2.0 + 60.0 && p.x <= p.w / 2.0 + 360.0
+        },
+        close_panels,
+    );
     Some(
         row().key("usage-panel-row").w_full().center().child(
             row()
@@ -10213,7 +10337,18 @@ fn centre_bot_pill(s: &State) -> Option<El> {
             }
             menu = menu.child(row_el);
         }
-        wrap = wrap.child(menu);
+        // Outside press closes (non-blocking). The pill trigger sits
+        // 6px above the card (32px pill + 6px margin): exempt the
+        // y<0 band so the pill's own toggle closes instead of the
+        // observer close-then-reopening.
+        wrap = wrap.child(dismiss_outside(
+            menu,
+            |p: PointerEvent| p.y < 0.0 && p.y >= -38.0,
+            |st: &mut State| {
+                close_centre_menu(st);
+                st.draft.focused = true;
+            },
+        ));
     }
     Some(wrap)
 }
@@ -10768,7 +10903,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     };
 
     let mut right_head = row().key("head-right").gap(8.0).center_y();
-    let menu_open = s.expanded.contains("header-menu-open");
+    let menu_open = s.expanded.contains(HEADER_MENU_KEY);
     let mut menu_slot = el().key("header-menu-slot").w_full().h(0.0);
     // Docked routines rail toggle: the monitor icon at the chat header's
     // right (reference "{Bot}'s computer"), also present on the Jobs page.
@@ -10825,7 +10960,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     },
                 ));
             }
-            let menu_toggle = "header-menu-open".to_string();
+            let menu_toggle = HEADER_MENU_KEY.to_string();
             right_head = right_head.child(
                 el().key("overflow-btn")
                     .role("button")
@@ -11568,7 +11703,18 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .preserve_focus_on_press(true)
-                .on_press(|st: &mut State| open_panel(st, MODELS_PANEL_KEY))
+                // Toggle (not open-only): the panel's outside-press
+                // observer exempts this label band, so pressing the
+                // label while `/models` is open closes it here instead
+                // of close-then-reopen; while `/usage` is open this
+                // opens `/models` (`open_panel` closes usage).
+                .on_press(|st: &mut State| {
+                    if st.expanded.contains(MODELS_PANEL_KEY) {
+                        close_panels(st);
+                    } else {
+                        open_panel(st, MODELS_PANEL_KEY);
+                    }
+                })
                 .shrink()
                 .child(
                     text(label_text)
@@ -11628,6 +11774,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .key("root")
         .w_full()
         .h_full()
+        .on_key_preview(root_preview_key)
         .fill(c(APP_BG))
         .child(side)
         .child(el().key("divider").w(1.0).h_full().fill(c(BORDER)))
@@ -14247,6 +14394,327 @@ mod tests {
         );
         assert!(r.find("header-menu").is_none(), "menu card gone");
         assert!(r.find("header-menu-row").is_none(), "pinned row gone");
+    }
+
+    #[test]
+    fn overflow_outside_press_dismisses_nonblocking_and_trigger_toggles() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        tap(&mut r, "overflow-btn");
+        assert!(
+            r.state.expanded.contains(HEADER_MENU_KEY),
+            "overflow press opens the menu"
+        );
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        // Press on the card's own padding: still open.
+        let card = rect_of(&r, "header-menu");
+        r.pointer_down(card[0] + 3.0, card[1] + 3.0);
+        r.pointer_up(card[0] + 3.0, card[1] + 3.0);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(HEADER_MENU_KEY),
+            "press inside the card keeps it open"
+        );
+        // Trigger press while open closes (no close-then-reopen), and
+        // pressing it again reopens.
+        tap(&mut r, "overflow-btn");
+        assert!(
+            !r.state.expanded.contains(HEADER_MENU_KEY),
+            "trigger press while open closes"
+        );
+        assert!(r.find("header-menu").is_none(), "card gone");
+        tap(&mut r, "overflow-btn");
+        assert!(
+            r.state.expanded.contains(HEADER_MENU_KEY),
+            "trigger press while closed reopens"
+        );
+        // Outside press on a sidebar bot row: the menu dismisses AND
+        // the row's own action still runs (non-blocking observer).
+        tap(&mut r, "botrow/data-bot");
+        assert!(
+            !r.state.expanded.contains(HEADER_MENU_KEY),
+            "outside press dismisses the menu"
+        );
+        assert!(
+            r.find("header-menu").is_none(),
+            "card gone after outside press"
+        );
+        assert_eq!(r.state.draft_bot, "data-bot", "target below still acted");
+    }
+
+    #[test]
+    fn root_escape_closes_header_menu_with_composer_focused() {
+        let mut r = rt();
+        r.frame(0.0);
+        focus_composer_via_pointer(&mut r);
+        let (x, y) = r.find("overflow-btn").expect("overflow button");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(HEADER_MENU_KEY),
+            "menu open before Escape"
+        );
+        // Return focus to the composer without a pointer press (an
+        // outside press would dismiss the menu first).
+        r.update(|_s, tx| tx.focus("composer", false));
+        r.frame(1.0 / 60.0);
+        composer_key(&mut r, Key::Escape);
+        assert!(
+            !r.state.expanded.contains(HEADER_MENU_KEY),
+            "root Escape fallback closes the header menu"
+        );
+        assert!(r.find("header-menu").is_none(), "card gone");
+        assert_eq!(
+            r.state.cur().unwrap().status,
+            "running",
+            "Escape was consumed by the menu, not the stop/recall fallback"
+        );
+    }
+
+    #[test]
+    fn centre_menu_outside_trigger_and_escape_in_draft() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        centre_menu_open_draft(&mut r);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        // Card padding press: still open.
+        let card = rect_of(&r, "centre-bot-menu");
+        r.pointer_down(card[0] + 3.0, card[1] + 3.0);
+        r.pointer_up(card[0] + 3.0, card[1] + 3.0);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "press inside the card keeps it open"
+        );
+        // Outside press (empty header strip): closes.
+        r.pointer_down(600.0, 28.0);
+        r.pointer_up(600.0, 28.0);
+        r.frame(1.0 / 60.0);
+        assert!(
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "outside press closes the centre menu"
+        );
+        // Trigger press while open closes without reopening; again reopens.
+        tap(&mut r, "centre-bot-pill");
+        assert!(
+            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "pill press reopens"
+        );
+        tap(&mut r, "centre-bot-pill");
+        assert!(
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "pill press while open closes (no reopen)"
+        );
+        // Esc in the search field still closes (innermost handler).
+        tap(&mut r, "centre-bot-pill");
+        centre_key(&mut r, Key::Escape);
+        assert!(
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "search-field Escape closes"
+        );
+        assert!(r.state.draft.focused, "composer regains focus");
+    }
+
+    #[test]
+    fn settings_dropdown_outside_trigger_and_escape() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+            s.expanded.insert("settings-rail/sel/Basics".to_string());
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        r.update(|s, _| {
+            s.settings.default_model.text = "kimi-k3".to_string();
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        tap(&mut r, "settings-val-model");
+        assert!(
+            r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
+            "pill press opens the model dropdown"
+        );
+        assert!(r.find("settings-model-menu").is_some(), "menu card mounted");
+        // Card padding press: still open.
+        let card = rect_of(&r, "settings-model-menu");
+        r.pointer_down(card[0] + 3.0, card[1] + 3.0);
+        r.pointer_up(card[0] + 3.0, card[1] + 3.0);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
+            "press inside the card keeps it open"
+        );
+        // Pill press while open closes (exempt band + toggle, no reopen).
+        tap(&mut r, "settings-val-model");
+        assert!(
+            !r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
+            "pill press while open closes"
+        );
+        // Root Esc fallback closes it: the handler itself (the
+        // runtime dispatch through a focused ancestor is proven by
+        // `root_escape_closes_header_menu_with_composer_focused`;
+        // the settings pill does not take kit focus on tap here).
+        tap(&mut r, "settings-val-model");
+        assert!(
+            r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
+            "dropdown reopened"
+        );
+        let mut tx = Tx::default();
+        let consumed = root_preview_key(
+            &mut r.state,
+            &rune::KeyEvent {
+                key: Key::Escape,
+                mods: rune::Mods::default(),
+            },
+            &mut tx,
+        );
+        assert!(consumed, "root Esc consumes for a settings dropdown");
+        assert!(
+            !r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
+            "root Escape closes the settings dropdown"
+        );
+        // Outside press on a sidebar bot row dismisses and still acts.
+        tap(&mut r, "settings-val-model");
+        tap(&mut r, "botrow/data-bot");
+        assert!(
+            !r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
+            "outside press dismisses the dropdown"
+        );
+        assert_eq!(r.state.draft_bot, "data-bot", "target below still acted");
+    }
+
+    #[test]
+    fn models_panel_label_toggle_and_outside_press_and_usage_outside() {
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        fn settle(r: &mut Runtime<State>) {
+            for _ in 0..30 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.draft_model = Some("kimi-k3".to_string());
+            open_panel(s, MODELS_PANEL_KEY);
+        });
+        settle(&mut r);
+        assert!(panel_is_open(&r.state), "models panel open");
+        assert!(
+            r.find("composer-model-label").is_some(),
+            "model label rendered"
+        );
+        // Label press while open closes via its toggle (observer
+        // exempts the label band — no close-then-reopen).
+        tap(&mut r, "composer-model-label");
+        settle(&mut r);
+        assert!(!panel_is_open(&r.state), "label press while open closes");
+        tap(&mut r, "composer-model-label");
+        settle(&mut r);
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "label press while closed reopens"
+        );
+        // Outside press on a sidebar bot row dismisses and still acts.
+        tap(&mut r, "botrow/data-bot");
+        assert!(!panel_is_open(&r.state), "outside press closes the panel");
+        assert_eq!(r.state.draft_bot, "data-bot", "target below still acted");
+        // Usage panel: same observer treatment.
+        r.update(|s, _| open_panel(s, USAGE_PANEL_KEY));
+        settle(&mut r);
+        assert!(
+            r.state.expanded.contains(USAGE_PANEL_KEY),
+            "usage panel open"
+        );
+        r.pointer_down(600.0, 28.0);
+        r.pointer_up(600.0, 28.0);
+        r.frame(1.0 / 60.0);
+        assert!(!panel_is_open(&r.state), "outside press closes usage panel");
+    }
+
+    #[test]
+    fn composer_popup_outside_press_dismisses_field_band_exempt() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        composer_type(&mut r, "/");
+        assert!(popup_open(&r.state).is_some(), "slash popup open");
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("slash-popup").is_some(), "popup card mounted");
+        // Pressing into the composer field (field band below the
+        // card) keeps the popup.
+        let (x, y) = r.find("composer").expect("composer field");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            popup_open(&r.state).is_some(),
+            "field press keeps the popup open"
+        );
+        // Outside press dismisses for this query (Esc semantics).
+        r.pointer_down(600.0, 28.0);
+        r.pointer_up(600.0, 28.0);
+        r.frame(1.0 / 60.0);
+        assert!(popup_open(&r.state).is_none(), "outside press dismisses");
+        assert_eq!(
+            r.state.popup_dismissed.as_deref(),
+            Some("c:"),
+            "dismissed for the current trigger query"
+        );
+        assert_eq!(r.state.draft.text, "/", "draft text untouched");
     }
 
     /// Open the centre-bot menu in draft state via a real pill press.
