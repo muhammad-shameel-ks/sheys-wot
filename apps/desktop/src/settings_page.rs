@@ -238,6 +238,21 @@ pub struct SettingsState {
     pub embeddings_url: TextEdit,
     pub embeddings_model: TextEdit,
     pub embeddings_api_key_env: TextEdit,
+    /// Dedicated max-run-tokens text (S23): the committed mirror of
+    /// `guard_max_run_tokens.text`, synced on load, blur, revert and save.
+    /// While the field is being typed in, the `TextEdit` is the live source
+    /// and this holds the last committed (comma-grouped) text; the pure
+    /// [`parse_tokens`] strips commas, so either form parses identically.
+    pub max_run_tokens_text: String,
+    /// True after a blur or a save attempt left the tokens field invalid;
+    /// drives the red helper text and error border until the next valid blur.
+    pub tokens_error: bool,
+    /// Bumped on every invalid blur/save so the field remounts (new key)
+    /// and its shake sequence replays; only on invalid submit/edit-exit.
+    pub tokens_shake: u64,
+    /// True only inside the synchronous save handler (set, save, cleared),
+    /// so the footer can show the Saving… state if a frame lands mid-save.
+    pub saving: bool,
     pub status: String,
     /// Render `status` red (load/save/validation errors) instead of muted.
     pub status_error: bool,
@@ -265,6 +280,10 @@ impl Default for SettingsState {
             embeddings_url: TextEdit::new(""),
             embeddings_model: TextEdit::new(""),
             embeddings_api_key_env: TextEdit::new(""),
+            max_run_tokens_text: String::new(),
+            tokens_error: false,
+            tokens_shake: 0,
+            saving: false,
             status: String::new(),
             status_error: false,
             saved_flash: false,
@@ -278,10 +297,10 @@ fn fill_settings(st: &mut SettingsState, f: &SettingsFields) {
     st.default_mode = f.default_mode.clone();
     st.passive_learning = f.passive_learning;
     st.guard_stuck = f.guard_stuck;
-    st.guard_max_run_tokens.text = f
-        .guard_max_run_tokens
-        .map(|n| n.to_string())
-        .unwrap_or_default();
+    st.guard_max_run_tokens.text = format_opt_tokens(f.guard_max_run_tokens);
+    st.max_run_tokens_text = st.guard_max_run_tokens.text.clone();
+    st.tokens_error = false;
+    st.saving = false;
     st.compaction_enabled = f.compaction_enabled;
     st.compaction_method = f.compaction_method.clone();
     st.compaction_window.text = f
@@ -295,6 +314,36 @@ fn fill_settings(st: &mut SettingsState, f: &SettingsFields) {
     st.embeddings_url.text = f.embeddings_url.clone();
     st.embeddings_model.text = f.embeddings_model.clone();
     st.embeddings_api_key_env.text = f.embeddings_api_key_env.clone();
+}
+
+/// Parse the dedicated max-run-tokens text (S23): commas and whitespace
+/// are grouping noise (`120,000` == `120000`); empty means no cap. Pure so
+/// the blur formatting, the save validation and the tests share one rule.
+pub(crate) fn parse_tokens(text: &str) -> Result<Option<u64>, String> {
+    parse_opt_u64(
+        &text
+            .chars()
+            .filter(|c| *c != ',' && !c.is_whitespace())
+            .collect::<String>(),
+        "Max run tokens",
+    )
+}
+
+/// Comma-group a token count for display (`120000` -> `120,000`).
+pub(crate) fn format_tokens(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_opt_tokens(n: Option<u64>) -> String {
+    n.map(format_tokens).unwrap_or_default()
 }
 
 fn parse_opt_u64(text: &str, name: &str) -> Result<Option<u64>, String> {
@@ -315,7 +364,7 @@ fn fields_from_state(s: &State) -> Result<SettingsFields, String> {
         default_mode: st.default_mode.clone(),
         passive_learning: st.passive_learning,
         guard_stuck: st.guard_stuck,
-        guard_max_run_tokens: parse_opt_u64(&st.guard_max_run_tokens.text, "Max run tokens")?,
+        guard_max_run_tokens: parse_tokens(&st.guard_max_run_tokens.text)?,
         compaction_enabled: st.compaction_enabled,
         compaction_method: st.compaction_method.clone(),
         compaction_window: parse_opt_u64(&st.compaction_window.text, "Context window")?,
@@ -397,6 +446,10 @@ fn save_settings(s: &mut State) {
     match write(&path, &new_doc) {
         Ok(()) => {
             s.settings.doc = new_doc;
+            // Re-fill from what was written so the fields show the trimmed,
+            // comma-grouped saved values and dirty compares clean.
+            let saved = fields_from_doc(&s.settings.doc);
+            fill_settings(&mut s.settings, &saved);
             s.settings.saved_flash = true;
             s.settings.status.clear();
             s.settings.status_error = false;
@@ -407,6 +460,50 @@ fn save_settings(s: &mut State) {
             s.settings.saved_flash = false;
         }
     }
+}
+
+/// True when the form differs from the loaded document. An unparseable
+/// numeric field counts as dirty (it must be fixed or reverted). The
+/// default wot is daemon-owned and applies immediately, so it is not
+/// part of the dirty check.
+fn is_dirty(s: &State) -> bool {
+    match fields_from_state(s) {
+        Ok(f) => f != fields_from_doc(&s.settings.doc),
+        Err(_) => true,
+    }
+}
+
+/// Footer Save press: validate the dedicated tokens field first (invalid
+/// sets the field error and shakes it, writing nothing), then run the
+/// synchronous save between the saving flag being set and cleared.
+fn save_flow(s: &mut State) {
+    if s.settings.saving || !is_dirty(s) {
+        return;
+    }
+    s.settings.max_run_tokens_text = s.settings.guard_max_run_tokens.text.clone();
+    if parse_tokens(&s.settings.max_run_tokens_text).is_err() {
+        s.settings.tokens_error = true;
+        s.settings.tokens_shake = s.settings.tokens_shake.wrapping_add(1);
+        s.settings.status =
+            "Max run tokens must be a whole number, or empty to remove the cap.".to_string();
+        s.settings.status_error = true;
+        s.settings.saved_flash = false;
+        return;
+    }
+    s.settings.tokens_error = false;
+    s.settings.saving = true;
+    save_settings(s);
+    s.settings.saving = false;
+}
+
+/// Footer Revert press: restore the loaded document's values into every
+/// field and clear load/save status and the tokens error.
+fn revert_settings(s: &mut State) {
+    let doc = s.settings.doc.clone();
+    fill_settings(&mut s.settings, &fields_from_doc(&doc));
+    s.settings.status.clear();
+    s.settings.status_error = false;
+    s.settings.saved_flash = false;
 }
 
 // ---------------------------------------------------------------- setters
@@ -431,28 +528,21 @@ fn set_mode(s: &mut State, v: &str) {
     };
 }
 
-fn set_passive(s: &mut State, v: &str) {
+/// Switch setters: on maps to `None` (the built-in default), off to
+/// `Some(false)`, exactly as the old On/Off segments stored it.
+fn set_passive_on(s: &mut State, on: bool) {
     touched(s);
-    s.settings.passive_learning = match v {
-        "off" => Some(false),
-        _ => None,
-    };
+    s.settings.passive_learning = if on { None } else { Some(false) };
 }
 
-fn set_guard_stuck(s: &mut State, v: &str) {
+fn set_guard_stuck_on(s: &mut State, on: bool) {
     touched(s);
-    s.settings.guard_stuck = match v {
-        "off" => Some(false),
-        _ => None,
-    };
+    s.settings.guard_stuck = if on { None } else { Some(false) };
 }
 
-fn set_compaction_enabled(s: &mut State, v: &str) {
+fn set_compaction_enabled_on(s: &mut State, on: bool) {
     touched(s);
-    s.settings.compaction_enabled = match v {
-        "off" => Some(false),
-        _ => None,
-    };
+    s.settings.compaction_enabled = if on { None } else { Some(false) };
 }
 
 fn set_compaction_method(s: &mut State, v: &str) {
@@ -463,12 +553,9 @@ fn set_compaction_method(s: &mut State, v: &str) {
     };
 }
 
-fn set_precompact(s: &mut State, v: &str) {
+fn set_precompact_on(s: &mut State, on: bool) {
     touched(s);
-    s.settings.compaction_precompact = match v {
-        "off" => Some(false),
-        _ => None,
-    };
+    s.settings.compaction_precompact = if on { None } else { Some(false) };
 }
 
 fn set_snap_scale(s: &mut State, v: &str) {
@@ -489,535 +576,1169 @@ fn set_vision(s: &mut State, v: &str) {
 }
 
 // ---------------------------------------------------------------- view pieces
+//
+// Settings A winner (round7 8.1) ported onto the real fields:
+// - 200px rail with drawn-shape 16px icons; selecting a rail item filters
+//   the pane to its group (General shows the Basics group + Global prompt,
+//   Basics shows just Basics, the rest show their own group).
+// - Matched-pill segmented controls, label-above dropdown pills with a
+//   floating popover menu, neutral switches on `super::SWITCH_ON_TRACK`,
+//   hairline groups, and a pinned footer save bar (status / Revert / Save).
 
-fn card_shell(key: &str, idx: usize) -> El {
-    col()
+const RAIL_LABELS: [&str; 6] = [
+    "General",
+    "Basics",
+    "Learning",
+    "Guard",
+    "Compaction",
+    "Embeddings",
+];
+
+const MODEL_MENU_OPEN: &str = "settings/model-menu/open";
+const WOT_MENU_OPEN: &str = "settings/wot-menu/open";
+
+fn wrap(key: &str, s: &str) -> El {
+    rich_text(s, c(TEXT3), body(13.0, 400.0)).key(key.to_string())
+}
+
+fn hairline(key: &str) -> El {
+    el().key(key.to_string()).w_full().h(1.0).fill(c(BORDER))
+}
+
+fn toggle_expanded(s: &mut State, key: &str) {
+    if !s.expanded.remove(key) {
+        s.expanded.insert(key.to_string());
+    }
+}
+
+/// Segment option lists with exactly one active entry per stored value
+/// (pure, so the mapping is unit-testable). `None` means the built-in
+/// default: effort auto, mode ask, method auto, vision auto, snap scale 2.
+fn effort_segments(v: Option<&str>) -> [(&'static str, &'static str, bool); 4] {
+    [
+        ("auto", "Auto", v.is_none()),
+        ("low", "Low", v == Some("low")),
+        ("medium", "Medium", v == Some("medium")),
+        ("high", "High", v == Some("high")),
+    ]
+}
+
+fn mode_segments(v: Option<&str>) -> [(&'static str, &'static str, bool); 3] {
+    [
+        ("ask", "Ask", v.is_none() || v == Some("ask")),
+        ("auto", "Auto", v == Some("auto")),
+        ("yolo", "Yolo", v == Some("yolo")),
+    ]
+}
+
+fn method_segments(v: Option<&str>) -> [(&'static str, &'static str, bool); 3] {
+    [
+        ("auto", "Auto", v.is_none() || v == Some("auto")),
+        ("summary", "Summary", v == Some("summary")),
+        ("snap", "Snap", v == Some("snap")),
+    ]
+}
+
+fn vision_segments(v: Option<bool>) -> [(&'static str, &'static str, bool); 3] {
+    [
+        ("auto", "Auto", v.is_none()),
+        ("on", "On", v == Some(true)),
+        ("off", "Off", v == Some(false)),
+    ]
+}
+
+fn snap_scale_segments(v: Option<u64>) -> [(&'static str, &'static str, bool); 2] {
+    [("1", "1×", v == Some(1)), ("2", "2×", v != Some(1))]
+}
+
+/// Model options for the Default-model pill. When the daemon has given
+/// us a list (`State.models`, empty today — the protocol has no
+/// list-models op yet), the menu is that list (plus the currently-set
+/// model first, so a custom saved value stays selectable). While the
+/// list is empty, fall back to the currently-set model plus the two
+/// known fallbacks; new custom names still cannot be typed either way.
+fn model_options(current: &str, known: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let cur = current.trim();
+    if !cur.is_empty() {
+        out.push(cur.to_string());
+    }
+    let push = |m: &str, out: &mut Vec<String>| {
+        if !m.is_empty() && !out.iter().any(|x| x == m) {
+            out.push(m.to_string());
+        }
+    };
+    if known.is_empty() {
+        for m in ["kimi-k3", "deepseek-v4.1-flash"] {
+            push(m, &mut out);
+        }
+    } else {
+        for m in known {
+            push(m.trim(), &mut out);
+        }
+    }
+    out
+}
+
+fn model_display(current: &str) -> String {
+    let cur = current.trim();
+    if cur.is_empty() {
+        "kimi-k3".to_string()
+    } else {
+        cur.to_string()
+    }
+}
+
+/// Drawn chevron in a 16x16 slot; the slot wrapper rotates on SNAP.
+fn chevron_icon(key: &str, open: bool, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .rotate(if open { std::f32::consts::PI } else { 0.0 })
+        .motion(motion::SNAP)
+        .child(
+            el().key(format!("{key}/arm-l"))
+                .absolute(0.0, 5.0)
+                .size(9.0, 2.0)
+                .radius(1.0)
+                .fill(c(colour))
+                .rotate(0.785),
+        )
+        .child(
+            el().key(format!("{key}/arm-r"))
+                .absolute(7.0, 5.0)
+                .size(9.0, 2.0)
+                .radius(1.0)
+                .fill(c(colour))
+                .rotate(-0.785),
+        )
+}
+
+/// Drawn check in a 16x16 slot (no text glyph).
+fn check_icon(key: &str, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .transition(enter_snap())
+        .child(
+            el().key(format!("{key}/tick-a"))
+                .absolute(1.0, 8.0)
+                .size(6.0, 2.0)
+                .radius(1.0)
+                .fill(c(colour))
+                .rotate(0.785),
+        )
+        .child(
+            el().key(format!("{key}/tick-b"))
+                .absolute(5.0, 4.5)
+                .size(11.0, 2.0)
+                .radius(1.0)
+                .fill(c(colour))
+                .rotate(-0.785),
+        )
+}
+
+/// Label-above dropdown pill: outlined h36 pill, value left (truncates
+/// before the chevron), chevron pinned right. Press toggles `toggle_key`
+/// in `expanded` (pressing again closes); when open, `menu` floats
+/// absolutely 4px under the pill at pill width. Disabled pills are plain.
+#[allow(clippy::too_many_arguments)]
+fn dropdown_pill(
+    key: &str,
+    field: &str,
+    value: &str,
+    leading: Option<El>,
+    toggle_key: &str,
+    open: bool,
+    enabled: bool,
+    menu: Option<El>,
+) -> El {
+    let toggle_key = toggle_key.to_string();
+    let mut inner = row()
+        .key(format!("{key}/inner"))
+        .w_full()
+        .center_y()
+        .gap(8.0);
+    if let Some(blob) = leading {
+        inner = inner.child(blob);
+    }
+    inner = inner
+        .child(
+            text(value.to_string())
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+                .font(body(13.5, 500.0))
+                .color(c(if enabled { TEXT } else { TEXT3 })),
+        )
+        .child(chevron_icon(
+            &format!("{key}/chev"),
+            open,
+            if enabled { TEXT3 } else { BORDER3 },
+        ));
+    let mut pill = el()
         .key(key.to_string())
         .w_full()
+        .h(36.0)
+        .px(12.0)
+        .center_y()
         .radius(18.0)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
-        .px(18.0)
-        .py(16.0)
-        .gap(12.0)
-        .transition(enter_snap())
-        .enter_in_instant()
-        .enter_delay(idx as f32 * 0.04)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2));
+    if enabled {
+        pill = pill
+            .role("button")
+            .label(format!("{field}, currently {value}"))
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .on_press(move |st: &mut State| toggle_expanded(st, &toggle_key));
+    }
+    let pill = pill.child(inner);
+    let mut wrap_el = el().key(format!("{key}/wrap")).w_full().child(pill);
+    if open && enabled {
+        if let Some(menu) = menu {
+            wrap_el = wrap_el.child(menu.absolute(0.0, 40.0));
+        }
+    }
+    wrap_el
 }
 
-fn section_label(t: &str) -> El {
-    text(t.to_uppercase())
-        .key(format!("settings-label/{t}"))
-        .font(body(11.0, 600.0))
-        .color(c(MUTED))
-}
-
-fn labelled(key: &str, title: &str, help: &str, control: El) -> El {
-    col()
+fn menu_option(
+    key: &str,
+    label: &str,
+    selected: bool,
+    value: &str,
+    pick: fn(&mut State, &str),
+    close_key: &str,
+) -> El {
+    let value = value.to_string();
+    let close_key = close_key.to_string();
+    let mut opt = el()
         .key(key.to_string())
+        .role("button")
+        .label(label.to_string())
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .center_y()
+        .radius(8.0)
+        .hover_fill(c(BUBBLE_BOT))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .on_press(move |st: &mut State| {
+            pick(st, &value);
+            st.expanded.remove(&close_key);
+        });
+    if selected {
+        opt = opt.fill(c(BUBBLE_BOT));
+    }
+    let mut inner = row()
+        .key(format!("{key}/inner"))
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(label.to_string())
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+                .font(body(13.0, if selected { 600.0 } else { 500.0 }))
+                .color(c(if selected { TEXT } else { TEXT2 })),
+        );
+    if selected {
+        inner = inner.child(check_icon(&format!("{key}/check"), TEXT));
+    }
+    opt.child(inner)
+}
+
+/// Floating pill menu: raised SURFACE2 card, radius 12, hairline border.
+fn dropdown_menu(
+    key: &str,
+    options: &[(String, String)],
+    selected: &str,
+    pick: fn(&mut State, &str),
+    close_key: &str,
+) -> El {
+    let mut menu = col()
+        .key(key.to_string())
+        .w_full()
+        .radius(12.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .px(6.0)
+        .py(6.0)
+        .gap(2.0)
+        .transition(enter_snap());
+    for (i, (value, label)) in options.iter().enumerate() {
+        menu = menu.child(menu_option(
+            &format!("{key}/opt-{i}"),
+            label,
+            value == selected,
+            value,
+            pick,
+            close_key,
+        ));
+    }
+    menu
+}
+
+fn pick_model(s: &mut State, v: &str) {
+    touched(s);
+    s.settings.default_model.text = v.to_string();
+}
+
+fn pick_wot(s: &mut State, v: &str) {
+    s.settings.saved_flash = false;
+    let ok = send_op(
+        s,
+        serde_json::json!({ "type": "set_default_bot", "bot": v }),
+    );
+    if ok {
+        s.settings.status = format!("Default wot set to {}", prettify(v));
+    } else {
+        s.settings.status = "Couldn't reach wotd — the default wot is unchanged.".to_string();
+    }
+    s.settings.status_error = !ok;
+}
+
+/// Full-width matched-pill segmented track: one raised pill (keyed
+/// `{key}/selection`, SNAP) flies to the active segment; labels tween.
+fn segmented(
+    key: &str,
+    options: &[(&'static str, &'static str, bool)],
+    setter: fn(&mut State, &str),
+) -> El {
+    let mut track = row()
+        .key(key.to_string())
+        .w_full()
+        .h(36.0)
+        .px(3.0)
+        .center_y()
+        .gap(4.0)
+        .radius(18.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER));
+    for (i, (value, label, active)) in options.iter().enumerate() {
+        let (v, l, selected) = (*value, *label, *active);
+        let mut seg = el()
+            .key(format!("{key}/seg-{i}"))
+            .role("button")
+            .label(l.to_string())
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(30.0)
+            .center()
+            .radius(15.0)
+            .hover_fill(c(if selected { BORDER3 } else { BUBBLE_BOT }))
+            .motion(motion::SNAP)
+            .on_press(move |st: &mut State| setter(st, v));
+        if selected {
+            seg = seg.child(
+                el().key("sel-pill")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .radius(15.0)
+                    .fill(c(BUBBLE_BOT))
+                    .matched(format!("{key}/selection"))
+                    .matched_motion(motion::SNAP),
+            );
+        }
+        track = track.child(
+            seg.child(
+                text(l.to_string())
+                    .font(body(13.0, if selected { 600.0 } else { 500.0 }))
+                    .color(c(if selected { TEXT } else { TEXT3 }))
+                    .motion(motion::SNAP),
+            ),
+        );
+    }
+    track
+}
+
+/// Neutral switch: ON track `super::SWITCH_ON_TRACK` (+hover), OFF
+/// `SURFACE2`, white thumb both states, MORPH absolute-x thumb slide.
+fn switch(key: &str, label: &str, on: bool, setter: fn(&mut State, bool)) -> El {
+    let mut track = el()
+        .key(key.to_string())
+        .role("button")
+        .label(format!("{label}, {}", if on { "on" } else { "off" }))
+        .w(46.0)
+        .h(26.0)
+        .radius(13.0)
+        .fill(c(if on { super::SWITCH_ON_TRACK } else { SURFACE2 }))
+        .border(1.0, c(if on { super::SWITCH_ON_TRACK } else { BORDER2 }))
+        .hover_fill(c(if on {
+            super::SWITCH_ON_TRACK_HOVER
+        } else {
+            BUBBLE_BOT
+        }))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::MORPH)
+        .on_press(move |st: &mut State| setter(st, !on));
+    if on {
+        track = track.child(
+            el().key(format!("{key}/rim"))
+                .absolute(6.0, 1.0)
+                .size(34.0, 1.0)
+                .radius(0.5)
+                .fill(c(TEXT2)),
+        );
+    }
+    track.child(
+        el().key(format!("{key}/thumb"))
+            .absolute(if on { 23.0 } else { 3.0 }, 3.0)
+            .size(20.0, 20.0)
+            .radius(10.0)
+            .gradient(c(TEXT), c(TEXT2))
+            .border(1.0, c(BORDER2))
+            .motion(motion::MORPH),
+    )
+}
+
+/// Drawn-shape 16px rail icon in a fixed slot; `bg` paints holes/knobs so
+/// they read against the row fill behind them.
+fn rail_icon(key: &str, kind: &str, colour: &str, bg: &str) -> El {
+    let mut slot = el().key(key.to_string()).size(16.0, 16.0).shrink();
+    match kind {
+        "gear" => {
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let cx = 8.0 + 6.0 * a.sin();
+                let cy = 8.0 - 6.0 * a.cos();
+                slot = slot.child(
+                    el().key(format!("{key}/tooth-{i}"))
+                        .absolute(cx - 1.75, cy - 1.5)
+                        .size(3.5, 3.0)
+                        .radius(0.75)
+                        .fill(c(colour))
+                        .rotate(a),
+                );
+            }
+            slot = slot
+                .child(
+                    el().key(format!("{key}/hub"))
+                        .absolute(3.0, 3.0)
+                        .size(10.0, 10.0)
+                        .radius(5.0)
+                        .fill(c(colour)),
+                )
+                .child(
+                    el().key(format!("{key}/hole"))
+                        .absolute(6.5, 6.5)
+                        .size(3.0, 3.0)
+                        .radius(1.5)
+                        .fill(c(bg)),
+                );
+        }
+        "sliders" => {
+            for (i, (y, cx)) in [(3.0, 5.0), (7.0, 11.0), (11.0, 8.0)].iter().enumerate() {
+                slot = slot.child(
+                    el().key(format!("{key}/bar-{i}"))
+                        .absolute(2.0, *y)
+                        .size(12.0, 2.0)
+                        .radius(1.0)
+                        .fill(c(colour)),
+                );
+                slot = slot.child(
+                    el().key(format!("{key}/knob-{i}"))
+                        .absolute(cx - 2.5, y - 1.5)
+                        .size(5.0, 5.0)
+                        .radius(2.5)
+                        .fill(c(bg))
+                        .border(1.5, c(colour)),
+                );
+            }
+        }
+        "book" => {
+            slot = slot
+                .child(
+                    el().key(format!("{key}/cover"))
+                        .absolute(3.0, 2.0)
+                        .size(10.0, 12.0)
+                        .radius(2.0)
+                        .border(2.0, c(colour)),
+                )
+                .child(
+                    el().key(format!("{key}/spine"))
+                        .absolute(3.0, 2.0)
+                        .size(2.0, 12.0)
+                        .radius(1.0)
+                        .fill(c(colour)),
+                )
+                .child(
+                    el().key(format!("{key}/line-0"))
+                        .absolute(6.0, 6.0)
+                        .size(5.0, 2.0)
+                        .radius(1.0)
+                        .fill(c(colour)),
+                )
+                .child(
+                    el().key(format!("{key}/line-1"))
+                        .absolute(6.0, 9.5)
+                        .size(3.5, 2.0)
+                        .radius(1.0)
+                        .fill(c(colour)),
+                );
+        }
+        "shield" => {
+            slot = slot
+                .child(
+                    el().key(format!("{key}/point"))
+                        .absolute(4.5, 6.5)
+                        .size(7.0, 7.0)
+                        .radius(1.5)
+                        .fill(c(colour))
+                        .rotate(std::f32::consts::FRAC_PI_4),
+                )
+                .child(
+                    el().key(format!("{key}/face"))
+                        .absolute(3.0, 1.0)
+                        .size(10.0, 8.0)
+                        .radius(2.0)
+                        .fill(c(colour)),
+                )
+                .child(
+                    el().key(format!("{key}/mark"))
+                        .absolute(6.5, 5.5)
+                        .size(3.0, 3.0)
+                        .radius(1.5)
+                        .fill(c(bg)),
+                );
+        }
+        "stack" => {
+            for (i, (w, y)) in [(12.0, 4.0), (9.0, 7.5), (6.0, 11.0)].iter().enumerate() {
+                slot = slot.child(
+                    el().key(format!("{key}/bar-{i}"))
+                        .absolute((16.0 - *w) / 2.0, *y)
+                        .size(*w, 2.0)
+                        .radius(1.0)
+                        .fill(c(colour)),
+                );
+            }
+        }
+        _ => {
+            for (i, (cx, cy)) in [(3.5, 3.5), (12.5, 3.5), (3.5, 12.5), (12.5, 12.5)]
+                .iter()
+                .enumerate()
+            {
+                slot = slot.child(
+                    el().key(format!("{key}/dot-{i}"))
+                        .absolute(cx - 2.0, cy - 2.0)
+                        .size(4.0, 4.0)
+                        .radius(2.0)
+                        .fill(c(colour)),
+                );
+            }
+        }
+    }
+    slot
+}
+
+fn rail_selected(s: &State) -> &'static str {
+    RAIL_LABELS
+        .iter()
+        .find(|l| s.expanded.contains(&format!("settings-rail/sel/{l}")))
+        .copied()
+        .unwrap_or("General")
+}
+
+fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
+    let icon_colour = if selected { TEXT } else { TEXT3 };
+    let icon_bg = if selected { BUBBLE_BOT } else { SIDEBAR_BG };
+    let sel_key = format!("settings-rail/sel/{label}");
+    let mut item = el()
+        .key(key.to_string())
+        .role("button")
+        .label(label.to_string())
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .center_y()
+        .radius(10.0)
+        .hover_fill(c(if selected { BUBBLE_BOT } else { SURFACE2 }))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .on_press(move |st: &mut State| {
+            for l in RAIL_LABELS.iter() {
+                st.expanded.remove(&format!("settings-rail/sel/{l}"));
+            }
+            st.expanded.insert(sel_key.clone());
+            st.expanded.remove(MODEL_MENU_OPEN);
+            st.expanded.remove(WOT_MENU_OPEN);
+        });
+    if selected {
+        item = item.child(
+            el().key("sel-pill")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(10.0)
+                .fill(c(BUBBLE_BOT))
+                .matched("settings-rail-selection")
+                .matched_motion(motion::SNAP),
+        );
+    }
+    item.child(
+        row()
+            .key(format!("{key}/inner"))
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(rail_icon(
+                &format!("{key}/icon"),
+                kind,
+                icon_colour,
+                icon_bg,
+            ))
+            .child(
+                text(label.to_string())
+                    .font(body(13.5, if selected { 600.0 } else { 500.0 }))
+                    .color(c(if selected { TEXT } else { TEXT2 })),
+            ),
+    )
+}
+
+/// Group = small bold muted label above one radius-12 hairline card;
+/// rows are hairline-separated (never cards-in-cards).
+fn group(key: &str, title: &str, idx: usize, rows: Vec<El>) -> El {
+    let mut block = col()
+        .key(format!("{key}-block"))
+        .w_full()
+        .radius(12.0)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER))
+        .px(16.0)
+        .py(2.0);
+    for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 {
+            block = block.child(hairline(&format!("{key}-rule-{i}")));
+        }
+        block = block.child(r);
+    }
+    col()
+        .key(format!("{key}-group"))
         .w_full()
         .gap(6.0)
+        .transition(enter_snap())
+        .enter_delay(idx as f32 * 0.03)
         .child(
             text(title.to_string())
                 .font(body(13.0, 600.0))
-                .color(c(TEXT)),
+                .color(c(TEXT2)),
         )
-        .child(
-            text(help.to_string())
-                .font(body(12.0, 400.0))
-                .color(c(TEXT3))
-                .w_full(),
-        )
-        .child(control)
+        .child(block)
 }
 
-fn labelled_row(key: &str, title: &str, help: &str, control: El) -> El {
+/// Row with label + 13px muted summary left, control right.
+fn row_control(key: &str, label: &str, summary: &str, control: El) -> El {
     row()
         .key(key.to_string())
         .w_full()
         .center_y()
-        .gap(12.0)
+        .gap(16.0)
+        .py(10.0)
         .child(
             col()
-                .key(format!("{key}/labels"))
+                .key(format!("{key}/texts"))
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .gap(2.0)
                 .child(
-                    text(title.to_string())
-                        .font(body(13.0, 600.0))
+                    text(label.to_string())
+                        .font(body(13.5, 600.0))
                         .color(c(TEXT)),
                 )
-                .child(
-                    text(help.to_string())
-                        .font(body(12.0, 400.0))
-                        .color(c(TEXT3))
-                        .w_full(),
-                ),
+                .child(wrap(&format!("{key}/summary"), summary)),
         )
         .child(control)
 }
 
-/// A row of `mini_pill` segments; `options` are (wire value, label, active).
-fn segmented(
-    prefix: &str,
+/// Label-above field block: title, 13px summary, then the control.
+fn labelled_block(key: &str, title: &str, summary: &str, control: El) -> El {
+    col()
+        .key(key.to_string())
+        .w_full()
+        .py(10.0)
+        .child(
+            text(title.to_string())
+                .font(body(13.5, 600.0))
+                .color(c(TEXT)),
+        )
+        .child(wrap(&format!("{key}/summary"), summary).mt(2.0))
+        .child(control.mt(8.0))
+}
+
+/// Segmented block (label + summary + full-width track).
+fn segmented_block(
+    key: &str,
+    title: &str,
+    summary: &str,
     options: &[(&'static str, &'static str, bool)],
     setter: fn(&mut State, &str),
 ) -> El {
-    let mut r = row().key(prefix.to_string()).gap(8.0).center_y();
-    for (value, label, active) in options {
-        let (v, l, a) = (*value, *label, *active);
-        let key = format!("{prefix}/{v}");
-        r = r.child(mini_pill(&key, l, a, move |st: &mut State| setter(st, v)));
-    }
-    r
+    labelled_block(key, title, summary, segmented(key, options, setter))
 }
 
-// ---------------------------------------------------------------- page
+/// Focus ring (S25): the `TextEdit.focused` flag drives a TEXT border on
+/// the focused field (RED when the tokens field is in error). Other
+/// controls have no focus query in this view; that ring debt stays open.
+fn field_border(focused: bool, error: bool) -> (f32, &'static str) {
+    if error {
+        (1.5, RED)
+    } else if focused {
+        (1.5, TEXT)
+    } else {
+        (1.0, BORDER2)
+    }
+}
 
-pub fn view(s: &State) -> El {
-    let st = &s.settings;
-    let mut page = col()
-        .key("settings-page")
+fn text_field(
+    key: &str,
+    edit: &TextEdit,
+    label: &str,
+    placeholder: &str,
+    edit_from: fn(&mut State) -> &mut TextEdit,
+) -> El {
+    let (bw, bc) = field_border(edit.focused, false);
+    text_input(edit, body(13.5, 400.0))
+        .key(key.to_string())
+        .label(label.to_string())
+        .placeholder(placeholder.to_string(), c(TEXT3))
+        .color(c(TEXT))
+        .align_y(Align::Center)
         .w_full()
-        .px(24.0)
-        .pt(16.0)
-        .pb(24.0)
-        .gap(18.0)
-        .child(
-            text(
-                "Shared with the CLI and daemon through settings.json — one Save writes the file, and changes apply to new turns."
-                    .to_string(),
+        .h(36.0)
+        .px(12.0)
+        .radius(18.0)
+        .fill(c(SURFACE2))
+        .border(bw, c(bc))
+        .motion(motion::SNAP)
+        .on_edit(edit_from)
+}
+
+/// One-shot invalid shake for the tokens field (played on remount when
+/// `tokens_shake` bumps; Rune's Reduce-Motion classes fade spatial lanes).
+static TOKENS_SHAKE: [Beat; 4] = [
+    Beat::new(0.0).translate(0.0, 0.0),
+    Beat::new(0.07).translate(-4.0, 0.0),
+    Beat::new(0.15).translate(4.0, 0.0),
+    Beat::new(0.24).translate(0.0, 0.0),
+];
+
+/// Tokens blur: comma-group a valid value (or clear an empty one); an
+/// invalid value sets the field error and shakes once.
+fn blur_tokens(s: &mut State) {
+    s.settings.max_run_tokens_text = s.settings.guard_max_run_tokens.text.clone();
+    match parse_tokens(&s.settings.max_run_tokens_text) {
+        Ok(Some(n)) => {
+            s.settings.tokens_error = false;
+            let grouped = format_tokens(n);
+            if grouped != s.settings.guard_max_run_tokens.text {
+                let len = grouped.len();
+                s.settings.guard_max_run_tokens.text = grouped.clone();
+                s.settings.guard_max_run_tokens.anchor = len;
+                s.settings.guard_max_run_tokens.focus = len;
+                touched(s);
+            }
+            s.settings.max_run_tokens_text = grouped;
+        }
+        Ok(None) => {
+            s.settings.tokens_error = false;
+            if !s.settings.guard_max_run_tokens.text.trim().is_empty() {
+                s.settings.guard_max_run_tokens.text.clear();
+                touched(s);
+            }
+            s.settings.max_run_tokens_text.clear();
+        }
+        Err(_) => {
+            s.settings.tokens_error = true;
+            s.settings.tokens_shake = s.settings.tokens_shake.wrapping_add(1);
+            touched(s);
+        }
+    }
+}
+
+fn tokens_row(s: &State) -> El {
+    let st = &s.settings;
+    let (bw, bc) = field_border(st.guard_max_run_tokens.focused, st.tokens_error);
+    let mut field = text_input(&st.guard_max_run_tokens, body(13.5, 400.0))
+        .key(format!("settings-guard-tokens-input/{}", st.tokens_shake))
+        .label("Max run tokens")
+        .placeholder("No cap", c(TEXT3))
+        .color(c(TEXT))
+        .align_y(Align::Center)
+        .w_full()
+        .h(36.0)
+        .px(12.0)
+        .radius(18.0)
+        .fill(c(SURFACE2))
+        .border(bw, c(bc))
+        .motion(motion::SNAP)
+        .on_edit(|stt: &mut State| &mut stt.settings.guard_max_run_tokens)
+        .on_focus_change(|stt: &mut State, focused: bool, _tx: &mut Tx| {
+            if !focused {
+                blur_tokens(stt);
+            }
+        })
+        .on_input_change(|stt: &mut State, _tx: &mut Tx| {
+            stt.settings.saved_flash = false;
+            if parse_tokens(&stt.settings.guard_max_run_tokens.text).is_ok() {
+                stt.settings.tokens_error = false;
+            }
+        });
+    if st.tokens_error {
+        field = field.sequence(Sequence::new(&TOKENS_SHAKE).release());
+    }
+    let mut field_col = col()
+        .key("settings-tokens-fieldcol")
+        .w(180.0)
+        .shrink()
+        .child(field);
+    if st.tokens_error {
+        field_col = field_col.child(
+            rich_text(
+                "Tokens must be a whole number, or empty for no cap.",
+                c(RED),
+                body(13.0, 400.0),
             )
-            .key("settings-intro")
-            .font(body(13.0, 400.0))
-            .color(c(TEXT2))
-            .w_full(),
-        )
-        .child(
-            text(settings_path().display().to_string())
-                .key("settings-path")
-                .font(body(11.5, 400.0))
-                .color(c(TEXT3))
-                .truncate(),
-        );
-    if !st.status.is_empty() {
-        page = page.child(
-            text(st.status.clone())
-                .key("settings-status")
-                .font(body(12.5, 500.0))
-                .color(if st.status_error { c(RED) } else { c(TEXT3) })
-                .w_full(),
+            .key("settings-tokens-error")
+            .w_full()
+            .mt(4.0)
+            .transition(enter_snap()),
         );
     }
+    row_control(
+        "settings-guard-tokens",
+        "Max run tokens",
+        "Pause a single run once it has used this many input+output tokens. Empty = no cap.",
+        field_col,
+    )
+}
 
-    // ---- 1. Defaults
+fn basics_group(s: &State) -> El {
+    let st = &s.settings;
+    let model_opts: Vec<(String, String)> = model_options(&st.default_model.text, &s.models)
+        .into_iter()
+        .map(|m| (m.clone(), m))
+        .collect();
+    let model_value = model_display(&st.default_model.text);
+    let model_col = col()
+        .key("settings-field-model")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(
+            text("Default model".to_string())
+                .key("settings-field-model-label")
+                .font(body(13.0, 500.0))
+                .color(c(TEXT3)),
+        )
+        .child(
+            dropdown_pill(
+                "settings-val-model",
+                "Default model",
+                &model_value,
+                None,
+                MODEL_MENU_OPEN,
+                s.expanded.contains(MODEL_MENU_OPEN),
+                true,
+                Some(dropdown_menu(
+                    "settings-model-menu",
+                    &model_opts,
+                    &model_value,
+                    pick_model,
+                    MODEL_MENU_OPEN,
+                )),
+            )
+            .mt(6.0),
+        );
+    // Default wot applies immediately via the daemon (no Save).
+    let current_bot = s
+        .bots
+        .iter()
+        .find(|b| b.is_default)
+        .or_else(|| s.bots.iter().find(|b| b.id == s.default_bot()));
+    let wot_value = current_bot
+        .map(|b| prettify(&b.id))
+        .unwrap_or_else(|| "No wots yet".to_string());
+    let wot_blob = current_bot.map(|b| avatar(b, 18.0, 0, false));
+    let wot_opts: Vec<(String, String)> = s
+        .bots
+        .iter()
+        .map(|b| (b.id.clone(), prettify(&b.id)))
+        .collect();
+    let wot_selected = current_bot.map(|b| b.id.clone()).unwrap_or_default();
+    let wot_col = col()
+        .key("settings-field-wot")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(
+            text("Default wot".to_string())
+                .key("settings-field-wot-label")
+                .font(body(13.0, 500.0))
+                .color(c(TEXT3)),
+        )
+        .child(
+            dropdown_pill(
+                "settings-val-wot",
+                "Default wot",
+                &wot_value,
+                wot_blob,
+                WOT_MENU_OPEN,
+                s.expanded.contains(WOT_MENU_OPEN),
+                !s.bots.is_empty(),
+                Some(dropdown_menu(
+                    "settings-wot-menu",
+                    &wot_opts,
+                    &wot_selected,
+                    pick_wot,
+                    WOT_MENU_OPEN,
+                )),
+            )
+            .mt(6.0),
+        )
+        .child(
+            wrap(
+                "settings-field-wot-summary",
+                "New chats open with this wot. Applies right away, no Save needed.",
+            )
+            .mt(6.0),
+        );
+    let fields_block = col()
+        .key("settings-fields")
+        .w_full()
+        .py(10.0)
+        .child(
+            row()
+                .key("settings-fields-row")
+                .w_full()
+                .gap(16.0)
+                .child(model_col)
+                .child(wot_col),
+        )
+        .child(
+            wrap(
+                "settings-field-model-summary",
+                "Used when a chat doesn't name a model. Empty uses the built-in fallback (kimi-k3).",
+            )
+            .mt(8.0),
+        );
     let mode_now = st.default_mode.as_deref().unwrap_or("ask");
     let mode_help = match mode_now {
         "auto" => "Auto — Ask, plus file writes and edits inside the workspace run freely.",
         "yolo" => "Yolo — everything is allowed without asking. Only for disposable workspaces.",
         _ => "Ask — reads and read-only commands run freely; writes and other commands ask first.",
     };
-    let defaults = card_shell("settings-card-defaults", 0)
-        .child(section_label("Defaults"))
-        .child(labelled(
-            "settings-model",
-            "Default model",
-            "Used when a chat doesn't name a model. Empty uses the built-in fallback (kimi-k3).",
-            text_input(&st.default_model, body(13.5, 400.0))
-                .key("settings-model-input")
-                .label("Default model")
-                .placeholder("kimi-k3", c(TEXT3))
-                .color(c(TEXT))
-                .align_y(Align::Center)
-                .w_full()
-                .h(38.0)
-                .px(12.0)
-                .radius(10.0)
-                .fill(c("#101010"))
-                .border(1.0, c(BORDER3))
-                .motion(motion::SNAP)
-                .on_edit(|stt: &mut State| &mut stt.settings.default_model),
-        ))
-        .child(labelled_row(
-            "settings-effort-row",
-            "Effort",
-            "How hard the model thinks by default. Auto leaves it to the model.",
-            segmented(
+    let effort = effort_segments(st.default_effort.as_deref());
+    let mode = mode_segments(st.default_mode.as_deref());
+    group(
+        "settings-basics",
+        "Basics",
+        0,
+        vec![
+            fields_block,
+            segmented_block(
                 "settings/effort",
-                &[
-                    ("auto", "Auto", st.default_effort.is_none()),
-                    ("low", "Low", st.default_effort.as_deref() == Some("low")),
-                    (
-                        "medium",
-                        "Medium",
-                        st.default_effort.as_deref() == Some("medium"),
-                    ),
-                    ("high", "High", st.default_effort.as_deref() == Some("high")),
-                ],
+                "Effort",
+                "How hard the model thinks by default. Auto leaves it to the model.",
+                &effort,
                 set_effort,
             ),
-        ))
-        .child(labelled_row(
-            "settings-mode-row",
-            "Approval mode",
-            "How much a wot may do without asking, in new chats.",
-            segmented(
-                "settings/mode",
-                &[
-                    (
-                        "ask",
-                        "Ask",
-                        st.default_mode.is_none() || st.default_mode.as_deref() == Some("ask"),
-                    ),
-                    ("auto", "Auto", st.default_mode.as_deref() == Some("auto")),
-                    ("yolo", "Yolo", st.default_mode.as_deref() == Some("yolo")),
-                ],
-                set_mode,
-            ),
-        ))
-        .child(
-            text(mode_help.to_string())
-                .key("settings-mode-help")
-                .font(body(12.0, 400.0))
-                .color(c(TEXT3))
-                .w_full(),
-        );
-    page = page.child(defaults);
+            segmented_block("settings/mode", "Approval mode", mode_help, &mode, set_mode),
+        ],
+    )
+}
 
-    // ---- 2. Default wot (daemon-owned; applies immediately, no Save)
-    let mut wot_card = card_shell("settings-card-default-wot", 1)
-        .child(section_label("Default wot"))
-        .child(
-            text(
-                "The wot new quick chats open with. The daemon stores this choice — it applies right away, no Save needed."
-                    .to_string(),
-            )
-            .key("settings-default-wot-help")
-            .font(body(12.0, 400.0))
-            .color(c(TEXT3))
-            .w_full(),
-        );
-    if s.bots.is_empty() {
-        wot_card = wot_card.child(
-            text("No wots yet — start wotd and they'll appear here.".to_string())
-                .key("settings-no-bots")
-                .font(body(12.5, 400.0))
-                .color(c(TEXT3)),
-        );
-    }
-    for bot in &s.bots {
-        let bot_id = bot.id.clone();
-        let name = prettify(&bot.id);
-        let mut row_el = row()
-            .key(format!("settings-default-bot/{}", bot.id))
-            .role("button")
-            .label(format!("Make {name} the default wot"))
-            .w_full()
-            .center_y()
-            .gap(10.0)
-            .px(10.0)
-            .py(8.0)
-            .radius(12.0)
-            .hover_fill(c("#1a1a1a"))
-            .press_scale(0.98)
-            .token_press_motion(motion::INSTANT, motion::SNAP)
-            .motion(motion::SNAP)
-            .on_press(move |stt: &mut State| {
-                stt.settings.saved_flash = false;
-                let ok = send_op(
-                    stt,
-                    serde_json::json!({ "type": "set_default_bot", "bot": bot_id.clone() }),
-                );
-                if ok {
-                    stt.settings.status = format!("Default wot set to {}", prettify(&bot_id));
-                } else {
-                    stt.settings.status =
-                        "Couldn't reach wotd — the default wot is unchanged.".to_string();
-                }
-                stt.settings.status_error = !ok;
-            })
-            .child(
-                el().key("settings-bot-dot")
-                    .size(9.0, 9.0)
-                    .radius(4.5)
-                    .fill(c(crate::ACCENTS[bot.accent % crate::ACCENTS.len()].0)),
-            )
-            .child(
-                text(name.clone())
-                    .key("settings-bot-name")
-                    .font(body(13.0, if bot.is_default { 600.0 } else { 500.0 }))
-                    .color(if bot.is_default { c(TEXT) } else { c(TEXT2) })
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            );
-        if bot.is_default {
-            row_el = row_el.child(
-                el().key("settings-bot-default-pill")
-                    .h(22.0)
-                    .px(9.0)
-                    .center()
-                    .radius(11.0)
-                    .fill(c(SURFACE2))
-                    .border(1.0, c(BORDER3))
-                    .child(
-                        text("default".to_string())
-                            .font(body(11.0, 600.0))
-                            .color(c(MENTION)),
-                    ),
-            );
-        }
-        wot_card = wot_card.child(row_el);
-    }
-    page = page.child(wot_card);
-
-    // ---- 3. Background learning
-    let learning = card_shell("settings-card-learning", 2)
-        .child(section_label("Background learning"))
-        .child(labelled_row(
+fn learning_group(s: &State) -> El {
+    group(
+        "settings-learning",
+        "Learning",
+        0,
+        vec![row_control(
             "settings-passive-row",
             "Passive learning",
-            "Post-task skill reviews, idle dreaming and skill housekeeping. Off keeps wots quieter, but established skills stop improving on their own.",
-            segmented(
-                "settings/passive",
-                [
-                    ("on", "On", st.passive_learning != Some(false)),
-                    ("off", "Off", st.passive_learning == Some(false)),
-                ]
-                .as_slice(),
-                set_passive,
+            "Skill reviews, dreaming and housekeeping run in the background.",
+            switch(
+                "settings-val-passive",
+                "Passive learning",
+                s.settings.passive_learning != Some(false),
+                set_passive_on,
             ),
-        ));
-    page = page.child(learning);
+        )],
+    )
+}
 
-    // ---- 4. Guard
-    let guard = card_shell("settings-card-guard", 3)
-        .child(section_label("Guard"))
-        .child(labelled_row(
-            "settings-guard-stuck-row",
-            "Stuck detector",
-            "Pauses a run that loops — identical tool calls, repeating errors, or ping-ponging steps.",
-            segmented(
-                "settings/guard-stuck",
-                [
-                    ("on", "On", st.guard_stuck != Some(false)),
-                    ("off", "Off", st.guard_stuck == Some(false)),
-                ]
-                .as_slice(),
-                set_guard_stuck,
+fn guard_group(s: &State) -> El {
+    group(
+        "settings-guard",
+        "Guard",
+        0,
+        vec![
+            row_control(
+                "settings-guard-stuck-row",
+                "Stuck detection",
+                "Pauses a run that loops — identical tool calls, repeating errors, or ping-ponging steps.",
+                switch(
+                    "settings-val-guard-stuck",
+                    "Stuck detection",
+                    s.settings.guard_stuck != Some(false),
+                    set_guard_stuck_on,
+                ),
             ),
-        ))
-        .child(labelled(
-            "settings-guard-tokens",
-            "Max run tokens",
-            "Pause a single run once it has used this many input+output tokens. Empty = no cap.",
-            text_input(&st.guard_max_run_tokens, body(13.5, 400.0))
-                .key("settings-guard-tokens-input")
-                .label("Max run tokens")
-                .placeholder("No cap", c(TEXT3))
-                .color(c(TEXT))
-                .align_y(Align::Center)
-                .w_full()
-                .h(38.0)
-                .px(12.0)
-                .radius(10.0)
-                .fill(c("#101010"))
-                .border(1.0, c(BORDER3))
-                .motion(motion::SNAP)
-                .on_edit(|stt: &mut State| &mut stt.settings.guard_max_run_tokens),
-        ));
-    page = page.child(guard);
+            tokens_row(s),
+        ],
+    )
+}
 
-    // ---- 5. Compaction
-    let compaction = card_shell("settings-card-compaction", 4)
-        .child(section_label("Compaction"))
-        .child(labelled_row(
-            "settings-compaction-row",
-            "Compaction",
-            "Keeps long sessions going by shrinking old context instead of stopping at the limit.",
-            segmented(
-                "settings/compaction-enabled",
-                [
-                    ("on", "On", st.compaction_enabled != Some(false)),
-                    ("off", "Off", st.compaction_enabled == Some(false)),
-                ]
-                .as_slice(),
-                set_compaction_enabled,
+fn compaction_group(s: &State) -> El {
+    let st = &s.settings;
+    let method = method_segments(st.compaction_method.as_deref());
+    let scale = snap_scale_segments(st.compaction_snap_scale);
+    let vision = vision_segments(st.compaction_vision);
+    group(
+        "settings-compaction",
+        "Compaction",
+        0,
+        vec![
+            row_control(
+                "settings-compaction-row",
+                "Compaction",
+                "Keeps long sessions going by shrinking old context instead of stopping at the limit.",
+                switch(
+                    "settings-val-compaction-enabled",
+                    "Compaction",
+                    st.compaction_enabled != Some(false),
+                    set_compaction_enabled_on,
+                ),
             ),
-        ))
-        .child(labelled_row(
-            "settings-compaction-method-row",
-            "Method",
-            "Auto picks the best available tier. Summary asks a model to condense history; Snap replays it as images.",
-            segmented(
+            segmented_block(
                 "settings/compaction-method",
-                &[
-                    (
-                        "auto",
-                        "Auto",
-                        st.compaction_method.is_none()
-                            || st.compaction_method.as_deref() == Some("auto"),
-                    ),
-                    (
-                        "summary",
-                        "Summary",
-                        st.compaction_method.as_deref() == Some("summary"),
-                    ),
-                    ("snap", "Snap", st.compaction_method.as_deref() == Some("snap")),
-                ],
+                "Compaction tier",
+                "Auto picks the best available tier. Summary asks a model to condense history; Snap replays it as images.",
+                &method,
                 set_compaction_method,
             ),
-        ))
-        .child(labelled(
-            "settings-compaction-window",
-            "Context window (tokens)",
-            "For models whose window size isn't known. Empty = auto-detect.",
-            text_input(&st.compaction_window, body(13.5, 400.0))
-                .key("settings-compaction-window-input")
-                .label("Context window in tokens")
-                .placeholder("Auto-detect", c(TEXT3))
-                .color(c(TEXT))
-                .align_y(Align::Center)
-                .w_full()
-                .h(38.0)
-                .px(12.0)
-                .radius(10.0)
-                .fill(c("#101010"))
-                .border(1.0, c(BORDER3))
-                .motion(motion::SNAP)
-                .on_edit(|stt: &mut State| &mut stt.settings.compaction_window),
-        ))
-        .child(labelled(
-            "settings-compaction-summary-model",
-            "Summary model",
-            "The cheap model that writes summaries and saves memory before compacting. Empty = your default model.",
-            text_input(&st.compaction_summary_model, body(13.5, 400.0))
-                .key("settings-compaction-summary-model-input")
-                .label("Summary model")
-                .placeholder("Default model", c(TEXT3))
-                .color(c(TEXT))
-                .align_y(Align::Center)
-                .w_full()
-                .h(38.0)
-                .px(12.0)
-                .radius(10.0)
-                .fill(c("#101010"))
-                .border(1.0, c(BORDER3))
-                .motion(motion::SNAP)
-                .on_edit(|stt: &mut State| &mut stt.settings.compaction_summary_model),
-        ))
-        .child(labelled_row(
-            "settings-precompact-row",
-            "Pre-compact summary",
-            "Prepares the summary in the background just before the threshold, so compacting is instant.",
-            segmented(
-                "settings/precompact",
-                [
-                    ("on", "On", st.compaction_precompact != Some(false)),
-                    ("off", "Off", st.compaction_precompact == Some(false)),
-                ]
-                .as_slice(),
-                set_precompact,
+            labelled_block(
+                "settings-compaction-window",
+                "Context window (tokens)",
+                "For models whose window size isn't known. Empty = auto-detect.",
+                text_field(
+                    "settings-compaction-window-input",
+                    &st.compaction_window,
+                    "Context window in tokens",
+                    "Auto-detect",
+                    |stt: &mut State| &mut stt.settings.compaction_window,
+                ),
             ),
-        ))
-        .child(labelled_row(
-            "settings-snap-scale-row",
-            "Snap glyph scale",
-            "Snap renders history as images: 2× glyphs read more reliably for vision models but cost more image tokens.",
-            segmented(
+            labelled_block(
+                "settings-compaction-summary-model",
+                "Summary model",
+                "The cheap model that writes summaries and saves memory before compacting. Empty = your default model.",
+                text_field(
+                    "settings-compaction-summary-model-input",
+                    &st.compaction_summary_model,
+                    "Summary model",
+                    "Default model",
+                    |stt: &mut State| &mut stt.settings.compaction_summary_model,
+                ),
+            ),
+            row_control(
+                "settings-precompact-row",
+                "Pre-compact summary",
+                "Prepares the summary in the background just before the threshold, so compacting is instant.",
+                switch(
+                    "settings-val-precompact",
+                    "Pre-compact summary",
+                    st.compaction_precompact != Some(false),
+                    set_precompact_on,
+                ),
+            ),
+            segmented_block(
                 "settings/snap-scale",
-                &[
-                    ("1", "1×", st.compaction_snap_scale == Some(1)),
-                    ("2", "2×", st.compaction_snap_scale != Some(1)),
-                ],
+                "Snap glyph scale",
+                "Snap renders history as images: 2× glyphs read more reliably for vision models but cost more image tokens.",
+                &scale,
                 set_snap_scale,
             ),
-        ))
-        .child(labelled_row(
-            "settings-vision-row",
-            "Vision (image support)",
-            "Snap needs a model that accepts images. Auto detects it from the model name.",
-            segmented(
+            segmented_block(
                 "settings/vision",
-                &[
-                    ("auto", "Auto", st.compaction_vision.is_none()),
-                    ("on", "On", st.compaction_vision == Some(true)),
-                    ("off", "Off", st.compaction_vision == Some(false)),
-                ],
+                "Vision (image support)",
+                "Snap needs a model that accepts images. Auto detects it from the model name.",
+                &vision,
                 set_vision,
             ),
-        ));
-    page = page.child(compaction);
+        ],
+    )
+}
 
-    // ---- 6. Embeddings (advanced)
-    let embeddings = card_shell("settings-card-embeddings", 5)
-        .child(section_label("Embeddings · Advanced"))
-        .child(labelled(
-            "settings-embeddings-url",
-            "Endpoint URL",
-            "Optional OpenAI-compatible embeddings endpoint for hybrid memory search.",
-            text_input(&st.embeddings_url, body(13.5, 400.0))
-                .key("settings-embeddings-url-input")
-                .label("Embeddings endpoint URL")
-                .placeholder("https://api.openai.com/v1/embeddings", c(TEXT3))
-                .color(c(TEXT))
-                .align_y(Align::Center)
+fn embeddings_group(s: &State) -> El {
+    let st = &s.settings;
+    group(
+        "settings-embeddings",
+        "Embeddings",
+        0,
+        vec![
+            col()
+                .key("settings-embeddings-intro")
                 .w_full()
-                .h(38.0)
-                .px(12.0)
-                .radius(10.0)
-                .fill(c("#101010"))
-                .border(1.0, c(BORDER3))
-                .motion(motion::SNAP)
-                .on_edit(|stt: &mut State| &mut stt.settings.embeddings_url),
-        ))
-        .child(labelled(
-            "settings-embeddings-model",
-            "Embedding model",
-            "The model served at that endpoint.",
-            text_input(&st.embeddings_model, body(13.5, 400.0))
-                .key("settings-embeddings-model-input")
-                .label("Embedding model")
-                .placeholder("text-embedding-3-small", c(TEXT3))
-                .color(c(TEXT))
-                .align_y(Align::Center)
-                .w_full()
-                .h(38.0)
-                .px(12.0)
-                .radius(10.0)
-                .fill(c("#101010"))
-                .border(1.0, c(BORDER3))
-                .motion(motion::SNAP)
-                .on_edit(|stt: &mut State| &mut stt.settings.embeddings_model),
-        ))
-        .child(labelled(
-            "settings-embeddings-key-env",
-            "API key env var",
-            "Name of the environment variable holding the bearer token — only the name is stored here, never the token itself.",
-            text_input(&st.embeddings_api_key_env, body(13.5, 400.0))
-                .key("settings-embeddings-key-env-input")
-                .label("API key environment variable name")
-                .placeholder("OPENAI_API_KEY", c(TEXT3))
-                .color(c(TEXT))
-                .align_y(Align::Center)
-                .w_full()
-                .h(38.0)
-                .px(12.0)
-                .radius(10.0)
-                .fill(c("#101010"))
-                .border(1.0, c(BORDER3))
-                .motion(motion::SNAP)
-                .on_edit(|stt: &mut State| &mut stt.settings.embeddings_api_key_env),
-        ));
-    page = page.child(embeddings);
+                .py(10.0)
+                .child(wrap(
+                    "settings-embeddings-intro-text",
+                    "Keyword recall only until an embeddings endpoint is set. All three fields are optional.",
+                )),
+            labelled_block(
+                "settings-embeddings-url",
+                "Endpoint URL",
+                "Optional OpenAI-compatible embeddings endpoint for hybrid memory search.",
+                text_field(
+                    "settings-embeddings-url-input",
+                    &st.embeddings_url,
+                    "Embeddings endpoint URL",
+                    "https://api.openai.com/v1/embeddings",
+                    |stt: &mut State| &mut stt.settings.embeddings_url,
+                ),
+            ),
+            labelled_block(
+                "settings-embeddings-model",
+                "Embedding model",
+                "The model served at that endpoint.",
+                text_field(
+                    "settings-embeddings-model-input",
+                    &st.embeddings_model,
+                    "Embedding model",
+                    "text-embedding-3-small",
+                    |stt: &mut State| &mut stt.settings.embeddings_model,
+                ),
+            ),
+            labelled_block(
+                "settings-embeddings-key-env",
+                "API key env var",
+                "Name of the environment variable holding the bearer token — only the name is stored here, never the token itself.",
+                text_field(
+                    "settings-embeddings-key-env-input",
+                    &st.embeddings_api_key_env,
+                    "API key environment variable name",
+                    "OPENAI_API_KEY",
+                    |stt: &mut State| &mut stt.settings.embeddings_api_key_env,
+                ),
+            ),
+        ],
+    )
+}
 
-    // ---- 7. Global prompt
-    let global = card_shell("settings-card-global", 6)
-        .child(section_label("Global prompt"))
-        .child(labelled_row(
+fn global_group() -> El {
+    group(
+        "settings-global",
+        "Global prompt",
+        1,
+        vec![row_control(
             "settings-global-row",
             "System prompt for every wot",
             "A user prompt added to every wot's built-in instructions (sub-agents too).",
@@ -1027,46 +1748,277 @@ pub fn view(s: &State) -> El {
                 false,
                 crate::wot_admin::open_global,
             ),
-        ));
-    page = page.child(global);
+        )],
+    )
+}
 
-    // ---- Save row
-    let mut save_row = row()
-        .key("settings-save-row")
+/// Fixed-width Save pill: TEXT fill while dirty, pulsing "Saving…" label
+/// while the synchronous save runs, disabled SURFACE2 once clean/saved —
+/// one 104px slot so the state changes never shift the footer layout.
+fn save_pill(s: &State, dirty: bool) -> El {
+    let state = if s.settings.saving {
+        "saving"
+    } else if dirty {
+        "dirty"
+    } else {
+        "saved"
+    };
+    let (fill, label_colour, label, border): (&str, &str, &str, Option<&str>) = match state {
+        "saving" => (BUBBLE_BOT, TEXT, "Saving\u{2026}", Some(BORDER3)),
+        "saved" => (SURFACE2, TEXT3, "Save", None),
+        _ => (TEXT, APP_BG, "Save", None),
+    };
+    let mut btn = el()
+        .key("settings-save")
+        .role("button")
+        .label(match state {
+            "saving" => "Saving".to_string(),
+            "saved" => "Save, unavailable, saved".to_string(),
+            _ => "Save".to_string(),
+        })
+        .w(104.0)
+        .h(36.0)
+        .center()
+        .radius(18.0)
+        .fill(c(fill))
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .on_press(save_flow);
+    if state != "saved" {
+        btn = btn.press_scale(0.97);
+    }
+    if let Some(b) = border {
+        btn = btn.border(1.0, c(b));
+    }
+    let mut label_el = text(label.to_string())
+        .font(body(13.5, 600.0))
+        .color(c(label_colour));
+    if state == "saving" {
+        label_el = label_el.looping(LoopSpec::opacity(1.2, 0.0, 0.35, 1.0).fps(30.0));
+    }
+    btn.child(label_el)
+}
+
+fn footer(s: &State, dirty: bool) -> El {
+    let st = &s.settings;
+    let (status_text, status_colour, show_check): (String, &str, bool) = if st.saving {
+        ("Saving\u{2026}".to_string(), TEXT2, false)
+    } else if !st.status.is_empty() {
+        (
+            st.status.clone(),
+            if st.status_error { RED } else { TEXT2 },
+            false,
+        )
+    } else if dirty {
+        ("Unsaved changes".to_string(), TEXT2, false)
+    } else if st.saved_flash {
+        ("Saved".to_string(), TEXT2, true)
+    } else {
+        ("No unsaved changes".to_string(), TEXT3, false)
+    };
+    let mut status_row = row()
+        .key("settings-savebar-status-row")
         .w_full()
         .center_y()
-        .gap(10.0)
-        .child(pill_button(
-            "settings-save".to_string(),
-            "Save settings".to_string(),
-            true,
-            save_settings,
-        ));
-    if st.saved_flash {
-        save_row = save_row.child(
-            el().key("settings-saved")
-                .h(30.0)
-                .px(12.0)
-                .center()
-                .radius(15.0)
-                .fill(c("#12271a"))
-                .border(1.0, c("#1f4d33"))
-                .motion(motion::SNAP)
-                .transition(
-                    Transition::scale(0.8)
-                        .combined(Transition::opacity())
-                        .springs(motion::pair::POP),
-                )
-                .enter_in_instant()
+        .gap(6.0);
+    if show_check {
+        status_row = status_row.child(check_icon("settings-savebar-status-check", TEXT2));
+    }
+    status_row = status_row.child(
+        text(status_text)
+            .key("settings-savebar-status")
+            .font(body(13.0, 500.0))
+            .color(c(status_colour))
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
+    );
+    col()
+        .key("settings-savebar")
+        .w_full()
+        .shrink()
+        .child(hairline("settings-savebar-rule"))
+        .child(
+            row()
+                .key("settings-savebar-row")
+                .w_full()
+                .max_w(720.0)
+                .px(24.0)
+                .py(10.0)
+                .center_y()
+                .gap(12.0)
                 .child(
-                    text("Saved".to_string())
-                        .font(body(12.0, 600.0))
-                        .color(c(GREEN_OK)),
+                    col()
+                        .key("settings-savebar-status-wrap")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(status_row),
+                )
+                .child(
+                    el().key("settings-revert")
+                        .role("button")
+                        .label("Revert".to_string())
+                        .h(36.0)
+                        .px(16.0)
+                        .center()
+                        .radius(18.0)
+                        .border(1.0, c(BORDER2))
+                        .hover_fill(c(SURFACE2))
+                        .press_scale(0.97)
+                        .token_press_motion(motion::INSTANT, motion::SNAP)
+                        .motion(motion::SNAP)
+                        .on_press(revert_settings)
+                        .child(
+                            text("Revert".to_string())
+                                .font(body(13.5, 500.0))
+                                .color(c(if dirty { TEXT2 } else { TEXT3 })),
+                        ),
+                )
+                .child(save_pill(s, dirty)),
+        )
+}
+
+// ---------------------------------------------------------------- page
+
+pub fn view(s: &State) -> El {
+    let rail_sel = rail_selected(s);
+    let rail_items: [(&str, &str, &'static str); 6] = [
+        ("settings-rail-general", "gear", "General"),
+        ("settings-rail-basics", "sliders", "Basics"),
+        ("settings-rail-learning", "book", "Learning"),
+        ("settings-rail-guard", "shield", "Guard"),
+        ("settings-rail-compaction", "stack", "Compaction"),
+        ("settings-rail-embeddings", "dots", "Embeddings"),
+    ];
+    let mut rail = col()
+        .key("settings-rail")
+        .w(200.0)
+        .h_full()
+        .shrink()
+        .fill(c(SIDEBAR_BG))
+        .px(12.0)
+        .pt(20.0)
+        .gap(2.0);
+    for (key, kind, label) in rail_items.iter() {
+        rail = rail.child(rail_item(key, kind, label, *label == rail_sel));
+    }
+
+    let header = row()
+        .key("settings-header")
+        .w_full()
+        .center_y()
+        .child(
+            text("Settings".to_string())
+                .key("settings-title")
+                .font(body(24.0, 600.0))
+                .color(c(TEXT)),
+        )
+        .child(
+            el().key("settings-header-spacer")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            el().key("settings-close")
+                .role("button")
+                .label("Close settings".to_string())
+                .size(32.0, 32.0)
+                .center()
+                .radius(16.0)
+                .fill(c(SURFACE2))
+                .border(1.0, c(BORDER2))
+                .hover_fill(c(BUBBLE_BOT))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(|st: &mut State| {
+                    st.page = Page::Chat;
+                })
+                .child(
+                    el().key("settings-close-bar-a")
+                        .absolute(10.0, 15.0)
+                        .size(12.0, 2.0)
+                        .radius(1.0)
+                        .fill(c(TEXT2))
+                        .rotate(0.785),
+                )
+                .child(
+                    el().key("settings-close-bar-b")
+                        .absolute(10.0, 15.0)
+                        .size(12.0, 2.0)
+                        .radius(1.0)
+                        .fill(c(TEXT2))
+                        .rotate(-0.785),
                 ),
         );
+
+    // Filter mode: the selected rail item's group fills the one scroll.
+    let mut inner = col()
+        .key("settings-inner")
+        .w_full()
+        .max_w(720.0)
+        .px(24.0)
+        .pt(16.0)
+        .pb(16.0)
+        .child(header)
+        .child(
+            text(settings_path().display().to_string())
+                .key("settings-path")
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .truncate()
+                .mt(4.0),
+        );
+    match rail_sel {
+        "Learning" => inner = inner.child(learning_group(s).mt(16.0)),
+        "Guard" => inner = inner.child(guard_group(s).mt(16.0)),
+        "Compaction" => inner = inner.child(compaction_group(s).mt(16.0)),
+        "Embeddings" => inner = inner.child(embeddings_group(s).mt(16.0)),
+        "Basics" => inner = inner.child(basics_group(s).mt(16.0)),
+        // General: the Basics group (as in the variant) plus Global prompt.
+        _ => {
+            inner = inner
+                .child(basics_group(s).mt(16.0))
+                .child(global_group().mt(20.0));
+        }
     }
-    page = page.child(save_row);
-    page
+
+    let dirty = is_dirty(s);
+    let pane = col()
+        .key("settings-pane")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(
+            col()
+                .key("settings-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(16.0)
+                .child(inner),
+        )
+        .child(footer(s, dirty));
+
+    row()
+        .key("settings-page")
+        .w_full()
+        .h_full()
+        .fill(c(APP_BG))
+        .child(rail)
+        .child(
+            el().key("settings-rail-divider")
+                .w(1.0)
+                .h_full()
+                .fill(c(BORDER)),
+        )
+        .child(pane)
 }
 
 #[cfg(test)]
@@ -1203,5 +2155,81 @@ mod tests {
         assert_eq!(parse_opt_u64(" 5000 ", "N"), Ok(Some(5000)));
         assert!(parse_opt_u64("12k", "N").is_err());
         assert!(parse_opt_u64("-3", "N").is_err());
+    }
+
+    #[test]
+    fn tokens_parse_and_format() {
+        // Comma-grouped display parses back to the same number (S23).
+        assert_eq!(parse_tokens(""), Ok(None));
+        assert_eq!(parse_tokens("  "), Ok(None));
+        assert_eq!(parse_tokens("120000"), Ok(Some(120_000)));
+        assert_eq!(parse_tokens("120,000"), Ok(Some(120_000)));
+        assert_eq!(parse_tokens(" 1,234,567 "), Ok(Some(1_234_567)));
+        assert!(parse_tokens("12k").is_err());
+        assert!(parse_tokens("-3").is_err());
+        assert!(parse_tokens("1.5").is_err());
+
+        assert_eq!(format_tokens(0), "0");
+        assert_eq!(format_tokens(999), "999");
+        assert_eq!(format_tokens(1000), "1,000");
+        assert_eq!(format_tokens(120_000), "120,000");
+        assert_eq!(format_tokens(1_234_567), "1,234,567");
+        for n in [0u64, 42, 1000, 120_000, 9_999_999] {
+            assert_eq!(parse_tokens(&format_tokens(n)), Ok(Some(n)));
+        }
+        assert_eq!(format_opt_tokens(None), "");
+        assert_eq!(format_opt_tokens(Some(120_000)), "120,000");
+    }
+
+    #[test]
+    fn segmented_mappings_have_exactly_one_active() {
+        fn active<'a>(segs: &[(&'a str, &'a str, bool)]) -> Vec<&'a str> {
+            segs.iter()
+                .filter(|(_, _, a)| *a)
+                .map(|(v, _, _)| *v)
+                .collect()
+        }
+        // Unset = the documented built-in default segment.
+        assert_eq!(active(&effort_segments(None)), ["auto"]);
+        assert_eq!(active(&effort_segments(Some("low"))), ["low"]);
+        assert_eq!(active(&effort_segments(Some("medium"))), ["medium"]);
+        assert_eq!(active(&effort_segments(Some("high"))), ["high"]);
+        assert_eq!(active(&mode_segments(None)), ["ask"]);
+        assert_eq!(active(&mode_segments(Some("ask"))), ["ask"]);
+        assert_eq!(active(&mode_segments(Some("auto"))), ["auto"]);
+        assert_eq!(active(&mode_segments(Some("yolo"))), ["yolo"]);
+        assert_eq!(active(&method_segments(None)), ["auto"]);
+        assert_eq!(active(&method_segments(Some("summary"))), ["summary"]);
+        assert_eq!(active(&method_segments(Some("snap"))), ["snap"]);
+        assert_eq!(active(&vision_segments(None)), ["auto"]);
+        assert_eq!(active(&vision_segments(Some(true))), ["on"]);
+        assert_eq!(active(&vision_segments(Some(false))), ["off"]);
+        assert_eq!(active(&snap_scale_segments(None)), ["2"]);
+        assert_eq!(active(&snap_scale_segments(Some(1))), ["1"]);
+        assert_eq!(active(&snap_scale_segments(Some(2))), ["2"]);
+    }
+
+    #[test]
+    fn model_options_keep_current_and_fallbacks() {
+        // Empty daemon list (`State.models` today): current + fallbacks.
+        assert_eq!(model_options("", &[]), ["kimi-k3", "deepseek-v4.1-flash"]);
+        assert_eq!(
+            model_options("custom-model", &[]),
+            ["custom-model", "kimi-k3", "deepseek-v4.1-flash"]
+        );
+        assert_eq!(
+            model_options("kimi-k3", &[]),
+            ["kimi-k3", "deepseek-v4.1-flash"]
+        );
+        // A real daemon list wins and replaces the fallbacks; the current
+        // custom value still leads so it stays selectable.
+        let known = vec!["glm-5.4".to_string(), "kimi-k3".to_string()];
+        assert_eq!(
+            model_options("custom-model", &known),
+            ["custom-model", "glm-5.4", "kimi-k3"]
+        );
+        assert_eq!(model_options("", &known), ["glm-5.4", "kimi-k3"]);
+        assert_eq!(model_display(""), "kimi-k3");
+        assert_eq!(model_display("custom-model"), "custom-model");
     }
 }
