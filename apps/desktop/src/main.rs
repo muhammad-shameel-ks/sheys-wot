@@ -5375,9 +5375,9 @@ enum NavIcon {
     Search,
     Plus,
     Overflow,
-    Chevron,
     /// Monitor/screen: the docked "{Bot}'s computer" rail toggle.
     Monitor,
+    Gear,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5699,29 +5699,6 @@ fn nav_icon(kind: NavIcon, key: &str, colour: &str) -> El {
                     colour,
                 ));
         }
-        NavIcon::Chevron => {
-            s = s
-                .child(ni_bar(
-                    &format!("{key}-up"),
-                    4.5,
-                    2.0,
-                    2.0,
-                    7.0,
-                    1.0,
-                    -std::f32::consts::FRAC_PI_4,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-lo"),
-                    4.5,
-                    7.0,
-                    2.0,
-                    7.0,
-                    1.0,
-                    std::f32::consts::FRAC_PI_4,
-                    colour,
-                ));
-        }
         // Monitor: screen outline (top/left/right/bottom bars), stand neck
         // and base — the reference's "{Bot}'s computer" affordance.
         NavIcon::Monitor => {
@@ -5786,6 +5763,36 @@ fn nav_icon(kind: NavIcon, key: &str, colour: &str) -> El {
                     0.0,
                     colour,
                 ));
+        }
+        // Gear: the `settings_gear` teeth/disc drawing on its native
+        // 16 px grid (scale 1, centred in the 16 px slot), so menu
+        // rows keep the 16 px icon slot the other nav icons use.
+        NavIcon::Gear => {
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                let cx = 8.0 + 5.25 * a.sin();
+                let cy = 8.0 - 5.25 * a.cos();
+                s = s.child(ni_bar(
+                    &format!("{key}-tooth{k}"),
+                    cx - 1.75,
+                    cy - 2.25,
+                    3.5,
+                    4.5,
+                    0.8,
+                    a,
+                    colour,
+                ));
+            }
+            s = s.child(ni_bar(
+                &format!("{key}-disc"),
+                2.5,
+                2.5,
+                11.0,
+                11.0,
+                5.5,
+                0.0,
+                colour,
+            ));
         }
     }
     s
@@ -7373,10 +7380,9 @@ fn library_icon_row(s: &State) -> El {
     r
 }
 
-/// Footer gear: a 28 px box (the profile avatar's size) with a 20 px
-/// gear centred in it, so the Settings row carries the same leading
-/// visual mass as the profile row. Tooth/disc gear drawn on a 16 px grid,
-/// scaled by 20/16.
+/// Rail gear (Jobs rail): a 28 px box with a 20 px gear centred in
+/// it. Tooth/disc gear drawn on a 16 px grid, scaled by 20/16. The
+/// 16 px menu-slot version is `NavIcon::Gear`.
 fn settings_gear(key: &str, colour: &str) -> El {
     const BOX: f32 = 28.0;
     const K: f32 = 20.0 / 16.0;
@@ -7410,59 +7416,18 @@ fn settings_gear(key: &str, colour: &str) -> El {
     ))
 }
 
-/// Pinned Settings row (Sidebar winner): drawn gear + label + trailing
-/// chevron; active state is the neutral raised fill, never a coloured dot.
-fn settings_row(s: &State) -> El {
-    let active = s.page == Page::Settings;
-    let mut r = el()
-        .key("settings-row")
-        .role("button")
-        .label("Settings".to_string())
-        .w_full()
-        .h(34.0)
-        .px(10.0)
-        .radius(10.0)
-        .center_y()
-        .hover_fill(c(SURFACE))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP)
-        .on_press(move |st: &mut State| {
-            st.page = Page::Settings;
-        });
-    if active {
-        r = r.fill(c(SURFACE2));
-    }
-    let colour = if active { TEXT } else { TEXT3 };
-    // Alignment law (sidebar px16 + row px10): the gear sits in a 28 px
-    // box, the same box as the profile avatar, so both rows share the
-    // left edge x26 AND the optical centre x40; the label starts on the
-    // wot name column x64 (26 + 28 box + 10 gap), like the profile row.
-    r.child(settings_gear("settings-icon", colour))
-        .child(
-            text("Settings".to_string())
-                .key("settings-label")
-                .ml(10.0)
-                .font(body(13.0, if active { 600.0 } else { 500.0 }))
-                .color(if active { c(TEXT) } else { c(TEXT2) })
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(nav_icon(NavIcon::Chevron, "settings-chevron", TEXT3))
-}
-
 /// Chat-header overflow menu (winner): one card of icon+label rows
-/// (Memory, Skills, MCP, Persona) separated by hairlines, POP-entering
-/// when the `…` button toggles it. Every press closes the menu and acts:
-/// pages navigate, Persona opens the existing wot-admin modal flow.
+/// (Memory, Skills, MCP, Persona, Settings) separated by hairlines,
+/// POP-entering when the `…` button toggles it. Every press closes
+/// the menu and acts: pages navigate, Persona opens the existing
+/// wot-admin modal flow.
 fn overflow_menu(persona_bot: &str) -> El {
-    let items: [(&str, NavIcon, Option<Page>); 4] = [
+    let items: [(&str, NavIcon, Option<Page>); 5] = [
         ("Memory", NavIcon::Memory, Some(Page::Memory)),
         ("Skills", NavIcon::Skills, Some(Page::Skills)),
         ("MCP", NavIcon::Mcp, Some(Page::Mcp)),
         ("Persona", NavIcon::Persona, None),
+        ("Settings", NavIcon::Gear, Some(Page::Settings)),
     ];
     let mut menu = col()
         .key("header-menu")
@@ -7495,7 +7460,7 @@ fn overflow_menu(persona_bot: &str) -> El {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .on_press(move |st: &mut State| {
-                    st.expanded.remove("header-menu-open");
+                    st.expanded.remove(HEADER_MENU_KEY);
                     match page {
                         Some(p) => st.page = p,
                         None => wot_admin::open_edit(st, &persona_bot),
@@ -7516,6 +7481,60 @@ fn overflow_menu(persona_bot: &str) -> El {
     }
     menu
 }
+
+/// Profile popup: the overflow card's styling with a single Settings
+/// row, POP-entering above the profile row when the row toggles it.
+/// Pressing Settings closes both header menus (the profile menu and
+/// the overflow menu, mutually exclusive with this one) and navigates.
+fn profile_menu() -> El {
+    col()
+        .key("profile-menu")
+        .w(220.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(12.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .motion(motion::POP)
+        .enter_in_instant()
+        .child(
+            el().key("profile-menu-Settings")
+                .role("button")
+                .label("Settings".to_string())
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .radius(8.0)
+                .center_y()
+                .hover_fill(c(BUBBLE_BOT))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(move |st: &mut State| {
+                    st.expanded.remove(PROFILE_MENU_KEY);
+                    st.expanded.remove(HEADER_MENU_KEY);
+                    st.page = Page::Settings;
+                })
+                .child(nav_icon(NavIcon::Gear, "profile-menu-icon-Settings", TEXT3))
+                .child(
+                    text("Settings".to_string())
+                        .ml(8.0)
+                        .font(body(13.0, 500.0))
+                        .color(c(TEXT2))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        )
+}
+
+/// Expanded-set keys for the header overflow menu and the profile
+/// popup. The two menus are mutually exclusive: opening either one
+/// removes the other's key (and a menu item press removes its own).
+const HEADER_MENU_KEY: &str = "header-menu-open";
+const PROFILE_MENU_KEY: &str = "profile-menu-open";
 
 /// Expanded-set key for the floating centre-pill bot menu (closed by
 /// default; cleared on every draft/session switch — `open_bot`,
@@ -7538,6 +7557,11 @@ fn close_centre_menu(s: &mut State) {
 /// already focused so typing searches at once) or close and hand
 /// typing back to the composer.
 fn toggle_centre_menu(s: &mut State) {
+    // Defence in depth: the pill is interactive only in a draft (a
+    // started session's bot is fixed), so a stray press there is a no-op.
+    if !matches!(s.sel, Sel::Draft) {
+        return;
+    }
     if s.expanded.contains(CENTRE_BOT_MENU_KEY) {
         close_centre_menu(s);
         s.draft.focused = true;
@@ -7614,10 +7638,11 @@ fn centre_menu_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Centre-pill menu selection. In draft it sets the bot the next chat
-/// starts with. In a started session the session's bot is fixed, so
-/// picking the current bot only closes the menu, while picking another
-/// bot starts a NEW draft chat preselected with it (the `new_chat`
-/// transition, never a mutation of the current session).
+/// starts with. In a started session the session's bot is fixed and
+/// the pill is static, so selection there is unreachable — and if it
+/// somehow fires it is a no-op beyond closing the menu: it never
+/// creates a draft or repoints the next chat (switching bots is the
+/// sidebar's job, via `open_bot`).
 fn select_centre_bot(s: &mut State, bot_id: &str) {
     close_centre_menu(s);
     // The search field held focus while the menu was open; typing
@@ -7626,22 +7651,7 @@ fn select_centre_bot(s: &mut State, bot_id: &str) {
     if matches!(s.sel, Sel::Draft) {
         s.draft_bot = bot_id.to_string();
         s.selected_bot = bot_id.to_string();
-        return;
     }
-    if s.display_bot() == bot_id {
-        return;
-    }
-    s.draft_bot = bot_id.to_string();
-    s.selected_bot = bot_id.to_string();
-    s.sel = Sel::Draft;
-    s.editing = None;
-    close_panels(s);
-    // Session switch: a one-shot model/effort never carries over.
-    s.draft_model = None;
-    s.draft_effort = None;
-    s.popup_sel = None;
-    s.popup_dismissed = None;
-    s.recall_back = None;
 }
 
 /// Toggle `key` in `s.expanded`; returns the new open state.
@@ -10056,15 +10066,19 @@ fn usage_go_unavailable_row(line: &str) -> El {
 }
 
 /// Floating centre pill (the only bot identity in active chat): the
-/// display bot's own 20px face, name 13/600 and a drawn chevron in a
-/// SURFACE2 hairline pill (radius full, px10, subtle shadow). Press
-/// toggles a 240px menu under the pill: a focused search field on top
-/// (typing filters at once; Enter opens the selection, arrows move
-/// it — `centre_menu_on_key`), then the matching bots (24px
-/// own-accent face, name, muted status; current row raised SURFACE2,
-/// keyboard-selected row ringed). Selection goes through
-/// `select_centre_bot`: draft sets the next chat's bot; in a session
-/// another bot starts a new draft chat.
+/// display bot's own 20px face and name 13/600 in a SURFACE2 hairline
+/// pill (radius full, px10, subtle shadow). Only a draft is
+/// interactive — the bot a new chat starts with can still be picked,
+/// so there the pill carries a drawn chevron and a press toggles a
+/// 240px menu under it: a focused search field on top (typing filters
+/// at once; Enter opens the selection, arrows move it —
+/// `centre_menu_on_key`), then the matching bots (24px own-accent
+/// face, name, muted status; current row raised SURFACE2,
+/// keyboard-selected row ringed), via `select_centre_bot`. In a
+/// started session the bot is fixed, so the same pill is static:
+/// no chevron, no button role, no press — avatar and name only,
+/// whatever the session kind (persistent, chat, sub/job all alike,
+/// keyed off `Sel`, not `kind`).
 /// Returns None when there are no bots to pick.
 fn centre_bot_pill(s: &State) -> Option<El> {
     let cur_id = s.display_bot();
@@ -10074,10 +10088,10 @@ fn centre_bot_pill(s: &State) -> Option<El> {
         .enumerate()
         .find(|(_, b)| b.id == cur_id)
         .or_else(|| s.bots.iter().enumerate().next())?;
-    let open = s.expanded.contains(CENTRE_BOT_MENU_KEY);
-    let pill = el()
+    let interactive = matches!(s.sel, Sel::Draft);
+    let open = interactive && s.expanded.contains(CENTRE_BOT_MENU_KEY);
+    let mut pill = el()
         .key("centre-bot-pill")
-        .role("button")
         .label(prettify(&cur.id))
         .h(32.0)
         .px(10.0)
@@ -10087,20 +10101,24 @@ fn centre_bot_pill(s: &State) -> Option<El> {
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .shadow(2.0, 8.0, c("#00000055"))
-        .hover_fill(c(BUBBLE_BOT))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
-        .preserve_focus_on_press(true)
-        .on_press(move |st: &mut State| toggle_centre_menu(st))
         .child(avatar(cur, 20.0, cur_idx, cur.status == "running"))
         .child(
             text(prettify(&cur.id))
                 .font(body(13.0, 600.0))
                 .color(c(TEXT))
                 .shrink(),
-        )
-        .child(centre_chevron("centre-bot-chevron", open));
+        );
+    if interactive {
+        pill = pill
+            .role("button")
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .preserve_focus_on_press(true)
+            .on_press(move |st: &mut State| toggle_centre_menu(st))
+            .child(centre_chevron("centre-bot-chevron", open));
+    }
     // The pill hugs its content and the menu card sits under it in-flow.
     let mut wrap = col().key("centre-bot-switcher").center().child(pill);
     if open {
@@ -10585,9 +10603,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .child(middle),
     );
     // Pinned footer (solid fill, painted after the scroller): hairline,
-    // Library icon row, Settings row, then the user/profile row. Daemon
-    // status lives only as the profile row's sublabel (dot + word, with
-    // a tiny Retry only while disconnected) — there is no banner box.
+    // Library icon row, then the user/profile row. Daemon status lives
+    // only as the profile row's sublabel (dot + word, with a tiny
+    // Retry only while disconnected) — there is no banner box.
     // It can never scroll away.
     let mut footer = col()
         .key("sidebar-footer")
@@ -10626,6 +10644,8 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     };
     let daemon_line = daemon_status_line(s.connected, &s.daemon_version, &s.conn_label);
     let daemon_dot = if s.connected { GREEN_OK } else { AMBER };
+    let profile_open = s.expanded.contains(PROFILE_MENU_KEY);
+    let user_name_label = user_name.clone();
     // Name line carries the tiny Retry at its right end (only while
     // disconnected): keeping it off the status line lets the full
     // "Daemon not reachable" word fit under the name at this width.
@@ -10670,12 +10690,23 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 ),
         );
     }
-    let user_row = row()
+    // Whole profile row is the button: toggling its popup. Opening
+    // removes the overflow menu's key (the two menus are mutually
+    // exclusive). The nested daemon Retry keeps its own press — a
+    // nested button inside a row button wins, as chat-delete does.
+    let mut user_row = row()
         .key("user-row")
+        .role("button")
+        .label(user_name_label)
         .w_full()
         .mt(6.0)
         .px(10.0)
         .center_y()
+        .on_press(move |st: &mut State| {
+            if toggle_expanded_key(st, PROFILE_MENU_KEY) {
+                st.expanded.remove(HEADER_MENU_KEY);
+            }
+        })
         .child(
             el().key("user-avatar")
                 .size(28.0, 28.0)
@@ -10718,7 +10749,12 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                         ),
                 ),
         );
-    footer = footer.child(settings_row(s).mt(8.0)).child(user_row);
+    if profile_open {
+        // Out-of-flow above the profile row: the popup never pushes
+        // footer (or any other) layout.
+        user_row = user_row.child(profile_menu().absolute(0.0, -50.0));
+    }
+    footer = footer.child(user_row);
     side = side.child(footer);
 
     // ---- main
@@ -10738,7 +10774,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // chat view — header-left is intentionally empty on Chat; bot
     // identity lives only in the floating centre pill over the
     // transcript. The single trailing `…` button at right opens the
-    // overflow menu (Memory / Skills / MCP / Persona). The old
+    // overflow menu (Memory / Skills / MCP / Persona / Settings). The old
     // permanent header pills are gone. On other pages the header
     // just carries the page title.
     let header_left: El = if matches!(s.page, Page::Chat | Page::Settings | Page::Memory) {
@@ -10768,7 +10804,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     };
 
     let mut right_head = row().key("head-right").gap(8.0).center_y();
-    let menu_open = s.expanded.contains("header-menu-open");
+    let menu_open = s.expanded.contains(HEADER_MENU_KEY);
     let mut menu_slot = el().key("header-menu-slot").w_full().h(0.0);
     // Docked routines rail toggle: the monitor icon at the chat header's
     // right (reference "{Bot}'s computer"), also present on the Jobs page.
@@ -10825,7 +10861,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     },
                 ));
             }
-            let menu_toggle = "header-menu-open".to_string();
+            let menu_toggle = HEADER_MENU_KEY.to_string();
             right_head = right_head.child(
                 el().key("overflow-btn")
                     .role("button")
@@ -10841,6 +10877,8 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     .motion(motion::SNAP)
                     .on_press(move |st: &mut State| {
                         if !st.expanded.remove(&menu_toggle) {
+                            // Opening the ⋯ menu closes the profile popup.
+                            st.expanded.remove(PROFILE_MENU_KEY);
                             st.expanded.insert(menu_toggle.clone());
                         }
                     })
@@ -11839,7 +11877,12 @@ fn main() {
             // (docs/built8/overflow-popup.png): pinned popup proof.
             ("overflow-popup", |s: &mut State| {
                 s.sel = Sel::Session("demo-launch".into());
-                s.expanded.insert("header-menu-open".into());
+                s.expanded.insert(HEADER_MENU_KEY.into());
+            }),
+            // Profile popup open above the footer profile row
+            // (docs/built-settings-relocation/): Settings inside it.
+            ("profile-menu", |s: &mut State| {
+                s.expanded.insert(PROFILE_MENU_KEY.into());
             }),
         ],
         setup: Some(setup),
@@ -13367,26 +13410,18 @@ mod tests {
             r.find("daemon-retry").is_some(),
             "disconnected demo shows the tiny profile-row Retry"
         );
-        // Leading edges (centre minus half the element): wot avatar 28,
-        // Settings gear box 28, profile avatar 28 — all on x26, so the
-        // gear and avatar optical centres coincide too.
+        // Settings is no longer a pinned footer row (it lives in the
+        // profile popup and the header overflow menu now).
+        assert!(r.find("settings-row").is_none(), "no Settings footer row");
+        // Leading edges (centre minus half the element): wot avatar 28
+        // and profile avatar 28 both sit on x26.
         let (wx, _) = r.find("avatar/launch-bot/28").expect("wot avatar");
-        let (sx, _) = r.find("settings-icon").expect("settings gear");
         let (px, _) = r.find("user-avatar").expect("profile avatar");
         let wot_left = wx - 14.0;
-        let settings_left = sx - 14.0;
         let profile_left = px - 14.0;
-        assert!(
-            (settings_left - wot_left).abs() < 3.0,
-            "settings gear left {settings_left} vs wot avatar left {wot_left}"
-        );
         assert!(
             (profile_left - wot_left).abs() < 3.0,
             "profile avatar left {profile_left} vs wot avatar left {wot_left}"
-        );
-        assert!(
-            (sx - px).abs() < 0.5,
-            "settings gear centre {sx} vs profile avatar centre {px}"
         );
         // Connected (fresh runtime: a direct state poke does not dirty
         // the live tree): still no banner, and no Retry button at all.
@@ -13808,31 +13843,30 @@ mod tests {
             pos("centre-bot-pill") > pos("header") && pos("centre-bot-pill") > pos("stream-wrap"),
             "pill paints above header and transcript"
         );
-        // Still pressable at its (raised) centre: opens the centre menu,
-        // which hangs below the pill without covering the overflow
-        // button or clipping at the window top.
-        let overflow = rect_of(&r, "overflow-btn");
-        let (x, y) = r.find("centre-bot-pill").expect("pill pressable");
+        // Started session: the pill is static. A press at its aligned
+        // centre opens nothing — no chevron, menu or items, ever.
+        assert!(
+            r.find("centre-bot-chevron").is_none(),
+            "no chevron on a started session's pill"
+        );
+        let (x, y) = (pill[0] + pill[2] / 2.0, pill_cy);
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
         assert!(
-            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
-            "pill press at aligned centre opens the menu"
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "press at the aligned centre opens no menu in a session"
         );
-        for _ in 0..90 {
-            r.frame(1.0 / 60.0);
-        }
-        let menu = rect_of(&r, "centre-bot-menu");
-        let pill_bottom = pill[1] + pill[3];
+        assert!(r.find("centre-bot-menu").is_none(), "no menu card");
         assert!(
-            menu[1] >= pill_bottom - 1.0 && (menu[1] - (pill_bottom + 6.0)).abs() <= 1.0,
-            "menu hangs just under the pill: menu {menu:?} pill bottom {pill_bottom}"
+            r.find("centre-bot-item/launch-bot").is_none(),
+            "no menu items"
         );
-        assert!(menu[1] >= 0.0, "menu not clipped at window top: {menu:?}");
         assert!(
-            menu[0] + menu[2] <= overflow[0] || menu[1] >= overflow[1] + overflow[3],
-            "menu does not cover overflow button: menu {menu:?} overflow {overflow:?}"
+            r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("centre-bot-pill") && !e.exiting),
+            "static pill still present after the press"
         );
     }
 
@@ -14210,36 +14244,156 @@ mod tests {
     }
 
     #[test]
-    fn centre_pill_session_selection_starts_new_draft() {
-        // Session bot is fixed once started: selecting the current bot
-        // only closes the menu; another bot starts a new draft chat
-        // preselected with it and leaves the session untouched.
+    fn centre_pill_session_selection_is_noop() {
+        // Session bot is fixed once started and the pill is static
+        // there: selecting any bot (current or another) stays in the
+        // session and repoints nothing — no draft is created.
         let mut s = demo_state();
         assert!(matches!(s.sel, Sel::Session(_)), "demo starts in a session");
+        let sel_before = s.sel.clone();
         s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
         select_centre_bot(&mut s, "launch-bot");
-        assert!(
-            matches!(s.sel, Sel::Session(_)),
-            "same bot keeps the session"
-        );
+        assert_eq!(s.sel, sel_before, "same bot keeps the session");
         assert!(
             !s.expanded.contains(CENTRE_BOT_MENU_KEY),
             "same-bot press just closes the menu"
         );
         s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
         select_centre_bot(&mut s, "data-bot");
-        assert_eq!(s.sel, Sel::Draft, "other bot starts a new draft chat");
-        assert_eq!(s.draft_bot, "data-bot");
-        assert_eq!(s.selected_bot, "data-bot");
+        assert_eq!(s.sel, sel_before, "other bot stays in the session");
+        assert_eq!(s.draft_bot, "launch-bot", "next-chat bot unmoved");
+        assert_eq!(s.selected_bot, "launch-bot", "selected bot unmoved");
+        assert!(
+            !s.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "other-bot press just closes the menu"
+        );
         assert!(
             s.session("demo-launch")
                 .is_some_and(|x| x.bot == "launch-bot"),
             "the started session keeps its bot"
         );
+        // Toggle is likewise a no-op outside a draft.
+        toggle_centre_menu(&mut s);
+        assert!(
+            !s.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "pill toggle cannot open the menu in a session"
+        );
         // In draft, selection just repoints the next chat's bot.
-        select_centre_bot(&mut s, "media-bot");
+        s.sel = Sel::Draft;
+        select_centre_bot(&mut s, "data-bot");
         assert_eq!(s.sel, Sel::Draft);
+        assert_eq!(s.draft_bot, "data-bot");
+        assert_eq!(s.selected_bot, "data-bot");
+        select_centre_bot(&mut s, "media-bot");
         assert_eq!(s.draft_bot, "media-bot");
+    }
+
+    #[test]
+    fn centre_pill_interactive_only_in_draft() {
+        // Presence is read off the element tree (not `r.find`, which
+        // only sees pressable elements — a static pill has no press).
+        fn present(r: &Runtime<State>, key: &str) -> bool {
+            r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        }
+        fn any_item(r: &Runtime<State>) -> bool {
+            r.elements().iter().any(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("centre-bot-item/"))
+            })
+        }
+        fn runtime_for(sel: Sel, with_sub: bool) -> Runtime<State> {
+            let mut st = demo_state();
+            if with_sub {
+                let mut sub = st.session("demo-launch").expect("seed session").clone();
+                sub.id = "demo-sub-1".into();
+                sub.kind = Some("sub".into());
+                st.sessions.push(sub);
+            }
+            st.sel = sel;
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut r = Runtime::new(st, view, (1280.0, 800.0), env);
+            r.poll = Some(poll);
+            r.frame(0.0);
+            for _ in 0..5 {
+                r.frame(1.0 / 60.0);
+            }
+            r
+        }
+        // Draft: chevron present, press opens the menu with its items.
+        let mut r = runtime_for(Sel::Draft, false);
+        assert!(present(&r, "centre-bot-pill"), "draft pill present");
+        assert!(
+            present(&r, "centre-bot-chevron"),
+            "draft pill carries the dropdown chevron"
+        );
+        assert!(!present(&r, "centre-bot-menu"), "menu closed at start");
+        let (x, y) = r.find("centre-bot-pill").expect("draft pill pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "draft pill press opens the menu"
+        );
+        assert!(present(&r, "centre-bot-menu"), "draft menu mounted");
+        assert!(any_item(&r), "draft menu items mounted");
+        // Started sessions — persistent (kind None), started chat and
+        // sub alike: static pill, and a press at its centre opens
+        // nothing (no chevron, menu or items before or after).
+        for (label, id, with_sub) in [
+            ("persistent kind=None", "demo-launch", false),
+            ("started kind=chat", "demo-chat-1", false),
+            ("kind=sub", "demo-sub-1", true),
+        ] {
+            let mut r = runtime_for(Sel::Session(id.into()), with_sub);
+            assert!(
+                present(&r, "centre-bot-pill"),
+                "{label}: static pill present"
+            );
+            assert!(
+                !present(&r, "centre-bot-chevron"),
+                "{label}: no chevron"
+            );
+            assert!(!present(&r, "centre-bot-menu"), "{label}: no menu");
+            assert!(!any_item(&r), "{label}: no menu items");
+            let pill = r
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("centre-bot-pill") && !e.exiting)
+                .map(|e| e.rect)
+                .expect("pill rect");
+            let (x, y) = (pill[0] + pill[2] / 2.0, pill[1] + pill[3] / 2.0);
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+            assert!(
+                !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+                "{label}: press opens no menu"
+            );
+            assert!(
+                present(&r, "centre-bot-pill"),
+                "{label}: pill still present after press"
+            );
+            assert!(
+                !present(&r, "centre-bot-chevron"),
+                "{label}: still no chevron after press"
+            );
+            assert!(
+                !present(&r, "centre-bot-menu"),
+                "{label}: still no menu after press"
+            );
+            assert!(
+                !any_item(&r),
+                "{label}: still no menu items after press"
+            );
+        }
     }
 
     #[test]
@@ -14350,6 +14504,170 @@ mod tests {
         );
         assert!(r.find("header-menu").is_none(), "menu card gone");
         assert!(r.find("header-menu-row").is_none(), "pinned row gone");
+
+        // Settings is the last overflow item: back on Chat, reopen and
+        // press it — the generic item handler navigates and closes.
+        r.update(|s, _| s.page = Page::Chat);
+        r.frame(1.0 / 60.0);
+        let (x, y) = r.find("overflow-btn").expect("overflow button again");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains("header-menu-open"),
+            "overflow reopened"
+        );
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        let (x, y) = r.find("header-menu-Settings").expect("Settings menu item");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.page, Page::Settings, "Settings item navigates");
+        assert!(
+            !r.state.expanded.contains("header-menu-open"),
+            "Settings press closes the menu"
+        );
+        assert!(r.find("header-menu").is_none(), "menu card gone");
+    }
+
+    #[test]
+    fn profile_menu_opens_above_profile_row_and_navigates_to_settings() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        fn press(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile menu closed at rest"
+        );
+        assert!(r.find("profile-menu").is_none(), "no popup card at rest");
+        assert!(r.find("settings-row").is_none(), "no Settings footer row");
+        let footer_before = rect_of(&r, "sidebar-footer");
+        let library_before = rect_of(&r, "library-icons");
+        let user_before = rect_of(&r, "user-row");
+
+        // The nested Retry keeps its own press (chat-delete precedent
+        // for a button inside a row button): it reconnects, and does
+        // not toggle the profile popup around it.
+        press(&mut r, "daemon-retry");
+        assert!(
+            r.state.reconnect.load(std::sync::atomic::Ordering::SeqCst),
+            "Retry press ran request_reconnect"
+        );
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "Retry press does not toggle the profile menu"
+        );
+        assert!(r.find("profile-menu").is_none(), "no popup after Retry");
+
+        // Profile press opens the popup; a second press toggles it shut.
+        press(&mut r, "user-row");
+        assert!(
+            r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile press opens the popup"
+        );
+        assert!(r.find("profile-menu").is_some(), "popup card mounted");
+        assert!(
+            r.find("profile-menu-Settings").is_some(),
+            "Settings item mounted in the popup"
+        );
+        assert!(
+            r.find("profile-menu-icon-Settings").is_some(),
+            "Settings item carries the 16px gear icon"
+        );
+        press(&mut r, "user-row");
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "second profile press toggles the popup shut"
+        );
+        assert!(r.find("profile-menu").is_none(), "popup card gone");
+
+        // Reopen and settle: the card sits above the profile row with
+        // the footer rows exactly where they were (zero layout shift).
+        press(&mut r, "user-row");
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        let card = rect_of(&r, "profile-menu");
+        assert!(
+            card[1] < user_before[1],
+            "popup card above the profile row: {card:?} vs {user_before:?}"
+        );
+        assert!(
+            card[1] + card[3] <= user_before[1] + 1.0,
+            "popup card bottom clears the profile row top: {card:?}"
+        );
+        assert!((card[2] - 220.0).abs() < 1.0, "popup width 220: {card:?}");
+        assert_eq!(
+            rect_of(&r, "sidebar-footer"),
+            footer_before,
+            "footer unmoved with the popup open"
+        );
+        assert_eq!(
+            rect_of(&r, "library-icons"),
+            library_before,
+            "Library row unmoved with the popup open"
+        );
+        assert_eq!(
+            rect_of(&r, "user-row"),
+            user_before,
+            "profile row unmoved with the popup open"
+        );
+
+        // Mutual exclusion, both directions: opening the ⋯ menu
+        // closes the profile popup, and vice versa.
+        press(&mut r, "overflow-btn");
+        assert!(
+            r.state.expanded.contains("header-menu-open"),
+            "overflow press opens its menu"
+        );
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "opening the overflow menu closes the profile popup"
+        );
+        assert!(r.find("profile-menu").is_none(), "profile card gone");
+        press(&mut r, "user-row");
+        assert!(
+            r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile press reopens the popup"
+        );
+        assert!(
+            !r.state.expanded.contains("header-menu-open"),
+            "opening the profile popup closes the overflow menu"
+        );
+        assert!(r.find("header-menu").is_none(), "overflow card gone");
+
+        // The Settings item navigates and closes both menu keys.
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        press(&mut r, "profile-menu-Settings");
+        assert_eq!(r.state.page, Page::Settings, "Settings item navigates");
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "Settings press closes the profile popup"
+        );
+        assert!(
+            !r.state.expanded.contains("header-menu-open"),
+            "Settings press leaves the overflow menu closed"
+        );
+        assert!(r.find("profile-menu").is_none(), "popup card gone");
     }
 
     /// Open the centre-bot menu in draft state via a real pill press.
