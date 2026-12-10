@@ -626,7 +626,7 @@ fn toggle_expanded(s: &mut State, key: &str) {
 }
 
 /// Display label for one effort wire value.
-fn effort_wire_label(wire: &str) -> String {
+pub(crate) fn effort_wire_label(wire: &str) -> String {
     match wire {
         "none" => "Off".to_string(),
         "minimal" => "Minimal".to_string(),
@@ -696,19 +696,19 @@ fn effort_ladder(model_id: &str, models: &[ModelEntry]) -> EffortLadder {
 /// One selectable effort entry. `value` is the wire string (`"auto"` for
 /// the unset/Auto entry, which is distinct from the explicit `"none"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct EffortOption {
-    value: String,
-    label: String,
-    active: bool,
+pub(crate) struct EffortOption {
+    pub(crate) value: String,
+    pub(crate) label: String,
+    pub(crate) active: bool,
     /// The stored effort isn't offered by this model (stale setting).
-    unsupported: bool,
+    pub(crate) unsupported: bool,
 }
 
 /// Effort options for the SELECTED model (pure, unit-testable): Auto plus
 /// that model's ladder. A stored effort outside the ladder is appended,
 /// flagged unsupported, and active — so the control says so honestly
 /// instead of silently pretending Auto (or some other level) is selected.
-fn effort_options(
+pub(crate) fn effort_options(
     model_id: &str,
     models: &[ModelEntry],
     current: Option<&str>,
@@ -763,7 +763,7 @@ fn effort_summary(model_id: &str, models: &[ModelEntry], current: Option<&str>) 
 
 /// Switching the default model resets an effort the new model doesn't
 /// offer back to Auto (`None`); a supported effort carries over.
-fn effort_after_model_change(
+pub(crate) fn effort_after_model_change(
     new_model: &str,
     models: &[ModelEntry],
     current: Option<String>,
