@@ -193,6 +193,10 @@ impl Item {
 #[derive(Clone, Debug)]
 struct Approval {
     id: String,
+    /// Tool call this approval gates (`PendingApproval.call`); empty for
+    /// seeded/demo cards with no tool item. A pending-approval tool stays
+    /// out of tool-activity groups (its card renders below the stream).
+    call: String,
     tool: String,
     summary: String,
     /// Screenshot-style labels for the seeded demo card; real approvals use the
@@ -298,10 +302,10 @@ struct State {
     editing: Option<String>, // item key being edited (current session)
     conn_label: String,
     /// Server version from the daemon `Hello` (empty while offline);
-    /// shown on the footer's connected line (SB-B1).
+    /// shown in the profile-row daemon status sublabel.
     daemon_version: String,
-    /// Manual-reconnect signal for the io thread (SB-B1): the banner
-    /// Retry press sets it and `io_loop`'s backoff sleeps wake early.
+    /// Manual-reconnect signal for the io thread (SB-B1): the profile
+    /// row's tiny Retry press sets it and `io_loop`'s backoff sleeps wake early.
     reconnect: Arc<AtomicBool>,
     /// Chat-row delete confirm arm (SB-B2): the session id whose delete
     /// slot is armed to "Sure?" after a first press; `None` = no arm.
@@ -488,13 +492,6 @@ fn blink_anim(delay: f64) -> Sequence {
         .repeating()
 }
 
-static SHAKE_BEATS: [Beat; 4] = [
-    Beat::new(0.0).translate(0.0, 0.0),
-    Beat::new(0.07).translate(-3.0, 0.0),
-    Beat::new(0.14).translate(3.0, 0.0),
-    Beat::new(0.22).translate(0.0, 0.0),
-];
-
 /// A bot face: one filled shape + two pill eyes (the identity constant).
 /// Breathing (`looping` scale) + blinking eyes make the roster feel alive.
 fn avatar(bot: &Bot, size: f32, idx: usize, running: bool) -> El {
@@ -653,6 +650,7 @@ fn demo_state() -> State {
     ];
     launch.approvals = vec![Approval {
         id: "demo-approval".into(),
+        call: String::new(),
         tool: "Schedule launch email".into(),
         summary: "Launch email · \u{201c}Meet Pendel Arc\u{201d}\nWaitlist · Thursday 9:00 AM PT"
             .into(),
@@ -807,7 +805,7 @@ fn push_inbox(
 }
 
 /// Backoff sleep that wakes early when the user presses Retry in the
-/// daemon banner (SB-B1): polls the reconnect flag in 50ms slices and
+/// profile row (SB-B1): polls the reconnect flag in 50ms slices and
 /// consumes it on wake, so a press cuts the remaining backoff at once
 /// instead of waiting out the retry interval.
 fn sleep_or_reconnect(flag: &AtomicBool, dur: Duration) {
@@ -970,7 +968,28 @@ fn io_loop_at(
     }
 }
 
-/// Ask the io thread to re-dial now (daemon-banner Retry, SB-B1): sets
+/// Daemon status sublabel word for the profile row (the only place
+/// daemon status reads; there is no footer banner box). Connected
+/// names the live wotd version when known, falling back to the
+/// hello `conn_label` tail, then the bare word — never faked.
+fn daemon_status_line(connected: bool, daemon_version: &str, conn_label: &str) -> String {
+    if !connected {
+        return "Daemon not reachable".to_string();
+    }
+    let version = daemon_version.trim();
+    if !version.is_empty() {
+        return format!("Daemon connected \u{00b7} wotd {version}");
+    }
+    if let Some(rest) = conn_label.strip_prefix("Connected \u{00b7} ") {
+        let rest = rest.trim();
+        if !rest.is_empty() && rest != "wotd" {
+            return format!("Daemon connected \u{00b7} {rest}");
+        }
+    }
+    "Daemon connected".to_string()
+}
+
+/// Ask the io thread to re-dial now (profile-row Retry, SB-B1): sets
 /// the flag its backoff sleeps poll, and reflects the attempt in the
 /// status label. In demo/no-thread states the flag simply stays set
 /// until the next `io_loop` attempt consumes it.
@@ -1213,6 +1232,7 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
             a.iter()
                 .map(|x| Approval {
                     id: get_str(x, "id"),
+                    call: id_str(get(x, "call")),
                     tool: get_str(x, "tool"),
                     summary: get_str(x, "summary"),
                     primary: None,
@@ -1369,6 +1389,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
             let a = get(&ev, "approval");
             ses.approvals.push(Approval {
                 id: get_str(a, "id"),
+                call: id_str(get(a, "call")),
                 tool: get_str(a, "tool"),
                 summary: get_str(a, "summary"),
                 primary: None,
@@ -2493,6 +2514,290 @@ fn assistant_run_last(items: &[Item], idx: usize) -> bool {
     true
 }
 
+// --- Tool activity groups (Claude-style grouped steps) -----------------
+//
+// The fold stores a tool call as one `label` string: `"{tool} {args}"`
+// where args is the raw JSON arguments (or a bare string argument).
+// All grouping/phrasing below derives from that label at render time —
+// no new fold fields.
+
+const TOOL_FILENAME_MAX: usize = 40;
+const TOOL_COMMAND_MAX: usize = 48;
+const TOOL_ARGS_SHOWN_MAX: usize = 600;
+
+/// First whitespace-delimited token of a tool label (the tool name).
+fn tool_name_of(label: &str) -> &str {
+    label.split_whitespace().next().unwrap_or("")
+}
+
+/// The args remainder of a tool label (everything after the tool name).
+fn tool_args_of(label: &str) -> &str {
+    let trimmed = label.trim_start();
+    let name = tool_name_of(trimmed);
+    trimmed[name.len()..].trim_start()
+}
+
+/// A tool item joins an activity group unless it is pending approval
+/// (its call id is in `approval_calls`): approval-pending tools render
+/// as their existing approval card, never as a group step.
+fn tool_is_groupable(item: &Item, approval_calls: &HashSet<String>) -> bool {
+    matches!(item, Item::Tool { call, .. } if !approval_calls.contains(call))
+}
+
+/// Ranges of consecutive groupable tool items in `items`. Any non-tool
+/// item (assistant text, user, relay, notice, date) breaks a run, and
+/// an approval-pending tool both breaks and is excluded from the run.
+fn tool_activity_ranges(items: &[Item], approval_calls: &HashSet<String>) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        if !tool_is_groupable(&items[i], approval_calls) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < items.len() && tool_is_groupable(&items[i], approval_calls) {
+            i += 1;
+        }
+        ranges.push((start, i));
+    }
+    ranges
+}
+
+/// Middle-truncate to at most `max` chars total (head + "…" + tail).
+fn middle_truncate(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if max == 1 {
+        return "\u{2026}".to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    if max < 4 {
+        return chars[..max].iter().collect();
+    }
+    let keep = max - 1;
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('\u{2026}');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
+/// Last path segment of a file path (either separator), middle-truncated.
+fn display_filename(path: &str) -> String {
+    let clean = path.trim().trim_end_matches(['/', '\\']);
+    let base = clean.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let base = if base.is_empty() { clean } else { base };
+    middle_truncate(base, TOOL_FILENAME_MAX)
+}
+
+/// JSON-object string field lookup in raw args text. A bare JSON string
+/// argument is its own value. Non-string or missing fields are skipped.
+fn arg_string_field(args: &str, fields: &[&str]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(args.trim()).ok()?;
+    match &value {
+        serde_json::Value::Object(map) => {
+            for field in fields {
+                if let Some(serde_json::Value::String(s)) = map.get(*field) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+            None
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Bare (non-JSON) argument text, for folds whose args arrived as a raw
+/// string (`bash ls -la`, a bare path). JSON objects/arrays return None.
+fn arg_bare_text(args: &str) -> Option<String> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return None;
+    }
+    if let Ok(serde_json::Value::String(s)) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let s = s.trim().to_string();
+        return if s.is_empty() { None } else { Some(s) };
+    }
+    Some(trimmed.to_string())
+}
+
+/// Host part of a URL-ish string: strips scheme, userinfo, port, path.
+fn host_of_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let after_scheme = trimmed.split("://").last().unwrap_or(trimmed);
+    let authority = after_scheme
+        .split(['/', ':', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority).trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// Lowercase space-joined words of a snake/kebab name (`search_code` ->
+/// `search code`), for humanised tool/server phrases.
+fn lower_words(name: &str) -> String {
+    name.split(['_', '-'])
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Human gerund step phrase for a tool label (no tool jargon in the
+/// label). Tool inventory from the fold: read/write/edit/bash/skill/
+/// memory/http/delegate/job/secret, glob/grep/search-like, `mcp__*`,
+/// plus the unknown-tool fallback.
+fn tool_step_phrase(label: &str) -> String {
+    let tool = tool_name_of(label);
+    if tool.is_empty() {
+        return "Working".to_string();
+    }
+    let args = tool_args_of(label);
+    let bare = arg_bare_text(args);
+    let file = arg_string_field(args, &["path", "file", "filename", "file_path", "filepath"])
+        .map(|path| display_filename(&path))
+        .or_else(|| {
+            bare.as_deref()
+                .filter(|text| !text.chars().any(|c| c.is_whitespace()))
+                .map(display_filename)
+        });
+    match tool {
+        "read" => match file {
+            Some(name) => format!("Reading {name}"),
+            None => "Reading a file".to_string(),
+        },
+        "write" | "edit" | "patch" => match file {
+            Some(name) => format!("Updating {name}"),
+            None => "Updating a file".to_string(),
+        },
+        "glob" | "grep" | "search" | "find" | "search_files" | "find_files" => {
+            "Searching through your folders".to_string()
+        }
+        "bash" | "shell" => {
+            let command =
+                arg_string_field(args, &["command", "cmd", "script"]).or_else(|| bare.clone());
+            match command {
+                Some(raw) => {
+                    let first_line = raw.lines().next().unwrap_or("");
+                    let compact = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if compact.is_empty() {
+                        "Running a shell command".to_string()
+                    } else {
+                        format!("Running {}", middle_truncate(&compact, TOOL_COMMAND_MAX))
+                    }
+                }
+                None => "Running a shell command".to_string(),
+            }
+        }
+        "skill" => {
+            let name = arg_string_field(args, &["name", "skill", "skill_name"])
+                .map(|text| middle_truncate(text.trim(), TOOL_FILENAME_MAX));
+            let action = arg_string_field(args, &["action", "op", "mode"])
+                .unwrap_or_default()
+                .to_lowercase();
+            match (name, action.contains("load")) {
+                (Some(name), true) => format!("Loading skill {name}"),
+                (Some(name), false) => format!("Using skill {name}"),
+                (None, true) => "Loading a skill".to_string(),
+                (None, false) => "Using a skill".to_string(),
+            }
+        }
+        "memory" => "Checking memory".to_string(),
+        "http" | "fetch" => {
+            let host = arg_string_field(args, &["url", "host", "endpoint"])
+                .and_then(|url| host_of_url(&url))
+                .or_else(|| {
+                    bare.as_deref()
+                        .filter(|text| !text.chars().any(|c| c.is_whitespace()))
+                        .and_then(host_of_url)
+                });
+            match host {
+                Some(host) => format!("Using {}", middle_truncate(&host, TOOL_FILENAME_MAX)),
+                None => "Using the web".to_string(),
+            }
+        }
+        "delegate" => {
+            let bot = arg_string_field(args, &["bot", "to", "name", "agent", "target"]);
+            match bot {
+                Some(name) => {
+                    let clean = name.trim().trim_start_matches('@').to_string();
+                    format!(
+                        "Handing off to {}",
+                        middle_truncate(&prettify(&clean), TOOL_FILENAME_MAX)
+                    )
+                }
+                None => "Handing off work".to_string(),
+            }
+        }
+        "job" => {
+            let name = arg_string_field(args, &["name", "job", "title", "task"])
+                .map(|text| middle_truncate(text.trim(), TOOL_FILENAME_MAX));
+            match name {
+                Some(name) => format!("Working on {name}"),
+                None => "Working on a job".to_string(),
+            }
+        }
+        "secret" | "secret_request" | "request_secret" => "Asking for a secret".to_string(),
+        _ if tool.contains("__") => {
+            // `mcp__<server>__<tool>` (and any namespaced tool): server
+            // prettified, tool words lowered — `Using Github search code`.
+            let namespaced = tool.strip_prefix("mcp__").unwrap_or(tool);
+            let mut parts = namespaced.split("__").filter(|part| !part.is_empty());
+            let server = parts.next().unwrap_or("");
+            let rest: Vec<String> = parts
+                .map(lower_words)
+                .filter(|text| !text.is_empty())
+                .collect();
+            let mut humanised = prettify(server);
+            if !rest.is_empty() {
+                humanised.push(' ');
+                humanised.push_str(&rest.join(" "));
+            }
+            format!(
+                "Using {}",
+                middle_truncate(&humanised, TOOL_FILENAME_MAX + 16)
+            )
+        }
+        _ => format!(
+            "Using {}",
+            middle_truncate(&lower_words(tool), TOOL_FILENAME_MAX)
+        ),
+    }
+}
+
+/// Expanded-detail args text: trimmed, capped so a huge write payload
+/// cannot flood the step; `wrap_text` chunks long tokens from here.
+fn tool_args_shown(args: &str) -> String {
+    let trimmed = args.trim();
+    if trimmed.chars().count() <= TOOL_ARGS_SHOWN_MAX {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(TOOL_ARGS_SHOWN_MAX - 1).collect();
+        format!("{head}\u{2026}")
+    }
+}
+
 /// 3-line clamp budget in characters, derived from the measured body
 /// width (Messages A M15): at 15px a character averages ~8.8px, so the
 /// 600px relay measure fits ~68 chars/line; 3 lines ≈ 204 chars.
@@ -3240,6 +3545,276 @@ fn heart_icon(key: &str) -> El {
         )
 }
 
+/// Current bot's light accent end for a session's tool steps (falls
+/// back to neutral muted when the bot is unknown — never ACCENTS[0]).
+fn session_accent_hex(s: &State, ses: &Session) -> &'static str {
+    s.bot(&ses.bot)
+        .map(|bot| ACCENTS[bot.accent % ACCENTS.len()].0)
+        .unwrap_or(TEXT3)
+}
+
+/// Drawn running asterisk: four 14x2 bars through the centre of a 16px
+/// slot (8 spokes), in the chat wot's accent, rotating as a loop paced
+/// at fps30 like the thinking orbit (same 1.4s period).
+fn tool_asterisk(key: &str, accent_hex: &str) -> El {
+    let mut rot = el()
+        .key(format!("{key}-spin"))
+        .absolute(0.0, 0.0)
+        .size(16.0, 16.0)
+        .looping(LoopSpec::rotation(1.4).fps(30.0));
+    for i in 0..4 {
+        rot = rot.child(ni_bar(
+            &format!("{key}-spoke{i}"),
+            1.0,
+            7.0,
+            14.0,
+            2.0,
+            1.0,
+            i as f32 * std::f32::consts::FRAC_PI_4,
+            accent_hex,
+        ));
+    }
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(rot)
+}
+
+/// Drawn completed check: a short bar down to the vertex and a long bar
+/// up from it (two rotated `ni_bar` bars) in a 16px slot.
+fn tool_check_icon(key: &str, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(ni_bar(
+            &format!("{key}-short"),
+            1.25,
+            6.75,
+            7.0,
+            2.0,
+            1.0,
+            std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-long"),
+            5.0,
+            6.0,
+            10.0,
+            2.0,
+            1.0,
+            -std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+}
+
+/// Drawn failed cross: two 10x2 bars rotated ±45° in a 16px slot.
+fn tool_cross_icon(key: &str, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(ni_bar(
+            &format!("{key}-a"),
+            3.0,
+            7.0,
+            10.0,
+            2.0,
+            1.0,
+            std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-b"),
+            3.0,
+            7.0,
+            10.0,
+            2.0,
+            1.0,
+            -std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+}
+
+/// One grouped tool-activity step. Collapsed it is a single borderless
+/// line (glyph + human phrase + chevron); expanded (`s.expanded` under
+/// the item key `tool/{call}`) a detail block indents under the label:
+/// tool-name chip, wrapped args, status line, output tail, and the
+/// guardian verdict line when present. No text-gradient sweep exists in
+/// the kit for labels (only avatar shape gradients), so the running
+/// label shimmers with an opacity pulse .55-1 at fps30 instead.
+fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex: &str) -> El {
+    let (key, call, label, ok, output, guardian) = match item {
+        Item::Tool {
+            key,
+            call,
+            label,
+            ok,
+            output,
+            guardian,
+        } => (key, call, label, ok, output, guardian),
+        _ => {
+            return el().key("tool-step-empty").size(16.0, 16.0).shrink();
+        }
+    };
+    let _ = ses;
+    let phrase = tool_step_phrase(label);
+    let expanded = s.expanded.contains(key);
+    let (glyph, fg, weight, active) = match *ok {
+        None => (
+            tool_asterisk(&format!("tool-glyph/{call}"), accent_hex),
+            TEXT,
+            600.0,
+            true,
+        ),
+        Some(true) => (
+            tool_check_icon(&format!("tool-glyph/{call}"), TEXT3),
+            TEXT3,
+            400.0,
+            false,
+        ),
+        Some(false) => (
+            tool_cross_icon(&format!("tool-glyph/{call}"), RED),
+            TEXT2,
+            400.0,
+            false,
+        ),
+    };
+    let mut label_el = text(phrase.clone())
+        .key(format!("tool-label/{call}"))
+        .font(body(13.5, weight))
+        .color(c(fg))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .truncate();
+    if active {
+        label_el = label_el.looping(LoopSpec::opacity(1.4, 0.0, 0.55, 1.0).fps(30.0));
+    }
+    let toggle = key.clone();
+    let header = row()
+        .key(format!("tool-step/{call}"))
+        .role("button")
+        .label(phrase)
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .on_press(move |st: &mut State| {
+            toggle_expanded_key(st, &toggle);
+        })
+        .child(glyph)
+        .child(label_el)
+        .child(centre_chevron(&format!("tool-chevron/{call}"), expanded));
+    let mut step = col()
+        .key(key.clone())
+        .w_full()
+        .motion(motion::REFLOW)
+        .transition(enter_snap())
+        .enter_in_instant()
+        .enter_delay((idx % 5) as f32 * 0.03)
+        .child(header);
+    if expanded {
+        let tool_name = tool_name_of(label);
+        let status_line = match *ok {
+            None => "Running",
+            Some(true) => "Done",
+            Some(false) => "Failed",
+        };
+        let mut detail = col()
+            .key(format!("tool-detail/{call}"))
+            .w_full()
+            .ml(24.0)
+            .mt(4.0)
+            .gap(6.0)
+            .motion(motion::REFLOW)
+            .transition(enter_snap())
+            .enter_in_instant()
+            .child(
+                row()
+                    .key(format!("tool-chip-row/{call}"))
+                    .w_full()
+                    .justify_start()
+                    .child(
+                        el().key(format!("tool-chip/{call}"))
+                            .px(8.0)
+                            .py(3.0)
+                            .center()
+                            .radius(6.0)
+                            .fill(c(SURFACE2))
+                            .shrink()
+                            .child(
+                                text(if tool_name.is_empty() {
+                                    "tool".to_string()
+                                } else {
+                                    tool_name.to_string()
+                                })
+                                .font(body(13.0, 600.0).mono())
+                                .color(c(TEXT2)),
+                            ),
+                    ),
+            )
+            .child(
+                text(status_line.to_string())
+                    .key(format!("tool-status/{call}"))
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3)),
+            );
+        let args_text = tool_args_shown(tool_args_of(label));
+        if !args_text.is_empty() {
+            detail = detail.child(wrap_text(
+                &format!("wrap/{key}-args"),
+                &args_text,
+                c(TEXT3),
+                body(13.0, 400.0).mono(),
+                None,
+            ));
+        }
+        if !output.is_empty() {
+            detail = detail.child(
+                wrap_text(
+                    &format!("wrap/{key}-out"),
+                    output,
+                    c(TEXT3),
+                    body(13.0, 400.0).mono(),
+                    None,
+                )
+                .mt(2.0),
+            );
+        }
+        if let Some(verdict) = guardian {
+            detail = detail.child(
+                text(verdict.clone())
+                    .key(format!("guardian/{call}"))
+                    .font(body(13.0, 500.0))
+                    .color(c(AMBER)),
+            );
+        }
+        step = step.child(detail);
+    }
+    step
+}
+
+/// One activity group: consecutive tool steps between non-tool items,
+/// rendered borderless as a single column (no per-tool cards).
+fn tool_group_view(s: &State, ses: &Session, start: usize, end: usize, accent_hex: &str) -> El {
+    let first_key = ses.items[start].key().to_string();
+    let mut group = col()
+        .key(format!("tool-group/{first_key}"))
+        .w_full()
+        .max_w(640.0)
+        .gap(4.0)
+        .motion(motion::REFLOW)
+        .transition(enter_snap())
+        .enter_in_instant();
+    for idx in start..end {
+        group = group.child(tool_step_view(s, ses, &ses.items[idx], idx, accent_hex));
+    }
+    row()
+        .key(format!("tool-group-row/{first_key}"))
+        .w_full()
+        .justify_start()
+        .child(group)
+}
+
 fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
     match item {
         Item::Date(d) => row()
@@ -3616,128 +4191,9 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             }
             body_col
         }
-        Item::Tool {
-            key,
-            call,
-            label,
-            ok,
-            output,
-            guardian,
-        } => {
-            let expanded = s.expanded.contains(key);
-            let glyph = match ok {
-                None => {
-                    let rot = el()
-                        .key("tool-spin")
-                        .size(14.0, 14.0)
-                        .absolute(0.0, 0.0)
-                        .looping(LoopSpec::rotation(0.9).fps(30.0))
-                        .child(
-                            el().absolute(5.0, 0.0)
-                                .size(4.0, 4.0)
-                                .radius(2.0)
-                                .fill(c(TEXT3)),
-                        );
-                    el().key("tool-glyph").size(14.0, 14.0).child(rot)
-                }
-                Some(true) => el()
-                    .key("tool-glyph")
-                    .size(14.0, 14.0)
-                    .center()
-                    .radius(7.0)
-                    .fill(c("#14532d"))
-                    .child(
-                        text("\u{2713}".to_string())
-                            .font(body(9.0, 700.0))
-                            .color(c(GREEN_OK)),
-                    ),
-                Some(false) => el()
-                    .key("tool-glyph")
-                    .size(14.0, 14.0)
-                    .center()
-                    .radius(7.0)
-                    .fill(c("#5b1a1a"))
-                    .sequence(Sequence::new(&SHAKE_BEATS).release())
-                    .child(
-                        text("\u{2717}".to_string())
-                            .font(body(9.0, 700.0))
-                            .color(c(RED)),
-                    ),
-            };
-            let mut card = col()
-                .key(key.clone())
-                .w_full()
-                .max_w(640.0)
-                .radius(12.0)
-                .fill(c(SURFACE))
-                .border(1.0, c(BORDER2))
-                .px(12.0)
-                .py(9.0)
-                .motion(motion::SNAP)
-                .transition(
-                    Transition::offset(-6.0, 0.0)
-                        .combined(Transition::opacity())
-                        .springs(motion::pair::SNAP),
-                )
-                .enter_in_instant()
-                .child(
-                    row()
-                        .w_full()
-                        .gap(9.0)
-                        .center_y()
-                        .child(glyph)
-                        .child(
-                            text(label.clone())
-                                .font(body(13.0, 500.0))
-                                .color(c(TEXT2))
-                                .grow(1.0)
-                                .truncate(),
-                        )
-                        .child(
-                            text(if expanded { "\u{2304}" } else { "\u{2303}" }.to_string())
-                                .font(body(13.0, 400.0))
-                                .color(c(MUTED)),
-                        ),
-                );
-            if let Some(g) = guardian {
-                card = card.child(
-                    text(g.clone())
-                        .key(format!("guardian/{call}"))
-                        .mt(6.0)
-                        .font(body(13.0, 500.0))
-                        .color(c(AMBER))
-                        .transition(
-                            Transition::offset(0.0, 4.0)
-                                .combined(Transition::opacity())
-                                .springs(motion::pair::SNAP),
-                        )
-                        .enter_in_instant(),
-                );
-            }
-            if expanded && !output.is_empty() {
-                card = card.child(
-                    wrap_text(
-                        &format!("wrap/{key}-out"),
-                        output,
-                        c(TEXT3),
-                        body(13.0, 400.0).mono(),
-                        None,
-                    )
-                    .mt(7.0),
-                );
-            }
-            let toggle = key.clone();
-            let card = card.on_press(move |st: &mut State| {
-                if !st.expanded.remove(&toggle) {
-                    st.expanded.insert(toggle.clone());
-                }
-            });
-            row()
-                .key(format!("trow/{call}"))
-                .w_full()
-                .justify_start()
-                .child(card)
-        }
+        // A lone tool item (the stream loop renders consecutive tools as
+        // one group via `tool_group_view`): the same borderless step.
+        Item::Tool { .. } => tool_step_view(s, ses, item, idx, session_accent_hex(s, ses)),
         Item::Notice {
             key,
             kind,
@@ -4180,10 +4636,15 @@ fn settings_row(s: &State) -> El {
         r = r.fill(c(SURFACE2));
     }
     let colour = if active { TEXT } else { TEXT3 };
+    // Alignment law (sidebar px16 + row px10): the gear's left edge is
+    // the wot reference x26, and the label starts on the wot name
+    // column x64 (26 + 16 gear + 22 gap), matching the profile row
+    // (26 + 28 avatar + 10 gap) and the wot rows (26 + 28 + 10).
     r.child(nav_icon(NavIcon::Settings, "settings-icon", colour))
         .child(
             text("Settings".to_string())
-                .ml(8.0)
+                .key("settings-label")
+                .ml(22.0)
                 .font(body(13.0, if active { 600.0 } else { 500.0 }))
                 .color(if active { c(TEXT) } else { c(TEXT2) })
                 .grow(1.0)
@@ -5961,9 +6422,10 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .child(middle),
     );
     // Pinned footer (solid fill, painted after the scroller): hairline,
-    // Library icon row, daemon line (offline banner with a wired Retry,
-    // or the plain connected line with the wotd version), Settings row,
-    // then the user row. It can never scroll away.
+    // Library icon row, Settings row, then the user/profile row. Daemon
+    // status lives only as the profile row's sublabel (dot + word, with
+    // a tiny Retry only while disconnected) — there is no banner box.
+    // It can never scroll away.
     let mut footer = col()
         .key("sidebar-footer")
         .w_full()
@@ -5972,114 +6434,10 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .pb(6.0)
         .child(hairline_el("footer-hairline", BORDER2))
         .child(library_icon_row(s));
-    if !s.connected {
-        // Offline banner (SB-B1): short copy that fits one line at 13px
-        // in the 232px footer, plus a wired Retry — the press sets the
-        // reconnect flag the io thread's backoff sleeps poll, so the
-        // client re-dials immediately instead of waiting out backoff.
-        footer = footer.child(
-            row()
-                .key("daemon-banner")
-                .w_full()
-                .mt(2.0)
-                .mb(2.0)
-                .px(10.0)
-                .py(6.0)
-                .radius(10.0)
-                .fill(c(SURFACE2))
-                .border(1.0, c(BORDER2))
-                .center_y()
-                .transition(enter_rise())
-                .motion(motion::SNAP)
-                .child(
-                    el().key("daemon-banner-dot")
-                        .size(7.0, 7.0)
-                        .radius(3.5)
-                        .fill(c(AMBER))
-                        .shrink(),
-                )
-                .child(
-                    text("Daemon not reachable".to_string())
-                        .ml(6.0)
-                        .font(body(13.0, 400.0))
-                        .color(c(TEXT2))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(
-                    el().key("daemon-retry")
-                        .role("button")
-                        .label("Retry daemon connection".to_string())
-                        .h(24.0)
-                        .px(10.0)
-                        .center()
-                        .radius(12.0)
-                        .fill(c(SURFACE))
-                        .border(1.0, c(BORDER3))
-                        .hover_fill(c(BUBBLE_BOT))
-                        .press_scale(0.97)
-                        .token_press_motion(motion::INSTANT, motion::SNAP)
-                        .motion(motion::SNAP)
-                        .on_press(|st: &mut State| request_reconnect(st))
-                        .shrink()
-                        .child(
-                            text("Retry".to_string())
-                                .font(body(13.0, 500.0))
-                                .color(c(TEXT2)),
-                        ),
-                ),
-        );
-    } else {
-        // Connected line (SB-B1): a plain muted confirmation with the
-        // live daemon version. Connection state reads here only — the
-        // user row no longer repeats it (SB-B4 dedupe).
-        let connected_line = if !s.daemon_version.is_empty() {
-            format!("Daemon connected · wotd {}", s.daemon_version)
-        } else if let Some(rest) = s.conn_label.strip_prefix("Connected · ") {
-            let rest = rest.trim();
-            if rest.is_empty() || rest == "wotd" {
-                "Daemon connected".to_string()
-            } else {
-                format!("Daemon connected · {rest}")
-            }
-        } else {
-            "Daemon connected".to_string()
-        };
-        footer = footer.child(
-            row()
-                .key("daemon-connected")
-                .w_full()
-                .mt(2.0)
-                .mb(2.0)
-                .px(10.0)
-                .py(6.0)
-                .center_y()
-                .transition(enter_rise())
-                .motion(motion::SNAP)
-                .child(
-                    el().key("daemon-connected-dot")
-                        .size(7.0, 7.0)
-                        .radius(3.5)
-                        .fill(c(GREEN_OK))
-                        .shrink(),
-                )
-                .child(
-                    text(connected_line)
-                        .ml(6.0)
-                        .font(body(13.0, 400.0))
-                        .color(c(TEXT3))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        );
-    }
-    // User row (identity from the environment; the demo seed keeps the
-    // screenshot's). Connection state reads once, on the footer daemon
-    // line above — the user sublabel no longer repeats it (SB-B4).
+    // User/profile row (identity from the environment; the demo seed
+    // keeps the screenshot's). Alignment law: sidebar px16 + row px10
+    // puts the avatar's left edge on the wot reference x26, and
+    // + 28 avatar + 10 gap lands the name column on x64.
     let user_name = if s.demo {
         "Armand Segall".to_string()
     } else {
@@ -6103,6 +6461,52 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     } else {
         initials
     };
+    let daemon_line = daemon_status_line(s.connected, &s.daemon_version, &s.conn_label);
+    let daemon_dot = if s.connected { GREEN_OK } else { AMBER };
+    // Name line carries the tiny Retry at its right end (only while
+    // disconnected): keeping it off the status line lets the full
+    // "Daemon not reachable" word fit under the name at this width.
+    let mut user_name_row = row()
+        .key("user-name-row")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(user_name)
+                .key("user-name")
+                .font(body(13.5, 500.0))
+                .color(c(TEXT))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    if !s.connected {
+        // h24 outline pill, same reconnect-flag press the old banner
+        // wired (no duplicated logic).
+        user_name_row = user_name_row.child(
+            el().key("daemon-retry")
+                .role("button")
+                .label("Retry daemon connection".to_string())
+                .h(24.0)
+                .px(10.0)
+                .center()
+                .radius(12.0)
+                .fill(c(SURFACE))
+                .border(1.0, c(BORDER3))
+                .hover_fill(c(BUBBLE_BOT))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(|st: &mut State| request_reconnect(st))
+                .shrink()
+                .child(
+                    text("Retry".to_string())
+                        .font(body(12.0, 500.0))
+                        .color(c(TEXT2)),
+                ),
+        );
+    }
     let user_row = row()
         .key("user-row")
         .w_full()
@@ -6119,16 +6523,39 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .child(text(initial_str).font(body(13.0, 700.0)).color(c(TEXT2))),
         )
         .child(
-            col().grow(1.0).shrink().min_w(0.0).ml(10.0).child(
-                text(user_name)
-                    .font(body(13.5, 500.0))
-                    .color(c(TEXT))
-                    .truncate(),
-            ),
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .ml(10.0)
+                .child(user_name_row)
+                .child(
+                    row()
+                        .key("daemon-status")
+                        .mt(2.0)
+                        .gap(6.0)
+                        .center_y()
+                        .shrink()
+                        .min_w(0.0)
+                        .child(
+                            el().key("daemon-status-dot")
+                                .size(6.0, 6.0)
+                                .radius(3.0)
+                                .fill(c(daemon_dot))
+                                .shrink(),
+                        )
+                        .child(
+                            text(daemon_line)
+                                .key("daemon-status-line")
+                                .font(body(12.0, 400.0))
+                                .color(c(TEXT3))
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        ),
+                ),
         );
-    footer = footer
-        .child(settings_row(s).mt(if s.connected { 8.0 } else { 2.0 }))
-        .child(user_row);
+    footer = footer.child(settings_row(s).mt(8.0)).child(user_row);
     side = side.child(footer);
 
     // ---- main
@@ -6302,8 +6729,33 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .gap(10.0)
         .motion(motion::REFLOW);
     if let Some(x) = ses {
-        for (i, item) in x.items.iter().enumerate() {
-            stream_inner = stream_inner.child(message_view(s, x, item, i));
+        // Consecutive tool calls render as one activity group; an
+        // approval-pending tool is excluded here and shows only as its
+        // approval card below (existing order), never duplicated.
+        let approval_calls: HashSet<String> = x
+            .approvals
+            .iter()
+            .map(|approval| approval.call.clone())
+            .filter(|call| !call.is_empty())
+            .collect();
+        let ranges = tool_activity_ranges(&x.items, &approval_calls);
+        let range_by_start: HashMap<usize, (usize, usize)> =
+            ranges.iter().map(|range| (range.0, *range)).collect();
+        let mut idx = 0usize;
+        while idx < x.items.len() {
+            if let Some(&(start, end)) = range_by_start.get(&idx) {
+                stream_inner = stream_inner.child(tool_group_view(s, x, start, end, accent_hex));
+                idx = end;
+                continue;
+            }
+            let pending_approval = matches!(
+                &x.items[idx],
+                Item::Tool { call, .. } if approval_calls.contains(call)
+            );
+            if !pending_approval {
+                stream_inner = stream_inner.child(message_view(s, x, &x.items[idx], idx));
+            }
+            idx += 1;
         }
         for (i, a) in x.approvals.iter().enumerate() {
             stream_inner = stream_inner.child(approval_view(x, a, i));
@@ -7115,6 +7567,329 @@ mod tests {
         assert!(!assistant_run_last(&items, 3));
         assert!(assistant_run_last(&items, 4));
         assert!(assistant_run_last(&items, 6));
+    }
+
+    #[test]
+    fn tool_activity_ranges_group_consecutive_tools_and_break_on_others() {
+        let tool = |call: &str| Item::Tool {
+            key: format!("tool/{call}"),
+            call: call.into(),
+            label: "bash ls".into(),
+            ok: Some(true),
+            output: String::new(),
+            guardian: None,
+        };
+        let items = vec![
+            Item::User {
+                key: "msg/u1".into(),
+                turn: "u1".into(),
+                text: "go".into(),
+                reacted: false,
+            },
+            tool("c1"),
+            tool("c2"),
+            Item::Assistant {
+                key: "msg/a1".into(),
+                turn: "a1".into(),
+                text: "done".into(),
+                worked_s: None,
+            },
+            tool("c3-pending"),
+            tool("c4"),
+            Item::Relay {
+                key: "msg/r1".into(),
+                sender: "data-bot".into(),
+                text: "hi".into(),
+                ts_ms: 0,
+            },
+            tool("c5"),
+            tool("c6"),
+            Item::Notice {
+                key: "notice/n1".into(),
+                kind: "memory".into(),
+                title: "Recalled 2 memories".into(),
+                detail: String::new(),
+            },
+            tool("c7"),
+        ];
+        let approval_calls: HashSet<String> = ["c3-pending".to_string()].into_iter().collect();
+        // Text, relay, notice, and an approval-pending tool (excluded)
+        // each break the run.
+        assert_eq!(
+            tool_activity_ranges(&items, &approval_calls),
+            vec![(1, 3), (5, 6), (7, 9), (10, 11)]
+        );
+        assert!(!tool_is_groupable(&items[4], &approval_calls));
+        assert!(tool_is_groupable(&items[1], &approval_calls));
+        assert!(!tool_is_groupable(&items[0], &approval_calls));
+    }
+
+    #[test]
+    fn tool_step_phrases_map_by_kind_with_fallbacks() {
+        let label = |tool: &str, args: serde_json::Value| format!("{tool} {args}");
+        // read / write / edit: filename from common path fields.
+        assert_eq!(
+            tool_step_phrase(&label(
+                "read",
+                serde_json::json!({"path": "/repo/src/main.rs"})
+            )),
+            "Reading main.rs"
+        );
+        assert_eq!(tool_step_phrase("read"), "Reading a file");
+        assert_eq!(
+            tool_step_phrase(&label(
+                "write",
+                serde_json::json!({"file": "notes/todo.md"})
+            )),
+            "Updating todo.md"
+        );
+        assert_eq!(
+            tool_step_phrase(&label("edit", serde_json::json!({"path": "a/b.rs"}))),
+            "Updating b.rs"
+        );
+        assert_eq!(tool_step_phrase("edit"), "Updating a file");
+        // Long filenames middle-truncate (40 chars).
+        let long = format!(
+            "read {}",
+            serde_json::json!({"path": format!("/very/long/path/to/{}.rs", "a".repeat(50))})
+        );
+        let phrase = tool_step_phrase(&long);
+        assert!(phrase.starts_with("Reading "), "{phrase}");
+        assert!(phrase.contains('\u{2026}'), "{phrase}");
+        assert_eq!(phrase.chars().count(), "Reading ".len() + 40);
+        // search-like
+        assert_eq!(
+            tool_step_phrase(&label("glob", serde_json::json!({"pattern": "**/*.rs"}))),
+            "Searching through your folders"
+        );
+        assert_eq!(
+            tool_step_phrase(&label("grep", serde_json::json!({"pattern": "todo"}))),
+            "Searching through your folders"
+        );
+        // bash: command field, bare string, and fallbacks.
+        assert_eq!(
+            tool_step_phrase(&label(
+                "bash",
+                serde_json::json!({"command": "cargo test --workspace"})
+            )),
+            "Running cargo test --workspace"
+        );
+        assert_eq!(tool_step_phrase("bash ls -la"), "Running ls -la");
+        assert_eq!(tool_step_phrase("bash"), "Running a shell command");
+        let long_cmd = label("bash", serde_json::json!({"command": "x".repeat(100)}));
+        let phrase = tool_step_phrase(&long_cmd);
+        assert_eq!(phrase.chars().count(), "Running ".len() + 48);
+        assert!(phrase.contains('\u{2026}'), "{phrase}");
+        // skill by action
+        assert_eq!(
+            tool_step_phrase(&label(
+                "skill",
+                serde_json::json!({"action": "load", "name": "launch-email"})
+            )),
+            "Loading skill launch-email"
+        );
+        assert_eq!(
+            tool_step_phrase(&label(
+                "skill",
+                serde_json::json!({"action": "save", "name": "weekly"})
+            )),
+            "Using skill weekly"
+        );
+        assert_eq!(tool_step_phrase("skill"), "Using a skill");
+        // memory / http / mcp / delegate / job / secret
+        assert_eq!(
+            tool_step_phrase(&label("memory", serde_json::json!({"query": "launch"}))),
+            "Checking memory"
+        );
+        assert_eq!(
+            tool_step_phrase(&label(
+                "http",
+                serde_json::json!({"url": "https://example.com/api"})
+            )),
+            "Using example.com"
+        );
+        assert_eq!(tool_step_phrase("http"), "Using the web");
+        assert_eq!(
+            tool_step_phrase(&label(
+                "mcp__github__search_code",
+                serde_json::json!({"q": "x"})
+            )),
+            "Using Github search code"
+        );
+        assert_eq!(
+            tool_step_phrase(&label("delegate", serde_json::json!({"bot": "launch-bot"}))),
+            "Handing off to Launch Bot"
+        );
+        assert_eq!(tool_step_phrase("delegate"), "Handing off work");
+        assert_eq!(
+            tool_step_phrase(&label("job", serde_json::json!({"name": "nightly-digest"}))),
+            "Working on nightly-digest"
+        );
+        assert_eq!(tool_step_phrase("job"), "Working on a job");
+        assert_eq!(
+            tool_step_phrase(&label("secret", serde_json::json!({"action": "request"}))),
+            "Asking for a secret"
+        );
+        // unknown fallback humanises the tool name; empty label reads Working.
+        assert_eq!(tool_step_phrase("frobnicate now"), "Using frobnicate");
+        assert_eq!(tool_step_phrase("custom_search q"), "Using custom search");
+        assert_eq!(tool_step_phrase(""), "Working");
+        // Expanded args display is capped.
+        assert_eq!(tool_args_shown(&"x".repeat(700)).chars().count(), 600);
+        assert_eq!(tool_args_shown("small"), "small");
+    }
+
+    #[test]
+    fn tool_group_renders_steps_and_expands_detail() {
+        let mut st = demo_state();
+        {
+            let ses = st.session_mut("demo-launch").expect("demo session");
+            ses.approvals.clear();
+            ses.status = "idle".into();
+            ses.streaming_turn = None;
+            ses.items = vec![
+                Item::User {
+                    key: "msg/u1".into(),
+                    turn: "u1".into(),
+                    text: "go".into(),
+                    reacted: false,
+                },
+                Item::Tool {
+                    key: "tool/c1".into(),
+                    call: "c1".into(),
+                    label: "bash {\"command\":\"ls -la\"}".into(),
+                    ok: Some(true),
+                    output: "file-a\nfile-b".into(),
+                    guardian: Some("Guardian allowed — checked".into()),
+                },
+                Item::Tool {
+                    key: "tool/c2".into(),
+                    call: "c2".into(),
+                    label: format!("read {}", serde_json::json!({"path": "/repo/src/main.rs"})),
+                    ok: None,
+                    output: String::new(),
+                    guardian: None,
+                },
+                Item::Assistant {
+                    key: "msg/a1".into(),
+                    turn: "a1".into(),
+                    text: "done".into(),
+                    worked_s: Some(3),
+                },
+            ];
+        }
+        let mut r = Runtime::new(
+            st,
+            view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(poll);
+        r.frame(0.0);
+        assert!(
+            r.find("tool-group/tool/c1").is_some(),
+            "consecutive tools render as one group"
+        );
+        assert!(r.find("tool-step/c1").is_some());
+        assert!(r.find("tool-step/c2").is_some());
+        assert!(r.find("tool-glyph/c1").is_some());
+        assert!(r.find("tool-glyph/c2").is_some());
+        assert!(r.find("tool-detail/c1").is_none(), "collapsed by default");
+        assert!(
+            r.find("guardian/c1").is_none(),
+            "guardian line lives in the expanded detail"
+        );
+        let (x, y) = r.find("tool-step/c1").expect("step header pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.expanded.contains("tool/c1"));
+        assert!(r.find("tool-detail/c1").is_some());
+        assert!(r.find("tool-chip/c1").is_some());
+        assert!(r.find("tool-status/c1").is_some());
+        assert!(r.find("guardian/c1").is_some());
+        assert!(
+            r.find("wrap/tool/c1-out").is_some(),
+            "existing output wrap rendering inside the detail"
+        );
+        // Pressing again collapses via the same factored toggle.
+        let (x, y) = r.find("tool-step/c1").expect("step header pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(!r.state.expanded.contains("tool/c1"));
+        assert!(r.find("tool-detail/c1").is_none());
+    }
+
+    #[test]
+    fn daemon_status_line_reads_version_or_absence() {
+        assert_eq!(
+            daemon_status_line(true, "0.1.0", "Connected · wotd 0.1.0"),
+            "Daemon connected \u{00b7} wotd 0.1.0"
+        );
+        assert_eq!(
+            daemon_status_line(true, "", "Connected · wotd 0.2.0"),
+            "Daemon connected \u{00b7} wotd 0.2.0"
+        );
+        assert_eq!(daemon_status_line(true, "", ""), "Daemon connected");
+        assert_eq!(
+            daemon_status_line(false, "0.1.0", "Offline"),
+            "Daemon not reachable"
+        );
+    }
+
+    #[test]
+    fn sidebar_footer_leading_edges_align_and_status_sits_in_profile_row() {
+        let mut r = rt();
+        r.frame(0.0);
+        // No banner box in either state; status is the profile sublabel.
+        assert!(r.find("daemon-banner").is_none());
+        assert!(r.find("daemon-connected").is_none());
+        assert!(r.find("daemon-status-line").is_some());
+        assert!(r.find("daemon-status-dot").is_some());
+        assert!(
+            r.find("daemon-retry").is_some(),
+            "disconnected demo shows the tiny profile-row Retry"
+        );
+        // Leading edges (centre minus half the element): wot avatar 28,
+        // Settings gear 16, profile avatar 28 — all on x26.
+        let (wx, _) = r.find("avatar/launch-bot/28").expect("wot avatar");
+        let (sx, _) = r.find("settings-icon").expect("settings gear");
+        let (px, _) = r.find("user-avatar").expect("profile avatar");
+        let wot_left = wx - 14.0;
+        let settings_left = sx - 8.0;
+        let profile_left = px - 14.0;
+        assert!(
+            (settings_left - wot_left).abs() < 3.0,
+            "settings gear left {settings_left} vs wot avatar left {wot_left}"
+        );
+        assert!(
+            (profile_left - wot_left).abs() < 3.0,
+            "profile avatar left {profile_left} vs wot avatar left {wot_left}"
+        );
+        // Connected (fresh runtime: a direct state poke does not dirty
+        // the live tree): still no banner, and no Retry button at all.
+        let mut st = demo_state();
+        st.connected = true;
+        st.daemon_version = "0.1.0".into();
+        let mut r = Runtime::new(
+            st,
+            view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(poll);
+        r.frame(0.0);
+        assert!(r.find("daemon-status-line").is_some());
+        assert!(r.find("daemon-retry").is_none());
+        assert!(r.find("daemon-banner").is_none());
+        assert!(r.find("daemon-connected").is_none());
     }
 
     #[test]
