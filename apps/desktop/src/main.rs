@@ -12109,6 +12109,109 @@ mod tests {
     }
 
     #[test]
+    fn rail_selection_pill_flies_behind_basics_label() {
+        // Regression ("Basic text disappears"): the rail sel-pill's matched
+        // flight lifted above the whole window, painting over the Basics
+        // icon+label for ~1s. `matched_in_place` keeps the flight in the
+        // destination's paint order, behind the label row painted after it.
+        use rune::render::{KIND_GLYPH, KIND_RECT};
+        fn basics_label_rect(r: &Runtime<State>) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| {
+                    !e.exiting
+                        && e.text.as_deref() == Some("Basics")
+                        && e.path.contains("settings-rail-basics")
+                })
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("Basics rail label present"))
+        }
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        // Open Settings on General (no rail/sel entry -> General default)
+        // and let the on-open load settle.
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        // (a) The Basics label is in the tree before the click.
+        let _ = basics_label_rect(&r);
+        let basics_item = rect_of(&r, "settings-rail-basics");
+        let (x, y) = r
+            .find("settings-rail-basics")
+            .expect("basics rail pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        // One step into the flight.
+        r.frame(1.0 / 60.0);
+        // (a) ... and still present mid-flight.
+        let label = basics_label_rect(&r);
+        // The destination pill's presented rect is still en route (not
+        // landed on Basics), so the instance below is the flying pill,
+        // not the static hover rect already sitting at the destination.
+        let pill = r
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some("sel-pill")
+                    && e.path.ends_with("settings-rail-basics/sel-pill")
+            })
+            .unwrap_or_else(|| panic!("rail sel-pill present mid-flight"))
+            .rect;
+        assert!(
+            pill[1] < basics_item[1] - 1.0,
+            "pill still flying toward Basics: pill {pill:?} basics item {basics_item:?}"
+        );
+        // (b) Instance render order: the flying BUBBLE_BOT rect emits
+        // before the first Basics glyph. Instances are device px.
+        let scale = r.env.scale;
+        let want = 0x2a as f32 / 255.0; // BUBBLE_BOT #2a2a2a
+        let pill_idx = r
+            .instances
+            .iter()
+            .position(|q| {
+                if q.params[1] != KIND_RECT {
+                    return false;
+                }
+                let a = q.fill[3].max(1e-4);
+                (q.fill[0] / a - want).abs() < 0.05
+                    && (q.fill[1] / a - want).abs() < 0.05
+                    && (q.fill[2] / a - want).abs() < 0.05
+                    && (q.rect[0] - pill[0] * scale).abs() < 2.0
+                    && (q.rect[1] - pill[1] * scale).abs() < 2.0
+                    && (q.rect[2] - pill[2] * scale).abs() < 2.0
+                    && (q.rect[3] - pill[3] * scale).abs() < 2.0
+            })
+            .unwrap_or_else(|| panic!("flying pill rect emitted at presented {pill:?}"));
+        let glyph_idx = r
+            .instances
+            .iter()
+            .position(|q| {
+                q.params[1] == KIND_GLYPH
+                    && q.rect[0] < (label[0] + label[2]) * scale
+                    && q.rect[0] + q.rect[2] > label[0] * scale
+                    && q.rect[1] < (label[1] + label[3]) * scale
+                    && q.rect[1] + q.rect[3] > label[1] * scale
+            })
+            .expect("Basics glyphs emitted mid-flight");
+        assert!(
+            pill_idx < glyph_idx,
+            "in-place pill ({pill_idx}) must emit before Basics glyphs ({glyph_idx})"
+        );
+    }
+
+    #[test]
     fn folds_real_protocol_snapshot_and_deltas() {
         use serde_json::json;
         let mut s = demo_state();
