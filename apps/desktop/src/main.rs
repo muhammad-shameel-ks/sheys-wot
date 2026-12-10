@@ -285,6 +285,11 @@ struct Session {
     /// and the finished "Worked N s" meta (M-B1). Cleared when the run
     /// ends (completed / failed / stopped).
     run_started_t: Option<f64>,
+    /// Bumped on every live run → idle transition (turn completed /
+    /// failed, demo reply). Keys the face's one-shot settle burst, so
+    /// each finished run replays it once; 0 = never settled live
+    /// (snapshots land at rest with no burst).
+    settle_gen: u32,
     /// Assistant item key → message ts (ms since epoch): from the
     /// snapshot's `Message.ts_ms`, or stamped at the real live
     /// `turn_completed` arrival. Drives the action-row relative time;
@@ -652,6 +657,22 @@ static BLINK_BEATS: [Beat; 5] = [
     Beat::new(3.9).scale(1.0),
 ];
 
+/// Command focus blink: the squinted eyes blink on a quicker ~1.5 s beat.
+static FOCUS_BLINK_BEATS: [Beat; 5] = [
+    Beat::new(0.0).scale(1.0),
+    Beat::new(1.2).scale(1.0),
+    Beat::new(1.3).scale(0.2).easing(Easing::EASE_OUT),
+    Beat::new(1.4).scale(1.0).easing(Easing::EASE_OUT),
+    Beat::new(1.5).scale(1.0),
+];
+
+fn focus_blink_anim(delay: f64) -> Sequence {
+    Sequence::new(&FOCUS_BLINK_BEATS)
+        .delay(delay)
+        .fps(30.0)
+        .repeating()
+}
+
 fn blink_anim(delay: f64) -> Sequence {
     // Uniform-scale squint: 1 -> 0.15 -> 1, repeating every ~3.9s, staggered per bot.
     // Paced at fps 30 (animation audit §6 P0-3) so the loop self-wakes on an
@@ -667,17 +688,26 @@ fn blink_anim(delay: f64) -> Sequence {
 /// The plain face: every chip, header and empty state uses this; only
 /// the sidebar row and the chat's latest face act out an `Expr`.
 fn avatar(bot: &Bot, size: f32, idx: usize, running: bool) -> El {
-    avatar_with(bot, size, idx, running, Expr::Idle)
+    avatar_with(bot, size, idx, running, Expr::Idle, 0)
 }
 
 /// `avatar` plus an expression: the eyes take the expression's pose
 /// (riding `.motion(SNAP)`, so a change of activity morphs) and a small
 /// drawn prop sits on the face's top-right corner (`avatar_prop`).
-fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr) -> El {
+/// Memory work adds a pulsing halo ring behind the face (`avatar_halo`);
+/// a focused command shortens the blink cadence. `settle` > 0 on an Idle
+/// face mounts the one-shot settle burst for that finished run
+/// (`avatar_settle`, keyed by the generation so each run replays once).
+fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, settle: u32) -> El {
     let (light, base) = ACCENTS[bot.accent % ACCENTS.len()];
     let breathe =
         LoopSpec::scale(3.2 + (idx % 3) as f64 * 0.4, idx as f64 * 0.37, 0.99, 1.015).fps(30.0);
-    let blink = blink_anim((idx as f64 * 0.53) % 2.4);
+    let blink_delay = (idx as f64 * 0.53) % 2.4;
+    let blink = if expr == Expr::Command {
+        focus_blink_anim(blink_delay % 1.2)
+    } else {
+        blink_anim(blink_delay)
+    };
     let grad = |e: El| e.gradient(c(light), c(base));
     let shape_el = match bot.shape {
         0 => grad(
@@ -768,16 +798,21 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr) -> E
         .key(format!("eyes/{}", bot.id))
         .absolute(0.0, 0.0)
         .size(size, size);
-    if matches!(expr, Expr::Reading | Expr::MemoryRecall) {
+    if expr == Expr::Reading {
         eyes = eyes.sequence(Sequence::new(&EYE_SCAN_BEATS).fps(30.0).repeating());
     }
     let eyes = eyes.child(eye(0, cx - spread)).child(eye(1, cx + spread));
     let mut face = el()
         .key(format!("avatar/{}/{}", bot.id, size as i32))
         .size(size, size)
-        .looping(breathe)
-        .child(shape_el)
-        .child(eyes);
+        .looping(breathe);
+    if let Some(halo) = avatar_halo(&bot.id, expr, size, light) {
+        face = face.child(halo);
+    }
+    let mut face = face.child(shape_el).child(eyes);
+    if expr == Expr::Idle && settle > 0 {
+        face = face.child(avatar_settle(&bot.id, settle, size, light));
+    }
     if let Some(prop) = avatar_prop(&bot.id, expr, size, light) {
         face = face.child(prop);
     }
@@ -791,20 +826,30 @@ const FACE_INK: &str = "#101014";
 
 /// What the face is acting out, derived ONLY from real state
 /// (`activity_expr` for the sidebar, `session_expr` for the chat).
-/// `Idle` is the plain face with no prop.
+/// `Idle` is the plain face with no prop. Kinds differ by eye pose, prop
+/// silhouette and motion pattern, never by colour (one wot accent).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Expr {
     Idle,
     /// Running, nothing streamed and no tool running yet.
     Thinking,
-    /// Assistant text is streaming (no tool running).
-    Writing,
+    /// Answering the user: assistant text is streaming (no tool running).
+    /// Speech bubble with typing dots — distinct from file Editing.
+    Replying,
     /// read / glob / grep / search-like tools.
     Reading,
     /// write / edit / patch.
     Editing,
-    /// bash, http, delegate, job, task, secret, `mcp__*` and unknown tools.
+    /// bash and unknown tools.
     Command,
+    /// `http`, web fetch/search (the open web).
+    Web,
+    /// `mcp__*` tools (a connected MCP server): the Library's plug.
+    Mcp,
+    /// `delegate`, `job`, `task` (sub-agents and background work).
+    Delegate,
+    /// `secret` (vault requests).
+    Secret,
     /// `memory` with action recall (or no readable action).
     MemoryRecall,
     /// `memory` with action remember / forget / share / block.
@@ -820,10 +865,14 @@ impl Expr {
         match self {
             Expr::Idle => "idle",
             Expr::Thinking => "thinking",
-            Expr::Writing => "writing",
+            Expr::Replying => "replying",
             Expr::Reading => "reading",
             Expr::Editing => "editing",
             Expr::Command => "command",
+            Expr::Web => "web",
+            Expr::Mcp => "mcp",
+            Expr::Delegate => "delegate",
+            Expr::Secret => "secret",
             Expr::MemoryRecall => "memory-recall",
             Expr::MemorySave => "memory-save",
             Expr::Skill => "skill",
@@ -845,20 +894,30 @@ fn memory_label_saves(label: &str) -> bool {
 
 /// Face expression for a running tool label (`"{tool} {args}"`).
 fn tool_expr(label: &str) -> Expr {
-    match tool_name_of(label) {
+    let name = tool_name_of(label);
+    match name {
         "read" | "glob" | "grep" | "search" | "find" | "search_files" | "find_files" | "list"
         | "ls" => Expr::Reading,
         "write" | "edit" | "patch" => Expr::Editing,
         "memory" if memory_label_saves(label) => Expr::MemorySave,
         "memory" => Expr::MemoryRecall,
         "skill" => Expr::Skill,
+        "http" | "fetch" | "web_fetch" | "web_search" | "webfetch" | "websearch" => Expr::Web,
+        _ if name.starts_with("mcp__") => Expr::Mcp,
+        "delegate" | "job" | "task" | "subagent" | "agent" => Expr::Delegate,
+        "secret" => Expr::Secret,
         _ => Expr::Command,
     }
 }
 
-/// The latest still-running tool row of a session, if any.
+/// The tool the session is executing right now: the OLDEST unfinished
+/// tool row of the latest run. The daemon logs every call of a step as
+/// `tool_call_started` before executing them in order, so the newest
+/// pending row is usually still queued; and a row left unfinished by an
+/// older stopped/failed run must never drive a later run's face or verb.
 fn running_tool_label(ses: &Session) -> Option<&str> {
-    ses.items.iter().rev().find_map(|it| match it {
+    let start = latest_run_start(&ses.items)?;
+    ses.items[start..].iter().find_map(|it| match it {
         Item::Tool {
             ok: None, label, ..
         } => Some(label.as_str()),
@@ -866,12 +925,33 @@ fn running_tool_label(ses: &Session) -> Option<&str> {
     })
 }
 
+/// Index of the tool the session is executing right now: the oldest
+/// unfinished tool of the latest run, and only while the session is
+/// actually running. An idle/stopped session executes nothing, so its
+/// leftover unfinished rows never animate.
+fn executing_tool_index(ses: &Session) -> Option<usize> {
+    if ses.status != "running" {
+        return None;
+    }
+    let start = latest_run_start(&ses.items)?;
+    (start..ses.items.len()).find(|&i| matches!(ses.items[i], Item::Tool { ok: None, .. }))
+}
+
+/// Whether tool row `idx` is still pending in a live run (executing or
+/// queued behind the executing call). Unfinished rows of an idle session
+/// or an older run are not pending: they render completed-style.
+fn tool_pending_live(ses: &Session, idx: usize) -> bool {
+    ses.status == "running"
+        && matches!(ses.items.get(idx), Some(Item::Tool { ok: None, .. }))
+        && latest_run_start(&ses.items).is_some_and(|r| idx >= r)
+}
+
 /// What a running session is doing: its running tool, else streaming
-/// text (Writing), else Thinking.
+/// text (Replying), else Thinking.
 fn running_session_expr(ses: &Session) -> Expr {
     match running_tool_label(ses) {
         Some(label) => tool_expr(label),
-        None if ses.streaming_turn.is_some() => Expr::Writing,
+        None if ses.streaming_turn.is_some() => Expr::Replying,
         None => Expr::Thinking,
     }
 }
@@ -916,6 +996,12 @@ fn activity_expr(bot_status: &str, sessions: &[&Session]) -> Expr {
     }
 }
 
+/// Settle-burst generation for a wot's sidebar face: the newest live
+/// run → idle transition across its loaded sessions (0 = none).
+fn bot_settle_gen(sessions: &[&Session]) -> u32 {
+    sessions.iter().map(|x| x.settle_gen).max().unwrap_or(0)
+}
+
 /// Eye pose `(scale_x, scale_y, offset_x, offset_y)` for eye `i` (0 =
 /// left) at face scale `k` (size / 28). `Idle` keeps the legacy
 /// running/idle pose so plain faces are unchanged.
@@ -925,13 +1011,24 @@ fn eye_pose(expr: Expr, running: bool, i: usize, k: f32) -> (f32, f32, f32, f32)
         Expr::Idle => (1.0, 1.0, 0.0, 0.0),
         // Glance up-right, toward the thought cloud.
         Expr::Thinking => (1.0, 1.0, 1.6 * k, -2.2 * k),
+        // Open and attentive, facing the person it answers.
+        Expr::Replying => (1.12, 1.05, -0.6 * k, 0.4 * k),
         // Eyes down on the page.
-        Expr::Writing => (1.05, 0.8, 0.0, 2.0 * k),
         Expr::Editing => (1.05, 0.8, 1.0 * k, 2.0 * k),
-        // Up-right at the book / lens; the eye group scans side to side.
-        Expr::Reading | Expr::MemoryRecall => (1.05, 1.05, 1.4 * k, -1.4 * k),
-        // Focused squint.
+        // Up-right at the book; the eye group scans side to side.
+        Expr::Reading => (1.05, 1.05, 1.4 * k, -1.4 * k),
+        // Focused squint (with a quicker blink, `focus_blink_anim`).
         Expr::Command => (1.15, 0.55, 0.8 * k, 0.0),
+        // Wide, watching the globe.
+        Expr::Web => (1.12, 1.12, 2.0 * k, -0.8 * k),
+        // Down-right at the plug going in.
+        Expr::Mcp => (1.05, 0.95, 1.8 * k, 1.0 * k),
+        // A sideways look, handing work off.
+        Expr::Delegate => (1.0, 0.9, 2.2 * k, 0.4 * k),
+        // Guarded side glance.
+        Expr::Secret => (1.1, 0.7, -1.4 * k, 0.0),
+        // Looking up and inward, remembering.
+        Expr::MemoryRecall => (1.0, 1.05, 0.0, -2.0 * k),
         // Watching the memory drop into the tray.
         Expr::MemorySave => (1.0, 1.0, 1.2 * k, -1.6 * k),
         // Wide, delighted.
@@ -945,37 +1042,48 @@ fn eye_pose(expr: Expr, running: bool, i: usize, k: f32) -> (f32, f32, f32, f32)
 }
 
 // Prop loops. Every repeating sequence's FIRST beat is the calm pose:
-// Reduce Motion holds a repeating sequence at its first beat.
+// Reduce Motion holds a repeating sequence at its first beat. Travel is
+// 2–2.5 pt: smaller beats were below what reads on a 20–28 pt face.
 static EYE_SCAN_BEATS: [Beat; 4] = [
     Beat::new(0.0),
-    Beat::new(0.8).translate(-1.2, 0.0),
-    Beat::new(1.6).translate(1.2, 0.0),
-    Beat::new(2.4),
+    Beat::new(0.7).translate(-2.2, 0.0),
+    Beat::new(1.4).translate(2.2, 0.0),
+    Beat::new(2.1),
 ];
 static PROP_BOB_BEATS: [Beat; 3] = [
     Beat::new(0.0),
-    Beat::new(1.2).translate(0.0, -1.2),
-    Beat::new(2.4),
+    Beat::new(1.1).translate(0.0, -2.4).scale(1.08),
+    Beat::new(2.2),
 ];
 static PROP_TRAIL_BEATS: [Beat; 3] = [Beat::new(0.0), Beat::new(0.8).opacity(0.3), Beat::new(1.6)];
 static PROP_SCRIBBLE_BEATS: [Beat; 5] = [
     Beat::new(0.0),
-    Beat::new(0.2).translate(-1.4, 0.8),
-    Beat::new(0.4).translate(0.4, 0.4),
-    Beat::new(0.6).translate(-1.0, 1.2),
+    Beat::new(0.2).translate(-2.0, 1.1),
+    Beat::new(0.4).translate(0.6, 0.6),
+    Beat::new(0.6).translate(-1.4, 1.7),
     Beat::new(0.8),
 ];
-static PROP_SWEEP_BEATS: [Beat; 4] = [
+/// Page bounce for Editing: a quick hop, then a rest beat.
+static PROP_HOP_BEATS: [Beat; 4] = [
     Beat::new(0.0),
-    Beat::new(0.7).translate(-1.5, 1.0),
-    Beat::new(1.4).translate(1.0, -0.6),
-    Beat::new(2.2),
+    Beat::new(0.22)
+        .translate(0.0, -2.2)
+        .easing(Easing::EASE_OUT),
+    Beat::new(0.5),
+    Beat::new(1.3),
 ];
 static PROP_CURSOR_BEATS: [Beat; 4] = [
     Beat::new(0.0),
-    Beat::new(0.5),
-    Beat::new(0.55).opacity(0.0),
-    Beat::new(1.0).opacity(0.0),
+    Beat::new(0.4),
+    Beat::new(0.45).opacity(0.0),
+    Beat::new(0.8).opacity(0.0),
+];
+/// Terminal output line scrolling up and fading, then re-entering.
+static PROP_OUTPUT_BEATS: [Beat; 4] = [
+    Beat::new(0.0),
+    Beat::new(0.6).translate(0.0, -2.4).opacity(0.0),
+    Beat::new(0.62).translate(0.0, 1.6).opacity(0.0),
+    Beat::new(1.1),
 ];
 static PROP_DROP_BEATS: [Beat; 4] = [
     Beat::new(0.0),
@@ -986,29 +1094,120 @@ static PROP_DROP_BEATS: [Beat; 4] = [
 static PROP_TWINKLE_BEATS: [Beat; 4] = [
     Beat::new(0.0),
     Beat::new(0.5).scale(0.7),
-    Beat::new(0.9).scale(1.1),
+    Beat::new(0.9).scale(1.15),
     Beat::new(1.4),
 ];
-static PROP_PULSE_BEATS: [Beat; 3] = [Beat::new(0.0), Beat::new(0.6).scale(1.12), Beat::new(1.2)];
+static PROP_PULSE_BEATS: [Beat; 3] = [Beat::new(0.0), Beat::new(0.6).scale(1.15), Beat::new(1.2)];
+/// Typing dots in the reply bubble (staggered per dot).
+static PROP_TYPING_BEATS: [Beat; 4] = [
+    Beat::new(0.0).opacity(0.55),
+    Beat::new(0.25).translate(0.0, -1.6),
+    Beat::new(0.5).opacity(0.55),
+    Beat::new(1.1).opacity(0.55),
+];
+/// Outward ripple (memory halo, web signal): a faint ring at rest that
+/// swells and fades, then fades back in at rest size.
+static HALO_BEATS: [Beat; 4] = [
+    Beat::new(0.0).opacity(0.45).scale(0.94),
+    Beat::new(1.2)
+        .opacity(0.0)
+        .scale(1.22)
+        .easing(Easing::EASE_OUT),
+    Beat::new(1.22).opacity(0.0).scale(0.94),
+    Beat::new(1.8).opacity(0.45).scale(0.94),
+];
+static PROP_RIPPLE_BEATS: [Beat; 4] = [
+    Beat::new(0.0).opacity(0.6).scale(0.6),
+    Beat::new(1.0)
+        .opacity(0.0)
+        .scale(1.15)
+        .easing(Easing::EASE_OUT),
+    Beat::new(1.02).opacity(0.0).scale(0.6),
+    Beat::new(1.4).opacity(0.6).scale(0.6),
+];
+/// MCP plug pushing into its socket: a quick push up, a small settle,
+/// then rest (the calm first beat is the resting plug).
+static PROP_PLUG_BEATS: [Beat; 4] = [
+    Beat::new(0.0),
+    Beat::new(0.28)
+        .translate(0.0, -2.2)
+        .easing(Easing::EASE_OUT),
+    Beat::new(0.5).translate(0.0, -1.4),
+    Beat::new(1.4),
+];
+/// Contact flash at the prong tips while the plug is pushed in
+/// (invisible at rest, so Reduce Motion shows the plain plug).
+static PROP_SPARK_BEATS: [Beat; 4] = [
+    Beat::new(0.0).opacity(0.0),
+    Beat::new(0.3).opacity(0.9).scale(1.2),
+    Beat::new(0.6).opacity(0.0),
+    Beat::new(1.4).opacity(0.0),
+];
+/// Linked-node pulse for Delegate (staggered down the tree).
+static PROP_NODE_BEATS: [Beat; 4] = [
+    Beat::new(0.0),
+    Beat::new(0.3).scale(1.35),
+    Beat::new(0.6),
+    Beat::new(1.5),
+];
+/// Lock shimmer: a highlight sweeps across the body (opacity only at
+/// rest, so Reduce Motion shows the plain lock).
+static PROP_SHIMMER_BEATS: [Beat; 4] = [
+    Beat::new(0.0).opacity(0.0),
+    Beat::new(0.5).translate(3.0, 0.0).opacity(0.7),
+    Beat::new(1.0).translate(7.0, 0.0).opacity(0.0),
+    Beat::new(2.0).opacity(0.0),
+];
+/// One-shot settle burst when a run finishes: invisible at both ends,
+/// so neither a hold nor Reduce Motion ever leaves a ring behind.
+static SETTLE_BURST_BEATS: [Beat; 3] = [
+    Beat::new(0.0).opacity(0.0).scale(0.86),
+    Beat::new(0.08).opacity(0.9).scale(0.9),
+    Beat::new(0.55)
+        .opacity(0.0)
+        .scale(1.32)
+        .easing(Easing::EASE_OUT),
+];
 
 /// Demo scene `expressions` (proof frames): every sidebar wot runs a
 /// session doing one real kind of work, and the open Launch session
 /// runs too: `chat` is its running tool label, or `None` = Thinking
-/// (the `-writing` scene then sets a streaming turn).
+/// (the `-writing` scene then sets a streaming turn). `set` 1 swaps the
+/// sidebar to the second batch of kinds (web, delegate, secret…).
 fn expressions_scene(s: &mut State, chat: Option<&str>) {
-    let work: [(&str, &str); 5] = [
-        ("data-bot", "grep {\"pattern\":\"churn\"}"),
-        ("media-bot", "edit {\"path\":\"clips.md\"}"),
-        (
-            "design-bot",
-            "memory {\"action\":\"remember\",\"text\":\"hero\"}",
-        ),
-        ("copy-bot", "bash {\"command\":\"make emails\"}"),
-        (
-            "expense-bot",
-            "skill {\"action\":\"load\",\"name\":\"receipts\"}",
-        ),
-    ];
+    expressions_scene_set(s, chat, 0)
+}
+
+fn expressions_scene_set(s: &mut State, chat: Option<&str>, set: usize) {
+    let work: [(&str, &str); 5] = if set == 1 {
+        [
+            ("data-bot", "http {\"url\":\"https://api.example.dev\"}"),
+            ("media-bot", "delegate {\"task\":\"cut clips\"}"),
+            (
+                "design-bot",
+                "memory {\"action\":\"recall\",\"query\":\"hero\"}",
+            ),
+            (
+                "copy-bot",
+                "secret {\"action\":\"request\",\"name\":\"MAIL_KEY\"}",
+            ),
+            ("expense-bot", "write {\"path\":\"receipts.md\"}"),
+        ]
+    } else {
+        [
+            ("data-bot", "grep {\"pattern\":\"churn\"}"),
+            ("media-bot", "edit {\"path\":\"clips.md\"}"),
+            (
+                "design-bot",
+                "memory {\"action\":\"remember\",\"text\":\"hero\"}",
+            ),
+            ("copy-bot", "bash {\"command\":\"make emails\"}"),
+            (
+                "expense-bot",
+                "skill {\"action\":\"load\",\"name\":\"receipts\"}",
+            ),
+        ]
+    };
     for (i, (bot, label)) in work.iter().enumerate() {
         let mut ses = Session::default();
         ses.id = format!("demo-expr-{i}");
@@ -1046,6 +1245,40 @@ fn expressions_scene(s: &mut State, chat: Option<&str>) {
 
 fn prop_loop(beats: &'static [Beat]) -> Sequence {
     Sequence::new(beats).fps(30.0).repeating()
+}
+
+/// Ring just outside the face (`pad` = 12% of size), shared by the
+/// memory halo and the settle burst.
+fn face_ring(key: String, size: f32, light: &str) -> El {
+    let pad = size * 0.12;
+    let d = size + pad * 2.0;
+    el().key(key)
+        .absolute(-pad, -pad)
+        .size(d, d)
+        .radius(d / 2.0)
+        .border(1.5, c(light))
+}
+
+/// Memory work: a halo ring pulses outward behind the face (paint-safe
+/// scale + opacity, fps 30; Reduce Motion holds the faint rest ring).
+fn avatar_halo(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
+    if !matches!(expr, Expr::MemoryRecall | Expr::MemorySave) {
+        return None;
+    }
+    Some(
+        face_ring(format!("avatar-halo/{bot_id}"), size, light)
+            .sequence(prop_loop(&HALO_BEATS))
+            .transition(Transition::opacity().springs(motion::pair::POP)),
+    )
+}
+
+/// Run finished: one ring burst out of the settling face. Keyed by the
+/// settle generation (a new key replays a one-shot); invisible at both
+/// ends, so it leaves nothing behind and shows nothing under Reduce
+/// Motion.
+fn avatar_settle(bot_id: &str, generation: u32, size: f32, light: &str) -> El {
+    face_ring(format!("avatar-settle/{bot_id}/{generation}"), size, light)
+        .sequence(Sequence::new(&SETTLE_BURST_BEATS).fps(30.0))
 }
 
 /// The acting prop on the face's top-right corner, drawn from plain
@@ -1123,21 +1356,37 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                     .fill(paper)
                     .sequence(prop_loop(&PROP_TRAIL_BEATS).delay(0.4)),
             ),
-        Expr::Writing => group("write-wrap")
-            .child(
-                part("line", 0.0, 15.0, 8.0, 1.2)
-                    .radius(0.6 * u)
-                    .fill(paper)
-                    .opacity(0.7),
-            )
-            .child(pen(group("pen").sequence(prop_loop(&PROP_SCRIBBLE_BEATS)))),
+        Expr::Replying => {
+            // Speech bubble (tail toward the face) with three typing dots.
+            let mut bubble = part("bubble", 0.0, 2.0, 16.0, 10.5)
+                .radius(5.0 * u)
+                .fill(paper);
+            for (i, x) in [3.2f32, 6.9, 10.6].into_iter().enumerate() {
+                bubble = bubble.child(
+                    part(&format!("dot-{i}"), x, 4.1, 2.2, 2.2)
+                        .radius(1.1 * u)
+                        .fill(ink)
+                        .sequence(prop_loop(&PROP_TYPING_BEATS).delay(i as f64 * 0.15)),
+                );
+            }
+            group("reply-wrap")
+                .child(
+                    part("tail", 1.6, 10.2, 3.6, 3.6)
+                        .radius(0.6 * u)
+                        .fill(paper)
+                        .rotate(std::f32::consts::FRAC_PI_4),
+                )
+                .child(bubble)
+        }
         Expr::Editing => group("edit-wrap")
             .child(
                 part("page", 1.0, 2.0, 9.0, 12.0)
                     .radius(1.5 * u)
                     .fill(paper)
+                    .sequence(prop_loop(&PROP_HOP_BEATS))
                     .child(part("page-l1", 1.5, 3.0, 6.0, 1.0).fill(c(MUTED)))
-                    .child(part("page-l2", 1.5, 5.5, 4.5, 1.0).fill(c(MUTED))),
+                    .child(part("page-l2", 1.5, 5.5, 4.5, 1.0).fill(c(MUTED)))
+                    .child(part("page-l3", 1.5, 8.0, 5.5, 1.0).fill(c(MUTED))),
             )
             .child(pen(group("pen").sequence(prop_loop(&PROP_SCRIBBLE_BEATS)))),
         Expr::Reading => group("book")
@@ -1179,29 +1428,165 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                     .rotate(-0.6),
             )
             .child(
+                part("out", 8.5, 5.2, 5.0, 1.3)
+                    .radius(0.65 * u)
+                    .fill(paper)
+                    .opacity(0.6)
+                    .sequence(prop_loop(&PROP_OUTPUT_BEATS)),
+            )
+            .child(
                 part("cursor", 8.5, 9.5, 4.0, 1.5)
                     .radius(0.75 * u)
                     .fill(paper)
                     .sequence(prop_loop(&PROP_CURSOR_BEATS)),
             ),
-        Expr::MemoryRecall => group("lens")
-            .sequence(prop_loop(&PROP_SWEEP_BEATS))
+        Expr::Web => group("globe")
             .child(
-                part("glass", 3.0, 2.0, 8.0, 8.0)
-                    .radius(4.0 * u)
-                    .fill(accent)
-                    .opacity(0.35),
+                part("ripple", 0.0, 0.0, 16.0, 16.0)
+                    .radius(8.0 * u)
+                    .border(1.2 * u, accent)
+                    .sequence(prop_loop(&PROP_RIPPLE_BEATS)),
             )
             .child(
-                part("ring", 2.0, 1.0, 10.0, 10.0)
+                part("ring", 3.0, 3.0, 10.0, 10.0)
                     .radius(5.0 * u)
-                    .border(2.0 * u, paper),
+                    .border(1.6 * u, paper),
             )
             .child(
-                part("handle", 9.0, 10.5, 6.5, 2.4)
-                    .radius(1.2 * u)
+                part("meridian", 6.0, 3.0, 4.0, 10.0)
+                    .radius(2.0 * u)
+                    .border(1.2 * u, paper),
+            )
+            .child(
+                part("equator", 3.5, 7.4, 9.0, 1.2)
+                    .radius(0.6 * u)
+                    .fill(paper),
+            ),
+        Expr::Mcp => group("mcp-wrap")
+            .child(
+                part("spark", 5.6, 0.0, 4.8, 1.3)
+                    .radius(0.65 * u)
                     .fill(paper)
-                    .rotate(0.8),
+                    .sequence(prop_loop(&PROP_SPARK_BEATS)),
+            )
+            // The Library MCP icon's plug: two prongs, body, centred cable.
+            .child(
+                group("plug")
+                    .sequence(prop_loop(&PROP_PLUG_BEATS))
+                    .child(
+                        part("prong-a", 4.5, 2.0, 2.0, 4.0)
+                            .radius(1.0 * u)
+                            .fill(paper),
+                    )
+                    .child(
+                        part("prong-b", 9.5, 2.0, 2.0, 4.0)
+                            .radius(1.0 * u)
+                            .fill(paper),
+                    )
+                    .child(
+                        part("body", 2.5, 5.5, 11.0, 6.5)
+                            .radius(2.0 * u)
+                            .fill(accent),
+                    )
+                    .child(
+                        part("cable", 7.0, 11.5, 2.0, 4.5)
+                            .radius(1.0 * u)
+                            .fill(paper),
+                    ),
+            ),
+        Expr::Delegate => {
+            // Parent node linked to two child nodes; the pulse travels
+            // down the tree (staggered scale beats).
+            let node = |name: &str, x: f32, y: f32, d: f32, delay: f64| {
+                part(name, x, y, d, d)
+                    .radius(d / 2.0 * u)
+                    .fill(accent)
+                    .sequence(prop_loop(&PROP_NODE_BEATS).delay(delay))
+            };
+            // A trunk off the parent with two branches, kept clear of
+            // the face so accent nodes never sit on the accent blob.
+            group("nodes")
+                .child(
+                    part("trunk", 7.3, 4.0, 1.4, 9.8)
+                        .radius(0.7 * u)
+                        .fill(paper),
+                )
+                .child(
+                    part("branch-a", 7.3, 7.8, 5.0, 1.4)
+                        .radius(0.7 * u)
+                        .fill(paper),
+                )
+                .child(
+                    part("branch-b", 7.3, 12.4, 5.0, 1.4)
+                        .radius(0.7 * u)
+                        .fill(paper),
+                )
+                .child(node("parent", 5.0, 0.0, 6.0, 0.0))
+                .child(node("child-l", 11.0, 6.0, 5.0, 0.3))
+                .child(node("child-r", 11.0, 10.6, 5.0, 0.45))
+        }
+        Expr::Secret => group("lock")
+            .child(
+                part("shackle", 4.0, 0.5, 8.0, 10.0)
+                    .radius(4.0 * u)
+                    .border(1.8 * u, paper),
+            )
+            .child(
+                part("body", 1.5, 6.5, 13.0, 9.0)
+                    .radius(2.0 * u)
+                    .fill(accent)
+                    .child(
+                        part("shine", 1.0, 1.0, 2.0, 7.0)
+                            .radius(1.0 * u)
+                            .fill(paper)
+                            .sequence(prop_loop(&PROP_SHIMMER_BEATS)),
+                    )
+                    .child(
+                        part("keyhole", 5.4, 2.4, 2.2, 2.2)
+                            .radius(1.1 * u)
+                            .fill(ink),
+                    )
+                    .child(
+                        part("key-slot", 6.0, 4.0, 1.0, 2.6)
+                            .radius(0.5 * u)
+                            .fill(ink),
+                    ),
+            ),
+        Expr::MemoryRecall => group("sheets")
+            // The Library Memory icon: a diamond over two wider V sheets;
+            // the diamond pulses while the halo ripples around the face.
+            .child(
+                part("sheet-2a", 1.5, 11.5, 7.5, 1.6)
+                    .radius(0.8 * u)
+                    .fill(paper)
+                    .opacity(0.7)
+                    .rotate(0.5),
+            )
+            .child(
+                part("sheet-2b", 7.0, 11.5, 7.5, 1.6)
+                    .radius(0.8 * u)
+                    .fill(paper)
+                    .opacity(0.7)
+                    .rotate(-0.5),
+            )
+            .child(
+                part("sheet-1a", 1.5, 8.2, 7.5, 1.6)
+                    .radius(0.8 * u)
+                    .fill(paper)
+                    .rotate(0.5),
+            )
+            .child(
+                part("sheet-1b", 7.0, 8.2, 7.5, 1.6)
+                    .radius(0.8 * u)
+                    .fill(paper)
+                    .rotate(-0.5),
+            )
+            .child(
+                part("diamond", 4.75, 0.5, 6.5, 6.5)
+                    .radius(1.0 * u)
+                    .fill(accent)
+                    .rotate(std::f32::consts::FRAC_PI_4)
+                    .sequence(prop_loop(&PROP_PULSE_BEATS)),
             ),
         Expr::MemorySave => group("tray-wrap")
             .child(
@@ -1226,23 +1611,33 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                     .radius(1.0 * u)
                     .fill(paper),
             ),
-        Expr::Skill => group("sparkle")
-            .sequence(prop_loop(&PROP_TWINKLE_BEATS))
+        Expr::Skill => group("sparkle-wrap")
             .child(
-                part("ray-v", 6.75, 0.0, 2.5, 16.0)
-                    .radius(1.25 * u)
-                    .fill(accent),
+                group("sparkle")
+                    .sequence(prop_loop(&PROP_TWINKLE_BEATS))
+                    .child(
+                        part("ray-v", 6.75, 0.0, 2.5, 16.0)
+                            .radius(1.25 * u)
+                            .fill(accent),
+                    )
+                    .child(
+                        part("ray-h", 1.0, 6.75, 14.0, 2.5)
+                            .radius(1.25 * u)
+                            .fill(accent),
+                    )
+                    .child(
+                        part("core", 5.0, 5.0, 6.0, 6.0)
+                            .radius(1.0 * u)
+                            .fill(accent)
+                            .rotate(std::f32::consts::FRAC_PI_4),
+                    ),
             )
             .child(
-                part("ray-h", 1.0, 6.75, 14.0, 2.5)
-                    .radius(1.25 * u)
-                    .fill(accent),
-            )
-            .child(
-                part("core", 5.0, 5.0, 6.0, 6.0)
-                    .radius(1.0 * u)
-                    .fill(accent)
-                    .rotate(std::f32::consts::FRAC_PI_4),
+                part("spark", 12.0, 0.5, 3.5, 3.5)
+                    .radius(0.6 * u)
+                    .fill(paper)
+                    .rotate(std::f32::consts::FRAC_PI_4)
+                    .sequence(prop_loop(&PROP_TWINKLE_BEATS).delay(0.7)),
             ),
         Expr::NeedsApproval => group("ask").sequence(prop_loop(&PROP_PULSE_BEATS)).child(
             row()
@@ -2485,6 +2880,9 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
             ses.status = "running".into();
         }
         "turn_completed" => {
+            if ses.status == "running" {
+                ses.settle_gen += 1;
+            }
             ses.status = "idle".into();
             ses.streaming_turn = None;
             // Action-row time: the event's own ts when it carries one,
@@ -2512,6 +2910,9 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
             }
         }
         "turn_failed" => {
+            if ses.status == "running" {
+                ses.settle_gen += 1;
+            }
             ses.status = "idle".into();
             ses.streaming_turn = None;
             ses.run_started_t = None;
@@ -2728,6 +3129,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                     text,
                     worked_s: worked,
                 });
+                if ses.status == "running" {
+                    ses.settle_gen += 1;
+                }
                 ses.status = "idle".into();
                 ses.streaming_turn = None;
                 bump_session_activity(ses, now_ms());
@@ -3891,9 +4295,15 @@ fn toggle_reaction(set: &mut HashSet<String>, key: &str, like: bool) {
 /// thinking row). Working: the blob itself breathes (scale loop, fps 30)
 /// with widened eyes; finished: the plain face. The blob is the only
 /// living signal — no ornament orbit around it.
-fn latest_avatar_view(bot: Option<&Bot>, working: bool, expr: Expr, accent_hex: &str) -> El {
+fn latest_avatar_view(
+    bot: Option<&Bot>,
+    working: bool,
+    expr: Expr,
+    settle: u32,
+    accent_hex: &str,
+) -> El {
     let face = match bot {
-        Some(b) => avatar_with(b, 28.0, 0, working, expr),
+        Some(b) => avatar_with(b, 28.0, 0, working, expr, settle),
         None => el()
             .key("latest-face-fallback")
             .size(28.0, 28.0)
@@ -4127,29 +4537,23 @@ fn bot_activity(bot_status: &str, sessions: &[&Session]) -> Option<(BotActivity,
         if ses.status != "running" {
             continue;
         }
-        let running_tool = ses.items.iter().rev().find_map(|it| match it {
-            Item::Tool {
-                ok: None, label, ..
-            } => Some(label.clone()),
-            _ => None,
-        });
-        if let Some(label) = running_tool {
-            let kind = tool_activity_kind(&label);
+        if let Some(label) = running_tool_label(ses) {
+            let kind = tool_activity_kind(label);
             let verb = match kind {
                 BotActivity::Editing => "Editing file…".to_string(),
-                BotActivity::Memory if tool_name_of(&label) == "memory" => {
-                    if memory_label_saves(&label) {
+                BotActivity::Memory if tool_name_of(label) == "memory" => {
+                    if memory_label_saves(label) {
                         "Saving memory…".into()
                     } else {
                         "Recalling memory…".into()
                     }
                 }
                 BotActivity::Memory => "Using a skill…".into(),
-                _ => match tool_name_of(&label) {
+                _ => match tool_name_of(label) {
                     "glob" | "grep" | "search" | "find" | "search_files" | "find_files" => {
                         "Searching folders…".into()
                     }
-                    _ => format!("{}…", tool_step_phrase(&label)),
+                    _ => format!("{}…", tool_step_phrase(label)),
                 },
             };
             return Some((kind, Some(verb)));
@@ -5254,6 +5658,120 @@ fn delete_icon(key: &str, colour: &str) -> El {
         ))
 }
 
+/// Queued-row send-now glyph: drawn paper plane (send-icon outline:
+/// tip / tail / notch / leading edge plus the centre crease) in a
+/// 16px slot, five `ni_bar` strokes, no text glyph.
+fn queue_send_icon(key: &str, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(ni_bar(
+            &format!("{key}-top"),
+            0.9,
+            2.65,
+            14.2,
+            2.0,
+            1.0,
+            -0.337,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-lead"),
+            1.0,
+            6.35,
+            6.6,
+            2.0,
+            1.0,
+            0.422,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-tail",),
+            5.35,
+            10.7,
+            6.6,
+            2.0,
+            1.0,
+            1.149,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-edge"),
+            5.25,
+            7.0,
+            14.2,
+            2.0,
+            1.0,
+            -1.234,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-crease"),
+            5.75,
+            4.0,
+            10.5,
+            2.0,
+            1.0,
+            -0.785,
+            colour,
+        ))
+}
+
+/// Queued-row remove glyph: drawn × (two 11×2 bars at ±45°) in a
+/// 16px slot, the 16px-family scalemate of `delete_icon`.
+fn queue_remove_icon(key: &str, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(ni_bar(
+            &format!("{key}-a"),
+            2.5,
+            7.0,
+            11.0,
+            2.0,
+            1.0,
+            std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+        .child(ni_bar(
+            &format!("{key}-b"),
+            2.5,
+            7.0,
+            11.0,
+            2.0,
+            1.0,
+            -std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+}
+
+/// One queued-row icon-only action (28px square, radius = half):
+/// no visible text — the accessible name (`.label`) and the hover
+/// tooltip (`.help`, Rune's `El::help` tooltip mechanism) carry the
+/// verb, hover lifts to SURFACE2, press scales 0.97 on SNAP.
+fn queue_icon_button(
+    key: String,
+    label: &'static str,
+    glyph: El,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_string())
+        .help(label)
+        .size(28.0, 28.0)
+        .center()
+        .radius(14.0)
+        .hover_fill(c(SURFACE2))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .preserve_focus_on_press(true)
+        .on_press(on_press)
+        .shrink()
+        .child(glyph)
+}
+
 /// Drawn composer-slot glyphs (Messages A): arrow-up bars and the stop
 /// square — all `el()` shapes, never text. No mic glyph (M-C1): there
 /// is no voice-input path to draw a control for.
@@ -5472,10 +5990,13 @@ fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex:
             return el().key("tool-step-empty").size(16.0, 16.0).shrink();
         }
     };
-    let _ = ses;
     let phrase = tool_step_phrase(label);
     let expanded = s.expanded.contains(key);
-    let (glyph, fg, weight) = match *ok {
+    // A stale unfinished row (idle session, older run) is not running:
+    // it takes the completed-style glyph and says "Stopped".
+    let stale = ok.is_none() && !tool_pending_live(ses, idx);
+    let glyph_ok = if stale { Some(true) } else { *ok };
+    let (glyph, fg, weight) = match glyph_ok {
         None => (
             tool_asterisk(&format!("tool-glyph/{call}"), accent_hex),
             TEXT,
@@ -5525,6 +6046,7 @@ fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex:
     if expanded {
         let tool_name = tool_name_of(label);
         let status_line = match *ok {
+            None if stale => "Stopped",
             None => "Running",
             Some(true) => "Done",
             Some(false) => "Failed",
@@ -5632,15 +6154,18 @@ fn tool_group_view(s: &State, ses: &Session, start: usize, end: usize, accent_he
         let mut latest_running: Option<&str> = None;
         let mut last_label: Option<&str> = None;
         let mut last_ok: Option<Option<bool>> = None;
-        let mut any_running = false;
+        // Running (accent asterisk + shimmer) only while the session is
+        // executing a tool of THIS group; a stale unfinished row (idle
+        // session after a stop, or an older run) renders completed-style.
+        let executing = executing_tool_index(ses).filter(|i| (start..end).contains(i));
+        let any_running = executing.is_some();
+        if let Some(Item::Tool { label, .. }) = executing.map(|i| &ses.items[i]) {
+            latest_running = Some(label.as_str());
+        }
         for item in &ses.items[start..end] {
             if let Item::Tool { label, ok, .. } = item {
                 last_label = Some(label.as_str());
                 last_ok = Some(*ok);
-                if ok.is_none() {
-                    any_running = true;
-                    latest_running = Some(label.as_str());
-                }
             }
         }
         let intent = tool_intent_phrase(latest_running.or(last_label).unwrap_or(""));
@@ -6552,6 +7077,7 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         idx,
         bot.status == "running",
         activity_expr(&bot.status, &bot_sessions),
+        bot_settle_gen(&bot_sessions),
     ));
     let preview = match &activity {
         Some((_, Some(verb))) => text(verb.clone())
@@ -9589,8 +10115,13 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         let mut idx = 0usize;
         while idx < x.items.len() {
             if Some(idx) == run_start {
-                stream_inner = stream_inner
-                    .child(latest_avatar_view(chat_bot, working, face_expr, accent_hex));
+                stream_inner = stream_inner.child(latest_avatar_view(
+                    chat_bot,
+                    working,
+                    face_expr,
+                    x.settle_gen,
+                    accent_hex,
+                ));
             }
             if let Some(&(start, end)) = range_by_start.get(&idx) {
                 stream_inner = stream_inner.child(tool_group_view(s, x, start, end, accent_hex));
@@ -9627,12 +10158,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             let _ = i;
         }
         if x.status == "running" {
-            let running_tool = x.items.iter().rev().find_map(|it| match it {
-                Item::Tool {
-                    ok: None, label, ..
-                } => Some(label.clone()),
-                _ => None,
-            });
+            let running_tool = running_tool_label(x);
             let verb: String = if ses.map(|y| y.streaming_turn.is_some()).unwrap_or(false) {
                 "Writing".into()
             } else if let Some(label) = running_tool {
@@ -9647,8 +10173,13 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             };
             let verb = thinking_label(&verb, x.run_started_t, s.clock_t);
             if run_start.is_none() {
-                stream_inner = stream_inner
-                    .child(latest_avatar_view(chat_bot, working, face_expr, accent_hex));
+                stream_inner = stream_inner.child(latest_avatar_view(
+                    chat_bot,
+                    working,
+                    face_expr,
+                    x.settle_gen,
+                    accent_hex,
+                ));
             }
             stream_inner = stream_inner.child(thinking_row(&verb));
         }
@@ -9911,31 +10442,88 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     if s.page == Page::Chat {
         if let Some(x) = ses {
             if !x.queue.is_empty() {
+                // Composer-anchored queue rows: one compact 36px row per
+                // queued message in the same centred 720px column as the
+                // composer bar below (same px24 gutter, same SURFACE /
+                // BORDER2 pill tokens), stacked at a 6px gap in the
+                // bottom-anchored slot above the bar — the stream above
+                // absorbs the height, so the bar's own rect never moves
+                // when the queue mounts/unmounts. Row anatomy: drawn
+                // clock glyph (the Jobs nav icon) + one-line ellipsised
+                // muted text + two icon-only 28px actions (paper-plane
+                // send-now, × remove; `.label` + `.help` tooltips carry
+                // the verbs — no pill text).
                 let mut qcol = col().key("queue").w_full().px(24.0).gap(6.0).pb(6.0);
                 for (i, q) in x.queue.iter().enumerate() {
                     let (qid, sid) = (q.id.clone(), x.id.clone());
                     let (qid2, sid2) = (q.id.clone(), x.id.clone());
                     qcol = qcol.child(
-                    row().key(format!("queue/{}", q.id)).w_full().gap(8.0).center_y()
-                        .transition(enter_snap())
-                        .enter_delay(i as f32 * 0.05)
-                        .enter_in_instant()
-                        .child(text(q.text.clone()).font(body(13.0, 400.0)).color(c(TEXT3)).grow(1.0).shrink().min_w(0.0).truncate())
-                        .child(pill_button(format!("queue-now/{}", q.id), "Send now".into(), false, move |st: &mut State| {
-                            if !st.demo {
-                                let _ = send_op(st, serde_json::json!({ "type": "send_queued_now", "session": sid, "id": qid }));
-                            }
-                        }))
-                        .child(pill_button(format!("queue-del/{}", q.id), "Remove".into(), false, move |st: &mut State| {
-                            if st.demo {
-                                if let Some(ss) = st.session_mut(&sid2) {
-                                    ss.queue.retain(|y| y.id != qid2);
-                                }
-                            } else {
-                                let _ = send_op(st, serde_json::json!({ "type": "remove_queued", "session": sid2, "id": qid2 }));
-                            }
-                        })),
-                );
+                        row()
+                            .key(format!("queue-centre/{}", q.id))
+                            .w_full()
+                            .center()
+                            .child(
+                                row()
+                                    .key(format!("queue/{}", q.id))
+                                    .w_full()
+                                    .max_w(720.0)
+                                    .h(36.0)
+                                    .px(8.0)
+                                    .gap(8.0)
+                                    .center_y()
+                                    .radius(18.0)
+                                    .fill(c(SURFACE))
+                                    .border(1.0, c(BORDER2))
+                                    .transition(enter_snap())
+                                    .enter_delay(i as f32 * 0.05)
+                                    .enter_in_instant()
+                                    .child(nav_icon(
+                                        NavIcon::Jobs,
+                                        &format!("queue-clock/{}", q.id),
+                                        TEXT3,
+                                    ))
+                                    .child(
+                                        text(q.text.clone())
+                                            .key(format!("queue-text/{}", q.id))
+                                            .font(body(13.0, 400.0))
+                                            .color(c(TEXT3))
+                                            .grow(1.0)
+                                            .shrink()
+                                            .min_w(0.0)
+                                            .truncate(),
+                                    )
+                                    .child(queue_icon_button(
+                                        format!("queue-now/{}", q.id),
+                                        "Send now",
+                                        queue_send_icon(
+                                            &format!("queue-send-icon/{}", q.id),
+                                            TEXT2,
+                                        ),
+                                        move |st: &mut State| {
+                                            if !st.demo {
+                                                let _ = send_op(st, serde_json::json!({ "type": "send_queued_now", "session": sid, "id": qid }));
+                                            }
+                                        },
+                                    ))
+                                    .child(queue_icon_button(
+                                        format!("queue-del/{}", q.id),
+                                        "Remove",
+                                        queue_remove_icon(
+                                            &format!("queue-remove-icon/{}", q.id),
+                                            TEXT2,
+                                        ),
+                                        move |st: &mut State| {
+                                            if st.demo {
+                                                if let Some(ss) = st.session_mut(&sid2) {
+                                                    ss.queue.retain(|y| y.id != qid2);
+                                                }
+                                            } else {
+                                                let _ = send_op(st, serde_json::json!({ "type": "remove_queued", "session": sid2, "id": qid2 }));
+                                            }
+                                        },
+                                    )),
+                            ),
+                    );
                 }
                 main = main.child(qcol);
             }
@@ -10288,6 +10876,55 @@ fn main() {
                     Some("memory {\"action\":\"recall\",\"query\":\"launch\"}"),
                 )
             }),
+            // Per-activity blob proofs (docs/built-anim/blob-*.png): the
+            // chat's latest face runs one tool kind; the sidebar shows the
+            // other kinds side by side (set 0 or set 1).
+            ("blob-thinking", |s: &mut State| {
+                expressions_scene_set(s, None, 1)
+            }),
+            ("blob-replying", |s: &mut State| {
+                expressions_scene_set(s, None, 1);
+                if let Some(x) = s.cur_mut() {
+                    x.streaming_turn = Some("t5".into());
+                }
+            }),
+            ("blob-bash", |s: &mut State| {
+                expressions_scene_set(s, Some("bash {\"command\":\"make test\"}"), 1)
+            }),
+            ("blob-memory", |s: &mut State| {
+                expressions_scene_set(
+                    s,
+                    Some("memory {\"action\":\"recall\",\"query\":\"launch\"}"),
+                    0,
+                )
+            }),
+            ("blob-edit", |s: &mut State| {
+                expressions_scene_set(s, Some("edit {\"path\":\"launch.md\"}"), 1)
+            }),
+            ("blob-read", |s: &mut State| {
+                expressions_scene_set(s, Some("grep {\"pattern\":\"launch\"}"), 1)
+            }),
+            ("blob-skill", |s: &mut State| {
+                expressions_scene_set(s, Some("skill {\"action\":\"load\"}"), 1)
+            }),
+            ("blob-http", |s: &mut State| {
+                expressions_scene_set(s, Some("http {\"url\":\"https://x.dev\"}"), 0)
+            }),
+            ("blob-mcp", |s: &mut State| {
+                expressions_scene_set(s, Some("mcp__github__list_issues {}"), 0)
+            }),
+            ("blob-delegate", |s: &mut State| {
+                expressions_scene_set(s, Some("delegate {\"task\":\"draft\"}"), 0)
+            }),
+            ("blob-secret", |s: &mut State| {
+                expressions_scene_set(s, Some("secret {\"name\":\"MAIL_KEY\"}"), 0)
+            }),
+            ("blob-idle", |s: &mut State| {
+                if let Some(x) = s.cur_mut() {
+                    x.approvals.clear();
+                    x.status = "idle".into();
+                }
+            }),
             // Long transcript stuck to the bottom: proves the top fade
             // under the header/pill (docs/built8/top-fade.png).
             ("long", |s: &mut State| {
@@ -10323,6 +10960,30 @@ fn main() {
                     x.approvals.clear();
                     x.status = "paused".into();
                     x.paused_reason = Some("stuck detector: 4 identical tool calls".into());
+                }
+            }),
+            // Queued messages mid-turn (docs/built-queue/queue.png): two
+            // compact icon rows above the composer, the second long
+            // enough to ellipsise inside its row.
+            ("queue-ui", |s: &mut State| {
+                s.sel = Sel::Session("demo-launch".into());
+                if let Some(x) = s.cur_mut() {
+                    x.approvals.clear();
+                    x.status = "running".into();
+                    x.queue = vec![
+                        QueuedMsg {
+                            id: "q1".into(),
+                            text: "thank you".into(),
+                        },
+                        QueuedMsg {
+                            id: "q2".into(),
+                            text: "also ping @Social Bot when the replies slow down, \
+                                   and add the exact counts from the thread to the \
+                                   launch note so the morning summary has the real \
+                                   numbers in it"
+                                .into(),
+                        },
+                    ];
                 }
             }),
             ("settings", |s: &mut State| s.page = Page::Settings),
@@ -11389,7 +12050,9 @@ mod tests {
         {
             let ses = st.session_mut("demo-launch").expect("demo session");
             ses.approvals.clear();
-            ses.status = "idle".into();
+            // A running tool only animates in a running session (the
+            // executing-tool rule), so the fixture really runs.
+            ses.status = "running".into();
             ses.streaming_turn = None;
             ses.items = vec![
                 Item::User {
@@ -11502,7 +12165,9 @@ mod tests {
             {
                 let ses = st.session_mut("demo-launch").expect("demo session");
                 ses.approvals.clear();
-                ses.status = "idle".into();
+                // A running tool only animates in a running session (the
+                // executing-tool rule), so the fixture really runs.
+                ses.status = "running".into();
                 ses.streaming_turn = None;
                 ses.items = items;
             }
@@ -12406,6 +13071,42 @@ mod tests {
             table[0] + table[2] <= main_right + 0.5,
             "table inside main pane: {table:?} main right {main_right}"
         );
+    }
+
+    #[test]
+    fn rail_gear_opens_jobs_then_closes_rail_and_monitor_reopens() {
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.page, Page::Chat, "starts on Chat");
+        // Open the rail from Chat via the header monitor toggle.
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert!(r.state.jobs.rail_open, "monitor opens the rail");
+        assert!(r.find("jobs-rail-gear").is_some(), "gear in rail header");
+        // First gear press (not on Jobs): navigate to Jobs, rail stays open.
+        jobs_click(&mut r, "jobs-rail-gear");
+        assert_eq!(r.state.page, Page::Jobs, "gear navigates to Jobs");
+        assert!(r.state.jobs.rail_open, "rail stays open beside Jobs");
+        let rail = jobs_rect_of(&r, "jobs-rail");
+        assert!((rail[2] - 300.0).abs() < 1.0, "rail rect present: {rail:?}");
+        let table_open = jobs_rect_of(&r, "jobs-table");
+        // Second gear press (already on Jobs): close the rail, stay on Jobs.
+        jobs_click(&mut r, "jobs-rail-gear");
+        assert_eq!(r.state.page, Page::Jobs, "still on Jobs after close");
+        assert!(!r.state.jobs.rail_open, "second gear press closes the rail");
+        assert!(r.find("jobs-rail").is_none(), "rail unmounted when closed");
+        let table_closed = jobs_rect_of(&r, "jobs-table");
+        assert!(
+            table_closed[2] > table_open[2] + 200.0,
+            "main column back to full width: open {table_open:?} closed {table_closed:?}"
+        );
+        // Monitor toggle (Jobs header) reopens the rail.
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert_eq!(r.state.page, Page::Jobs, "monitor keeps Jobs page");
+        assert!(r.state.jobs.rail_open, "monitor reopens the rail");
+        assert!(r.find("jobs-rail").is_some(), "rail remounted");
     }
 
     #[test]
@@ -15951,12 +16652,21 @@ mod tests {
             bot_activity("running", &[&ses]),
             Some((BotActivity::Tool, Some("Searching folders…".into())))
         );
+        // Calls of one step run in order: the oldest pending one is the
+        // one executing, so the face/verb moves on as each finishes.
         ses.items
             .push(t_tool("tool/2", "edit {\"path\":\"a.rs\"}", None));
         assert_eq!(
             bot_activity("running", &[&ses]).map(|a| a.0),
+            Some(BotActivity::Tool),
+            "grep still executing, edit queued"
+        );
+        ses.items[0] = t_tool("tool/1", "grep {\"pattern\":\"x\"}", Some(true));
+        assert_eq!(
+            bot_activity("running", &[&ses]).map(|a| a.0),
             Some(BotActivity::Editing)
         );
+        ses.items[1] = t_tool("tool/2", "edit {\"path\":\"a.rs\"}", Some(true));
         ses.items.push(t_tool("tool/3", "memory {}", None));
         assert_eq!(
             bot_activity("running", &[&ses]),
@@ -15989,9 +16699,12 @@ mod tests {
             ("write {\"path\":\"a.rs\"}", Expr::Editing),
             ("edit {\"path\":\"a.rs\"}", Expr::Editing),
             ("bash {\"command\":\"ls\"}", Expr::Command),
-            ("http {\"url\":\"https://x.dev\"}", Expr::Command),
-            ("delegate {\"task\":\"x\"}", Expr::Command),
-            ("mcp__gh__issues {}", Expr::Command),
+            ("frobnicate {}", Expr::Command),
+            ("http {\"url\":\"https://x.dev\"}", Expr::Web),
+            ("mcp__gh__issues {}", Expr::Mcp),
+            ("delegate {\"task\":\"x\"}", Expr::Delegate),
+            ("job {\"action\":\"list\"}", Expr::Delegate),
+            ("secret {\"action\":\"request\"}", Expr::Secret),
             (
                 "memory {\"action\":\"recall\",\"query\":\"x\"}",
                 Expr::MemoryRecall,
@@ -16023,8 +16736,8 @@ mod tests {
         ses.status = "running".into();
         assert_eq!(activity_expr("running", &[&ses]), Expr::Thinking);
         ses.streaming_turn = Some("t".into());
-        assert_eq!(session_expr(&ses), Expr::Writing);
-        assert_eq!(activity_expr("running", &[&ses]), Expr::Writing);
+        assert_eq!(session_expr(&ses), Expr::Replying);
+        assert_eq!(activity_expr("running", &[&ses]), Expr::Replying);
         ses.items.push(t_tool(
             "tool/1",
             "memory {\"action\":\"remember\",\"text\":\"x\"}",
@@ -16101,7 +16814,7 @@ mod tests {
         assert!(
             launch
                 .iter()
-                .any(|p| p.contains("latest-face") && p.ends_with("/writing")),
+                .any(|p| p.contains("latest-face") && p.ends_with("/replying")),
             "{launch:?}"
         );
         // Idle wots and plain call sites (chips, headers) carry no prop.
@@ -16252,5 +16965,581 @@ mod tests {
             .expect("static row dot");
         assert!(dot.loop_phase.is_none(), "row dot must not loop");
         assert!(r.find("thinking").is_some(), "thinking verb row stays");
+    }
+    /// The face follows the tool EXECUTING now: the oldest pending row
+    /// of the latest run (a step logs all its calls before running them),
+    /// never a row an older stopped run left unfinished.
+    #[test]
+    fn face_follows_executing_tool_not_queued_or_stale() {
+        let user = |k: &str| Item::User {
+            key: k.into(),
+            turn: k.into(),
+            text: "go".into(),
+            reactions: Vec::new(),
+        };
+        let mut ses = Session::default();
+        ses.bot = "b".into();
+        ses.status = "running".into();
+        ses.items = vec![
+            user("msg/u1"),
+            t_tool("tool/a", "bash {\"command\":\"make\"}", None),
+            t_tool("tool/b", "memory {\"action\":\"recall\"}", None),
+        ];
+        assert_eq!(
+            session_expr(&ses),
+            Expr::Command,
+            "executing bash, memory queued"
+        );
+        // Stale: an older run's edit never finished; the new run thinks.
+        ses.items = vec![
+            user("msg/u1"),
+            t_tool("tool/old", "edit {\"path\":\"a.rs\"}", None),
+            user("msg/u2"),
+        ];
+        assert_eq!(session_expr(&ses), Expr::Thinking);
+        assert_eq!(
+            bot_activity("running", &[&ses]),
+            Some((BotActivity::Thinking, Some("Thinking…".into())))
+        );
+        ses.items
+            .push(t_tool("tool/c", "read {\"path\":\"a.rs\"}", None));
+        assert_eq!(session_expr(&ses), Expr::Reading);
+    }
+
+    /// Element `key` inside the chat's latest face: `(rect, opacity, scale)`.
+    fn latest_face_el(r: &Runtime<State>, key: &str) -> Option<([f32; 4], f32, f32)> {
+        r.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.path.contains("latest-face") && e.key.as_deref() == Some(key))
+            .map(|e| (e.rect, e.opacity, e.scale))
+    }
+
+    fn chat_running(label: Option<&str>, reduced: bool) -> Runtime<State> {
+        let mut r = rt();
+        r.set_system_reduced_motion(reduced);
+        expressions_scene(&mut r.state, label);
+        r.frame(0.0);
+        r.frame(1.0 / 30.0);
+        r
+    }
+
+    /// Per-kind proof on the chat's latest face: each running tool kind
+    /// mounts its own prop, and that prop's signature part really moves
+    /// (two samples differ) — bash's output line scrolls, memory's halo
+    /// swells, edit's page hops, read's eyes sweep, reply dots type.
+    #[test]
+    fn chat_face_differs_and_moves_per_running_tool_kind() {
+        let cases: [(Option<&str>, &str, &str); 10] = [
+            (
+                Some("mcp__github__list_issues {}"),
+                "mcp",
+                "avatar-prop/launch-bot/mcp/plug",
+            ),
+            (
+                Some("bash {\"command\":\"make\"}"),
+                "command",
+                "avatar-prop/launch-bot/command/out",
+            ),
+            (
+                Some("memory {\"action\":\"recall\",\"query\":\"x\"}"),
+                "memory-recall",
+                "avatar-halo/launch-bot",
+            ),
+            (
+                Some("edit {\"path\":\"a.rs\"}"),
+                "editing",
+                "avatar-prop/launch-bot/editing/page",
+            ),
+            (
+                Some("grep {\"pattern\":\"x\"}"),
+                "reading",
+                "eyes/launch-bot",
+            ),
+            (
+                Some("http {\"url\":\"https://x.dev\"}"),
+                "web",
+                "avatar-prop/launch-bot/web/ripple",
+            ),
+            (
+                Some("delegate {\"task\":\"x\"}"),
+                "delegate",
+                "avatar-prop/launch-bot/delegate/parent",
+            ),
+            (
+                Some("secret {\"name\":\"K\"}"),
+                "secret",
+                "avatar-prop/launch-bot/secret/shine",
+            ),
+            (
+                Some("skill {\"action\":\"load\"}"),
+                "skill",
+                "avatar-prop/launch-bot/skill/sparkle",
+            ),
+            (None, "thinking", "avatar-prop/launch-bot/thinking/cloud"),
+        ];
+        let mut slugs = HashSet::new();
+        for (label, slug, mover) in cases {
+            let mut r = chat_running(label, false);
+            let props = prop_paths(&r, "launch-bot");
+            assert!(
+                props
+                    .iter()
+                    .any(|p| p.contains("latest-face") && p.ends_with(&format!("/{slug}"))),
+                "{slug}: {props:?}"
+            );
+            assert!(slugs.insert(slug), "kinds share a prop");
+            let a = latest_face_el(&r, mover).unwrap_or_else(|| panic!("{mover} mounted"));
+            let mut moved = false;
+            for _ in 0..12 {
+                r.frame(1.0 / 30.0);
+                let b = latest_face_el(&r, mover).unwrap();
+                moved |= (a.0[0] - b.0[0]).abs() > 0.3
+                    || (a.0[1] - b.0[1]).abs() > 0.3
+                    || (a.1 - b.1).abs() > 0.05
+                    || (a.2 - b.2).abs() > 0.02;
+            }
+            assert!(moved, "{slug}: {mover} did not animate: {a:?}");
+        }
+        // Responding to the user vs editing a file: different props.
+        let mut r = chat_running(None, false);
+        r.update(|st, _| {
+            if let Some(x) = st.cur_mut() {
+                x.streaming_turn = Some("t9".into());
+            }
+        });
+        r.frame(1.0 / 30.0);
+        r.frame(0.5);
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/replying/dot-0").is_some());
+        assert!(latest_face_el(&r, "avatar-prop/launch-bot/editing/page").is_none());
+        // Memory gets the halo; bash and edit never do.
+        for label in ["bash {}", "edit {\"path\":\"a\"}"] {
+            let r = chat_running(Some(label), false);
+            assert!(
+                latest_face_el(&r, "avatar-halo/launch-bot").is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    /// Reduce Motion: the prop and halo hold their calm first beat (two
+    /// samples identical), and a finished run shows no settle burst.
+    #[test]
+    fn reduce_motion_holds_blob_props_static() {
+        for (label, mover) in [
+            ("bash {}", "avatar-prop/launch-bot/command/out"),
+            ("memory {\"action\":\"recall\"}", "avatar-halo/launch-bot"),
+            (
+                "edit {\"path\":\"a\"}",
+                "avatar-prop/launch-bot/editing/page",
+            ),
+        ] {
+            let mut r = chat_running(Some(label), true);
+            let a = latest_face_el(&r, mover).expect("prop mounted under RM");
+            for _ in 0..10 {
+                r.frame(1.0 / 30.0);
+                let b = latest_face_el(&r, mover).unwrap();
+                assert!(
+                    (a.0[0] - b.0[0]).abs() < 0.01
+                        && (a.0[1] - b.0[1]).abs() < 0.01
+                        && (a.1 - b.1).abs() < 0.01
+                        && (a.2 - b.2).abs() < 0.01,
+                    "{mover} moved under Reduce Motion: {a:?} -> {b:?}"
+                );
+            }
+        }
+        let mut r = chat_running(Some("bash {}"), true);
+        finish_live_run(&mut r);
+        for _ in 0..6 {
+            r.frame(1.0 / 30.0);
+            let burst = latest_face_el(&r, "avatar-settle/launch-bot/1");
+            assert!(
+                burst.is_none_or(|b| b.1 < 0.01),
+                "RM burst visible: {burst:?}"
+            );
+        }
+    }
+
+    /// Fold a live `turn_completed` for the open session.
+    fn finish_live_run(r: &mut Runtime<State>) {
+        let sid = r.state.cur().unwrap().id.clone();
+        r.state.inbox.lock().unwrap().push_back(serde_json::json!({
+            "type": "delta", "seq": 9000, "session": sid,
+            "event": {"type": "turn_completed", "turn": "t9"}}));
+        r.frame(1.0 / 30.0);
+    }
+
+    /// A finished run settles the face back to neutral (no prop, no
+    /// halo) with one ring burst that fades to nothing; a snapshot-built
+    /// idle session never bursts.
+    #[test]
+    fn idle_settles_neutral_with_one_shot_burst() {
+        let mut r = chat_running(Some("memory {\"action\":\"recall\"}"), false);
+        assert!(latest_face_el(&r, "avatar-halo/launch-bot").is_some());
+        finish_live_run(&mut r);
+        assert_eq!(r.state.cur().unwrap().settle_gen, 1);
+        assert_eq!(session_expr(r.state.cur().unwrap()), Expr::Idle);
+        let mut peak = 0.0f32;
+        for _ in 0..6 {
+            r.frame(1.0 / 30.0);
+            if let Some(b) = latest_face_el(&r, "avatar-settle/launch-bot/1") {
+                peak = peak.max(b.1);
+            }
+        }
+        assert!(peak > 0.3, "settle burst visible mid-flight: {peak}");
+        for _ in 0..30 {
+            r.frame(1.0 / 30.0);
+        }
+        let end = latest_face_el(&r, "avatar-settle/launch-bot/1").map_or(0.0, |b| b.1);
+        assert!(end < 0.01, "burst leaves nothing behind: {end}");
+        assert!(
+            prop_paths(&r, "launch-bot")
+                .iter()
+                .all(|p| !p.contains("latest-face")),
+            "idle face carries no prop"
+        );
+        assert!(latest_face_el(&r, "avatar-halo/launch-bot").is_none());
+        // Sidebar row of the same wot settles too (same generation).
+        assert!(r.elements().iter().any(|e| {
+            e.path.contains("botrow%2Flaunch-bot")
+                && e.key.as_deref() == Some("avatar-settle/launch-bot/1")
+        }));
+        // Snapshot-built idle sessions land at rest: no burst.
+        let r = rt();
+        assert!(!r.elements().iter().any(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("avatar-settle/"))
+        }));
+    }
+    /// Group status follows the executing-tool rule: running (asterisk +
+    /// shimmer, intent from the executing call) only while the session
+    /// runs a tool of that group; an idle session's leftover unfinished
+    /// row (after a stop) is completed-style, static, "Stopped".
+    #[test]
+    fn group_shimmer_only_while_session_executes_its_tool() {
+        let items = vec![
+            Item::User {
+                key: "msg/u1".into(),
+                turn: "u1".into(),
+                text: "go".into(),
+                reactions: Vec::new(),
+            },
+            t_tool("tool/c1", "bash {\"command\":\"date\"}", Some(true)),
+            t_tool("tool/c2", "read {\"path\":\"/r/a.rs\"}", None),
+            t_tool("tool/c3", "edit {\"path\":\"/r/b.rs\"}", None),
+        ];
+        let mk = |status: &str| {
+            let mut st = demo_state();
+            {
+                let ses = st.session_mut("demo-launch").expect("demo session");
+                ses.approvals.clear();
+                ses.status = status.into();
+                ses.items = items.clone();
+            }
+            let mut r = Runtime::new(
+                st,
+                view,
+                (1280.0, 800.0),
+                Env {
+                    system_dark: true,
+                    scale: 2.0,
+                },
+            );
+            r.poll = Some(poll);
+            r.frame(0.0);
+            r
+        };
+        let intent = |r: &Runtime<State>| {
+            r.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-intent/tool/c1"))
+                .expect("intent")
+        };
+        let spin = |r: &Runtime<State>| {
+            r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("tool-group-glyph/tool/c1-spin"))
+        };
+        // Running: c2 executes (c3 is queued behind it).
+        let r = mk("running");
+        let i = intent(&r);
+        assert_eq!(i.text.as_deref(), Some("Reading a.rs"));
+        assert!(i.loop_phase.is_some(), "executing group shimmers");
+        assert!(spin(&r), "running asterisk");
+        // Idle after a stop: same rows, nothing animates.
+        let mut r = mk("idle");
+        let i = intent(&r);
+        assert!(i.loop_phase.is_none(), "stale row must not shimmer");
+        assert!(!spin(&r), "stale row shows the completed-style glyph");
+        r.update(|st, _| {
+            st.expanded.insert("tool-group/tool/c1".into());
+            st.expanded.insert("tool/c2".into());
+        });
+        r.frame(0.5);
+        assert!(
+            !r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("tool-glyph/c2-spin")),
+            "stale step row is static"
+        );
+        assert!(
+            r.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Stopped"))),
+            "stale step says Stopped, never Done"
+        );
+    }
+
+    /// Seed two queued messages on the running demo session (short +
+    /// long-enough-to-ellipsise), settled past the row enter tweens.
+    fn seed_two_queued(r: &mut Runtime<State>) {
+        r.update(|s, _| {
+            if let Some(x) = s.cur_mut() {
+                x.status = "running".into();
+                x.queue = vec![
+                    QueuedMsg {
+                        id: "q1".into(),
+                        text: "thank you".into(),
+                    },
+                    QueuedMsg {
+                        id: "q2".into(),
+                        text: "also ping @Social Bot when the replies slow down, \
+                               and add the exact counts from the thread to the launch \
+                               note so the morning summary has the real numbers in it"
+                            .into(),
+                    },
+                ];
+            }
+        });
+        settle_frames(r, 60);
+    }
+
+    /// Owned snapshot of one keyed element (rect, role, label, help
+    /// tooltip, text, text-cut flag, radius) for queue-row asserts.
+    struct ElInfo {
+        rect: [f32; 4],
+        role: String,
+        label: Option<String>,
+        help: Option<String>,
+        text: Option<String>,
+        text_cut: bool,
+        radius: f32,
+    }
+
+    fn elinfo(r: &Runtime<State>, key: &str) -> ElInfo {
+        let e = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("element {key} present"));
+        ElInfo {
+            rect: e.rect,
+            role: e.role.to_string(),
+            label: e.label.clone(),
+            help: e.help.clone(),
+            text: e.text.clone(),
+            text_cut: e.text_cut,
+            radius: e.radius,
+        }
+    }
+
+    #[test]
+    fn queued_rows_are_compact_icon_rows_aligned_with_composer() {
+        let mut r = rt();
+        r.frame(0.0);
+        // Focus the field so the bar paints at scale 1.0 (its unfocused
+        // rest pose is a 0.98 paint scale over the same layout box):
+        // presented rects then compare layout column edges directly.
+        r.update(|s, _| s.draft.focused = true);
+        settle_frames(&mut r, 90);
+        let bar_before = elinfo(&r, "composer-bar").rect;
+
+        seed_two_queued(&mut r);
+
+        // Anchoring: the composer bar's rect is identical with the
+        // queue mounted — the stream above absorbs the row heights.
+        let bar_after = elinfo(&r, "composer-bar").rect;
+        for i in 0..4 {
+            assert!(
+                (bar_after[i] - bar_before[i]).abs() < 0.5,
+                "composer-bar rect[{i}] moved with queue present: {bar_before:?} -> {bar_after:?}"
+            );
+        }
+
+        let row1 = elinfo(&r, "queue/q1").rect;
+        let row2 = elinfo(&r, "queue/q2").rect;
+        for (row, id) in [(row1, "q1"), (row2, "q2")] {
+            assert!(
+                (row[3] - 36.0).abs() < 1.0,
+                "queue/{id} row height ~36px: {row:?}"
+            );
+            // Same centred column as the composer bar: edges align.
+            assert!(
+                (row[0] - bar_after[0]).abs() < 1.0 && (row[2] - bar_after[2]).abs() < 1.0,
+                "queue/{id} row width/left matches composer bar: {row:?} vs {bar_after:?}"
+            );
+            assert!(
+                row[1] + row[3] <= bar_after[1] + 0.5,
+                "queue/{id} row sits above the composer bar: {row:?} vs {bar_after:?}"
+            );
+        }
+        // Stacked compactly at the 6px column gap, directly above the bar.
+        assert!(
+            (row2[1] - (row1[1] + row1[3]) - 6.0).abs() < 1.0,
+            "queued rows stack at a 6px gap: {row1:?} -> {row2:?}"
+        );
+
+        // Anatomy per row: drawn clock glyph + ellipsised text + exactly
+        // two icon-only buttons whose label AND help tooltip are the
+        // verbs (no visible pill text anywhere).
+        assert!(
+            r.elements()
+                .iter()
+                .all(|e| e.text.as_deref() != Some("Send now")
+                    && e.text.as_deref() != Some("Remove")),
+            "no visible Send now / Remove pill labels"
+        );
+        for id in ["q1", "q2"] {
+            let clock = elinfo(&r, &format!("queue-clock/{id}")).rect;
+            assert!(
+                (clock[2] - 16.0).abs() < 1.0 && (clock[3] - 16.0).abs() < 1.0,
+                "queue-clock/{id} is a 16px drawn glyph: {clock:?}"
+            );
+            let now = elinfo(&r, &format!("queue-now/{id}"));
+            assert_eq!(now.role, "button", "queue-now/{id} role");
+            assert_eq!(
+                now.label.as_deref(),
+                Some("Send now"),
+                "queue-now/{id} label"
+            );
+            assert_eq!(
+                now.help.as_deref(),
+                Some("Send now"),
+                "queue-now/{id} tooltip"
+            );
+            assert!(
+                (now.rect[2] - 28.0).abs() < 1.0
+                    && (now.rect[3] - 28.0).abs() < 1.0
+                    && (now.radius - 14.0).abs() < 0.5,
+                "queue-now/{id} is a 28px round icon button: {:?} r{}",
+                now.rect,
+                now.radius
+            );
+            let del = elinfo(&r, &format!("queue-del/{id}"));
+            assert_eq!(del.role, "button", "queue-del/{id} role");
+            assert_eq!(del.label.as_deref(), Some("Remove"), "queue-del/{id} label");
+            assert_eq!(
+                del.help.as_deref(),
+                Some("Remove"),
+                "queue-del/{id} tooltip"
+            );
+            assert!(
+                (del.rect[2] - 28.0).abs() < 1.0
+                    && (del.rect[3] - 28.0).abs() < 1.0
+                    && (del.radius - 14.0).abs() < 0.5,
+                "queue-del/{id} is a 28px round icon button: {:?} r{}",
+                del.rect,
+                del.radius
+            );
+            // Buttons at the row's right end, send-now left of remove.
+            let row = elinfo(&r, &format!("queue/{id}")).rect;
+            assert!(
+                now.rect[0] < del.rect[0] && del.rect[0] + del.rect[2] <= row[0] + row[2] + 0.5,
+                "queue/{id} icons pinned right in send/remove order"
+            );
+            assert!(
+                has_key(&r, &format!("queue-send-icon/{id}")),
+                "send glyph {id}"
+            );
+            assert!(
+                has_key(&r, &format!("queue-remove-icon/{id}")),
+                "remove glyph {id}"
+            );
+        }
+
+        // Text: short message whole on one line; long message cut to
+        // the row width (one line, ending before the send icon).
+        let t1 = elinfo(&r, "queue-text/q1");
+        assert_eq!(
+            t1.text.as_deref(),
+            Some("thank you"),
+            "short queued text whole"
+        );
+        assert!(!t1.text_cut, "short queued text not cut");
+        let t2 = elinfo(&r, "queue-text/q2");
+        assert!(t2.text_cut, "long queued text truncated to row width");
+        assert!(t2.rect[3] < 24.0, "queued text is one line: {:?}", t2.rect);
+        let now2 = elinfo(&r, "queue-now/q2").rect;
+        assert!(
+            t2.rect[0] + t2.rect[2] <= now2[0] + 0.5,
+            "truncated text ends before the send icon: {:?} vs {now2:?}",
+            t2.rect
+        );
+    }
+
+    #[test]
+    fn queue_remove_icon_drops_that_message() {
+        let mut r = rt();
+        r.frame(0.0);
+        seed_two_queued(&mut r);
+        let (x, y) = r.find("queue-del/q1").expect("remove icon q1");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        settle_frames(&mut r, 30);
+        let ids: Vec<&str> = r
+            .state
+            .cur()
+            .map(|x| x.queue.iter().map(|q| q.id.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(ids, ["q2"], "remove icon drops only its own queued message");
+        assert!(!has_key(&r, "queue/q1"), "removed row unmounted");
+        assert!(has_key(&r, "queue/q2"), "other queued row stays");
+    }
+
+    #[test]
+    fn queue_send_now_icon_sends_send_queued_now_op() {
+        use std::io::Read;
+        let mut r = rt();
+        r.frame(0.0);
+        seed_two_queued(&mut r);
+        // Live path: capture the op the handler writes to the daemon
+        // socket (existing send_op pattern), by id.
+        let (writer, mut reader) = UnixStream::pair().expect("socket pair");
+        reader
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("read timeout");
+        {
+            let mut w = r.state.writer.lock().unwrap();
+            *w = Some(writer);
+        }
+        r.state.demo = false;
+        let (x, y) = r.find("queue-now/q1").expect("send-now icon q1");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        let mut buf = String::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    if buf.contains("send_queued_now") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let op_line = buf
+            .lines()
+            .find(|l| l.contains("send_queued_now"))
+            .unwrap_or_else(|| panic!("send_queued_now op written, got: {buf:?}"));
+        let line: serde_json::Value = serde_json::from_str(op_line).expect("op line is JSON");
+        let op = &line["op"];
+        assert_eq!(op["type"], "send_queued_now", "send-now icon op type");
+        assert_eq!(op["session"], "demo-launch", "send-now icon op session");
+        assert_eq!(op["id"], "q1", "send-now icon op carries its row id");
     }
 }
