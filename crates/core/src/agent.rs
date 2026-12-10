@@ -125,6 +125,9 @@ pub struct AgentConfig {
     pub allowed_tools: Option<Vec<String>>,
     /// MCP servers for this wot; their tools are offered next to the built-in ones.
     pub mcp: Option<McpCtx>,
+    /// Web-search setup; adds the `websearch` tool when set. The daemon sets
+    /// this fresh per turn from settings (`None` = provider off).
+    pub web_search: Option<crate::tools::websearch::WebSearchConfig>,
 }
 
 /// What the agent needs to offer a wot its MCP tools.
@@ -162,6 +165,7 @@ impl AgentConfig {
             unattended: false,
             allowed_tools: None,
             mcp: None,
+            web_search: None,
         }
     }
 }
@@ -270,6 +274,11 @@ impl Agent {
                     t = t
                         .with(Box::new(crate::tools::secret::SecretTool))
                         .with(Box::new(crate::tools::http::HttpTool));
+                }
+                if let Some(ws) = &cfg.web_search {
+                    t = t.with(Box::new(crate::tools::websearch::WebSearchTool::new(
+                        ws.clone(),
+                    )));
                 }
                 if let Some(names) = &cfg.allowed_tools {
                     t.retain(names);
@@ -1074,16 +1083,24 @@ impl Agent {
             return self.react_to_message(session, turn, &id, &args).await;
         }
 
+        // Credentials: "approve for session" never covers them. An autonomous secret is reviewed
+        // by the guardian instead of asking; anything else asks as usual. Arg-named secrets
+        // (`secrets_in_call`) and config-named ones (`Tool::secret_names`) merge here.
+        let mut used = crate::tools::secrets_in_call(name, &args);
+        for n in tool.secret_names(&args) {
+            if !used.contains(&n) {
+                used.push(n);
+            }
+        }
+        let holds_secrets = !used.is_empty();
+        // A secret-using call is never "free" by risk alone (yolo excepted, which
+        // skips the guardian and the card entirely).
         let free = matches!(
             (self.cfg.approval, tool.risk(&args, &self.cfg.workspace)),
             (ApprovalPolicy::Yolo, _)
                 | (_, Risk::ReadOnly)
                 | (ApprovalPolicy::Auto, Risk::WorkspaceWrite)
-        );
-        // Credentials: "approve for session" never covers them. An autonomous secret is reviewed
-        // by the guardian instead of asking; anything else asks as usual.
-        let used = crate::tools::secrets_in_call(name, &args);
-        let holds_secrets = !used.is_empty();
+        ) && (!holds_secrets || self.cfg.approval == ApprovalPolicy::Yolo);
         let mut guardian_ok = false;
         let mut guardian_concern = None;
         if holds_secrets && self.cfg.approval != ApprovalPolicy::Yolo {

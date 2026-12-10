@@ -46,6 +46,10 @@ pub(crate) struct SettingsFields {
     pub embeddings_url: String,
     pub embeddings_model: String,
     pub embeddings_api_key_env: String,
+    // web search (`None` provider = auto free chain)
+    pub web_search_provider: Option<String>,
+    pub web_search_secret: String,
+    pub web_search_searxng_endpoint: String,
 }
 
 /// Fill the plain fields from a parsed `settings.json` value. Missing or
@@ -93,6 +97,25 @@ pub(crate) fn fields_from_doc(doc: &Value) -> SettingsFields {
         embeddings_url: txt(sub("embeddings", "url")),
         embeddings_model: txt(sub("embeddings", "model")),
         embeddings_api_key_env: txt(sub("embeddings", "api_key_env")),
+        web_search_provider: sub("web_search", "provider")
+            .and_then(Value::as_str)
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "auto"
+                        | "parallel"
+                        | "exa"
+                        | "keenable"
+                        | "hackernews"
+                        | "tavily"
+                        | "brave"
+                        | "searxng"
+                        | "off"
+                )
+            })
+            .and_then(|s| (s != "auto").then(|| s.to_string())),
+        web_search_secret: txt(sub("web_search", "secret")),
+        web_search_searxng_endpoint: txt(sub("web_search", "searxng_endpoint")),
     }
 }
 
@@ -174,6 +197,12 @@ fn patch_compaction(map: &mut Map<String, Value>, f: &SettingsFields) {
     put_opt_bool(map, "vision", f.compaction_vision);
 }
 
+fn patch_web_search(map: &mut Map<String, Value>, f: &SettingsFields) {
+    put_opt_str(map, "provider", &f.web_search_provider);
+    put_str(map, "secret", &f.web_search_secret);
+    put_str(map, "searxng_endpoint", &f.web_search_searxng_endpoint);
+}
+
 fn patch_embeddings(map: &mut Map<String, Value>, f: &SettingsFields) {
     put_str(map, "url", &f.embeddings_url);
     put_str(map, "model", &f.embeddings_model);
@@ -197,6 +226,7 @@ pub(crate) fn apply_to_doc(doc: &Value, f: &SettingsFields) -> Value {
     with_child(map, "guard", f, patch_guard);
     with_child(map, "compaction", f, patch_compaction);
     with_child(map, "embeddings", f, patch_embeddings);
+    with_child(map, "web_search", f, patch_web_search);
     out
 }
 
@@ -244,6 +274,9 @@ pub struct SettingsState {
     pub embeddings_url: TextEdit,
     pub embeddings_model: TextEdit,
     pub embeddings_api_key_env: TextEdit,
+    pub web_search_provider: Option<String>,
+    pub web_search_secret: TextEdit,
+    pub web_search_searxng_endpoint: TextEdit,
     /// Dedicated max-run-tokens text (S23): the committed mirror of
     /// `guard_max_run_tokens.text`, synced on load, blur, revert and save.
     /// While the field is being typed in, the `TextEdit` is the live source
@@ -286,6 +319,9 @@ impl Default for SettingsState {
             embeddings_url: TextEdit::new(""),
             embeddings_model: TextEdit::new(""),
             embeddings_api_key_env: TextEdit::new(""),
+            web_search_provider: None,
+            web_search_secret: TextEdit::new(""),
+            web_search_searxng_endpoint: TextEdit::new(""),
             max_run_tokens_text: String::new(),
             tokens_error: false,
             tokens_shake: 0,
@@ -320,6 +356,9 @@ fn fill_settings(st: &mut SettingsState, f: &SettingsFields) {
     st.embeddings_url.text = f.embeddings_url.clone();
     st.embeddings_model.text = f.embeddings_model.clone();
     st.embeddings_api_key_env.text = f.embeddings_api_key_env.clone();
+    st.web_search_provider = f.web_search_provider.clone();
+    st.web_search_secret.text = f.web_search_secret.clone();
+    st.web_search_searxng_endpoint.text = f.web_search_searxng_endpoint.clone();
 }
 
 /// Parse the dedicated max-run-tokens text (S23): commas and whitespace
@@ -381,6 +420,9 @@ fn fields_from_state(s: &State) -> Result<SettingsFields, String> {
         embeddings_url: st.embeddings_url.text.clone(),
         embeddings_model: st.embeddings_model.text.clone(),
         embeddings_api_key_env: st.embeddings_api_key_env.text.clone(),
+        web_search_provider: st.web_search_provider.clone(),
+        web_search_secret: st.web_search_secret.text.clone(),
+        web_search_searxng_endpoint: st.web_search_searxng_endpoint.text.clone(),
     })
 }
 
@@ -551,6 +593,15 @@ fn set_guard_stuck_on(s: &mut State, on: bool) {
     s.settings.guard_stuck = if on { None } else { Some(false) };
 }
 
+fn set_web_search_provider(s: &mut State, v: &str) {
+    touched(s);
+    // "auto" is the built-in default: stored as unset, like effort Auto.
+    s.settings.web_search_provider = match v {
+        "auto" => None,
+        other => Some(other.to_string()),
+    };
+}
+
 fn set_compaction_enabled_on(s: &mut State, on: bool) {
     touched(s);
     s.settings.compaction_enabled = if on { None } else { Some(false) };
@@ -610,6 +661,7 @@ const RAIL_LABELS: [&str; 6] = [
 const MODEL_MENU_OPEN: &str = "settings/model-menu/open";
 const WOT_MENU_OPEN: &str = "settings/wot-menu/open";
 const EFFORT_MENU_OPEN: &str = "settings/effort-menu/open";
+const WEB_SEARCH_MENU_OPEN: &str = "settings/web-search-menu/open";
 
 fn wrap(key: &str, s: &str) -> El {
     rich_text(s, c(TEXT3), body(13.0, 400.0)).key(key.to_string())
@@ -1396,6 +1448,7 @@ fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
             st.expanded.remove(MODEL_MENU_OPEN);
             st.expanded.remove(WOT_MENU_OPEN);
             st.expanded.remove(EFFORT_MENU_OPEN);
+            st.expanded.remove(WEB_SEARCH_MENU_OPEN);
             if label == "Basics" {
                 request_models(st);
             }
@@ -1690,6 +1743,86 @@ fn tokens_row(s: &State) -> El {
     )
 }
 
+/// Web-search provider options (wire value, display label). `auto` is the
+/// free keyless chain and the built-in default.
+pub(crate) fn web_search_options() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("auto", "Auto (free chain)"),
+        ("parallel", "Parallel"),
+        ("exa", "Exa"),
+        ("keenable", "Keenable"),
+        ("tavily", "Tavily (needs secret)"),
+        ("brave", "Brave (needs secret)"),
+        ("searxng", "SearXNG"),
+        ("off", "Off"),
+    ]
+}
+
+fn web_search_block(s: &State) -> El {
+    let st = &s.settings;
+    let current = st.web_search_provider.as_deref().unwrap_or("auto");
+    let opts = web_search_options();
+    let value = opts
+        .iter()
+        .find(|(v, _)| *v == current)
+        .map(|(_, l)| *l)
+        .unwrap_or("Auto (free chain)");
+    let menu_opts: Vec<(String, String)> = opts
+        .iter()
+        .map(|(v, l)| (v.to_string(), l.to_string()))
+        .collect();
+    let enabled = dropdown_pill_enabled(menu_opts.len(), st.saving);
+    let picker = dropdown_pill(
+        "settings-val-web-search",
+        "Web search",
+        value,
+        None,
+        WEB_SEARCH_MENU_OPEN,
+        s.expanded.contains(WEB_SEARCH_MENU_OPEN),
+        enabled,
+        Some(dropdown_menu(
+            "settings-web-search-menu",
+            &menu_opts,
+            current,
+            set_web_search_provider,
+            WEB_SEARCH_MENU_OPEN,
+        )),
+    );
+    col()
+        .key("settings-web-search-block")
+        .w_full()
+        .child(labelled_block(
+            "settings/web-search-provider",
+            "Web search",
+            "What your wots search with. Auto tries free providers in order (Parallel, Exa, Keenable).",
+            picker,
+        ))
+        .child(labelled_block(
+            "settings-web-search-secret",
+            "Search secret (vault name)",
+            "Name of a vault secret used as the API key for REST/keyed providers — only the name is stored, never the key. Empty = keyless only.",
+            text_field(
+                "settings-web-search-secret-input",
+                &st.web_search_secret,
+                "Search secret vault name",
+                "SEARCH_KEY",
+                |stt: &mut State| &mut stt.settings.web_search_secret,
+            ),
+        ))
+        .child(labelled_block(
+            "settings-web-search-searxng",
+            "SearXNG endpoint",
+            "Optional self-hosted SearXNG base URL (e.g. http://127.0.0.1:8888). Empty = not used.",
+            text_field(
+                "settings-web-search-searxng-input",
+                &st.web_search_searxng_endpoint,
+                "SearXNG endpoint",
+                "http://127.0.0.1:8888",
+                |stt: &mut State| &mut stt.settings.web_search_searxng_endpoint,
+            ),
+        ))
+}
+
 fn basics_group(s: &State) -> El {
     let st = &s.settings;
     let model_opts: Vec<(String, String)> = model_options(&st.default_model.text, &s.models)
@@ -1817,6 +1950,7 @@ fn basics_group(s: &State) -> El {
             fields_block,
             effort_block(s, "settings/effort", &effort_help, &effort_opts),
             segmented_block("settings/mode", "Approval mode", mode_help, &mode, set_mode),
+            web_search_block(s),
         ],
     )
 }
@@ -2411,6 +2545,9 @@ mod tests {
             embeddings_url: "http://127.0.0.1:11434/v1/embeddings".to_string(),
             embeddings_model: "nomic-embed-text".to_string(),
             embeddings_api_key_env: "OLLAMA_KEY".to_string(),
+            web_search_provider: Some("exa".to_string()),
+            web_search_secret: "EXA_KEY".to_string(),
+            web_search_searxng_endpoint: "http://127.0.0.1:8888".to_string(),
         };
         let out = apply_to_doc(&json!({}), &f);
         assert_eq!(out["default_model"], json!("glm-5.4")); // trimmed
@@ -2424,6 +2561,12 @@ mod tests {
         assert_eq!(out["compaction"]["vision"], json!(true));
         assert_eq!(out["compaction"]["snap_scale"], json!(1));
         assert_eq!(out["embeddings"]["api_key_env"], json!("OLLAMA_KEY"));
+        assert_eq!(out["web_search"]["provider"], json!("exa"));
+        assert_eq!(out["web_search"]["secret"], json!("EXA_KEY"));
+        assert_eq!(
+            out["web_search"]["searxng_endpoint"],
+            json!("http://127.0.0.1:8888")
+        );
         // The daemon-owned key is never invented by a save.
         assert!(out.get("default_bot").is_none());
 
@@ -2451,7 +2594,8 @@ mod tests {
                 "summary_model": "mini", "precompact": false,
                 "snap_scale": 1, "vision": false
             },
-            "embeddings": { "url": "u", "model": "m", "api_key_env": "KEY" }
+            "embeddings": { "url": "u", "model": "m", "api_key_env": "KEY" },
+            "web_search": { "provider": "tavily", "secret": "TAV_KEY", "searxng_endpoint": "https://searx.example" }
         }));
         assert_eq!(f.default_model, "kimi-k2");
         assert_eq!(f.default_effort.as_deref(), Some("high"));
@@ -2468,6 +2612,9 @@ mod tests {
         assert_eq!(f.compaction_vision, Some(false));
         assert_eq!(f.embeddings_url, "u");
         assert_eq!(f.embeddings_api_key_env, "KEY");
+        assert_eq!(f.web_search_provider.as_deref(), Some("tavily"));
+        assert_eq!(f.web_search_secret, "TAV_KEY");
+        assert_eq!(f.web_search_searxng_endpoint, "https://searx.example");
 
         // Unrecognised enum values fall back to unset instead of panicking.
         let weird = fields_from_doc(&json!({
@@ -2756,5 +2903,27 @@ mod tests {
         // covers "xlarge" -> None).
         let weird = fields_from_doc(&json!({ "default_effort": "turbo" }));
         assert_eq!(weird.default_effort, None);
+    }
+
+    #[test]
+    fn web_search_fields_roundtrip_and_default_to_auto() {
+        // Unset provider = auto (None), and unknown values fall back to it.
+        let f = fields_from_doc(&json!({"web_search": {"provider": "auto"}}));
+        assert_eq!(f.web_search_provider, None);
+        let f = fields_from_doc(&json!({"web_search": {"provider": "yahoo"}}));
+        assert_eq!(f.web_search_provider, None);
+        let f = fields_from_doc(&json!({"web_search": {"provider": "off"}}));
+        assert_eq!(f.web_search_provider.as_deref(), Some("off"));
+        // Options carry the briefed set, auto first.
+        let opts = web_search_options();
+        assert_eq!(opts[0], ("auto", "Auto (free chain)"));
+        assert!(opts.iter().any(|(v, _)| *v == "tavily"));
+        assert!(opts.iter().any(|(v, _)| *v == "off"));
+        // Clearing removes the whole nested key.
+        let out = apply_to_doc(
+            &json!({"web_search": {"provider": "exa", "secret": "K"}}),
+            &SettingsFields::default(),
+        );
+        assert!(out.get("web_search").is_none());
     }
 }
