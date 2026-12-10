@@ -4,6 +4,7 @@
 //! re-list (daemon acks are generic, socket order makes this correct).
 use crate::*;
 use serde_json::Value;
+use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------- model
 
@@ -40,6 +41,24 @@ pub struct HistoryHit {
     pub ts_ms: i64,
 }
 
+/// One deferred forget (B-B1): the row is already muted locally, but no
+/// `forget_memory` op has been sent yet, so Undo can still cancel it for
+/// real. The fact snapshot + bot are kept so the flush — whenever a later
+/// library entry point runs it — targets the wot the user pressed Forget
+/// on, even if `loaded_bot` has since changed.
+#[derive(Clone, Debug)]
+pub struct PendingForget {
+    pub fact: MemoryFact,
+    pub bot: String,
+    pub deadline: Instant,
+}
+
+/// How long Forget waits before the `forget_memory` op is actually sent.
+/// Undo inside this window cancels the pending entry and no op is ever
+/// sent; until the flush (or the cancel) really happens the status line
+/// must not claim "Forgotten" or "Restored" (built-review B-B1/OQ5).
+pub const FORGET_UNDO_WINDOW: Duration = Duration::from_secs(5);
+
 pub struct MemoryState {
     pub loaded_bot: String,
     pub status: String,
@@ -59,6 +78,12 @@ pub struct MemoryState {
     /// The last `list_memory` send failed before reaching the daemon.
     pub load_failed: bool,
     pub query: TextEdit,
+    /// Deferred forgets awaiting the undo window (B-B1). Rows stay in
+    /// `facts` and render muted while pending; list replies keep entries
+    /// pending (the daemon still has the fact, so there is nothing to
+    /// resurrect) until the flush sends the op and clears the entry, or
+    /// Undo cancels it and no op is ever sent.
+    pub pending_forget: Vec<PendingForget>,
 }
 
 impl Default for MemoryState {
@@ -78,7 +103,135 @@ impl Default for MemoryState {
             loading: false,
             load_failed: false,
             query: TextEdit::new(""),
+            pending_forget: Vec::new(),
         }
+    }
+}
+
+// ------------------------------------------------------- pending forget
+//
+// B-B1 truthful Undo: Forget only marks a row pending (muted locally, no
+// op sent); Undo cancels the pending entry, so no op is ever sent and the
+// row simply renders normally again. The `forget_memory` op goes out only
+// when the undo window expires and `flush_expired_pending_forgets` runs.
+// These helpers are pure (no `State`, no daemon): the whole state machine
+// is unit-testable with explicit `now` values and no sleeping.
+
+/// Record a pending forget for `(bot, fact.id)`. Re-marking replaces the
+/// existing entry (one pending forget per fact per wot; ids are per-wot
+/// rows, so the same numeric id pending on two wots must not collide).
+fn mark_forget(pending: &mut Vec<PendingForget>, fact: MemoryFact, bot: String, now: Instant) {
+    pending.retain(|p| !(p.bot == bot && p.fact.id == fact.id));
+    pending.push(PendingForget {
+        fact,
+        bot,
+        deadline: now + FORGET_UNDO_WINDOW,
+    });
+}
+
+/// Cancel a pending forget (Undo). Returns true when an entry was removed;
+/// a cancelled entry can never become flushable afterwards.
+fn cancel_undo(pending: &mut Vec<PendingForget>, bot: &str, id: i64) -> bool {
+    let before = pending.len();
+    pending.retain(|p| !(p.bot == bot && p.fact.id == id));
+    pending.len() != before
+}
+
+/// Ids whose undo window has expired at `now` (peek only; does not drain).
+fn expired_flush_ids(pending: &[PendingForget], now: Instant) -> Vec<i64> {
+    pending
+        .iter()
+        .filter(|p| now >= p.deadline)
+        .map(|p| p.fact.id)
+        .collect()
+}
+
+/// Drain every pending forget whose deadline has passed at `now`.
+fn take_expired_forgets(pending: &mut Vec<PendingForget>, now: Instant) -> Vec<PendingForget> {
+    let mut expired: Vec<PendingForget> = Vec::new();
+    let mut keep: Vec<PendingForget> = Vec::new();
+    for p in pending.drain(..) {
+        if now >= p.deadline {
+            expired.push(p);
+        } else {
+            keep.push(p);
+        }
+    }
+    *pending = keep;
+    expired
+}
+
+/// True when `(loaded_bot, id)` has a pending (not yet sent) forget.
+fn is_pending_forget(s: &State, id: i64) -> bool {
+    let bot = &s.library.memory.loaded_bot;
+    s.library
+        .memory
+        .pending_forget
+        .iter()
+        .any(|p| &p.bot == bot && p.fact.id == id)
+}
+
+/// Send the `forget_memory` op for every pending forget whose undo window
+/// has expired at `now`, removing flushed rows for the loaded wot and
+/// re-listing so the daemon reply confirms them gone. Returns true when
+/// at least one forget was flushed. A failed send requeues the entry
+/// (its deadline is already past, so the next entry point retries)
+/// instead of claiming the fact is forgotten.
+///
+/// Expiry ticks: this runs at every library entry point that receives a
+/// `&mut State` — `handle_memory` (every memory/dreamed reply),
+/// `refresh_memory` (search submit/clear, Retry, share, core-note save,
+/// bot-chip switch), `memory_on_open` (navigating back to the page), the
+/// segmented filter and Dream now presses. There is no idle tick into
+/// library code: main.rs `poll` reaches here only via message replies
+/// (its 3s `list_all` sends `list_bots`/`list_sessions`, never
+/// `list_memory`) and `memory_view` takes `&State`, so a pending forget
+/// that expires while the user sits idle on this page flushes at the
+/// next interaction or daemon memory reply, not on a timer. That is the
+/// honest limit of the current shell wiring; the window only decides
+/// "no longer undoable at the next entry point", never a false Undo.
+fn flush_expired_pending_forgets(s: &mut State, now: Instant) -> bool {
+    if expired_flush_ids(&s.library.memory.pending_forget, now).is_empty() {
+        return false;
+    }
+    let expired = take_expired_forgets(&mut s.library.memory.pending_forget, now);
+    let mut flushed_current: Option<i64> = None;
+    let mut any_sent = false;
+    for p in expired {
+        let fid = p.fact.id;
+        let bot = p.bot.clone();
+        let is_current_bot = bot == s.library.memory.loaded_bot;
+        // Offline/demo: local rows are the only truth (the seed path the
+        // old card used). Connected with a bot: send the real op.
+        let sent = if !s.connected || bot.is_empty() {
+            true
+        } else {
+            send_op(
+                s,
+                serde_json::json!({ "type": "forget_memory", "bot": bot, "id": fid }),
+            )
+        };
+        if sent {
+            any_sent = true;
+            if is_current_bot {
+                s.library.memory.facts.retain(|f| f.id != fid);
+                flushed_current = Some(fid);
+            }
+        } else {
+            s.library.memory.pending_forget.push(p);
+        }
+    }
+    match flushed_current {
+        Some(fid) => {
+            s.library.memory.status = format!("Forgot #{fid}.");
+            if s.connected {
+                // Confirm with the daemon list; the row is already out of
+                // the local list, so no reply can resurrect it as normal.
+                refresh_memory(s);
+            }
+            true
+        }
+        None => any_sent,
     }
 }
 
@@ -175,6 +328,10 @@ fn toggle_key(s: &mut State, key: &str) {
 // ------------------------------------------------------------------ refresh
 
 pub fn refresh_memory(s: &mut State) {
+    // B-B1 expiry tick (see `flush_expired_pending_forgets`): search,
+    // Retry, share, core-note save and bot-chip switches all land here,
+    // so an expired pending forget flushes before the re-list goes out.
+    flush_expired_pending_forgets(s, Instant::now());
     if !s.connected {
         return;
     }
@@ -215,6 +372,10 @@ fn submit_memory_search(st: &mut State, _tx: &mut Tx) {
 // ----------------------------------------------------------------- on open
 
 pub fn memory_on_open(s: &mut State) {
+    // Navigating back to this page is an expiry tick for pending
+    // forgets (flush uses each entry's own bot, so do this before
+    // `loaded_bot` switches to the newly displayed wot).
+    flush_expired_pending_forgets(s, Instant::now());
     s.library.memory.loaded_bot = s.display_bot();
     s.library.memory.drafts_for_bot.clear();
     s.library.memory.block_drafts.clear();
@@ -237,6 +398,11 @@ pub fn skills_on_open(s: &mut State) {
 // ----------------------------------------------------------------- handlers
 
 pub fn handle_memory(s: &mut State, msg: &Value) -> bool {
+    // B-B1 expiry tick: every memory/dreamed reply first flushes any
+    // pending forget whose undo window has expired (sending the real
+    // `forget_memory` op), then folds the reply. Unexpired entries stay
+    // pending through the fold below.
+    flush_expired_pending_forgets(s, Instant::now());
     match get_str(msg, "type").as_str() {
         "memory" => {
             let blocks: Vec<MemoryBlock> = get(msg, "blocks")
@@ -272,17 +438,12 @@ pub fn handle_memory(s: &mut State, msg: &Value) -> bool {
                         .collect()
                 })
                 .unwrap_or_default();
-            // Daemon list replies are the truth: drop stale Forget->Undo
-            // marks for facts this reply no longer contains.
-            let fact_ids: Vec<i64> = facts.iter().map(|f| f.id).collect();
-            s.expanded
-                .retain(|k| match k.strip_prefix("memforgotten:") {
-                    Some(rest) => rest
-                        .parse::<i64>()
-                        .map(|id| fact_ids.contains(&id))
-                        .unwrap_or(false),
-                    None => true,
-                });
+            // Pending forgets (B-B1) are deliberately NOT pruned by this
+            // reply: the daemon still holds those facts (no op sent yet),
+            // and a query-filtered reply may omit them without cancelling
+            // Undo. Entries clear only at the flush (op sent) or on Undo
+            // (op never sent) — never silently here, or a later unfiltered
+            // reply would resurrect the row as normal with no pending op.
             let history: Vec<HistoryHit> = get(msg, "history")
                 .as_array()
                 .map(|arr| {
@@ -912,6 +1073,16 @@ fn mem_action(
     )
 }
 
+/// Memory-page section label at the 13px floor (B-B4; design: no reading
+/// text below 13px). The shared `section_label` helper is 11px and also
+/// serves Skills, so Memory uses this instead of resizing the shared one.
+fn mem_section_label(key: &str, label: &str) -> El {
+    text(label.to_string())
+        .key(key.to_string())
+        .font(body(13.0, 600.0))
+        .color(c(MUTED))
+}
+
 const MEM_REVEAL_PREFIX: &str = "memreveal:";
 
 /// B12 press-reveal state: while the user has pressed a row, exactly its
@@ -993,6 +1164,9 @@ fn memory_segmented(s: &State) -> El {
             .radius(14.0)
             .motion(motion::SNAP)
             .on_press(move |st: &mut State| {
+                // B-B1 expiry tick: switching the filter is a library
+                // entry point, so an expired pending forget flushes here.
+                flush_expired_pending_forgets(st, Instant::now());
                 for other in ["all", "facts", "preferences", "shared"] {
                     st.expanded.remove(&format!("memseg:{other}"));
                 }
@@ -1071,7 +1245,9 @@ fn memory_segmented(s: &State) -> El {
 fn fact_row(s: &State, f: &MemoryFact, idx: usize, is_first: bool) -> El {
     let fid = f.id;
     let superseded = f.superseded_by.is_some();
-    let forgotten = s.expanded.contains(&format!("memforgotten:{fid}"));
+    // B-B1: "forgotten" is a pending local mark only — the op has not
+    // been sent yet and Undo (`cancel_undo`) cancels it for real.
+    let forgotten = is_pending_forget(s, fid);
     let revealed = mem_revealed(s, fid, is_first);
     let showall_key = format!("memshow:{fid}");
     let expanded_toggled = s.expanded.contains(&showall_key);
@@ -1179,13 +1355,11 @@ fn fact_row(s: &State, f: &MemoryFact, idx: usize, is_first: bool) -> El {
         .transition(enter_snap());
     if forgotten {
         // The fact prints once, muted, in the body above; this line is
-        // only "Forgotten" + Undo. Undo is a neutral raised pill.
-        let undo_key = format!("memforgotten:{fid}");
-        let restore_text = f.text.clone();
-        let restore_kind = f.kind.clone();
-        let restore_tags = f.tags.clone();
-        let restore_importance = f.importance;
-        let restore_shared = f.shared;
+        // only "Forgotten" + Undo. Undo is a neutral raised pill. The
+        // forget is still only pending here (B-B1): Undo cancels the
+        // pending entry and no op ever goes out, so "Kept" is the truth
+        // (the old code had already sent `forget_memory` and then lied
+        // with a `remember_memory` "restore" the next list dropped).
         bottom = bottom
             .child(
                 text("Forgotten")
@@ -1201,29 +1375,20 @@ fn fact_row(s: &State, f: &MemoryFact, idx: usize, is_first: bool) -> El {
                 c(TEXT),
                 true,
                 move |st: &mut State| {
-                    st.expanded.remove(&undo_key);
                     let bot = st.library.memory.loaded_bot.clone();
-                    if st.connected && !bot.is_empty() {
-                        // No remember/restore op exists in the wire
-                        // protocol (op.rs has ListMemory/ForgetMemory/
-                        // MoveMemory/SetMemoryBlock only), so Undo
-                        // re-sends the fact as a remember op with its
-                        // loaded text/kind/tags per the port brief.
-                        // Until the protocol owner adds a restore op,
-                        // the next list_memory reply stays the truth
-                        // and drops the row again.
-                        let _ = send_op(
-                            st,
-                            serde_json::json!({
-                                "type": "remember_memory", "bot": bot,
-                                "text": restore_text, "kind": restore_kind,
-                                "tags": restore_tags,
-                                "importance": restore_importance,
-                                "shared": restore_shared,
-                            }),
-                        );
+                    // Past the deadline the window is closed: flush the
+                    // real op instead of pretending Undo still works.
+                    let window_closed =
+                        st.library.memory.pending_forget.iter().any(|p| {
+                            p.bot == bot && p.fact.id == fid && Instant::now() >= p.deadline
+                        });
+                    if window_closed {
+                        flush_expired_pending_forgets(st, Instant::now());
+                    } else if cancel_undo(&mut st.library.memory.pending_forget, &bot, fid) {
+                        // Nothing was ever sent, so the fact was never
+                        // forgotten — "Kept", never "Restored".
+                        st.library.memory.status = format!("Kept #{fid}.");
                     }
-                    st.library.memory.status = format!("Restored #{fid}.");
                 },
             ));
     } else {
@@ -1240,9 +1405,10 @@ fn fact_row(s: &State, f: &MemoryFact, idx: usize, is_first: bool) -> El {
         let mut actions = row().key(format!("fact-actions/{fid}")).gap(8.0).center_y();
         if revealed && !superseded {
             // Share/Forget exist only while revealed — absent (never
-            // dimmed) when hidden. Real ops: move_memory / forget_memory,
-            // followed by the same re-list the old card used (share
-            // only; Forget keeps the row for its Undo until a refresh).
+            // dimmed) when hidden. Share sends `move_memory` now and
+            // re-lists; Forget only marks the row pending (B-B1) — the
+            // `forget_memory` op is deferred behind the undo window and
+            // sent by `flush_expired_pending_forgets` at expiry.
             let was_shared = f.shared;
             actions = actions
                 .child(mem_action(
@@ -1287,17 +1453,28 @@ fn fact_row(s: &State, f: &MemoryFact, idx: usize, is_first: bool) -> El {
                     c(TEXT3),
                     false,
                     move |st: &mut State| {
-                        st.expanded.insert(format!("memforgotten:{fid}"));
+                        // B-B1: defer the op. Mark pending only — no
+                        // `forget_memory` is sent here, so Undo cancels a
+                        // real pending entry. The snapshot is taken from
+                        // the loaded rows at press time.
                         let bot = st.library.memory.loaded_bot.clone();
-                        if st.connected && !bot.is_empty() {
-                            let _ = send_op(
-                                st,
-                                serde_json::json!({
-                                    "type": "forget_memory", "bot": bot, "id": fid
-                                }),
+                        let snapshot = st
+                            .library
+                            .memory
+                            .facts
+                            .iter()
+                            .find(|x| x.id == fid)
+                            .cloned();
+                        if let Some(fact) = snapshot {
+                            mark_forget(
+                                &mut st.library.memory.pending_forget,
+                                fact,
+                                bot,
+                                Instant::now(),
                             );
                         }
-                        st.library.memory.status = format!("Forgot #{fid}.");
+                        st.library.memory.status =
+                            format!("Will forget #{fid} \u{2014} Undo keeps it.");
                     },
                 ));
         }
@@ -1543,10 +1720,16 @@ pub fn memory_view(s: &State) -> El {
             .fill(c(SURFACE2))
             .border(1.0, c(BORDER2)),
     };
-    // Search pill: drawn icon inside, field transparent. No focus-ring
-    // step is wired: the kit patterns in main.rs expose no focus/hover
-    // callback for fields (grep: no focus props), so a ring would be a
-    // fake specimen — B20 focus ring remains build debt, not faked here.
+    // Search pill: drawn icon inside, field transparent. Focus ring
+    // (B-B5): `TextEdit.focused` exists in the kit (the Settings field
+    // pattern, `field_border`: focused -> 1.5px TEXT border), so the
+    // pill border switches to the neutral brightest outline while the
+    // query field is focused — a real ring, not a faked specimen.
+    let (search_border_w, search_border_c) = if m.query.focused {
+        (1.5, TEXT)
+    } else {
+        (1.0, BORDER2)
+    };
     let field = text_input(&m.query, body(13.0, 400.0))
         .key("memory-search")
         .label("Search facts")
@@ -1570,7 +1753,7 @@ pub fn memory_view(s: &State) -> El {
         .center_y()
         .radius(17.0)
         .fill(c(SURFACE2))
-        .border(1.0, c(BORDER2))
+        .border(search_border_w, c(search_border_c))
         .motion(motion::SNAP)
         .child(mem_search_icon("memory-search-icon"))
         .child(field);
@@ -1644,6 +1827,8 @@ pub fn memory_view(s: &State) -> El {
         "Dream now".into(),
         false,
         move |st: &mut State| {
+            // B-B1 expiry tick: Dream now is a library entry point too.
+            flush_expired_pending_forgets(st, Instant::now());
             let b = st.library.memory.loaded_bot.clone();
             if b.is_empty() {
                 return;
@@ -1662,7 +1847,7 @@ pub fn memory_view(s: &State) -> El {
         page = page.child(
             text(m.status.clone())
                 .key("memory-status")
-                .font(body(12.5, 400.0))
+                .font(body(13.0, 400.0))
                 .color(c(TEXT2))
                 .w_full(),
         );
@@ -1675,155 +1860,16 @@ pub fn memory_view(s: &State) -> El {
                 m.stats_active, m.stats_superseded, m.stats_messages, m.stats_undigested
             ))
             .key("memory-stats")
-            .font(body(12.0, 400.0))
+            .font(body(13.0, 400.0))
             .color(c(TEXT3))
             .w_full(),
         );
     }
 
-    // ---- core notes
-    page = page.child(section_label("memory-notes-head", "Core notes"));
-    if m.blocks.is_empty() {
-        page = page.child(
-            text("No core notes loaded yet.")
-                .key("memory-blocks-empty")
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .w_full(),
-        );
-    }
-    for (idx, block) in m.blocks.iter().enumerate() {
-        let title = block_title(block, &bot);
-        let file = format!("{}.md", block.name.to_uppercase());
-        let draft_len = m
-            .block_drafts
-            .get(idx)
-            .map(|d| d.text.len())
-            .unwrap_or(block.text.len());
-        let mut head = row()
-            .key(format!("block-head/{}", block.name))
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(title)
-                    .key(format!("block-title/{}", block.name))
-                    .font(body(14.0, 600.0))
-                    .color(c(TEXT))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            );
-        if block.shared {
-            head = head.child(static_tag(
-                &format!("block-shared/{}", block.name),
-                "Shared",
-                GREEN_OK,
-                "#12251a",
-            ));
-        }
-        if block.cap_bytes > 0 {
-            head = head.child(
-                text(format!("{draft_len} / {} bytes", block.cap_bytes))
-                    .key(format!("block-count/{}", block.name))
-                    .font(body(11.5, 400.0))
-                    .color(c(TEXT3)),
-            );
-        }
-
-        let mut card = col()
-            .key(format!("block/{}", block.name))
-            .w_full()
-            .radius(18.0)
-            .fill(c(SURFACE))
-            .border(1.0, c(BORDER2))
-            .px(16.0)
-            .py(14.0)
-            .gap(10.0)
-            .motion(motion::SNAP)
-            .transition(enter_snap())
-            .enter_in_instant()
-            .enter_delay(idx as f32 * 0.03)
-            .child(head);
-
-        if idx < m.block_drafts.len() {
-            let field = text_input(&m.block_drafts[idx], body(13.0, 400.0))
-                .key(format!("block-input/{}", block.name))
-                .label(format!("Core note {}", block.name))
-                .placeholder("Core note…", c(TEXT3))
-                .color(c(TEXT))
-                .w_full()
-                .h(120.0)
-                .px(12.0)
-                .py(10.0)
-                .radius(12.0)
-                .fill(c("#101010"))
-                .border(1.0, c(BORDER2))
-                .motion(motion::SNAP)
-                .on_edit(move |st: &mut State| &mut st.library.memory.block_drafts[idx]);
-            card = card.child(field);
-        } else {
-            card = card.child(
-                text(block.text.clone())
-                    .key(format!("block-text/{}", block.name))
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT2))
-                    .w_full(),
-            );
-        }
-
-        let name_save = block.name.clone();
-        let file_save = file;
-        card = card.child(
-            row()
-                .key(format!("block-actions/{}", block.name))
-                .gap(8.0)
-                .center_y()
-                .child(pill_button(
-                    format!("block-save/{}", block.name),
-                    "Save".into(),
-                    false,
-                    move |st: &mut State| {
-                        let b = st.library.memory.loaded_bot.clone();
-                        if b.is_empty() {
-                            return;
-                        }
-                        let draft = st
-                            .library
-                            .memory
-                            .block_drafts
-                            .get(idx)
-                            .map(|d| d.text.clone())
-                            .unwrap_or_default();
-                        if st.connected {
-                            let _ = send_op(
-                                st,
-                                serde_json::json!({
-                                    "type": "set_memory_block",
-                                    "bot": b,
-                                    "block": name_save.clone(),
-                                    "text": draft,
-                                }),
-                            );
-                        } else if let Some(bl) = st
-                            .library
-                            .memory
-                            .blocks
-                            .iter_mut()
-                            .find(|x| x.name == name_save)
-                        {
-                            bl.text = draft;
-                        }
-                        st.library.memory.status =
-                            format!("{file_save} saved. New sessions will use it.");
-                        refresh_memory(st);
-                    },
-                )),
-        );
-        page = page.child(card);
-    }
-
+    // ---- facts first (B-B3): header -> search -> status/stats ->
+    // segmented filter -> fact rows, so the first fact is legible at
+    // 800px tall. Core notes render below the list (see after the list
+    // states); history stays last.
     // ---- facts: segmented filter, then the list area (loading /
     // error / empty / no-results states replace the list in place).
     page = page.child(memory_segmented(s));
@@ -1942,9 +1988,157 @@ pub fn memory_view(s: &State) -> El {
         page = page.child(list);
     }
 
+    // ---- core notes (below the fact list, B-B3; editors + Save stay
+    // wired exactly as before, and Save still re-lists via refresh).
+    page = page.child(mem_section_label("memory-notes-head", "Core notes"));
+    if m.blocks.is_empty() {
+        page = page.child(
+            text("No core notes loaded yet.")
+                .key("memory-blocks-empty")
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .w_full(),
+        );
+    }
+    for (idx, block) in m.blocks.iter().enumerate() {
+        let title = block_title(block, &bot);
+        let file = format!("{}.md", block.name.to_uppercase());
+        let draft_len = m
+            .block_drafts
+            .get(idx)
+            .map(|d| d.text.len())
+            .unwrap_or(block.text.len());
+        let mut head = row()
+            .key(format!("block-head/{}", block.name))
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(title)
+                    .key(format!("block-title/{}", block.name))
+                    .font(body(14.0, 600.0))
+                    .color(c(TEXT))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        if block.shared {
+            // B-B2: "Shared" is a word in semibold body text, never a
+            // green pill — exactly as fact rows render it. No fill, no
+            // border, no green.
+            head = head.child(
+                text("Shared".to_string())
+                    .key(format!("block-shared/{}", block.name))
+                    .font(body(13.0, 600.0))
+                    .color(c(TEXT2))
+                    .shrink(),
+            );
+        }
+        if block.cap_bytes > 0 {
+            head = head.child(
+                text(format!("{draft_len} / {} bytes", block.cap_bytes))
+                    .key(format!("block-count/{}", block.name))
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3)),
+            );
+        }
+
+        let mut card = col()
+            .key(format!("block/{}", block.name))
+            .w_full()
+            .radius(12.0)
+            .fill(c(SURFACE))
+            .border(1.0, c(BORDER2))
+            .px(16.0)
+            .py(14.0)
+            .gap(10.0)
+            .motion(motion::SNAP)
+            .transition(enter_snap())
+            .enter_in_instant()
+            .enter_delay(idx as f32 * 0.03)
+            .child(head);
+
+        if idx < m.block_drafts.len() {
+            let field = text_input(&m.block_drafts[idx], body(13.0, 400.0))
+                .key(format!("block-input/{}", block.name))
+                .label(format!("Core note {}", block.name))
+                .placeholder("Core note…", c(TEXT3))
+                .color(c(TEXT))
+                .w_full()
+                .h(120.0)
+                .px(12.0)
+                .py(10.0)
+                .radius(12.0)
+                .fill(c(SURFACE2))
+                .border(1.0, c(BORDER2))
+                .motion(motion::SNAP)
+                .on_edit(move |st: &mut State| &mut st.library.memory.block_drafts[idx]);
+            card = card.child(field);
+        } else {
+            card = card.child(
+                text(block.text.clone())
+                    .key(format!("block-text/{}", block.name))
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT2))
+                    .w_full(),
+            );
+        }
+
+        let name_save = block.name.clone();
+        let file_save = file;
+        card = card.child(
+            row()
+                .key(format!("block-actions/{}", block.name))
+                .gap(8.0)
+                .center_y()
+                .child(pill_button(
+                    format!("block-save/{}", block.name),
+                    "Save".into(),
+                    false,
+                    move |st: &mut State| {
+                        let b = st.library.memory.loaded_bot.clone();
+                        if b.is_empty() {
+                            return;
+                        }
+                        let draft = st
+                            .library
+                            .memory
+                            .block_drafts
+                            .get(idx)
+                            .map(|d| d.text.clone())
+                            .unwrap_or_default();
+                        if st.connected {
+                            let _ = send_op(
+                                st,
+                                serde_json::json!({
+                                    "type": "set_memory_block",
+                                    "bot": b,
+                                    "block": name_save.clone(),
+                                    "text": draft,
+                                }),
+                            );
+                        } else if let Some(bl) = st
+                            .library
+                            .memory
+                            .blocks
+                            .iter_mut()
+                            .find(|x| x.name == name_save)
+                        {
+                            bl.text = draft;
+                        }
+                        st.library.memory.status =
+                            format!("{file_save} saved. New sessions will use it.");
+                        refresh_memory(st);
+                    },
+                )),
+        );
+        page = page.child(card);
+    }
+
     // ---- history hits (only returned by the daemon for a query)
     if !m.history.is_empty() {
-        page = page.child(section_label("memory-past-head", "From past chats"));
+        page = page.child(mem_section_label("memory-past-head", "From past chats"));
         for (idx, h) in m.history.iter().enumerate() {
             page = page.child(
                 col()
@@ -1966,16 +2160,19 @@ pub fn memory_view(s: &State) -> El {
                             .w_full()
                             .gap(8.0)
                             .center_y()
-                            .child(static_tag(
-                                &format!("history-role/{idx}"),
-                                &h.role,
-                                TEXT2,
-                                SURFACE2,
-                            ))
+                            .child(
+                                // Role as a word at the 13px floor (B-B4),
+                                // not the shared sub-13 tag helper.
+                                text(h.role.clone())
+                                    .key(format!("history-role/{idx}"))
+                                    .font(body(13.0, 600.0))
+                                    .color(c(TEXT2))
+                                    .shrink(),
+                            )
                             .child(
                                 text(h.session.clone())
                                     .key(format!("history-session/{idx}"))
-                                    .font(body(11.5, 400.0))
+                                    .font(body(13.0, 400.0))
                                     .color(c(MUTED))
                                     .grow(1.0)
                                     .shrink()
@@ -1986,7 +2183,7 @@ pub fn memory_view(s: &State) -> El {
                     .child(
                         text(h.text.clone())
                             .key(format!("history-text/{idx}"))
-                            .font(body(12.5, 400.0))
+                            .font(body(13.0, 400.0))
                             .color(c(TEXT2))
                             .w_full()
                             .truncate(),
@@ -2653,11 +2850,31 @@ mod tests {
     }
 
     #[test]
-    fn handle_memory_clears_loading_and_prunes_forgotten() {
+    fn handle_memory_clears_loading_and_keeps_pending_forgets() {
         let mut s = crate::demo_state();
         s.library.memory.loading = true;
-        s.expanded.insert("memforgotten:99".to_string());
-        s.expanded.insert("memforgotten:7".to_string());
+        s.library.memory.loaded_bot = "launch-bot".to_string();
+        let now = Instant::now();
+        // #99 pending (daemon still holds it; this reply omits it, e.g.
+        // a filtered list) and #7 pending and still listed.
+        mark_forget(
+            &mut s.library.memory.pending_forget,
+            MemoryFact {
+                id: 99,
+                ..Default::default()
+            },
+            "launch-bot".to_string(),
+            now,
+        );
+        mark_forget(
+            &mut s.library.memory.pending_forget,
+            MemoryFact {
+                id: 7,
+                ..Default::default()
+            },
+            "launch-bot".to_string(),
+            now,
+        );
         let msg = json!({
             "type": "memory",
             "blocks": [],
@@ -2672,9 +2889,130 @@ mod tests {
         assert!(handle_memory(&mut s, &msg));
         assert!(!s.library.memory.loading);
         assert!(!s.library.memory.load_failed);
-        // #99 vanished from the daemon list: its Undo mark is pruned.
-        assert!(!s.expanded.contains("memforgotten:99"));
-        // #7 is still listed: its forgotten mark survives the reply.
-        assert!(s.expanded.contains("memforgotten:7"));
+        // B-B1: a list reply never prunes pending forgets — entries clear
+        // only at the flush (op sent) or on Undo (op never sent), so #99
+        // stays pending (and #7 still renders forgotten, not resurrected
+        // as normal) until expiry.
+        let pending_ids: Vec<i64> = s
+            .library
+            .memory
+            .pending_forget
+            .iter()
+            .map(|p| p.fact.id)
+            .collect();
+        assert_eq!(pending_ids, vec![99, 7]);
+        assert!(is_pending_forget(&s, 7));
+        assert!(!s.expanded.contains("memforgotten:7"));
+    }
+
+    #[test]
+    fn pending_forget_defers_until_window_expires() {
+        // Pure helpers, explicit `now`: no daemon, no sleeping. Inside
+        // the window nothing is flushable (no op would be sent yet);
+        // at/after the deadline the pending forget flushes exactly once.
+        let mut pending: Vec<PendingForget> = Vec::new();
+        let now = Instant::now();
+        mark_forget(
+            &mut pending,
+            MemoryFact {
+                id: 7,
+                ..Default::default()
+            },
+            "launch-bot".to_string(),
+            now,
+        );
+        // Re-marking the same (bot, id) keeps a single entry.
+        mark_forget(
+            &mut pending,
+            MemoryFact {
+                id: 7,
+                ..Default::default()
+            },
+            "launch-bot".to_string(),
+            now,
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].deadline, now + FORGET_UNDO_WINDOW);
+        assert!(expired_flush_ids(&pending, now + Duration::from_secs(1)).is_empty());
+        assert_eq!(
+            expired_flush_ids(&pending, now + FORGET_UNDO_WINDOW),
+            vec![7]
+        );
+        // The peek above did not drain anything.
+        assert_eq!(pending.len(), 1);
+        let taken = take_expired_forgets(
+            &mut pending,
+            now + FORGET_UNDO_WINDOW + Duration::from_secs(1),
+        );
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].fact.id, 7);
+        assert_eq!(taken[0].bot, "launch-bot");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pending_forget_undo_cancels_before_any_op() {
+        // Undo removes the pending entry, so no op is ever sent for it —
+        // even after the deadline passes it must not become flushable.
+        let mut pending: Vec<PendingForget> = Vec::new();
+        let now = Instant::now();
+        mark_forget(
+            &mut pending,
+            MemoryFact {
+                id: 7,
+                ..Default::default()
+            },
+            "launch-bot".to_string(),
+            now,
+        );
+        mark_forget(
+            &mut pending,
+            MemoryFact {
+                id: 8,
+                ..Default::default()
+            },
+            "launch-bot".to_string(),
+            now,
+        );
+        assert!(cancel_undo(&mut pending, "launch-bot", 7));
+        assert!(!cancel_undo(&mut pending, "launch-bot", 7));
+        // Same numeric id on another wot is a different entry.
+        assert!(!cancel_undo(&mut pending, "other-bot", 8));
+        assert_eq!(pending.len(), 1);
+        let after = now + Duration::from_secs(60);
+        assert_eq!(expired_flush_ids(&pending, after), vec![8]);
+        let taken = take_expired_forgets(&mut pending, after);
+        assert_eq!(taken.iter().map(|p| p.fact.id).collect::<Vec<_>>(), vec![8]);
+    }
+
+    #[test]
+    fn flush_expired_pending_forgets_offline_removes_row_once_expired() {
+        // Demo/offline State (no socket): before the deadline the row
+        // stays (pending, undoable); at/after it the flush removes the
+        // row locally and only then may the status claim "Forgot".
+        let mut s = crate::demo_state();
+        s.library.memory.loaded_bot = "launch-bot".to_string();
+        s.library.memory.facts = vec![MemoryFact {
+            id: 7,
+            text: "A fact.".to_string(),
+            ..Default::default()
+        }];
+        let now = Instant::now();
+        mark_forget(
+            &mut s.library.memory.pending_forget,
+            s.library.memory.facts[0].clone(),
+            "launch-bot".to_string(),
+            now,
+        );
+        assert!(!flush_expired_pending_forgets(&mut s, now));
+        assert_eq!(s.library.memory.facts.len(), 1);
+        assert!(is_pending_forget(&s, 7));
+        let later = now + FORGET_UNDO_WINDOW;
+        assert!(flush_expired_pending_forgets(&mut s, later));
+        assert!(s.library.memory.facts.is_empty());
+        assert!(s.library.memory.pending_forget.is_empty());
+        assert_eq!(s.library.memory.status, "Forgot #7.");
+        // Second flush is a no-op (op already sent exactly once offline).
+        assert!(!flush_expired_pending_forgets(&mut s, later));
     }
 }

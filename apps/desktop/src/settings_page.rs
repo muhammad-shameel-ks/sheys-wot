@@ -497,8 +497,13 @@ fn save_flow(s: &mut State) {
 }
 
 /// Footer Revert press: restore the loaded document's values into every
-/// field and clear load/save status and the tokens error.
+/// field and clear load/save status and the tokens error. Guarded like
+/// Save (S-B2): a clean form has nothing to revert, so this is a no-op
+/// even if a handler were ever wired up while clean.
 fn revert_settings(s: &mut State) {
+    if s.settings.saving || !is_dirty(s) {
+        return;
+    }
     let doc = s.settings.doc.clone();
     fill_settings(&mut s.settings, &fields_from_doc(&doc));
     s.settings.status.clear();
@@ -579,8 +584,10 @@ fn set_vision(s: &mut State, v: &str) {
 //
 // Settings A winner (round7 8.1) ported onto the real fields:
 // - 200px rail with drawn-shape 16px icons; selecting a rail item filters
-//   the pane to its group (General shows the Basics group + Global prompt,
-//   Basics shows just Basics, the rest show their own group).
+//   the pane to its group. Each field's editable home is exactly one
+//   destination (S-B5): Basics owns model/effort/approval/default-wot
+//   controls, General owns the global prompt plus a read-only defaults
+//   summary, and the rest show their own group.
 // - Matched-pill segmented controls, label-above dropdown pills with a
 //   floating popover menu, neutral switches on `super::SWITCH_ON_TRACK`,
 //   hairline groups, and a pinned footer save bar (status / Revert / Save).
@@ -936,6 +943,8 @@ fn segmented(
             .center()
             .radius(15.0)
             .hover_fill(c(if selected { BORDER3 } else { BUBBLE_BOT }))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
             .motion(motion::SNAP)
             .on_press(move |st: &mut State| setter(st, v));
         if selected {
@@ -1148,6 +1157,59 @@ fn rail_selected(s: &State) -> &'static str {
         .unwrap_or("General")
 }
 
+/// Rail destination -> pane group ids (S-B5). Pure so the mapping (and its
+/// disjointness: no group renders under two destinations) is unit-testable.
+/// Unknown destinations fall back to General, like `rail_selected`.
+fn rail_groups(sel: &str) -> &'static [&'static str] {
+    match sel {
+        "Basics" => &["basics"],
+        "Learning" => &["learning"],
+        "Guard" => &["guard"],
+        "Compaction" => &["compaction"],
+        "Embeddings" => &["embeddings"],
+        _ => &["general"],
+    }
+}
+
+/// Current default wot's display name, or the empty-roster placeholder.
+/// Shared by the Basics dropdown and the General defaults summary.
+fn default_wot_value(s: &State) -> String {
+    s.bots
+        .iter()
+        .find(|b| b.is_default)
+        .or_else(|| s.bots.iter().find(|b| b.id == s.default_bot()))
+        .map(|b| prettify(&b.id))
+        .unwrap_or_else(|| "No wots yet".to_string())
+}
+
+/// Read-only defaults shown on General (S-B5): label + current value for
+/// each Basics-owned default, as plain text — never the editable controls,
+/// which live in Basics only. Pure: display labels come from the same
+/// segment mappings Basics edits through.
+fn general_default_values(
+    model: &str,
+    effort: Option<&str>,
+    mode: Option<&str>,
+    default_wot: &str,
+) -> [(&'static str, String); 4] {
+    let effort_label = effort_segments(effort)
+        .iter()
+        .find(|o| o.2)
+        .map(|o| o.1)
+        .unwrap_or("Auto");
+    let mode_label = mode_segments(mode)
+        .iter()
+        .find(|o| o.2)
+        .map(|o| o.1)
+        .unwrap_or("Ask");
+    [
+        ("Default model", model_display(model)),
+        ("Effort", effort_label.to_string()),
+        ("Approval mode", mode_label.to_string()),
+        ("Default wot", default_wot.to_string()),
+    ]
+}
+
 fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
     let icon_colour = if selected { TEXT } else { TEXT3 };
     let icon_bg = if selected { BUBBLE_BOT } else { SIDEBAR_BG };
@@ -1285,9 +1347,12 @@ fn segmented_block(
     labelled_block(key, title, summary, segmented(key, options, setter))
 }
 
-/// Focus ring (S25): the `TextEdit.focused` flag drives a TEXT border on
-/// the focused field (RED when the tokens field is in error). Other
-/// controls have no focus query in this view; that ring debt stays open.
+/// Focus ring (S25/S-B3): the `TextEdit.focused` flag drives a TEXT
+/// border on the focused text field (RED when the tokens field is in
+/// error). Non-text controls (dropdown pills, segments, switches, rail
+/// rows) have no focus query in this view — `main.rs` likewise exposes
+/// none beyond `TextEdit.focused` — so no ring is faked for them; that
+/// ring debt stays open until the kit exposes a focus query for them.
 fn field_border(focused: bool, error: bool) -> (f32, &'static str) {
     if error {
         (1.5, RED)
@@ -1464,9 +1529,7 @@ fn basics_group(s: &State) -> El {
         .iter()
         .find(|b| b.is_default)
         .or_else(|| s.bots.iter().find(|b| b.id == s.default_bot()));
-    let wot_value = current_bot
-        .map(|b| prettify(&b.id))
-        .unwrap_or_else(|| "No wots yet".to_string());
+    let wot_value = default_wot_value(s);
     let wot_blob = current_bot.map(|b| avatar(b, 18.0, 0, false));
     let wot_opts: Vec<(String, String)> = s
         .bots
@@ -1733,6 +1796,54 @@ fn embeddings_group(s: &State) -> El {
     )
 }
 
+/// General's own group (S-B5): a read-only summary of the current
+/// defaults (the editable controls for these live in Basics only, so no
+/// field renders as a control in two rail sections). The global prompt
+/// editor follows as its own group in `global_group`.
+fn general_group(s: &State) -> El {
+    let st = &s.settings;
+    let values = general_default_values(
+        &st.default_model.text,
+        st.default_effort.as_deref(),
+        st.default_mode.as_deref(),
+        &default_wot_value(s),
+    );
+    let summaries = [
+        "Used when a chat doesn't name a model.",
+        "How hard the model thinks by default.",
+        "How tool approvals are handled by default.",
+        "New chats open with this wot.",
+    ];
+    let mut rows = vec![
+        col()
+            .key("settings-general-intro")
+            .w_full()
+            .py(10.0)
+            .child(wrap(
+                "settings-general-intro-text",
+                "Your current defaults at a glance. Edit the defaults themselves in Basics.",
+            )),
+    ];
+    rows.extend(values.iter().zip(summaries.iter()).enumerate().map(
+        |(i, ((label, value), summary))| {
+            let value_el = text(value.clone())
+                .key(format!("settings-general-value-{i}"))
+                .font(body(13.5, 500.0))
+                .color(c(TEXT2))
+                .shrink()
+                .min_w(0.0)
+                .truncate();
+            row_control(
+                &format!("settings-general-row-{i}"),
+                label,
+                summary,
+                value_el,
+            )
+        },
+    ));
+    group("settings-general", "General", 0, rows)
+}
+
 fn global_group() -> El {
     group(
         "settings-global",
@@ -1752,8 +1863,15 @@ fn global_group() -> El {
     )
 }
 
+/// Footer controls are enabled only while dirty and not mid-save (S-B2):
+/// clean (or saving) renders them truly disabled — no button role, no
+/// press handler, no hover/press feedback — in the dimmed token colours.
+fn footer_enabled(dirty: bool, saving: bool) -> bool {
+    dirty && !saving
+}
+
 /// Fixed-width Save pill: TEXT fill while dirty, pulsing "Saving…" label
-/// while the synchronous save runs, disabled SURFACE2 once clean/saved —
+/// while the synchronous save runs, truly disabled SURFACE2 once clean —
 /// one 104px slot so the state changes never shift the footer layout.
 fn save_pill(s: &State, dirty: bool) -> El {
     let state = if s.settings.saving {
@@ -1768,24 +1886,24 @@ fn save_pill(s: &State, dirty: bool) -> El {
         "saved" => (SURFACE2, TEXT3, "Save", None),
         _ => (TEXT, APP_BG, "Save", None),
     };
+    // Truly disabled when clean or saving (S-B2): button role, press
+    // scale/motion and the press handler exist only while dirty.
+    let enabled = footer_enabled(dirty, s.settings.saving);
     let mut btn = el()
         .key("settings-save")
-        .role("button")
-        .label(match state {
-            "saving" => "Saving".to_string(),
-            "saved" => "Save, unavailable, saved".to_string(),
-            _ => "Save".to_string(),
-        })
         .w(104.0)
         .h(36.0)
         .center()
         .radius(18.0)
         .fill(c(fill))
-        .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP)
-        .on_press(save_flow);
-    if state != "saved" {
-        btn = btn.press_scale(0.97);
+        .motion(motion::SNAP);
+    if enabled {
+        btn = btn
+            .role("button")
+            .label("Save".to_string())
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .on_press(save_flow);
     }
     if let Some(b) = border {
         btn = btn.border(1.0, c(b));
@@ -1834,6 +1952,32 @@ fn footer(s: &State, dirty: bool) -> El {
             .min_w(0.0)
             .truncate(),
     );
+    // Truly disabled when clean or saving (S-B2): no button role, press
+    // handler, hover fill or press motion; dimmed BORDER hairline + TEXT3
+    // label. Dirty keeps the exact round-7 quiet button.
+    let revert_enabled = footer_enabled(dirty, st.saving);
+    let mut revert = el()
+        .key("settings-revert")
+        .h(36.0)
+        .px(16.0)
+        .center()
+        .radius(18.0)
+        .border(1.0, c(if revert_enabled { BORDER2 } else { BORDER }));
+    if revert_enabled {
+        revert = revert
+            .role("button")
+            .label("Revert".to_string())
+            .hover_fill(c(SURFACE2))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .on_press(revert_settings);
+    }
+    let revert = revert.child(
+        text("Revert".to_string())
+            .font(body(13.5, 500.0))
+            .color(c(if revert_enabled { TEXT2 } else { TEXT3 })),
+    );
     col()
         .key("settings-savebar")
         .w_full()
@@ -1856,26 +2000,7 @@ fn footer(s: &State, dirty: bool) -> El {
                         .min_w(0.0)
                         .child(status_row),
                 )
-                .child(
-                    el().key("settings-revert")
-                        .role("button")
-                        .label("Revert".to_string())
-                        .h(36.0)
-                        .px(16.0)
-                        .center()
-                        .radius(18.0)
-                        .border(1.0, c(BORDER2))
-                        .hover_fill(c(SURFACE2))
-                        .press_scale(0.97)
-                        .token_press_motion(motion::INSTANT, motion::SNAP)
-                        .motion(motion::SNAP)
-                        .on_press(revert_settings)
-                        .child(
-                            text("Revert".to_string())
-                                .font(body(13.5, 500.0))
-                                .color(c(if dirty { TEXT2 } else { TEXT3 })),
-                        ),
-                )
+                .child(revert)
                 .child(save_pill(s, dirty)),
         )
 }
@@ -1972,18 +2097,21 @@ pub fn view(s: &State) -> El {
                 .truncate()
                 .mt(4.0),
         );
-    match rail_sel {
-        "Learning" => inner = inner.child(learning_group(s).mt(16.0)),
-        "Guard" => inner = inner.child(guard_group(s).mt(16.0)),
-        "Compaction" => inner = inner.child(compaction_group(s).mt(16.0)),
-        "Embeddings" => inner = inner.child(embeddings_group(s).mt(16.0)),
-        "Basics" => inner = inner.child(basics_group(s).mt(16.0)),
-        // General: the Basics group (as in the variant) plus Global prompt.
-        _ => {
-            inner = inner
-                .child(basics_group(s).mt(16.0))
-                .child(global_group().mt(20.0));
-        }
+    // S-B5: General shows its own content (defaults summary + Global
+    // prompt); Basics alone holds the editable model/effort/approval/
+    // default-wot controls. No group renders under two destinations.
+    for gid in rail_groups(rail_sel).iter() {
+        inner = match *gid {
+            "learning" => inner.child(learning_group(s).mt(16.0)),
+            "guard" => inner.child(guard_group(s).mt(16.0)),
+            "compaction" => inner.child(compaction_group(s).mt(16.0)),
+            "embeddings" => inner.child(embeddings_group(s).mt(16.0)),
+            "basics" => inner.child(basics_group(s).mt(16.0)),
+            // General: defaults summary, then the Global prompt editor.
+            _ => inner
+                .child(general_group(s).mt(16.0))
+                .child(global_group().mt(20.0)),
+        };
     }
 
     let dirty = is_dirty(s);
@@ -2231,5 +2359,53 @@ mod tests {
         assert_eq!(model_options("", &known), ["glm-5.4", "kimi-k3"]);
         assert_eq!(model_display(""), "kimi-k3");
         assert_eq!(model_display("custom-model"), "custom-model");
+    }
+
+    #[test]
+    fn rail_groups_are_disjoint_and_general_is_its_own() {
+        // S-B5: every destination owns distinct groups; General never
+        // renders the Basics group (and vice versa).
+        let mut seen: Vec<&'static str> = Vec::new();
+        for label in RAIL_LABELS {
+            for gid in rail_groups(label) {
+                assert!(!seen.contains(gid), "{gid} rendered by two rail sections");
+                seen.push(gid);
+            }
+        }
+        assert_eq!(rail_groups("General"), &["general"]);
+        assert_eq!(rail_groups("Basics"), &["basics"]);
+        assert!(!rail_groups("General").contains(&"basics"));
+        assert!(!rail_groups("Basics").contains(&"general"));
+        // Unknown destinations fall back to General, like `rail_selected`.
+        assert_eq!(rail_groups("Nope"), &["general"]);
+    }
+
+    #[test]
+    fn footer_controls_enabled_only_when_dirty_and_not_saving() {
+        // S-B2: clean and saving are truly disabled; dirty is enabled.
+        assert!(footer_enabled(true, false));
+        assert!(!footer_enabled(false, false));
+        assert!(!footer_enabled(true, true));
+        assert!(!footer_enabled(false, true));
+    }
+
+    #[test]
+    fn general_default_values_use_the_basics_display_labels() {
+        // Unset = built-in defaults, exactly as Basics shows them.
+        let v = general_default_values("", None, None, "Launch Bot");
+        assert_eq!(
+            v,
+            [
+                ("Default model", "kimi-k3".to_string()),
+                ("Effort", "Auto".to_string()),
+                ("Approval mode", "Ask".to_string()),
+                ("Default wot", "Launch Bot".to_string()),
+            ]
+        );
+        let v = general_default_values("glm-5.4", Some("high"), Some("yolo"), "Ops");
+        assert_eq!(v[0], ("Default model", "glm-5.4".to_string()));
+        assert_eq!(v[1], ("Effort", "High".to_string()));
+        assert_eq!(v[2], ("Approval mode", "Yolo".to_string()));
+        assert_eq!(v[3], ("Default wot", "Ops".to_string()));
     }
 }
