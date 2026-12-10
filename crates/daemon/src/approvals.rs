@@ -43,16 +43,21 @@ impl Drop for WaitGuard {
 
 impl ApprovalHub {
     /// Deliver a client's answer. Unknown ids are buffered briefly (see module docs).
-    pub fn resolve(&self, id: &ApprovalId, decision: ApprovalDecision) {
+    /// Returns true when a live waiter received it; false when buffered
+    /// (no waiter right now — the daemon uses this to resolve approvals
+    /// orphaned in the log by a cancelled turn).
+    pub fn resolve(&self, id: &ApprovalId, decision: ApprovalDecision) -> bool {
         let mut g = self.inner.lock().expect("approval hub poisoned");
         match g.waiting.remove(id) {
             Some(tx) => {
                 let _ = tx.send(decision);
+                true
             }
             None if g.early.len() < MAX_EARLY => {
                 g.early.insert(id.clone(), decision);
+                false
             }
-            None => {}
+            None => false,
         }
     }
 
@@ -123,12 +128,12 @@ mod tests {
         while hub.waiting() == 0 {
             tokio::task::yield_now().await;
         }
-        hub.resolve(&a.id, ApprovalDecision::ApproveOnce);
+        assert!(hub.resolve(&a.id, ApprovalDecision::ApproveOnce));
         assert_eq!(waiter.await.unwrap(), ApprovalDecision::ApproveOnce);
 
         // Answer arrives before the agent starts waiting.
         let b = pending();
-        hub.resolve(&b.id, ApprovalDecision::ApproveForSession);
+        assert!(!hub.resolve(&b.id, ApprovalDecision::ApproveForSession));
         assert_eq!(hub.decide(&b).await, ApprovalDecision::ApproveForSession);
     }
 

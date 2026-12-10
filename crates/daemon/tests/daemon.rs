@@ -511,6 +511,16 @@ async fn send_immediately_stops_the_turn_and_runs_that_message_first() {
         .await
         .unwrap();
     wait_for_approval(&mut c).await;
+    let orphaned = env
+        .daemon
+        .journal()
+        .store()
+        .snapshot(&s)
+        .unwrap()
+        .0
+        .pending_approvals[0]
+        .id
+        .clone();
     send(&mut c, &s, "two", "k2", TurnOptions::default())
         .await
         .unwrap();
@@ -540,6 +550,38 @@ async fn send_immediately_stops_the_turn_and_runs_that_message_first() {
     assert_eq!(
         said,
         ["one", "three", "answer to three", "two", "answer to two"]
+    );
+    // Regression: stopping the turn via SendQueuedNow must resolve the
+    // pending approval in the log — it used to orphan forever (stuck
+    // card + sidebar dot, unanswerable).
+    assert!(
+        env.daemon
+            .journal()
+            .store()
+            .snapshot(&s)
+            .unwrap()
+            .0
+            .pending_approvals
+            .is_empty(),
+        "pending approval resolved when the turn was stopped"
+    );
+    // Answering the stale card afterwards is harmless and stays cleared.
+    c.request(Op::Approve {
+        approval: orphaned,
+        decision: ApprovalDecision::ApproveOnce,
+    })
+    .await
+    .unwrap();
+    assert!(
+        env.daemon
+            .journal()
+            .store()
+            .snapshot(&s)
+            .unwrap()
+            .0
+            .pending_approvals
+            .is_empty(),
+        "stale approve leaves no pending approval behind"
     );
 }
 
