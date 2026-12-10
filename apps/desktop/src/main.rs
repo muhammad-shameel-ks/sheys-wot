@@ -247,6 +247,12 @@ struct Session {
     title: Option<String>,
     status: String,
     seq: u64,
+    /// Last activity, epoch ms: the daemon's `SessionSummary.updated_at_ms`
+    /// (stamped on every appended event), folded in `apply_sessions`.
+    /// Local sends/deltas bump it on the same wall-ms base (`now_ms` /
+    /// event `ts_ms`), and the next relist reconciles via max, so a local
+    /// bump never moves a chat backwards. 0 = unknown (older daemon/demo).
+    updated_at_ms: i64,
     items: Vec<Item>,
     approvals: Vec<Approval>,
     secrets: Vec<SecretReq>,
@@ -493,6 +499,26 @@ impl State {
         self.req_seq += 1;
         format!("r{}-{}", self.req_seq, nanos())
     }
+}
+
+/// Stamp `at_ms` (epoch ms, the `SessionSummary.updated_at_ms` base) as
+/// a session's last activity, never moving it backwards.
+fn bump_session_activity(ses: &mut Session, at_ms: i64) {
+    if at_ms > ses.updated_at_ms {
+        ses.updated_at_ms = at_ms;
+    }
+}
+
+/// Order sidebar chats most-recently-active first. Ties (including the
+/// all-zero stamps of an older daemon/demo seed) fall back to id
+/// descending, mirroring the daemon store's
+/// `ORDER BY updated_ms DESC, id DESC` so local and relisted order agree.
+fn sort_chats_by_recency(chats: &mut Vec<&Session>) {
+    chats.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| b.id.cmp(&a.id))
+    });
 }
 
 fn now_ms() -> i64 {
@@ -1851,6 +1877,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
         let bot = get_str(sum, "bot");
         let title = get(sum, "title").as_str().map(|x| x.to_string());
         let status = get_str(sum, "status");
+        let updated_at_ms = get_i64(sum, "updated_at_ms");
         match s.session(&id) {
             Some(_) => {
                 let ses = s.session_mut(&id).unwrap();
@@ -1862,6 +1889,9 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
                 } else {
                     ses.status.clone()
                 };
+                // Max, so an older daemon's absent field (0) or a relist
+                // racing ahead of a local bump never moves recency back.
+                bump_session_activity(ses, updated_at_ms);
             }
             None => {
                 let mut ses = Session::default();
@@ -1870,6 +1900,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
                 ses.kind = kind;
                 ses.title = title;
                 ses.status = status;
+                ses.updated_at_ms = updated_at_ms;
                 s.sessions.push(ses);
             }
         }
@@ -1930,6 +1961,7 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
                 kind: x.kind.clone(),
                 title: x.title.clone(),
                 status: x.status.clone(),
+                updated_at_ms: x.updated_at_ms,
                 ..Default::default()
             }
         }
@@ -1946,6 +1978,14 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
         .cloned()
         .unwrap_or_default();
     let notices = get(snap, "notices").as_array().cloned().unwrap_or_default();
+    // Snapshots carry no `updated_at_ms` (only message `ts_ms`): seed
+    // recency from the latest message, keeping any fresher local stamp.
+    let latest_ms = messages
+        .iter()
+        .map(|m| get_i64(m, "ts_ms"))
+        .max()
+        .unwrap_or(0);
+    bump_session_activity(&mut ses, latest_ms);
     let mut notice_at: HashMap<usize, Vec<serde_json::Value>> = HashMap::new();
     for n in &notices {
         let at = get(n, "at_message").as_u64().unwrap_or(0) as usize;
@@ -2092,6 +2132,11 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
         return; // dedupe replayed deltas
     }
     ses.seq = seq.max(ses.seq);
+    // Recency mirrors the daemon, which stamps `updated_ms` on every
+    // appended event: the event's own `ts_ms` when it carries one, else
+    // this delta's arrival time on the same wall-ms base.
+    let ev_ts = get_i64(&ev, "ts_ms");
+    bump_session_activity(ses, if ev_ts > 0 { ev_ts } else { now_ms() });
     match etype.as_str() {
         "user_message" => {
             let turn = id_str(get(&ev, "turn"));
@@ -2558,6 +2603,10 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     ses.kind = Some("chat".into());
                     s.sessions.push(ses);
                 }
+                // A just-started chat is by definition the freshest activity.
+                if let Some(ses) = s.session_mut(&sid) {
+                    bump_session_activity(ses, now_ms());
+                }
                 if !s.subscribed.contains(&sid) {
                     s.subscribed.insert(sid.clone());
                     let _ = send_op(
@@ -2629,6 +2678,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                 });
                 ses.status = "idle".into();
                 ses.streaming_turn = None;
+                bump_session_activity(ses, now_ms());
             }
             changed = true;
         }
@@ -2963,6 +3013,7 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                 ses.kind = Some("chat".into());
                 ses.title = Some(text.clone());
                 ses.status = "running".into();
+                ses.updated_at_ms = now_ms();
                 let turn = format!("demo-{}", s.demo_turn);
                 ses.items.push(Item::User {
                     key: format!("msg/{turn}"),
@@ -2999,9 +3050,15 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                         reactions: Vec::new(),
                     });
                     ses.status = "running".into();
+                    bump_session_activity(ses, now_ms());
                 }
                 schedule_demo_reply(s);
             } else {
+                // Bump before the daemon echoes the user_message delta, so
+                // the chat tops the sidebar Chats list immediately.
+                if let Some(ses) = s.session_mut(&sid) {
+                    bump_session_activity(ses, now_ms());
+                }
                 let _ = send_op(
                     s,
                     serde_json::json!({
@@ -8288,12 +8345,15 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .iter()
         .filter(|b| q.is_empty() || b.id.contains(&q))
         .collect();
-    let chats: Vec<&Session> = s
+    let mut chats: Vec<&Session> = s
         .sessions
         .iter()
         .filter(|x| x.kind.as_deref() == Some("chat"))
         .filter(|x| q.is_empty() || x.title.as_deref().unwrap_or("").to_lowercase().contains(&q))
         .collect();
+    // Sidebar Chats are most-recently-active first (bot rows keep roster
+    // order — this sort feeds only the Chats section).
+    sort_chats_by_recency(&mut chats);
 
     // ---- sidebar: three hard zones (Sidebar winner). Fixed top, the
     // sole scrolling middle (`min_h(0)`, no edge fade — a hard clip on a
@@ -14000,6 +14060,118 @@ mod tests {
         assert!(set.contains("dislike/msg/a") && !set.contains("like/msg/a"));
         toggle_reaction(&mut set, "msg/a", false);
         assert!(set.is_empty());
+    }
+
+    #[test]
+    fn chats_sort_most_recent_first_with_id_tiebreak() {
+        fn chat(id: &str, updated_at_ms: i64) -> Session {
+            let mut ses = Session::default();
+            ses.id = id.into();
+            ses.kind = Some("chat".into());
+            ses.updated_at_ms = updated_at_ms;
+            ses
+        }
+        let sessions = [
+            chat("chat-old", 100),
+            chat("chat-tie-a", 200),
+            chat("chat-new", 300),
+            chat("chat-tie-b", 200),
+        ];
+        let mut chats: Vec<&Session> = sessions.iter().collect();
+        sort_chats_by_recency(&mut chats);
+        let ids: Vec<&str> = chats.iter().map(|c| c.id.as_str()).collect();
+        // Newest first; the 200 ms tie goes to the larger id first
+        // (mirrors the daemon's `updated_ms DESC, id DESC` list order).
+        assert_eq!(ids, ["chat-new", "chat-tie-b", "chat-tie-a", "chat-old"]);
+    }
+
+    #[test]
+    fn sessions_fold_and_delta_bump_recency() {
+        use serde_json::json;
+        let mut s = demo_state();
+        s.demo = false;
+        let fold = |s: &mut State, v: serde_json::Value| {
+            apply_sessions(s, v.as_array().expect("sessions array"));
+        };
+        fold(
+            &mut s,
+            json!([
+                { "id": "chat-a", "bot": "launch-bot", "status": "idle", "kind": "chat", "title": "A", "updated_at_ms": 100 },
+                { "id": "chat-b", "bot": "launch-bot", "status": "idle", "kind": "chat", "title": "B", "updated_at_ms": 200 },
+            ]),
+        );
+        assert_eq!(s.session("chat-a").unwrap().updated_at_ms, 100);
+        assert_eq!(s.session("chat-b").unwrap().updated_at_ms, 200);
+        // A relist from an older daemon without the field (0) must not
+        // wipe a known/local activity stamp.
+        fold(
+            &mut s,
+            json!([
+                { "id": "chat-a", "bot": "launch-bot", "status": "idle", "kind": "chat", "title": "A" },
+                { "id": "chat-b", "bot": "launch-bot", "status": "idle", "kind": "chat", "title": "B" },
+            ]),
+        );
+        assert_eq!(s.session("chat-b").unwrap().updated_at_ms, 200);
+        // A live delta stamps its event ts; a deduped replay does not bump.
+        apply_delta(
+            &mut s,
+            &json!({ "type": "delta", "seq": 1, "session": "chat-a",
+                     "event": { "type": "user_message", "turn": "t1", "text": "hi", "ts_ms": 500 } }),
+        );
+        assert_eq!(s.session("chat-a").unwrap().updated_at_ms, 500);
+        apply_delta(
+            &mut s,
+            &json!({ "type": "delta", "seq": 1, "session": "chat-a",
+                     "event": { "type": "user_message", "turn": "t1", "text": "hi", "ts_ms": 900 } }),
+        );
+        assert_eq!(s.session("chat-a").unwrap().updated_at_ms, 500);
+    }
+
+    #[test]
+    fn sending_in_bottom_chat_bumps_it_to_top_of_chats() {
+        fn row_y(r: &Runtime<State>, key: &str) -> f32 {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect[1])
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        let mut r = rt();
+        r.update(|s, _| {
+            let mut newer = Session::default();
+            newer.id = "demo-chat-newer".into();
+            newer.bot = "launch-bot".into();
+            newer.kind = Some("chat".into());
+            newer.title = Some("Newer chat".into());
+            newer.status = "idle".into();
+            newer.updated_at_ms = 2_000;
+            s.sessions.push(newer);
+            if let Some(ses) = s.session_mut("demo-chat-1") {
+                ses.updated_at_ms = 1_000;
+            }
+            s.sel = Sel::Session("demo-chat-1".into());
+            s.draft = TextEdit::new("bump me");
+        });
+        r.frame(0.0);
+        assert!(
+            row_y(&r, "chat/demo-chat-newer") < row_y(&r, "chat/demo-chat-1"),
+            "newer chat starts on top"
+        );
+        r.update(send_current);
+        // Let the row's SNAP motion settle at its new layout position.
+        for _ in 0..60 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.state.session("demo-chat-1").unwrap().updated_at_ms > 2_000,
+            "send stamps the chat's activity"
+        );
+        let sent_y = row_y(&r, "chat/demo-chat-1");
+        let newer_y = row_y(&r, "chat/demo-chat-newer");
+        assert!(
+            sent_y < newer_y,
+            "sent chat bumps to the top of Chats: sent {sent_y}, newer {newer_y}"
+        );
     }
 
     #[test]
