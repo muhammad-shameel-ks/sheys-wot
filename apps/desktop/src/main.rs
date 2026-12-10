@@ -168,6 +168,12 @@ struct Bot {
     /// Persona text from BotInfo (`agents_md`); empty in the demo seed until
     /// filled by the wot-admin agent's defaults. Used by Persona edit.
     agents_md: String,
+    /// Saved-default model from BotInfo (`model_role_default`): the
+    /// daemon's `model_or_fallback()` (saved `default_model`, else the
+    /// built-in fallback), broadcast on every `list_bots`. Empty in the
+    /// demo seed / old daemons. First source for the picker's effective
+    /// default model (see `effective_default_model`).
+    model_role_default: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1859,6 +1865,7 @@ fn demo_state() -> State {
             agents_md: format!(
                 "# {id}\n\nA dependable teammate. Keep replies clear, direct, and check your work before sharing it."
             ),
+            model_role_default: String::new(),
         }
     };
     let bots = vec![
@@ -2359,6 +2366,17 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) {
                 accent,
                 shape,
                 agents_md: get_str(b, "agents_md"),
+                model_role_default: {
+                    let role = get_str(b, "model_role_default");
+                    if role.trim().is_empty() {
+                        // Old daemon omitted the field: keep the last
+                        // known value instead of flickering to fallback.
+                        prev.map(|p| p.model_role_default.clone())
+                            .unwrap_or_default()
+                    } else {
+                        role
+                    }
+                },
             }
         })
         .collect();
@@ -7906,6 +7924,10 @@ fn open_panel(s: &mut State, key: &str) {
     if key == MODELS_PANEL_KEY {
         reset_model_search(s);
         s.model_query.focused = true;
+        // Load the saved defaults first (the picker must not depend on
+        // Settings having been opened), sanitizing the saved/one-shot
+        // effort for the effective model.
+        settings_page::reload_saved_defaults(s);
         request_models(s);
     }
     if key == USAGE_PANEL_KEY {
@@ -7923,9 +7945,34 @@ fn panel_is_open(s: &State) -> bool {
     s.expanded.contains(MODELS_PANEL_KEY) || s.expanded.contains(USAGE_PANEL_KEY)
 }
 
-/// Effective saved-default model (settings text, else the built-in
-/// kimi-k3 fallback the settings page documents).
+/// The daemon-broadcast default model (`BotInfo.model_role_default`):
+/// the default bot's value, else the `default_bot()` bot's, else the
+/// first non-empty. `None` when no bot carries one (demo seed / old
+/// daemon / not yet listed).
+fn daemon_default_model(s: &State) -> Option<String> {
+    let pick = |b: &Bot| {
+        let t = b.model_role_default.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    s.bots
+        .iter()
+        .find(|b| b.is_default)
+        .and_then(pick)
+        .or_else(|| s.bot(&s.default_bot()).and_then(pick))
+        .or_else(|| s.bots.iter().find_map(pick))
+}
+
+/// Effective saved-default model, in precedence order: the daemon's
+/// `BotInfo.model_role_default` (always the saved truth, refreshed on
+/// every `list_bots` poll), then the locally loaded settings text,
+/// else the built-in kimi-k3 fallback the settings page documents.
+/// Picker chosen/first/Default-badge all derive from this, so a chat
+/// opened before Settings ever was shows the saved model, not the
+/// fallback.
 fn effective_default_model(s: &State) -> String {
+    if let Some(m) = daemon_default_model(s) {
+        return m;
+    }
     let t = s.settings.default_model.text.trim();
     if t.is_empty() {
         "kimi-k3".to_string()
@@ -12066,6 +12113,91 @@ mod tests {
     }
 
     #[test]
+    fn general_section_renders_editable_default_model_and_wot() {
+        // Regression ("Settings > General: I cannot change the default
+        // model or the default wot"): General used to render plain-text
+        // values only. It must render the same enabled dropdown pills
+        // as Basics — model pick is Save-gated and resets an effort the
+        // new model doesn't offer; wot pill opens its menu.
+        fn entry(id: &str, efforts: &[&str]) -> ModelEntry {
+            ModelEntry {
+                id: id.to_string(),
+                efforts: efforts.iter().map(|s| s.to_string()).collect(),
+                reasoning: true,
+                context: Some(1_000_000),
+                has_metadata: true,
+            }
+        }
+        fn settle(r: &mut Runtime<State>) {
+            for _ in 0..30 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} present"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        // Enter Settings on Basics first, let the on-open load settle,
+        // then set the fields (the load would overwrite them from disk).
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+            s.expanded.insert("settings-rail/sel/Basics".to_string());
+        });
+        settle(&mut r);
+        r.update(|s, _| {
+            s.models = vec![
+                entry("deepseek-v4.1-flash", &["low", "high", "max"]),
+                entry("kimi-k3", &[]),
+            ];
+            s.settings.default_model.text = "kimi-k3".to_string();
+            s.settings.default_effort = Some("medium".to_string());
+        });
+        settle(&mut r);
+        // Switch rail to General (also fires request_models there).
+        tap(&mut r, "settings-rail-general");
+        settle(&mut r);
+        assert!(
+            r.find("settings-val-model").is_some(),
+            "General renders the model pill"
+        );
+        assert!(
+            r.find("settings-val-wot").is_some(),
+            "General renders the wot pill"
+        );
+        // Enabled model pill: tapping opens its menu (current model
+        // first, Flash second).
+        tap(&mut r, "settings-val-model");
+        settle(&mut r);
+        assert!(
+            r.find("settings-model-menu/opt-1").is_some(),
+            "model menu opens on General"
+        );
+        tap(&mut r, "settings-model-menu/opt-1");
+        settle(&mut r);
+        assert_eq!(
+            r.state.settings.default_model.text, "deepseek-v4.1-flash",
+            "picking on General sets the (unsaved) default model"
+        );
+        assert_eq!(
+            r.state.settings.default_effort, None,
+            "medium resets to Auto for DeepSeek Flash"
+        );
+        // Enabled wot pill: tapping opens its menu.
+        tap(&mut r, "settings-val-wot");
+        settle(&mut r);
+        assert!(
+            r.find("settings-wot-menu/opt-0").is_some(),
+            "wot menu opens on General"
+        );
+    }
+
+    #[test]
     fn folds_real_protocol_snapshot_and_deltas() {
         use serde_json::json;
         let mut s = demo_state();
@@ -15481,6 +15613,90 @@ mod tests {
     }
 
     #[test]
+    fn picker_default_comes_from_botinfo_when_settings_never_loaded() {
+        // Regression ("New chat → /models shows Kimi K3 as default even
+        // though Settings shows DeepSeek"): the daemon broadcasts the
+        // saved model in BotInfo.model_role_default on every list_bots,
+        // but the desktop Bot used to discard it, so the picker fell
+        // back to kimi-k3 until Settings was opened. With EMPTY local
+        // settings text, the BotInfo value must drive effective/chosen/
+        // first (and thereby the Default badge, which compares to
+        // effective in `models_panel`).
+        let mut s = demo_state();
+        assert!(s.settings.default_model.text.is_empty());
+        apply_bots(
+            &mut s,
+            &[serde_json::json!({
+                "id": "default",
+                "model_role_default": "deepseek-v4.1-flash",
+                "agents_md": "",
+                "is_default": true
+            })],
+        );
+        assert_eq!(
+            effective_default_model(&s),
+            "deepseek-v4.1-flash",
+            "BotInfo wins over empty settings text"
+        );
+        assert_eq!(picker_chosen_model(&s), "deepseek-v4.1-flash");
+        assert_eq!(
+            model_picker_options(&s)[0],
+            "deepseek-v4.1-flash",
+            "picker lists the effective default first"
+        );
+        // BotInfo still wins over a (stale/unloaded) settings text.
+        s.settings.default_model.text = "kimi-k3".to_string();
+        assert_eq!(effective_default_model(&s), "deepseek-v4.1-flash");
+        // Without a BotInfo value, the settings text is the fallback…
+        let mut s2 = demo_state();
+        s2.settings.default_model.text = "glm-5.4".to_string();
+        assert_eq!(effective_default_model(&s2), "glm-5.4");
+        // …and with neither, the built-in kimi-k3.
+        let s3 = demo_state();
+        assert_eq!(effective_default_model(&s3), "kimi-k3");
+    }
+
+    #[test]
+    fn opening_picker_before_settings_reloads_and_sanitizes_effort() {
+        // `open_panel` reloads the saved defaults before asking for
+        // models, so the armed picker effort is sanitized against the
+        // effective (Flash, via BotInfo) model even though Settings was
+        // never opened: xhigh drops to Auto, high is kept. BotInfo
+        // precedence makes this independent of the on-disk file the
+        // reload reads.
+        let mut s = demo_state();
+        apply_bots(
+            &mut s,
+            &[serde_json::json!({
+                "id": "default",
+                "model_role_default": "deepseek-v4.1-flash",
+                "agents_md": "",
+                "is_default": true
+            })],
+        );
+        s.models = vec![ModelEntry {
+            id: "deepseek-v4.1-flash".to_string(),
+            efforts: vec!["low".to_string(), "high".to_string(), "max".to_string()],
+            reasoning: true,
+            context: Some(1_000_000),
+            has_metadata: true,
+        }];
+        s.draft_effort = Some("xhigh".to_string());
+        open_panel(&mut s, MODELS_PANEL_KEY);
+        assert_eq!(
+            s.draft_effort, None,
+            "xhigh not offered by Flash resets to Auto on picker open"
+        );
+        s.draft_effort = Some("high".to_string());
+        open_panel(&mut s, MODELS_PANEL_KEY);
+        assert_eq!(
+            s.draft_effort.as_deref(),
+            Some("high"),
+            "supported high kept on picker open"
+        );
+    }
+
+    #[test]
     fn send_clears_one_shot_model_and_effort() {
         let mut s = demo_state();
         s.draft = TextEdit::new("hello there");
@@ -15858,9 +16074,10 @@ mod tests {
             r.frame(1.0 / 60.0);
             r.frame(1.0 / 60.0);
         }
-        // Picker order: effective default (kimi-k3) first, then the
-        // daemon list deduped: [kimi-k3, deepseek-v4.1-flash,
-        // deepseek-v4-pro]; flash thinking = [Auto, Low, High, Max].
+        // Picker order: effective default first, then the daemon list
+        // deduped (the effective default is the saved/BotInfo model,
+        // so Flash's index varies — assertions compute it); flash
+        // thinking = [Auto, Low, High, Max].
         let mut r = rt();
         r.frame(0.0);
         r.update(|s, _| {
@@ -15921,7 +16138,13 @@ mod tests {
             Some("deepseek-v4.1-flash"),
             "Back keeps the provisional model"
         );
-        assert_eq!(r.state.model_sel, Some(1), "picked row highlighted");
+        assert_eq!(
+            r.state.model_sel,
+            model_picker_options(&r.state)
+                .iter()
+                .position(|m| m == "deepseek-v4.1-flash"),
+            "picked row highlighted (its index follows the effective default)"
+        );
         assert!(r.state.model_query.focused, "search regains focus");
         settle(&mut r);
         assert!(
@@ -15939,7 +16162,13 @@ mod tests {
         settle(&mut r);
         tap(&mut r, "model-back");
         assert_eq!(r.state.model_step, ModelPickerStep::Models, "Back button");
-        assert_eq!(r.state.model_sel, Some(1), "picked row highlighted");
+        assert_eq!(
+            r.state.model_sel,
+            model_picker_options(&r.state)
+                .iter()
+                .position(|m| m == "deepseek-v4.1-flash"),
+            "picked row highlighted (its index follows the effective default)"
+        );
         // Re-advance and click Auto: closes, effort absent, composer focused.
         composer_key(&mut r, Key::Enter);
         assert_eq!(r.state.model_step, ModelPickerStep::Thinking);
