@@ -3870,6 +3870,10 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
     let activity_bumped = at_ms > ses.updated_at_ms;
     bump_session_activity(ses, at_ms);
     let mut changed = false;
+    // A live secret request needs its draft created too (the card only
+    // renders when a draft exists): recorded here, created after the
+    // match, once the `ses` borrow has ended.
+    let mut new_secret_draft: Option<String> = None;
     match etype.as_str() {
         "user_message" => {
             let turn = id_str(get(ev, "turn"));
@@ -4063,8 +4067,9 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
         }
         "secret_requested" => {
             let r = get(ev, "request");
+            let sec_id = get_str(r, "id");
             ses.secrets.push(SecretReq {
-                id: get_str(r, "id"),
+                id: sec_id.clone(),
                 name: get_str(r, "name"),
                 description: get_str(r, "description"),
                 hosts: get(r, "hosts")
@@ -4076,6 +4081,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                     })
                     .unwrap_or_default(),
             });
+            new_secret_draft = Some(sec_id);
             ses.status = "awaiting_approval".into();
             changed = true;
         }
@@ -4351,6 +4357,14 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
         _ => {
             changed = activity_bumped;
         }
+    }
+    // Mirror the snapshot fold's draft sync (apply_snapshot_inner) for the
+    // live path: without this the view's draft lookup misses and the
+    // secret card is silently skipped until a later snapshot.
+    if let Some(id) = new_secret_draft
+        && !s.secret_drafts.iter().any(|(k, _)| k == &id)
+    {
+        s.secret_drafts.push((id, TextEdit::new("")));
     }
     if suppressed_hit {
         s.suppress_edit = None;
@@ -4710,6 +4724,31 @@ fn set_error_note(s: &mut State, text: impl Into<String>) {
 
 const ERROR_NOTE_TTL: f64 = 6.0;
 
+/// Belt for the secret card: every pending secret in any session must
+/// have a draft, because the view renders a card only when its draft
+/// exists. The live-delta arm and the snapshot fold both create drafts;
+/// this poll-time pass backfills any path that reached state without
+/// one, so no secret request can be stranded hidden. Returns whether
+/// any draft was created (a visible change). Cheap when idle: sessions
+/// almost never carry pending secrets.
+fn ensure_secret_drafts(s: &mut State) -> bool {
+    let mut missing: Vec<String> = Vec::new();
+    for ses in &s.sessions {
+        for sec in &ses.secrets {
+            if !s.secret_drafts.iter().any(|(k, _)| k == &sec.id)
+                && !missing.iter().any(|id| id == &sec.id)
+            {
+                missing.push(sec.id.clone());
+            }
+        }
+    }
+    let created = !missing.is_empty();
+    for id in missing {
+        s.secret_drafts.push((id, TextEdit::new("")));
+    }
+    created
+}
+
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     s.clock_t = t;
     let mut changed = false;
@@ -4773,6 +4812,11 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         if apply_message_owned(s, m) {
             changed = true;
         }
+    }
+    // Backfill drafts for any pending secret that has none (see
+    // ensure_secret_drafts), before the view renders this frame.
+    if ensure_secret_drafts(s) {
+        changed = true;
     }
     if s.send_anchor.is_some() {
         try_send_anchor(s, tx);
@@ -22743,6 +22787,73 @@ mod tests {
         assert!(
             joined.contains("Nothing will be shown here"),
             "full description still renders (wrapped)"
+        );
+    }
+
+    #[test]
+    fn secret_requested_delta_shows_card_same_frame() {
+        // Regression (user report: the secret input took "way too much
+        // time" to appear): the live `secret_requested` delta pushed the
+        // SecretReq but never created its draft, and the view skips cards
+        // without a draft — so the card stayed hidden until some later
+        // snapshot fold. The draft must exist right after the fold, and
+        // the input must render on the next frame.
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            apply_message(
+                s,
+                &serde_json::json!({
+                    "type": "delta", "session": "demo-launch", "seq": 4242,
+                    "event": { "type": "secret_requested", "request": {
+                        "id": "sec-live", "name": "TEST_API_KEY",
+                        "description": "need it", "hosts": ["api.example.com"]
+                    } }
+                }),
+            );
+        });
+        assert!(
+            r.state.secret_drafts.iter().any(|(k, _)| k == "sec-live"),
+            "live delta fold creates the secret draft immediately"
+        );
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.find("secret-input/sec-live").is_some(),
+            "secret input renders in the frame after the live delta"
+        );
+    }
+
+    #[test]
+    fn pending_secret_without_draft_gets_one_at_poll() {
+        // Belt: any pending secret that reaches state without a draft
+        // (a missed fold path) gets one at poll time, before the view,
+        // so no path can strand the card.
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.secrets.push(SecretReq {
+                    id: "sec-orphan".into(),
+                    name: "TEST_API_KEY".into(),
+                    description: "need it".into(),
+                    hosts: vec!["api.example.com".into()],
+                });
+            }
+        });
+        assert!(
+            !r.state.secret_drafts.iter().any(|(k, _)| k == "sec-orphan"),
+            "setup: no draft exists yet"
+        );
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.secret_drafts.iter().any(|(k, _)| k == "sec-orphan"),
+            "poll backfills the missing draft"
+        );
+        assert!(
+            r.find("secret-input/sec-orphan").is_some(),
+            "secret input renders for the backfilled draft"
         );
     }
 
