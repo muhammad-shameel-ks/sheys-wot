@@ -12,6 +12,7 @@ pub mod react;
 pub mod safe_bash;
 pub mod secret;
 pub mod skill;
+pub mod wots;
 
 use std::path::{Component, Path, PathBuf};
 
@@ -37,6 +38,8 @@ pub struct ToolCtx {
     pub delegator: Option<delegate::DelegateCtx>,
     /// Present when the wot may run commands in the background.
     pub background: Option<background::BgCtx>,
+    /// Present when live wot/session state is available (adds the `wots` tool).
+    pub wots: Option<wots::WotsCtx>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
