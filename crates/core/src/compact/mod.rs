@@ -220,7 +220,7 @@ impl<'a> View<'a> {
     }
 }
 
-fn event_tokens(ev: &SessionEvent, shaken: &HashSet<String>) -> u64 {
+pub(crate) fn event_tokens(ev: &SessionEvent, shaken: &HashSet<String>) -> u64 {
     match ev {
         SessionEvent::UserMessage { text, .. }
         | SessionEvent::MemoryRecalled { text, .. }
@@ -580,6 +580,10 @@ pub struct Ctx<'a> {
     pub memory: Option<&'a MemoryCtx>,
     /// A ready background summary, if one exists for this session.
     pub pre: Option<Pre>,
+    /// `context_tokens(system, events)` already computed by the caller for
+    /// exactly this log (the agent run's incremental digest): lets the
+    /// per-step threshold check skip its full-log walk. `None` = compute here.
+    pub context_hint: Option<u64>,
 }
 
 /// What the compaction decided, ready to append to the log.
@@ -596,7 +600,9 @@ pub async fn run(
 ) -> Result<Outcome, CompactError> {
     let force = mode != Mode::Auto;
     let manual = mode == Mode::Manual;
-    let before = context_tokens(cx.system, events);
+    let before = cx
+        .context_hint
+        .unwrap_or_else(|| context_tokens(cx.system, events));
     let threshold = cx.cfg.threshold();
     if !force && before < threshold {
         return Ok(Outcome { events: Vec::new() });
@@ -916,6 +922,7 @@ mod tests {
             model: "main",
             memory: None,
             pre: None,
+            context_hint: None,
         }
     }
 
@@ -1095,6 +1102,7 @@ mod tests {
             model: "main",
             memory: None,
             pre: None,
+            context_hint: None,
         };
         let out = run(&cx, &ev, Mode::Manual, None).await.unwrap();
         let [

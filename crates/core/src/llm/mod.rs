@@ -5,6 +5,8 @@ pub mod openai;
 pub mod opencode;
 pub mod sse;
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -55,7 +57,59 @@ pub struct ChatMessage {
     pub tool_calls: Option<Vec<ToolCallMsg>>,
     pub tool_call_id: Option<String>,
     /// Base64 PNGs sent after the text as `image_url` parts (user messages only).
-    pub images: Vec<String>,
+    /// Shared: cloning a message (failover retry, recorded requests) must
+    /// not deep-clone megabytes of frames.
+    pub images: Arc<Vec<String>>,
+}
+
+fn empty_images() -> Arc<Vec<String>> {
+    static EMPTY: std::sync::LazyLock<Arc<Vec<String>>> =
+        std::sync::LazyLock::new(|| Arc::new(Vec::new()));
+    EMPTY.clone()
+}
+
+fn empty_tool_specs() -> Arc<Vec<ToolSpec>> {
+    static EMPTY: std::sync::LazyLock<Arc<Vec<ToolSpec>>> =
+        std::sync::LazyLock::new(|| Arc::new(Vec::new()));
+    EMPTY.clone()
+}
+
+/// `content` parts for a message with images, serialized straight from the
+/// shared frames (no intermediate `Value` copies of each base64 payload).
+struct ImageParts<'a> {
+    text: &'a str,
+    images: &'a [String],
+}
+
+impl Serialize for ImageParts<'_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = ser.serialize_seq(Some(self.images.len() + 1))?;
+        seq.serialize_element(&serde_json::json!({"type": "text", "text": self.text}))?;
+        for img in self.images {
+            struct ImageUrl<'a>(&'a str);
+            impl Serialize for ImageUrl<'_> {
+                fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+                    use serde::ser::SerializeMap;
+                    let mut m = ser.serialize_map(Some(1))?;
+                    m.serialize_entry("url", &format!("data:image/png;base64,{}", self.0))?;
+                    m.end()
+                }
+            }
+            struct ImagePart<'a>(ImageUrl<'a>);
+            impl Serialize for ImagePart<'_> {
+                fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+                    use serde::ser::SerializeMap;
+                    let mut m = ser.serialize_map(Some(2))?;
+                    m.serialize_entry("type", "image_url")?;
+                    m.serialize_entry("image_url", &self.0)?;
+                    m.end()
+                }
+            }
+            seq.serialize_element(&ImagePart(ImageUrl(img)))?;
+        }
+        seq.end()
+    }
 }
 
 impl Serialize for ChatMessage {
@@ -68,15 +122,13 @@ impl Serialize for ChatMessage {
                 m.serialize_entry("content", c)?;
             }
         } else {
-            let mut parts =
-                vec![json!({"type": "text", "text": self.content.as_deref().unwrap_or("")})];
-            for img in &self.images {
-                parts.push(json!({
-                    "type": "image_url",
-                    "image_url": {"url": format!("data:image/png;base64,{img}")}
-                }));
-            }
-            m.serialize_entry("content", &parts)?;
+            m.serialize_entry(
+                "content",
+                &ImageParts {
+                    text: self.content.as_deref().unwrap_or(""),
+                    images: &self.images,
+                },
+            )?;
         }
         if let Some(t) = &self.tool_calls {
             m.serialize_entry("tool_calls", t)?;
@@ -95,10 +147,10 @@ impl ChatMessage {
             content,
             tool_calls: None,
             tool_call_id: None,
-            images: Vec::new(),
+            images: empty_images(),
         }
     }
-    pub fn user_with_images(text: impl Into<String>, images: Vec<String>) -> Self {
+    pub fn user_with_images(text: impl Into<String>, images: Arc<Vec<String>>) -> Self {
         Self {
             images,
             ..Self::new("user", Some(text.into()))
@@ -216,7 +268,9 @@ impl std::str::FromStr for Effort {
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
-    pub tools: Vec<ToolSpec>,
+    /// Shared so a failover retry (and recorded test requests) clone the
+    /// `Arc`, not every tool schema.
+    pub tools: Arc<Vec<ToolSpec>>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     /// Sent as `reasoning_effort` when set.
@@ -228,7 +282,7 @@ impl ChatRequest {
         Self {
             model: model.into(),
             messages,
-            tools: Vec::new(),
+            tools: empty_tool_specs(),
             max_tokens: None,
             temperature: None,
             reasoning_effort: None,
