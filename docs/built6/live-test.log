@@ -1,0 +1,27 @@
+[wot-desktop] connected to wotd 0.1.0 via /tmp/wot-built-test.sock
+rune-script-window main
+[wot-desktop] <- ack
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
+[wot-desktop] <- ack
+[wot-desktop] <- snapshot
+[wot-desktop] <- ack
+[wot-desktop] <- snapshot
+rune: first frame took 405 ms (setup 80 ms, init 3 ms, first view 45 ms, window and GPU 277 ms); the slowest is setup in `main` before `run`: start slow work from `on_ready`. (debug builds only; RUNE_PERF_WARN=0 silences)
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
+[wot-desktop] <- skills
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
+rune-mark end 18 18.000
+rune-script-done 18 18.000
+[wot-desktop] <- bots
+[wot-desktop] <- sessions
+[wot-desktop] <- bots
+[wot-desktop] <- sessions

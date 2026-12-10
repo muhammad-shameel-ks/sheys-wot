@@ -2,4 +2,13 @@
 import type { Role } from "./Role";
 import type { TurnId } from "./TurnId";
 
-export type Message = { turn: TurnId, role: Role, text: string, };
+export type Message = { turn: TurnId, role: Role, text: string, 
+/**
+ * Wall-clock ms (the store's `events.ts_ms`) for this message: a user
+ * message's own event ts; an assistant message's turn-completed ts
+ * when its turn completed (earlier segments of that turn keep their
+ * last delta's ts), so `assistant.ts_ms - user.ts_ms` for the same
+ * turn is the run's worked time. `0` when unknown or the turn never
+ * completed (snapshots written by older daemons carry no timestamp).
+ */
+ts_ms: number, };
