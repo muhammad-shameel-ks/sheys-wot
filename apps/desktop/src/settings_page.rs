@@ -1112,8 +1112,12 @@ fn dropdown_pill_enabled(option_count: usize, saving: bool) -> bool {
 
 /// Label-above dropdown pill: outlined h36 pill, value left (truncates
 /// before the chevron), chevron pinned right. Press toggles `toggle_key`
-/// in `expanded` (pressing again closes); when open, `menu` floats
-/// absolutely 4px under the pill at pill width. Disabled pills are plain:
+/// in `expanded` (pressing again closes); when open, `menu` sits
+/// IN FLOW 4px under the pill at pill width, pushing the fields below
+/// down. (It used to float absolutely over them — but later siblings
+/// paint above an absolute overflow in Rune tree order, so following
+/// labels/inputs drew over the open menu: the reported overlap bug.)
+/// Disabled pills are plain:
 /// no button role, no press, and no focus ring (S-C1/S-C2).
 #[allow(clippy::too_many_arguments)]
 fn dropdown_pill(
@@ -1171,10 +1175,10 @@ fn dropdown_pill(
             .on_press(move |st: &mut State| toggle_expanded(st, &toggle_key));
     }
     let pill = pill.child(inner);
-    let mut wrap_el = el().key(format!("{key}/wrap")).w_full().child(pill);
+    let mut wrap_el = col().key(format!("{key}/wrap")).w_full().child(pill);
     if open && enabled {
         if let Some(menu) = menu {
-            wrap_el = wrap_el.child(menu.absolute(0.0, 40.0));
+            wrap_el = wrap_el.child(menu.mt(4.0));
         }
     }
     wrap_el
