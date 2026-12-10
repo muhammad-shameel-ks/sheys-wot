@@ -6783,6 +6783,16 @@ fn tool_step_phrase(label: &str) -> String {
             }
         }
         "secret" | "secret_request" | "request_secret" => "Asking for a secret".to_string(),
+        "wots" => {
+            let action = arg_string_field(args, &["action", "op", "mode"])
+                .unwrap_or_default()
+                .to_lowercase();
+            if action == "create" {
+                "Creating a wot".to_string()
+            } else {
+                "Checking the wots".to_string()
+            }
+        }
         _ if tool.contains("__") => {
             // `mcp__<server>__<tool>` (and any namespaced tool): server
             // prettified, tool words lowered — `Using Github search code`.
@@ -6876,6 +6886,13 @@ fn tool_intent_phrase(label: &str) -> String {
         "job" => "Running a scheduled job".to_string(),
         "task" | "background" => "Running in the background".to_string(),
         "secret" | "secret_request" | "request_secret" => "Using a secret".to_string(),
+        "wots" => {
+            if action == "create" {
+                "Creating a wot".to_string()
+            } else {
+                "Checking the wots".to_string()
+            }
+        }
         "bash" | "shell" => {
             let background = serde_json::from_str::<serde_json::Value>(args.trim())
                 .ok()
@@ -16229,6 +16246,17 @@ mod tests {
             tool_step_phrase(&label("secret", serde_json::json!({"action": "request"}))),
             "Asking for a secret"
         );
+        assert_eq!(
+            tool_step_phrase(&label(
+                "wots",
+                serde_json::json!({"action": "create", "name": "nova"})
+            )),
+            "Creating a wot"
+        );
+        assert_eq!(
+            tool_step_phrase(&label("wots", serde_json::json!({"action": "list"}))),
+            "Checking the wots"
+        );
         // unknown fallback humanises the tool name; empty label reads Working.
         assert_eq!(tool_step_phrase("frobnicate now"), "Using frobnicate");
         assert_eq!(tool_step_phrase("custom_search q"), "Using custom search");
@@ -16329,6 +16357,17 @@ mod tests {
             (
                 label("mcp__code_search__lookup", serde_json::json!({})),
                 "Using Code Search",
+            ),
+            (
+                label(
+                    "wots",
+                    serde_json::json!({"action": "create", "name": "nova"}),
+                ),
+                "Creating a wot",
+            ),
+            (
+                label("wots", serde_json::json!({"action": "list"})),
+                "Checking the wots",
             ),
             // memory: recall is checking, remember/share/block save, forget updates.
             (
