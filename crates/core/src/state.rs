@@ -370,6 +370,7 @@ mod tests {
             call: ToolCallId::new(),
             tool: "bash".into(),
             summary: "ls".into(),
+            session_approvable: true,
         };
         let events = vec![
             SessionEvent::UserMessage {
