@@ -1,30 +1,33 @@
 //! Variant-sidebar designer file: scenes `variant-sidebar-a|b`
 //! (`which` = 1|2). Owns the whole root element for those scenes.
 //!
-//! A "Linear shell" (docs/research/linear-app.md): fixed top block (wot
-//! switcher, the one filled "New chat" row, search), a scrolling middle
-//! (Chats then Wots, 30+ generated rows), and a pinned bottom block
-//! (connection line + Settings). The middle is the only `grow+shrink`
-//! child and carries the `ScrollSpec`, so it absorbs all overflow and
-//! Settings can never be pushed off screen — the old sidebar's bug.
+//! Round 2, `which == 1` "Current sidebar, fixed": today's sidebar kept
+//! (search + New chat on top, blob tiles / bot rows, Chats, then the
+//! Library and Workspace nav) with the P0s fixed in place. The middle
+//! (Wots, Chats, Library, Workspace) is the only `grow+shrink` scrolling
+//! column (`ScrollSpec`, stick_bottom false, 32 generated chat rows),
+//! so the pinned bottom block (Settings + user/connection row) can
+//! never be pushed off screen. Exactly one plus button in the whole
+//! scene: the teal labelled "New chat" pill. The main chat header is
+//! bot name + status + one trailing overflow button; the second frame
+//! strip below the main window shows that same header with the menu
+//! open (Memory, Skills, MCP servers, Persona).
 //!
 //! B "Grok Bot roster" (docs/research/grok-chat.md Bot section): one
 //! circle plus button + search icon on top, then pinned bots, all bots,
 //! chats in the scroll middle, and a pinned account block at the bottom
 //! ("you@machine" with the open Settings menu stub above it). The
 //! "New bot" row's plus is a text glyph inside a plain (non-button) row:
-//! the circle is the only plus *button*.
+//! the circle is the only plus *button*. Unchanged from round 1.
 //!
-//! Both chat panes are clean: bot name + status in the header, and
-//! Memory/Skills/MCP/Persona live in the open "..." overflow menu stub.
-//! Colours are existing `main.rs` tokens only; the single accent
-//! (`MENTION`) is spent on the one create action per variant.
+//! Colours are existing `main.rs` tokens only. Branch 1 spends its one
+//! accent (`ACCENTS[0].0`, teal) on the New chat pill only, with no
+//! blue anywhere; branch 2 keeps its round-1 look.
 
 use super::*;
 
 const PLUS: &str = "+";
 const SEARCH_GLYPH: &str = "\u{2315}"; // ⌕, same glyph the real sidebar uses
-const CHEVRON: &str = "\u{2304}"; // ⌄
 const GEAR: &str = "\u{2699}\u{FE0E}"; // ⚙ (text presentation)
 
 const TIMES: [&str; 6] = ["now", "5m", "1h", "2h", "Yesterday", "Mon"];
@@ -69,6 +72,55 @@ const WOT_IDS: [&str; 12] = [
     "travel-bot",
     "finance-bot",
     "social-bot",
+];
+
+/// Branch 1 only: 32 generated chat rows so the scrolling middle must
+/// overflow and prove the pinned bottom block stays put.
+const FIXED_CHAT_TITLES: [&str; 32] = [
+    "Launch email subject lines",
+    "Refactor the sidebar scrolling and settings pinning so long chat histories never push Settings off screen again",
+    "Weekly numbers and churn",
+    "Pendel Arc press list",
+    "Q3 receipts to chase",
+    "Hero section notes",
+    "Schedule the social posts",
+    "Morning briefing routine",
+    "LinkedIn post draft",
+    "Fix the onboarding flow",
+    "Compare three pricing pages",
+    "Review the PRD edits",
+    "Video clips to cut",
+    "Inbox triage rules",
+    "Travel options for the workshop",
+    "Metrolist playlist audit",
+    "Daemon socket path on macOS",
+    "Skill review follow-ups",
+    "Memory dedupe pass",
+    "MCP server shortlist",
+    "Compaction summary check",
+    "Guard spend-cap settings",
+    "Secret vault host allowlists",
+    "Design review comments",
+    "Onboarding email variants",
+    "Pricing page heatmap notes",
+    "Support inbox routing rules",
+    "Release notes for v2.4",
+    "Workshop travel and hotels",
+    "README quickstart rewrite",
+    "Weekly metrics review",
+    "Launch checklist sign-off",
+];
+
+const FIXED_CHAT_TAGS: [&str; 4] = ["@launch-bot", "@design-bot", "@copy-bot", "@expense-bot"];
+
+/// Fallback bot rows, used only if the demo State carries no bots.
+const FIXED_FALLBACK_BOTS: [(&str, &str); 6] = [
+    ("launch-bot", "I drafted the launch email subject lines"),
+    ("design-bot", "I reviewed the PRD and left comments"),
+    ("copy-bot", "I updated all the launch copy"),
+    ("expense-bot", "I found 7 receipts missing"),
+    ("data-bot", "Weekly numbers are ready to review"),
+    ("media-bot", "Video clips are queued for cutting"),
 ];
 
 fn initial(label: &str) -> String {
@@ -426,46 +478,448 @@ fn chat_pane(s: &State, prefix: &str) -> El {
         )
 }
 
-fn sidebar_a(s: &State) -> El {
-    let p = "a";
-    let default_name = prettify(&s.default_bot());
+/// Blob avatar in the current app's spirit: the bot's rounded shape in
+/// its own accent colour with the two dark eyes. Accent index 3 (blue)
+/// is remapped, so branch 1 shows no blue.
+fn blob_avatar_fixed(key: String, accent_idx: usize, shape_idx: usize, size: f32) -> El {
+    let idx = if accent_idx % ACCENTS.len() == 3 {
+        5
+    } else {
+        accent_idx % ACCENTS.len()
+    };
+    let (light, base) = ACCENTS[idx];
+    let eye_w = (size * 0.1).max(3.0);
+    let eye_h = (size * 0.18).max(5.0);
+    let eyes = row()
+        .key(format!("{key}-eyes"))
+        .gap(4.0)
+        .center()
+        .child(
+            el().key(format!("{key}-eye-l"))
+                .w(eye_w)
+                .h(eye_h)
+                .radius(eye_w / 2.0)
+                .fill(c(APP_BG))
+                .shrink(),
+        )
+        .child(
+            el().key(format!("{key}-eye-r"))
+                .w(eye_w)
+                .h(eye_h)
+                .radius(eye_w / 2.0)
+                .fill(c(APP_BG))
+                .shrink(),
+        );
+    let blob = el()
+        .key(key)
+        .size(size, size)
+        .center()
+        .gradient(c(light), c(base))
+        .shrink()
+        .child(eyes);
+    match shape_idx % 6 {
+        1 => blob.radius(size * 0.28).rotate(-0.21),
+        3 => blob.radius(size * 0.24).rotate(std::f32::consts::FRAC_PI_4),
+        4 => blob.w(size * 0.52).h(size * 0.88).radius(size * 0.26),
+        _ => blob.radius(size / 2.0),
+    }
+}
+
+/// Today's bot tile (first three bots), same size and density.
+fn fixed_tile(
+    key: String,
+    name: &str,
+    accent: usize,
+    shape: usize,
+    selected: bool,
+    idx: usize,
+) -> El {
+    let mut t = el()
+        .key(key)
+        .role("button")
+        .label(name.to_string())
+        .grow(1.0)
+        .h(72.0)
+        .center()
+        .radius(18.0)
+        .hover_fill(c(SURFACE))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .on_press(|_st: &mut State| {});
+    if selected {
+        t = t.fill(c(SURFACE2)).border(1.0, c(BORDER2));
+    }
+    t.child(blob_avatar_fixed(
+        format!("fixed-tile-face-{idx}"),
+        accent,
+        shape,
+        44.0,
+    ))
+}
+
+/// Today's two-line bot row: blob, name, preview, status dot.
+fn fixed_bot_row(
+    idx: usize,
+    name: &str,
+    preview: &str,
+    accent: usize,
+    shape: usize,
+    running: bool,
+) -> El {
+    el().key(format!("fixed-bot-row-{idx}"))
+        .role("button")
+        .label(name.to_string())
+        .w_full()
+        .h(58.0)
+        .px(10.0)
+        .radius(12.0)
+        .center_y()
+        .hover_fill(c(SURFACE))
+        .press_scale(0.99)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .on_press(|_st: &mut State| {})
+        .child(blob_avatar_fixed(
+            format!("fixed-bot-face-{idx}"),
+            accent,
+            shape,
+            38.0,
+        ))
+        .child(
+            col()
+                .key(format!("fixed-bot-text-{idx}"))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .ml(10.0)
+                .child(
+                    text(name.to_string())
+                        .font(body(14.0, 600.0))
+                        .color(c(TEXT))
+                        .truncate(),
+                )
+                .child(
+                    text(preview.to_string())
+                        .font(body(12.5, 400.0))
+                        .color(c(TEXT3))
+                        .truncate(),
+                ),
+        )
+        .child(
+            el().key(format!("fixed-bot-dot-{idx}"))
+                .size(8.0, 8.0)
+                .radius(4.0)
+                .fill(if running { c(TEXT2) } else { c(BORDER3) })
+                .ml(8.0)
+                .shrink(),
+        )
+}
+
+/// Today's chat row: status dot, title (truncates in-row), @bot tag.
+fn fixed_chat_row(idx: usize, title: &str, tag: &str, selected: bool) -> El {
+    let mut r = el()
+        .key(format!("fixed-chat-row-{idx}"))
+        .role("button")
+        .label(title.to_string())
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .radius(10.0)
+        .center_y()
+        .hover_fill(c(SURFACE))
+        .press_scale(0.99)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .on_press(|_st: &mut State| {});
+    if selected {
+        r = r.fill(c(SURFACE2));
+    }
+    r = r
+        .child(
+            el().key(format!("fixed-chat-dot-{idx}"))
+                .size(8.0, 8.0)
+                .radius(4.0)
+                .fill(if selected { c(TEXT2) } else { c(BORDER3) })
+                .shrink(),
+        )
+        .child(
+            text(title.to_string())
+                .ml(8.0)
+                .font(body(13.0, if selected { 600.0 } else { 500.0 }))
+                .color(if selected { c(TEXT) } else { c(TEXT2) })
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(tag.to_string())
+                .ml(8.0)
+                .font(body(11.5, 400.0))
+                .color(c(TEXT3))
+                .shrink(),
+        );
+    if selected {
+        r = r.child(
+            text("\u{2715}".to_string())
+                .ml(6.0)
+                .font(body(10.0, 500.0))
+                .color(c(TEXT3))
+                .shrink(),
+        );
+    }
+    r
+}
+
+/// Today's nav row, dot included, with a neutral selected surface.
+fn fixed_nav_row(key: String, label: &str, page: Page, active: bool) -> El {
+    let mut r = el()
+        .key(key)
+        .role("button")
+        .label(label.to_string())
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .radius(10.0)
+        .center_y()
+        .hover_fill(c(SURFACE))
+        .press_scale(0.99)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .on_press(move |st: &mut State| {
+            st.page = page;
+        });
+    if active {
+        r = r.fill(c(SURFACE2));
+    }
+    r.child(
+        el().key("fixed-nav-dot")
+            .size(7.0, 7.0)
+            .radius(3.5)
+            .fill(if active { c(TEXT2) } else { c(BORDER3) })
+            .shrink(),
+    )
+    .child(
+        text(label.to_string())
+            .ml(9.0)
+            .font(body(13.0, if active { 600.0 } else { 500.0 }))
+            .color(if active { c(TEXT) } else { c(TEXT2) })
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
+    )
+}
+
+fn sidebar_current_fixed(s: &State) -> El {
+    // Bot data from the State, in today's order: the first three bots
+    // as the tile row, the rest as two-line bot rows below it.
+    let mut bot_data: Vec<(String, String, usize, usize, bool)> = Vec::new();
+    for b in &s.bots {
+        bot_data.push((
+            prettify(&b.id),
+            b.preview.clone(),
+            b.accent,
+            b.shape as usize,
+            b.status == "running",
+        ));
+    }
+    if bot_data.is_empty() {
+        for (i, (id, preview)) in FIXED_FALLBACK_BOTS.iter().enumerate() {
+            bot_data.push((
+                prettify(id),
+                preview.to_string(),
+                i,
+                match i {
+                    1 => 1,
+                    3 => 4,
+                    _ => 0,
+                },
+                false,
+            ));
+        }
+    }
+
+    let user_name = if s.demo {
+        "Armand Segall".to_string()
+    } else {
+        std::env::var("USER")
+            .ok()
+            .filter(|x| !x.is_empty())
+            .unwrap_or_else(|| "wot user".into())
+    };
+    let mut initials: String = if s.demo {
+        "AS".into()
+    } else {
+        user_name
+            .split([' ', '_', '-'])
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect::<String>()
+            .to_uppercase()
+    };
+    if initials.is_empty() {
+        initials = "W".into();
+    }
     let conn = if s.conn_label.is_empty() {
         "connected".to_string()
     } else {
         s.conn_label.clone()
     };
+    let user_row = row()
+        .key("fixed-user-row")
+        .w_full()
+        .pt(10.0)
+        .center_y()
+        .child(
+            el().key("fixed-user-avatar")
+                .size(32.0, 32.0)
+                .radius(16.0)
+                .fill(c(SURFACE2))
+                .center()
+                .shrink()
+                .child(text(initials).font(body(11.0, 700.0)).color(c(TEXT2))),
+        )
+        .child(
+            col()
+                .key("fixed-user-text")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .ml(10.0)
+                .child(
+                    text(user_name)
+                        .font(body(13.5, 500.0))
+                        .color(c(TEXT))
+                        .truncate(),
+                )
+                .child(
+                    text(conn)
+                        .font(body(11.0, 400.0))
+                        .color(c(MUTED))
+                        .truncate(),
+                ),
+        );
 
+    // Scrolling middle: Wots, Chats, Library, Workspace.
     let mut middle = col()
-        .key("a-scroll-inner")
+        .key("fixed-scroll-inner")
         .w_full()
         .pt(10.0)
         .pb(8.0)
         .gap(2.0);
-    middle = middle.child(section_label("a-chats-label".into(), "Chats", 0.0));
-    for (i, title) in CHAT_TITLES.iter().enumerate() {
-        middle = middle.child(named_row(
-            p,
-            "chat",
+    // Words-only text button: today's "New wot" job, with no glyph.
+    middle = middle.child(
+        row()
+            .key("fixed-wots-head")
+            .w_full()
+            .mt(10.0)
+            .h(26.0)
+            .center_y()
+            .child(
+                text("Wots".to_string())
+                    .font(body(11.0, 600.0))
+                    .color(c(MUTED))
+                    .ml(6.0),
+            )
+            .child(el().key("fixed-wots-head-grow").grow(1.0))
+            .child(
+                el().key("fixed-new-wot")
+                    .role("button")
+                    .label("New wot".to_string())
+                    .h(26.0)
+                    .px(8.0)
+                    .center()
+                    .radius(8.0)
+                    .hover_fill(c(SURFACE))
+                    .press_scale(0.99)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .on_press(|st: &mut State| {
+                        wot_admin::open_new(st);
+                    })
+                    .child(
+                        text("New wot".to_string())
+                            .font(body(12.5, 500.0))
+                            .color(c(TEXT2)),
+                    ),
+            ),
+    );
+    if !bot_data.is_empty() {
+        let mut tiles = row().key("fixed-tiles").w_full().gap(8.0).mt(14.0);
+        for (i, (name, _, accent, shape, _)) in bot_data.iter().take(3).enumerate() {
+            tiles = tiles.child(fixed_tile(
+                format!("fixed-tile-{i}"),
+                name,
+                *accent,
+                *shape,
+                i == 0,
+                i,
+            ));
+        }
+        middle = middle.child(tiles);
+    }
+    let mut bot_list = col().key("fixed-bot-list").w_full().mt(12.0).gap(2.0);
+    for (i, (name, preview, accent, shape, running)) in bot_data.iter().skip(3).enumerate() {
+        bot_list = bot_list.child(fixed_bot_row(
+            i + 3,
+            name,
+            preview,
+            *accent,
+            *shape,
+            *running,
+        ));
+    }
+    middle = middle.child(bot_list);
+    middle = middle.child(section_label("fixed-chats-label".into(), "Chats", 14.0));
+    for (i, title) in FIXED_CHAT_TITLES.iter().enumerate() {
+        middle = middle.child(fixed_chat_row(
             i,
             title,
-            TIMES[i % TIMES.len()],
+            FIXED_CHAT_TAGS[i % FIXED_CHAT_TAGS.len()],
             i == 0,
         ));
     }
-    middle = middle.child(section_label("a-wots-label".into(), "Wots", 12.0));
-    for (i, wot) in WOT_IDS.iter().enumerate() {
-        middle = middle.child(named_row(
-            p,
-            "wot",
-            i,
-            &prettify(wot),
-            TIMES[(i + 2) % TIMES.len()],
-            false,
-        ));
-    }
+    middle = middle.child(section_label("fixed-library-label".into(), "Library", 16.0));
+    middle = middle.child(fixed_nav_row(
+        "fixed-nav-memory".into(),
+        "Memory",
+        Page::Memory,
+        s.page == Page::Memory,
+    ));
+    middle = middle.child(fixed_nav_row(
+        "fixed-nav-skills".into(),
+        "Skills",
+        Page::Skills,
+        s.page == Page::Skills,
+    ));
+    middle = middle.child(fixed_nav_row(
+        "fixed-nav-mcp".into(),
+        "MCP Servers",
+        Page::Mcp,
+        s.page == Page::Mcp,
+    ));
+    middle = middle.child(section_label(
+        "fixed-workspace-label".into(),
+        "Workspace",
+        12.0,
+    ));
+    middle = middle.child(fixed_nav_row(
+        "fixed-nav-jobs".into(),
+        "Jobs & Runs",
+        Page::Jobs,
+        s.page == Page::Jobs,
+    ));
+    middle = middle.child(fixed_nav_row(
+        "fixed-nav-secrets".into(),
+        "Secrets",
+        Page::Secrets,
+        s.page == Page::Secrets,
+    ));
 
     col()
-        .key("sidebar-a")
+        .key("sidebar-fixed")
         .w(260.0)
         .h_full()
         .shrink()
@@ -473,93 +927,158 @@ fn sidebar_a(s: &State) -> El {
         .pt(14.0)
         .px(14.0)
         .pb(10.0)
-        // Fixed top block: switcher, the one filled New chat, search.
-        .child(el().key("a-traffic-space").h(26.0).w_full())
+        // Fixed top block: traffic-light space, the one teal pill, search.
+        .child(el().key("fixed-traffic-space").h(26.0).w_full())
         .child(
-            el().key("a-switcher")
-                .role("button")
-                .label(format!("Switch wot, current: {default_name}"))
+            row()
+                .key("fixed-top-row")
                 .w_full()
-                .h(34.0)
-                .px(10.0)
-                .radius(10.0)
+                .gap(8.0)
                 .center_y()
-                .hover_fill(c(SURFACE))
-                .press_scale(0.99)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .on_press(|_st: &mut State| {})
-                .child(avatar_circle("a-switcher-avatar".into(), &default_name))
                 .child(
-                    text(default_name.clone())
-                        .ml(9.0)
-                        .font(body(13.5, 600.0))
-                        .color(c(TEXT))
+                    el().key("fixed-new-chat")
+                        .role("button")
+                        .label("New chat".to_string())
                         .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
+                        .h(36.0)
+                        .center()
+                        .radius(18.0)
+                        .fill(c(ACCENTS[0].0))
+                        .press_scale(0.98)
+                        .token_press_motion(motion::INSTANT, motion::SNAP)
+                        .motion(motion::SNAP)
+                        .on_press(|st: &mut State| new_chat(st))
+                        .child(
+                            text(PLUS.to_string())
+                                .font(body(16.0, 600.0))
+                                .color(c(APP_BG)),
+                        )
+                        .child(
+                            text("New chat".to_string())
+                                .ml(7.0)
+                                .font(body(13.5, 600.0))
+                                .color(c(APP_BG)),
+                        ),
+                )
+                .child(icon_circle(
+                    "fixed-search-btn",
+                    "\u{2315}",
+                    "Search bots and chats",
+                    36.0,
+                    |st: &mut State| {
+                        st.search_open = !st.search_open;
+                        if !st.search_open {
+                            st.search.clear();
+                        }
+                    },
+                )),
+        )
+        // Scrolling middle: the only grow/shrink child, so it alone overflows.
+        .child(scroll_middle("fixed-scroll".into(), middle))
+        // Pinned bottom block, fixed siblings: never scrolls away.
+        .child(hairline("fixed-bottom-hairline".into()))
+        .child(fixed_nav_row(
+            "fixed-settings".into(),
+            "Settings",
+            Page::Settings,
+            s.page == Page::Settings,
+        ))
+        .child(user_row)
+}
+
+/// Chat header with no pills: status dot, bot name + status, and the
+/// single trailing overflow button. Used closed (main frame) and with
+/// the menu open (strip frame) so both frames read as the same header.
+fn fixed_header(s: &State, prefix: &str, height: f32) -> El {
+    let bot_id = s.display_bot();
+    let bot_name = prettify(&bot_id);
+    let status = s
+        .cur()
+        .map(|x| x.status.clone())
+        .filter(|x| !x.is_empty())
+        .unwrap_or_else(|| "idle".into());
+    row()
+        .key(format!("{prefix}-chat-header"))
+        .w_full()
+        .h(height)
+        .px(18.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            el().key(format!("{prefix}-chat-status-dot"))
+                .size(8.0, 8.0)
+                .radius(4.0)
+                .fill(if status == "running" {
+                    c(TEXT2)
+                } else {
+                    c(BORDER3)
+                })
+                .shrink(),
+        )
+        .child(
+            col()
+                .key(format!("{prefix}-chat-head-text"))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    text(bot_name)
+                        .font(body(14.0, 600.0))
+                        .color(c(TEXT))
                         .truncate(),
                 )
                 .child(
-                    text(CHEVRON.to_string())
-                        .font(body(13.0, 500.0))
-                        .color(c(TEXT3))
-                        .shrink(),
+                    text(format!("{status} · @{bot_id}"))
+                        .font(body(11.5, 400.0))
+                        .color(c(MUTED))
+                        .truncate(),
                 ),
         )
         .child(
-            el().key("a-new-chat")
+            el().key(format!("{prefix}-overflow-btn"))
                 .role("button")
-                .label("New chat".to_string())
-                .w_full()
-                .h(36.0)
-                .mt(8.0)
+                .label("More actions for this wot".to_string())
+                .size(32.0, 32.0)
                 .center()
-                .radius(10.0)
-                .fill(c(MENTION))
-                .press_scale(0.98)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .on_press(|st: &mut State| new_chat(st))
-                .child(
-                    text(PLUS.to_string())
-                        .font(body(16.0, 600.0))
-                        .color(c("#111111")),
-                )
-                .child(
-                    text("New chat".to_string())
-                        .ml(7.0)
-                        .font(body(13.5, 600.0))
-                        .color(c("#111111")),
-                ),
-        )
-        .child(
-            el().key("a-search")
-                .role("button")
-                .label("Search bots and chats".to_string())
-                .w_full()
-                .h(34.0)
-                .mt(8.0)
-                .px(10.0)
-                .radius(10.0)
-                .center_y()
+                .radius(16.0)
                 .fill(c(SURFACE))
                 .border(1.0, c(BORDER2))
                 .hover_fill(c(SURFACE2))
-                .press_scale(0.99)
+                .press_scale(0.96)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
-                .on_press(|_st: &mut State| {})
                 .child(
-                    text(SEARCH_GLYPH.to_string())
-                        .font(body(14.0, 400.0))
-                        .color(c(TEXT3))
-                        .shrink(),
-                )
+                    text("\u{2026}".to_string())
+                        .font(body(13.0, 600.0))
+                        .color(c(TEXT2)),
+                ),
+        )
+}
+
+/// Main frame chat pane: header closed ("…" only, no menu, no pills)
+/// and a composer whose only trailing control is the send slot.
+fn fixed_chat_pane(s: &State) -> El {
+    let bot_name = prettify(&s.display_bot());
+    col()
+        .key("fixed-chat-pane")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .fill(c(APP_BG))
+        .child(fixed_header(s, "fixed", 56.0))
+        .child(hairline("fixed-chat-hairline".into()))
+        .child(
+            col()
+                .key("fixed-chat-body")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .px(24.0)
+                .pt(24.0)
                 .child(
-                    text("Search".to_string())
-                        .ml(8.0)
-                        .font(body(13.0, 400.0))
+                    text(format!("Chat with {bot_name}"))
+                        .font(body(15.0, 500.0))
                         .color(c(TEXT3))
                         .grow(1.0)
                         .shrink()
@@ -567,36 +1086,111 @@ fn sidebar_a(s: &State) -> El {
                         .truncate(),
                 ),
         )
-        // Scrolling middle: the only grow/shrink child, so it alone overflows.
-        .child(scroll_middle("a-scroll".into(), middle))
-        // Pinned bottom block: never scrolls away.
-        .child(hairline("a-bottom-hairline".into()))
         .child(
             row()
-                .key("a-connection")
+                .key("fixed-composer-row")
                 .w_full()
-                .h(28.0)
-                .px(10.0)
-                .center_y()
+                .px(24.0)
+                .pt(8.0)
+                .pb(18.0)
                 .child(
-                    el().key("a-connection-dot")
-                        .size(7.0, 7.0)
-                        .radius(3.5)
-                        .fill(if s.connected { c(GREEN_OK) } else { c(BORDER3) })
-                        .shrink(),
-                )
-                .child(
-                    text(conn)
-                        .ml(8.0)
-                        .font(body(11.5, 400.0))
-                        .color(c(MUTED))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate(),
+                    el().key("fixed-composer")
+                        .w_full()
+                        .h(44.0)
+                        .px(16.0)
+                        .center_y()
+                        .radius(22.0)
+                        .fill(c(SURFACE))
+                        .border(1.0, c(BORDER2))
+                        .child(
+                            text(format!("Message {bot_name}\u{2026}"))
+                                .font(body(13.5, 400.0))
+                                .color(c(TEXT3))
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            el().key("fixed-composer-send")
+                                .role("button")
+                                .label("Send".to_string())
+                                .size(32.0, 32.0)
+                                .ml(8.0)
+                                .center()
+                                .radius(16.0)
+                                .fill(c(SURFACE2))
+                                .border(1.0, c(BORDER2))
+                                .hover_fill(c(BUBBLE_BOT))
+                                .press_scale(0.96)
+                                .token_press_motion(motion::INSTANT, motion::SNAP)
+                                .motion(motion::SNAP)
+                                .shrink()
+                                .child(
+                                    text("\u{2191}".to_string())
+                                        .font(body(15.0, 600.0))
+                                        .color(c(TEXT2)),
+                                ),
+                        ),
                 ),
         )
-        .child(settings_row("a-settings".into()))
+}
+
+/// Second smaller frame strip: the same header with the overflow menu
+/// open, listing where the old header pills went.
+fn fixed_open_strip(s: &State) -> El {
+    col()
+        .key("fixed-open-strip")
+        .w_full()
+        .fill(c(APP_BG))
+        .child(hairline("fixed-strip-hairline".into()))
+        .child(fixed_header(s, "fixed-open", 48.0))
+        .child(
+            row()
+                .key("fixed-open-menu-row")
+                .w_full()
+                .px(18.0)
+                .mt(8.0)
+                .pb(10.0)
+                .justify_end()
+                .child(
+                    col()
+                        .key("fixed-open-menu")
+                        .w(200.0)
+                        .px(6.0)
+                        .py(6.0)
+                        .gap(2.0)
+                        .radius(12.0)
+                        .fill(c(SURFACE))
+                        .border(1.0, c(BORDER2))
+                        .child(menu_item("fixed-open", "Memory", Some(Page::Memory)))
+                        .child(menu_item("fixed-open", "Skills", Some(Page::Skills)))
+                        .child(menu_item("fixed-open", "MCP servers", Some(Page::Mcp)))
+                        .child(menu_item("fixed-open", "Persona", None)),
+                ),
+        )
+}
+
+/// Branch 1 scene: main window frame (sidebar fixed in place, header
+/// menu closed) with the open-menu strip frame below it, so one snap
+/// proves both header states at once.
+fn current_sidebar_scene(s: &State) -> El {
+    col()
+        .key("variant-sidebar-fixed")
+        .w_full()
+        .h_full()
+        .fill(c(APP_BG))
+        .child(
+            row()
+                .key("fixed-main-frame")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .child(sidebar_current_fixed(s))
+                .child(el().key("fixed-divider").w(1.0).h_full().fill(c(BORDER)))
+                .child(fixed_chat_pane(s)),
+        )
+        .child(fixed_open_strip(s))
 }
 
 fn sidebar_b(s: &State) -> El {
@@ -796,17 +1390,15 @@ fn sidebar_b(s: &State) -> El {
 }
 
 pub fn variant_sidebar(s: &State, which: u8) -> El {
-    let sidebar = if which == 1 {
-        sidebar_a(s)
-    } else {
-        sidebar_b(s)
-    };
-    let prefix = if which == 1 { "a" } else { "b" };
+    if which == 1 {
+        return current_sidebar_scene(s);
+    }
+    let prefix = "b";
     row()
         .key(format!("variant-sidebar-{prefix}"))
         .w_full()
         .h_full()
         .fill(c(APP_BG))
-        .child(sidebar)
+        .child(sidebar_b(s))
         .child(chat_pane(s, prefix))
 }

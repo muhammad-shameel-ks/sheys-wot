@@ -57,3 +57,18 @@ Motion tokens in `main.rs`: `motion::INSTANT/SNAP/POP/MORPH/SETTLE/REFLOW` and p
   on the primary action only; both scenes snap.
 - All: `cargo check --manifest-path apps/desktop/Cargo.toml` passes; list open
   design questions in your reply instead of asking mid-work.
+
+## Winners (round 1, user picked)
+
+- Messages: variant A — centred notice, "bob messaged you" divider
+  (`apps/desktop/src/variant_messages.rs`, `which == 1`;
+  `docs/review/variant-messages-a.png`).
+- Memory: variant B — compact hairline rows, clamped longest
+  (`apps/desktop/src/variant_memory.rs`, `which == 2`;
+  `docs/review/variant-memory-b.png`).
+- Settings: variant A — grouped rows, one scroll
+  (`apps/desktop/src/variant_settings.rs`, `which == 1`;
+  `docs/review/variant-settings-a.png`).
+- Sidebar: KEEP CURRENT sidebar — both round-1 sidebar variants rejected.
+  Round-2 fixes for the current shell (scroll/pinned Settings, one `+`,
+  header overflow menu) are in `docs/tasks/round2-review.md`.
