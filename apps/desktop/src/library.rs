@@ -100,6 +100,19 @@ pub struct MemoryState {
     /// the first report `memory_clamp_width` falls back to the tier
     /// formula.
     pub row_widths: HashMap<i64, f32>,
+    /// Cached segment-filter result (indices into `facts`), recomputed
+    /// in poll by `ensure_memory_filtered` when its fingerprint
+    /// (query, segment, facts/pending fields) changes — the view no
+    /// longer refilters per frame, and `virtual_rows` keys/builders
+    /// read this vec by index.
+    pub filtered_idx: Vec<usize>,
+    /// Parallel `(id, superseded, pending-forgotten)` for the filtered
+    /// facts, for `mem_resolved_selection` without rescanning facts.
+    pub filtered_state: Vec<(i64, bool, bool)>,
+    pub filtered_fp: u64,
+    /// Bumped on every filter recompute; doubles as the virtual
+    /// list's `virtual_rows_version` input (with the selection).
+    pub filtered_gen: u64,
 }
 
 impl Default for MemoryState {
@@ -123,6 +136,10 @@ impl Default for MemoryState {
             selected_fact: None,
             counts_all: [0; 4],
             row_widths: HashMap::new(),
+            filtered_idx: Vec::new(),
+            filtered_state: Vec::new(),
+            filtered_fp: 0,
+            filtered_gen: 0,
         }
     }
 }
@@ -396,6 +413,16 @@ pub struct SkillsState {
     pub changes: Vec<SkillChange>,
     /// Live table filter (search pill above the skills table).
     pub query: TextEdit,
+    /// Cached `skill_visible_indices` result (indices into `skills`),
+    /// recomputed in poll by `ensure_skills_visible` on fingerprint
+    /// change; the virtual table reads it by index.
+    pub visible_idx: Vec<usize>,
+    pub visible_fp: u64,
+    /// Bumped on recompute; part of the virtual rows version.
+    pub visible_gen: u64,
+    /// Order-independent fingerprint of the `skill/`+`delskill/`
+    /// expanded keys (row content depends on them).
+    pub expanded_fp: u64,
 }
 
 impl Default for SkillsState {
@@ -406,6 +433,10 @@ impl Default for SkillsState {
             skills: Vec::new(),
             changes: Vec::new(),
             query: TextEdit::new(""),
+            visible_idx: Vec::new(),
+            visible_fp: 0,
+            visible_gen: 0,
+            expanded_fp: 0,
         }
     }
 }
@@ -1480,6 +1511,101 @@ fn memory_segment_counts(facts: &[MemoryFact]) -> [usize; 4] {
     counts
 }
 
+/// Refresh the cached segment-filtered fact indices (MED 9) when the
+/// fingerprint — segment, trimmed query, loaded bot, and every fact's
+/// id/kind/shared/superseded plus every pending forget — changes.
+/// Called once per poll with `&mut State`; the view then reads
+/// `filtered_idx`/`filtered_state` instead of refiltering per frame.
+/// Raw field hashing (no allocation besides the result vecs) keeps the
+/// check cheap at thousands of facts.
+fn memory_filtered_fp(s: &State) -> u64 {
+    let seg = memory_segment(s);
+    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+    h = fnv_str(h, seg);
+    h = fnv_str(h, s.library.memory.query.text.trim());
+    h = fnv_str(h, &s.library.memory.loaded_bot);
+    for f in &s.library.memory.facts {
+        h = fnv_mix(h, f.id as u64);
+        h = fnv_str(h, &f.kind);
+        h = fnv_mix(h, f.shared as u64);
+        h = fnv_mix(h, f.superseded_by.is_some() as u64);
+    }
+    for p in &s.library.memory.pending_forget {
+        h = fnv_str(h, &p.bot);
+        h = fnv_mix(h, p.fact.id as u64);
+    }
+    h
+}
+
+pub fn ensure_memory_filtered(s: &mut State) {
+    let seg = memory_segment(s);
+    let h = memory_filtered_fp(s);
+    if h == s.library.memory.filtered_fp && h != 0 {
+        return;
+    }
+    let filtered_idx: Vec<usize> = s
+        .library
+        .memory
+        .facts
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| memory_fact_matches(seg, &f.kind, f.shared))
+        .map(|(i, _)| i)
+        .collect();
+    let filtered_state: Vec<(i64, bool, bool)> = filtered_idx
+        .iter()
+        .map(|&i| {
+            let f = &s.library.memory.facts[i];
+            (f.id, f.superseded_by.is_some(), is_pending_forget(s, f.id))
+        })
+        .collect();
+    s.library.memory.filtered_idx = filtered_idx;
+    s.library.memory.filtered_state = filtered_state;
+    s.library.memory.filtered_fp = h;
+    s.library.memory.filtered_gen = s.library.memory.filtered_gen.wrapping_add(1);
+}
+
+/// Refresh the cached skills table filter (`skill_visible_indices`)
+/// and the expanded-keys fingerprint when either changes. Called once
+/// per poll; the Skills table's virtual rows read `visible_idx`.
+fn skills_visible_fp(s: &State) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = fnv_str(h, &s.library.skills.query.text);
+    h = fnv_str(h, &s.library.skills.loaded_bot);
+    for sk in &s.library.skills.skills {
+        h = fnv_str(h, &sk.name);
+        h = fnv_str(h, &sk.description);
+        h = fnv_str(h, &sk.scope);
+        h = fnv_mix(h, sk.pinned as u64);
+        h = fnv_mix(h, sk.stale as u64);
+        h = fnv_mix(h, sk.loads as u64);
+        h = fnv_mix(h, sk.wins as u64);
+        h = fnv_mix(h, sk.fails as u64);
+    }
+    h
+}
+
+pub fn ensure_skills_visible(s: &mut State) {
+    let h = skills_visible_fp(s);
+    // Order-independent: HashSet iteration order is unspecified.
+    let mut efp: u64 = 0;
+    for k in &s.expanded {
+        if k.starts_with("skill/") || k.starts_with("delskill/") {
+            efp = efp.wrapping_add(fnv_str(0x8422_3235_cbf2_9ce4, k));
+        }
+    }
+    s.library.skills.expanded_fp = efp;
+    if h == s.library.skills.visible_fp && h != 0 {
+        return;
+    }
+    s.library.skills.visible_idx = skill_visible_indices(
+        &s.library.skills.skills,
+        &s.library.skills.query.text.clone(),
+    );
+    s.library.skills.visible_fp = h;
+    s.library.skills.visible_gen = s.library.skills.visible_gen.wrapping_add(1);
+}
+
 /// Master-detail selection fallback (pure): the explicitly selected id
 /// when it is still in the filtered list (an explicit click wins even
 /// on a superseded/forgotten fact — the user asked for it), else the
@@ -1762,7 +1888,9 @@ fn mem_row(s: &State, f: &MemoryFact, idx: usize, selected: bool) -> El {
         .motion(motion::SNAP)
         .transition(enter_snap())
         .enter_in_instant()
-        .enter_delay(idx as f32 * 0.03)
+        // Capped: with virtual rows, deep rows mount on scroll — an
+        // uncapped idx*0.03 delay would hide them for minutes.
+        .enter_delay(idx.min(12) as f32 * 0.03)
         .on_press(move |st: &mut State| {
             st.library.memory.selected_fact = Some(fid);
         })
@@ -2552,11 +2680,18 @@ pub fn memory_view(s: &State) -> El {
     );
     let seg = memory_segment(s);
     let query_text = m.query.text.trim().to_string();
-    let filtered: Vec<&MemoryFact> = m
-        .facts
-        .iter()
-        .filter(|f| memory_fact_matches(seg, &f.kind, f.shared))
-        .collect();
+    // Cached filter (poll-maintained, MED 9). `cache_fresh` guards the
+    // virtual list: a view rendered without a preceding poll (direct
+    // calls) falls back to the materialized list below instead of
+    // reading a stale cache through the row closures.
+    let cache_fresh = memory_filtered_fp(s) == m.filtered_fp && m.filtered_fp != 0;
+    let filtered_empty = if cache_fresh {
+        m.filtered_idx.is_empty()
+    } else {
+        !m.facts
+            .iter()
+            .any(|f| memory_fact_matches(seg, &f.kind, f.shared))
+    };
     let nothing_loaded = m.facts.is_empty() && m.blocks.is_empty();
     let show_loading = m.loading && nothing_loaded;
     let show_error = !show_loading
@@ -2603,7 +2738,7 @@ pub fn memory_view(s: &State) -> El {
         );
     } else if m.facts.is_empty() && query_text.is_empty() {
         page = page.child(memory_empty_state(s, &bot_name));
-    } else if filtered.is_empty() {
+    } else if filtered_empty {
         let (hint, button_label) = if query_text.is_empty() {
             ("No facts match this filter.".to_string(), "Show all facts")
         } else {
@@ -2656,16 +2791,78 @@ pub fn memory_view(s: &State) -> El {
         // Selection is derived (`mem_resolved_selection`): an explicit
         // click wins while still filtered in, else the first ACTIVE
         // filtered fact.
-        let filtered_state: Vec<(i64, bool, bool)> = filtered
-            .iter()
-            .map(|f| (f.id, f.superseded_by.is_some(), is_pending_forget(s, f.id)))
-            .collect();
-        let resolved_id = mem_resolved_selection(m.selected_fact, &filtered_state);
-        let selected_fact = filtered.iter().find(|f| Some(f.id) == resolved_id).copied();
-        let mut list = col().key("memory-facts").w_full().px(8.0).py(8.0).gap(4.0);
-        for (shown_idx, f) in filtered.iter().enumerate() {
-            list = list.child(mem_row(s, f, shown_idx, Some(f.id) == resolved_id));
-        }
+        let (resolved_id, selected_fact) = if cache_fresh {
+            let rid = mem_resolved_selection(m.selected_fact, &m.filtered_state);
+            let sf = rid.and_then(|id| m.facts.iter().find(|f| f.id == id));
+            (rid, sf)
+        } else {
+            let filtered: Vec<&MemoryFact> = m
+                .facts
+                .iter()
+                .filter(|f| memory_fact_matches(seg, &f.kind, f.shared))
+                .collect();
+            let filtered_state: Vec<(i64, bool, bool)> = filtered
+                .iter()
+                .map(|f| (f.id, f.superseded_by.is_some(), is_pending_forget(s, f.id)))
+                .collect();
+            let rid = mem_resolved_selection(m.selected_fact, &filtered_state);
+            let sf = filtered.iter().find(|f| Some(f.id) == rid).copied();
+            (rid, sf)
+        };
+        let list = if cache_fresh {
+            // Virtualized fact rows (MED 9): only the mounted window is
+            // built; keys are fact ids, builders read the cached
+            // filtered indices. The pinned undo bar stays OUTSIDE this
+            // list (a sibling in the detail pane below), never a row.
+            let count = m.filtered_idx.len();
+            let version = (
+                m.filtered_gen,
+                resolved_id.unwrap_or(i64::MIN),
+                m.selected_fact.unwrap_or(i64::MIN),
+            );
+            col()
+                .key("memory-facts")
+                .w_full()
+                .px(8.0)
+                .py(8.0)
+                .gap(4.0)
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    count,
+                    112.0,
+                    |s: &State, i| {
+                        s.library
+                            .memory
+                            .filtered_idx
+                            .get(i)
+                            .and_then(|&fi| s.library.memory.facts.get(fi))
+                            .map(|f| std::borrow::Cow::Owned(format!("memrow/{}", f.id)))
+                            .unwrap_or_else(|| std::borrow::Cow::Borrowed("memrow-missing"))
+                    },
+                    move |s: &State, i| match s
+                        .library
+                        .memory
+                        .filtered_idx
+                        .get(i)
+                        .and_then(|&fi| s.library.memory.facts.get(fi))
+                    {
+                        Some(f) => mem_row(s, f, i, Some(f.id) == resolved_id),
+                        None => el().key(format!("memrow-missing/{i}")).h(112.0),
+                    },
+                )
+                .virtual_rows_version(version)
+        } else {
+            let filtered: Vec<&MemoryFact> = m
+                .facts
+                .iter()
+                .filter(|f| memory_fact_matches(seg, &f.kind, f.shared))
+                .collect();
+            let mut list = col().key("memory-facts").w_full().px(8.0).py(8.0).gap(4.0);
+            for (shown_idx, f) in filtered.iter().enumerate() {
+                list = list.child(mem_row(s, f, shown_idx, Some(f.id) == resolved_id));
+            }
+            list
+        };
         let list_pane = col()
             .key("memory-list-pane")
             .w(340.0)
@@ -3283,7 +3480,10 @@ fn skill_row(s: &State, sk: &SkillInfo, idx: usize) -> El {
         .motion(motion::SNAP)
         .transition(enter_snap())
         .enter_in_instant()
-        .enter_delay(idx as f32 * 0.03)
+        .enter_delay(idx.min(12) as f32 * 0.03)
+        // Separator hairline rides inside the row so the virtual table
+        // (which mounts rows alone) keeps the same ruled look.
+        .child(hairline_el(&format!("skills-table-div-{idx}"), BORDER))
         .child(head);
 
     if armed {
@@ -3588,8 +3788,15 @@ pub fn skills_view(s: &State) -> El {
     );
 
     // One grouped table: header, hairline-separated rows, and the
-    // empty / no-match states as rows inside the same card.
-    let visible = skill_visible_indices(&k.skills, &k.query.text);
+    // empty / no-match states as rows inside the same card. The cached
+    // filter (poll-maintained) drives virtual rows when fresh; a view
+    // without a preceding poll falls back to materialized rows.
+    let skills_fresh = skills_visible_fp(s) == k.visible_fp && k.visible_fp != 0;
+    let visible: Vec<usize> = if skills_fresh {
+        k.visible_idx.clone()
+    } else {
+        skill_visible_indices(&k.skills, &k.query.text)
+    };
     let mut table = col()
         .key("skills-table")
         .w_full()
@@ -3623,9 +3830,43 @@ pub fn skills_view(s: &State) -> El {
                     .px(12.0)
                     .py(12.0),
             );
+    } else if skills_fresh {
+        // Virtualized skills rows (MED 9): mounted window only, keyed
+        // by skill name, built from the cached visible indices. The
+        // header stays a sibling above the virtual list; expanded
+        // detail height is measured per key by Rune.
+        let version = (k.visible_gen, k.expanded_fp);
+        let rows = col()
+            .key("skills-table-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                visible.len(),
+                53.0,
+                |s: &State, i| {
+                    s.library
+                        .skills
+                        .visible_idx
+                        .get(i)
+                        .and_then(|&si| s.library.skills.skills.get(si))
+                        .map(|sk| std::borrow::Cow::Owned(format!("skill/{}", sk.name)))
+                        .unwrap_or_else(|| std::borrow::Cow::Borrowed("skill-missing"))
+                },
+                |s: &State, i| match s
+                    .library
+                    .skills
+                    .visible_idx
+                    .get(i)
+                    .and_then(|&si| s.library.skills.skills.get(si))
+                {
+                    Some(sk) => skill_row(s, sk, i),
+                    None => el().key(format!("skill-missing/{i}")).h(53.0),
+                },
+            )
+            .virtual_rows_version(version);
+        table = table.child(rows);
     } else {
         for (pos, &si) in visible.iter().enumerate() {
-            table = table.child(hairline_el(&format!("skills-table-div-{pos}"), BORDER));
             table = table.child(skill_row(s, &k.skills[si], pos));
         }
     }
@@ -4193,6 +4434,134 @@ mod tests {
         );
         assert_eq!(r.state.library.memory.status, "Kept #12.");
         assert!(r.find("memdetail-undobar/12").is_none(), "bar gone");
+    }
+
+    #[test]
+    fn memory_virtual_rows_mount_bounded_window_at_2000_facts() {
+        // MED 9: with 2000 facts the mounted row count must stay a
+        // small window (not 2000), while selection, related jumps and
+        // the pinned undo bar (outside the virtual list) still work.
+        let mut s = crate::demo_state();
+        s.page = Page::Memory;
+        s.last_page = Page::Memory;
+        let bot = s.display_bot();
+        s.last_page_bot = bot.clone();
+        s.library.memory.loaded_bot = bot;
+        seed_memory_demo(&mut s);
+        s.last_page = Page::Memory;
+        s.library.memory.facts = (1..=2000)
+            .map(|id| MemoryFact {
+                id,
+                kind: "fact".into(),
+                text: format!("Fact number {id} with enough words to wrap a line or two."),
+                tags: if id <= 2 {
+                    vec!["shared-tag".into()]
+                } else {
+                    vec![format!("tag-{id}")]
+                },
+                importance: 3,
+                updated_at_ms: 1_700_000_000_000,
+                shared: false,
+                ..Default::default()
+            })
+            .collect();
+        s.library.memory.selected_fact = None;
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            r.state.library.memory.filtered_idx.len(),
+            2000,
+            "filter cache built for all facts"
+        );
+        let mounted = r
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("memrow/")))
+            .count();
+        assert!(
+            (1..100).contains(&mounted),
+            "virtual window mounts a bounded slice, got {mounted} of 2000"
+        );
+        assert!(r.find("memrow/1").is_some(), "first row mounted");
+        // Selection still works on a mounted row.
+        skills_press_key(&mut r, "memrow/2");
+        assert_eq!(r.state.library.memory.selected_fact, Some(2));
+        // Related jump: fact 2 shares its tag with fact 1.
+        assert!(
+            r.find("memdetail-related/1").is_some(),
+            "related fact offered in detail pane"
+        );
+        skills_press_key(&mut r, "memdetail-related/1");
+        assert_eq!(r.state.library.memory.selected_fact, Some(1));
+        // Pinned undo bar lives outside the virtual list and survives.
+        skills_press_key(&mut r, "memdetail-forget/1");
+        assert!(
+            r.find("memdetail-undobar/1").is_some(),
+            "pinned undo bar mounted beside (not inside) the list"
+        );
+        skills_press_key(&mut r, "memdetail-undobar-undo/1");
+        assert!(
+            r.state.library.memory.pending_forget.is_empty(),
+            "undo via pinned bar cancels the pending forget"
+        );
+    }
+
+    #[test]
+    fn skills_virtual_rows_mount_bounded_window() {
+        let mut s = skills_fixture_state();
+        s.library.skills.skills = (0..500)
+            .map(|i| SkillInfo {
+                name: format!("skill-{i}"),
+                description: format!("Description for skill {i}."),
+                body: format!("Body of skill {i}."),
+                scope: "wot".into(),
+                loads: i as u32,
+                ..Default::default()
+            })
+            .collect();
+        s.library.skills.changes.clear();
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.library.skills.visible_idx.len(), 500);
+        let mounted = r
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("skill/")))
+            .count();
+        assert!(
+            (1..100).contains(&mounted),
+            "skills virtual window is bounded, got {mounted} of 500"
+        );
+        // Expanding a mounted row still reveals its detail.
+        skills_press_key(&mut r, "skill-view/skill-0");
+        assert!(
+            r.find("skill-desc/skill-0").is_some(),
+            "expanded detail mounted"
+        );
     }
 
     #[test]
