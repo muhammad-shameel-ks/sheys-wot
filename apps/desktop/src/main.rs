@@ -5375,9 +5375,9 @@ enum NavIcon {
     Search,
     Plus,
     Overflow,
-    Chevron,
     /// Monitor/screen: the docked "{Bot}'s computer" rail toggle.
     Monitor,
+    Gear,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5699,29 +5699,6 @@ fn nav_icon(kind: NavIcon, key: &str, colour: &str) -> El {
                     colour,
                 ));
         }
-        NavIcon::Chevron => {
-            s = s
-                .child(ni_bar(
-                    &format!("{key}-up"),
-                    4.5,
-                    2.0,
-                    2.0,
-                    7.0,
-                    1.0,
-                    -std::f32::consts::FRAC_PI_4,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-lo"),
-                    4.5,
-                    7.0,
-                    2.0,
-                    7.0,
-                    1.0,
-                    std::f32::consts::FRAC_PI_4,
-                    colour,
-                ));
-        }
         // Monitor: screen outline (top/left/right/bottom bars), stand neck
         // and base — the reference's "{Bot}'s computer" affordance.
         NavIcon::Monitor => {
@@ -5786,6 +5763,36 @@ fn nav_icon(kind: NavIcon, key: &str, colour: &str) -> El {
                     0.0,
                     colour,
                 ));
+        }
+        // Gear: the `settings_gear` teeth/disc drawing on its native
+        // 16 px grid (scale 1, centred in the 16 px slot), so menu
+        // rows keep the 16 px icon slot the other nav icons use.
+        NavIcon::Gear => {
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                let cx = 8.0 + 5.25 * a.sin();
+                let cy = 8.0 - 5.25 * a.cos();
+                s = s.child(ni_bar(
+                    &format!("{key}-tooth{k}"),
+                    cx - 1.75,
+                    cy - 2.25,
+                    3.5,
+                    4.5,
+                    0.8,
+                    a,
+                    colour,
+                ));
+            }
+            s = s.child(ni_bar(
+                &format!("{key}-disc"),
+                2.5,
+                2.5,
+                11.0,
+                11.0,
+                5.5,
+                0.0,
+                colour,
+            ));
         }
     }
     s
@@ -7373,10 +7380,9 @@ fn library_icon_row(s: &State) -> El {
     r
 }
 
-/// Footer gear: a 28 px box (the profile avatar's size) with a 20 px
-/// gear centred in it, so the Settings row carries the same leading
-/// visual mass as the profile row. Tooth/disc gear drawn on a 16 px grid,
-/// scaled by 20/16.
+/// Rail gear (Jobs rail): a 28 px box with a 20 px gear centred in
+/// it. Tooth/disc gear drawn on a 16 px grid, scaled by 20/16. The
+/// 16 px menu-slot version is `NavIcon::Gear`.
 fn settings_gear(key: &str, colour: &str) -> El {
     const BOX: f32 = 28.0;
     const K: f32 = 20.0 / 16.0;
@@ -7410,59 +7416,18 @@ fn settings_gear(key: &str, colour: &str) -> El {
     ))
 }
 
-/// Pinned Settings row (Sidebar winner): drawn gear + label + trailing
-/// chevron; active state is the neutral raised fill, never a coloured dot.
-fn settings_row(s: &State) -> El {
-    let active = s.page == Page::Settings;
-    let mut r = el()
-        .key("settings-row")
-        .role("button")
-        .label("Settings".to_string())
-        .w_full()
-        .h(34.0)
-        .px(10.0)
-        .radius(10.0)
-        .center_y()
-        .hover_fill(c(SURFACE))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP)
-        .on_press(move |st: &mut State| {
-            st.page = Page::Settings;
-        });
-    if active {
-        r = r.fill(c(SURFACE2));
-    }
-    let colour = if active { TEXT } else { TEXT3 };
-    // Alignment law (sidebar px16 + row px10): the gear sits in a 28 px
-    // box, the same box as the profile avatar, so both rows share the
-    // left edge x26 AND the optical centre x40; the label starts on the
-    // wot name column x64 (26 + 28 box + 10 gap), like the profile row.
-    r.child(settings_gear("settings-icon", colour))
-        .child(
-            text("Settings".to_string())
-                .key("settings-label")
-                .ml(10.0)
-                .font(body(13.0, if active { 600.0 } else { 500.0 }))
-                .color(if active { c(TEXT) } else { c(TEXT2) })
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(nav_icon(NavIcon::Chevron, "settings-chevron", TEXT3))
-}
-
 /// Chat-header overflow menu (winner): one card of icon+label rows
-/// (Memory, Skills, MCP, Persona) separated by hairlines, POP-entering
-/// when the `…` button toggles it. Every press closes the menu and acts:
-/// pages navigate, Persona opens the existing wot-admin modal flow.
+/// (Memory, Skills, MCP, Persona, Settings) separated by hairlines,
+/// POP-entering when the `…` button toggles it. Every press closes
+/// the menu and acts: pages navigate, Persona opens the existing
+/// wot-admin modal flow.
 fn overflow_menu(persona_bot: &str) -> El {
-    let items: [(&str, NavIcon, Option<Page>); 4] = [
+    let items: [(&str, NavIcon, Option<Page>); 5] = [
         ("Memory", NavIcon::Memory, Some(Page::Memory)),
         ("Skills", NavIcon::Skills, Some(Page::Skills)),
         ("MCP", NavIcon::Mcp, Some(Page::Mcp)),
         ("Persona", NavIcon::Persona, None),
+        ("Settings", NavIcon::Gear, Some(Page::Settings)),
     ];
     let mut menu = col()
         .key("header-menu")
@@ -7495,7 +7460,7 @@ fn overflow_menu(persona_bot: &str) -> El {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .on_press(move |st: &mut State| {
-                    st.expanded.remove("header-menu-open");
+                    st.expanded.remove(HEADER_MENU_KEY);
                     match page {
                         Some(p) => st.page = p,
                         None => wot_admin::open_edit(st, &persona_bot),
@@ -7516,6 +7481,60 @@ fn overflow_menu(persona_bot: &str) -> El {
     }
     menu
 }
+
+/// Profile popup: the overflow card's styling with a single Settings
+/// row, POP-entering above the profile row when the row toggles it.
+/// Pressing Settings closes both header menus (the profile menu and
+/// the overflow menu, mutually exclusive with this one) and navigates.
+fn profile_menu() -> El {
+    col()
+        .key("profile-menu")
+        .w(220.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(12.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .motion(motion::POP)
+        .enter_in_instant()
+        .child(
+            el().key("profile-menu-Settings")
+                .role("button")
+                .label("Settings".to_string())
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .radius(8.0)
+                .center_y()
+                .hover_fill(c(BUBBLE_BOT))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(move |st: &mut State| {
+                    st.expanded.remove(PROFILE_MENU_KEY);
+                    st.expanded.remove(HEADER_MENU_KEY);
+                    st.page = Page::Settings;
+                })
+                .child(nav_icon(NavIcon::Gear, "profile-menu-icon-Settings", TEXT3))
+                .child(
+                    text("Settings".to_string())
+                        .ml(8.0)
+                        .font(body(13.0, 500.0))
+                        .color(c(TEXT2))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        )
+}
+
+/// Expanded-set keys for the header overflow menu and the profile
+/// popup. The two menus are mutually exclusive: opening either one
+/// removes the other's key (and a menu item press removes its own).
+const HEADER_MENU_KEY: &str = "header-menu-open";
+const PROFILE_MENU_KEY: &str = "profile-menu-open";
 
 /// Expanded-set key for the floating centre-pill bot menu (closed by
 /// default; cleared on every draft/session switch — `open_bot`,
@@ -10584,9 +10603,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .child(middle),
     );
     // Pinned footer (solid fill, painted after the scroller): hairline,
-    // Library icon row, Settings row, then the user/profile row. Daemon
-    // status lives only as the profile row's sublabel (dot + word, with
-    // a tiny Retry only while disconnected) — there is no banner box.
+    // Library icon row, then the user/profile row. Daemon status lives
+    // only as the profile row's sublabel (dot + word, with a tiny
+    // Retry only while disconnected) — there is no banner box.
     // It can never scroll away.
     let mut footer = col()
         .key("sidebar-footer")
@@ -10625,6 +10644,8 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     };
     let daemon_line = daemon_status_line(s.connected, &s.daemon_version, &s.conn_label);
     let daemon_dot = if s.connected { GREEN_OK } else { AMBER };
+    let profile_open = s.expanded.contains(PROFILE_MENU_KEY);
+    let user_name_label = user_name.clone();
     // Name line carries the tiny Retry at its right end (only while
     // disconnected): keeping it off the status line lets the full
     // "Daemon not reachable" word fit under the name at this width.
@@ -10669,12 +10690,23 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 ),
         );
     }
-    let user_row = row()
+    // Whole profile row is the button: toggling its popup. Opening
+    // removes the overflow menu's key (the two menus are mutually
+    // exclusive). The nested daemon Retry keeps its own press — a
+    // nested button inside a row button wins, as chat-delete does.
+    let mut user_row = row()
         .key("user-row")
+        .role("button")
+        .label(user_name_label)
         .w_full()
         .mt(6.0)
         .px(10.0)
         .center_y()
+        .on_press(move |st: &mut State| {
+            if toggle_expanded_key(st, PROFILE_MENU_KEY) {
+                st.expanded.remove(HEADER_MENU_KEY);
+            }
+        })
         .child(
             el().key("user-avatar")
                 .size(28.0, 28.0)
@@ -10717,7 +10749,12 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                         ),
                 ),
         );
-    footer = footer.child(settings_row(s).mt(8.0)).child(user_row);
+    if profile_open {
+        // Out-of-flow above the profile row: the popup never pushes
+        // footer (or any other) layout.
+        user_row = user_row.child(profile_menu().absolute(0.0, -50.0));
+    }
+    footer = footer.child(user_row);
     side = side.child(footer);
 
     // ---- main
@@ -10737,7 +10774,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // chat view — header-left is intentionally empty on Chat; bot
     // identity lives only in the floating centre pill over the
     // transcript. The single trailing `…` button at right opens the
-    // overflow menu (Memory / Skills / MCP / Persona). The old
+    // overflow menu (Memory / Skills / MCP / Persona / Settings). The old
     // permanent header pills are gone. On other pages the header
     // just carries the page title.
     let header_left: El = if matches!(s.page, Page::Chat | Page::Settings | Page::Memory) {
@@ -10767,7 +10804,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     };
 
     let mut right_head = row().key("head-right").gap(8.0).center_y();
-    let menu_open = s.expanded.contains("header-menu-open");
+    let menu_open = s.expanded.contains(HEADER_MENU_KEY);
     let mut menu_slot = el().key("header-menu-slot").w_full().h(0.0);
     // Docked routines rail toggle: the monitor icon at the chat header's
     // right (reference "{Bot}'s computer"), also present on the Jobs page.
@@ -10824,7 +10861,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     },
                 ));
             }
-            let menu_toggle = "header-menu-open".to_string();
+            let menu_toggle = HEADER_MENU_KEY.to_string();
             right_head = right_head.child(
                 el().key("overflow-btn")
                     .role("button")
@@ -10840,6 +10877,8 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     .motion(motion::SNAP)
                     .on_press(move |st: &mut State| {
                         if !st.expanded.remove(&menu_toggle) {
+                            // Opening the ⋯ menu closes the profile popup.
+                            st.expanded.remove(PROFILE_MENU_KEY);
                             st.expanded.insert(menu_toggle.clone());
                         }
                     })
@@ -11838,7 +11877,12 @@ fn main() {
             // (docs/built8/overflow-popup.png): pinned popup proof.
             ("overflow-popup", |s: &mut State| {
                 s.sel = Sel::Session("demo-launch".into());
-                s.expanded.insert("header-menu-open".into());
+                s.expanded.insert(HEADER_MENU_KEY.into());
+            }),
+            // Profile popup open above the footer profile row
+            // (docs/built-settings-relocation/): Settings inside it.
+            ("profile-menu", |s: &mut State| {
+                s.expanded.insert(PROFILE_MENU_KEY.into());
             }),
         ],
         setup: Some(setup),
@@ -13263,26 +13307,18 @@ mod tests {
             r.find("daemon-retry").is_some(),
             "disconnected demo shows the tiny profile-row Retry"
         );
-        // Leading edges (centre minus half the element): wot avatar 28,
-        // Settings gear box 28, profile avatar 28 — all on x26, so the
-        // gear and avatar optical centres coincide too.
+        // Settings is no longer a pinned footer row (it lives in the
+        // profile popup and the header overflow menu now).
+        assert!(r.find("settings-row").is_none(), "no Settings footer row");
+        // Leading edges (centre minus half the element): wot avatar 28
+        // and profile avatar 28 both sit on x26.
         let (wx, _) = r.find("avatar/launch-bot/28").expect("wot avatar");
-        let (sx, _) = r.find("settings-icon").expect("settings gear");
         let (px, _) = r.find("user-avatar").expect("profile avatar");
         let wot_left = wx - 14.0;
-        let settings_left = sx - 14.0;
         let profile_left = px - 14.0;
-        assert!(
-            (settings_left - wot_left).abs() < 3.0,
-            "settings gear left {settings_left} vs wot avatar left {wot_left}"
-        );
         assert!(
             (profile_left - wot_left).abs() < 3.0,
             "profile avatar left {profile_left} vs wot avatar left {wot_left}"
-        );
-        assert!(
-            (sx - px).abs() < 0.5,
-            "settings gear centre {sx} vs profile avatar centre {px}"
         );
         // Connected (fresh runtime: a direct state poke does not dirty
         // the live tree): still no banner, and no Retry button at all.
@@ -14365,6 +14401,170 @@ mod tests {
         );
         assert!(r.find("header-menu").is_none(), "menu card gone");
         assert!(r.find("header-menu-row").is_none(), "pinned row gone");
+
+        // Settings is the last overflow item: back on Chat, reopen and
+        // press it — the generic item handler navigates and closes.
+        r.update(|s, _| s.page = Page::Chat);
+        r.frame(1.0 / 60.0);
+        let (x, y) = r.find("overflow-btn").expect("overflow button again");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains("header-menu-open"),
+            "overflow reopened"
+        );
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        let (x, y) = r.find("header-menu-Settings").expect("Settings menu item");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.page, Page::Settings, "Settings item navigates");
+        assert!(
+            !r.state.expanded.contains("header-menu-open"),
+            "Settings press closes the menu"
+        );
+        assert!(r.find("header-menu").is_none(), "menu card gone");
+    }
+
+    #[test]
+    fn profile_menu_opens_above_profile_row_and_navigates_to_settings() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        fn press(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile menu closed at rest"
+        );
+        assert!(r.find("profile-menu").is_none(), "no popup card at rest");
+        assert!(r.find("settings-row").is_none(), "no Settings footer row");
+        let footer_before = rect_of(&r, "sidebar-footer");
+        let library_before = rect_of(&r, "library-icons");
+        let user_before = rect_of(&r, "user-row");
+
+        // The nested Retry keeps its own press (chat-delete precedent
+        // for a button inside a row button): it reconnects, and does
+        // not toggle the profile popup around it.
+        press(&mut r, "daemon-retry");
+        assert!(
+            r.state.reconnect.load(std::sync::atomic::Ordering::SeqCst),
+            "Retry press ran request_reconnect"
+        );
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "Retry press does not toggle the profile menu"
+        );
+        assert!(r.find("profile-menu").is_none(), "no popup after Retry");
+
+        // Profile press opens the popup; a second press toggles it shut.
+        press(&mut r, "user-row");
+        assert!(
+            r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile press opens the popup"
+        );
+        assert!(r.find("profile-menu").is_some(), "popup card mounted");
+        assert!(
+            r.find("profile-menu-Settings").is_some(),
+            "Settings item mounted in the popup"
+        );
+        assert!(
+            r.find("profile-menu-icon-Settings").is_some(),
+            "Settings item carries the 16px gear icon"
+        );
+        press(&mut r, "user-row");
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "second profile press toggles the popup shut"
+        );
+        assert!(r.find("profile-menu").is_none(), "popup card gone");
+
+        // Reopen and settle: the card sits above the profile row with
+        // the footer rows exactly where they were (zero layout shift).
+        press(&mut r, "user-row");
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        let card = rect_of(&r, "profile-menu");
+        assert!(
+            card[1] < user_before[1],
+            "popup card above the profile row: {card:?} vs {user_before:?}"
+        );
+        assert!(
+            card[1] + card[3] <= user_before[1] + 1.0,
+            "popup card bottom clears the profile row top: {card:?}"
+        );
+        assert!((card[2] - 220.0).abs() < 1.0, "popup width 220: {card:?}");
+        assert_eq!(
+            rect_of(&r, "sidebar-footer"),
+            footer_before,
+            "footer unmoved with the popup open"
+        );
+        assert_eq!(
+            rect_of(&r, "library-icons"),
+            library_before,
+            "Library row unmoved with the popup open"
+        );
+        assert_eq!(
+            rect_of(&r, "user-row"),
+            user_before,
+            "profile row unmoved with the popup open"
+        );
+
+        // Mutual exclusion, both directions: opening the ⋯ menu
+        // closes the profile popup, and vice versa.
+        press(&mut r, "overflow-btn");
+        assert!(
+            r.state.expanded.contains("header-menu-open"),
+            "overflow press opens its menu"
+        );
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "opening the overflow menu closes the profile popup"
+        );
+        assert!(r.find("profile-menu").is_none(), "profile card gone");
+        press(&mut r, "user-row");
+        assert!(
+            r.state.expanded.contains(PROFILE_MENU_KEY),
+            "profile press reopens the popup"
+        );
+        assert!(
+            !r.state.expanded.contains("header-menu-open"),
+            "opening the profile popup closes the overflow menu"
+        );
+        assert!(r.find("header-menu").is_none(), "overflow card gone");
+
+        // The Settings item navigates and closes both menu keys.
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        press(&mut r, "profile-menu-Settings");
+        assert_eq!(r.state.page, Page::Settings, "Settings item navigates");
+        assert!(
+            !r.state.expanded.contains(PROFILE_MENU_KEY),
+            "Settings press closes the profile popup"
+        );
+        assert!(
+            !r.state.expanded.contains("header-menu-open"),
+            "Settings press leaves the overflow menu closed"
+        );
+        assert!(r.find("profile-menu").is_none(), "popup card gone");
     }
 
     /// Open the centre-bot menu in draft state via a real pill press.
