@@ -78,6 +78,11 @@ pub const SWITCH_ON_TRACK_HOVER: &str = "#616161";
 /// body's `max_w` and the 3-line clamp budget read.
 const RELAY_BODY_W: f32 = 600.0;
 
+/// User bubble (Claude-style): radius and max width (~70% of the 720
+/// column).
+const USER_BUBBLE_RADIUS: f32 = 18.0;
+const USER_BUBBLE_MAX_W: f32 = 504.0;
+
 /// (light, base) per avatar accent.
 const ACCENTS: [(&str, &str); 6] = [
     ("#3ee6d2", "#14b8a6"), // teal
@@ -238,6 +243,11 @@ struct Session {
     /// and the finished "Worked N s" meta (M-B1). Cleared when the run
     /// ends (completed / failed / stopped).
     run_started_t: Option<f64>,
+    /// Assistant item key → message ts (ms since epoch): from the
+    /// snapshot's `Message.ts_ms`, or stamped at the real live
+    /// `turn_completed` arrival. Drives the action-row relative time;
+    /// absent keys omit the time word.
+    msg_ts: HashMap<String, i64>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -329,6 +339,10 @@ struct State {
     /// guaranteed—keyed by request id; the parallel-vec index is resolved in the view.
     secret_drafts: Vec<(String, TextEdit)>,
     expanded: HashSet<String>,
+    /// Send scroll anchor: `Some((prev_last_user_key, armed_at_clock))`
+    /// after a send, until the new user row exists and is scrolled to
+    /// the top of the transcript (see `send_anchor_target`).
+    send_anchor: Option<(Option<String>, f64)>,
     /// Measured relay-body widths (relay item key → laid-out width in
     /// window points), fed by the relay body's `on_layout_tx` (M-D2).
     /// The 3-line clamp budgets against the measured width once
@@ -404,6 +418,10 @@ impl State {
         self.req_seq += 1;
         format!("r{}-{}", self.req_seq, nanos())
     }
+}
+
+fn now_ms() -> i64 {
+    (nanos() / 1_000_000) as i64
 }
 
 fn nanos() -> u128 {
@@ -709,6 +727,7 @@ fn demo_state() -> State {
         subscribed: HashSet::new(),
         secret_drafts: Vec::new(),
         expanded: HashSet::new(),
+        send_anchor: None,
         relay_widths: HashMap::new(),
         search_open: false,
         search: TextEdit::new(""),
@@ -1213,6 +1232,9 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
                 .get(&turn)
                 .copied()
                 .and_then(|start| snapshot_worked_s(start, ts_ms));
+            if ts_ms > 0 {
+                ses.msg_ts.insert(key.clone(), ts_ms);
+            }
             ses.items.push(Item::Assistant {
                 key,
                 turn,
@@ -1570,6 +1592,18 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
         "turn_completed" => {
             ses.status = "idle".into();
             ses.streaming_turn = None;
+            // Action-row time: the event's own ts when it carries one,
+            // else the real arrival time of this completion.
+            let done_ms = match get_i64(&ev, "ts_ms") {
+                t if t > 0 => t,
+                _ => now_ms(),
+            };
+            if let Some(k) = ses.items.iter().rev().find_map(|it| match it {
+                Item::Assistant { key, .. } => Some(key.clone()),
+                _ => None,
+            }) {
+                ses.msg_ts.entry(k).or_insert(done_ms);
+            }
             // Finished meta (M-B1): stamp the run's last assistant item
             // with the real elapsed from the run-start stamp (M-B3).
             if let Some(started) = ses.run_started_t.take() {
@@ -1763,6 +1797,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                     .run_started_t
                     .take()
                     .map(|started| elapsed_secs(started, t).max(1));
+                ses.msg_ts.insert(format!("msg/{turn}"), now_ms());
                 ses.items.push(Item::Assistant {
                     key: format!("msg/{turn}"),
                     turn,
@@ -1790,6 +1825,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         if apply_message(s, m) {
             changed = true;
         }
+    }
+    if s.send_anchor.is_some() {
+        try_send_anchor(s, tx);
     }
     // Idle ticks with &mut State, every cycle (cheap expiry checks
     // inside): Memory pending-forget flush (B-C1/OQ1 — library owns the
@@ -1951,6 +1989,8 @@ fn send_current(s: &mut State, tx: &mut Tx) {
     if text.is_empty() {
         return;
     }
+    // Last user row before this send: the send anchor waits for a newer one.
+    let prev_user = s.cur().and_then(|x| last_user_key(&x.items));
     // Exact-text panel/recall commands, never chat messages: opening
     // a panel clears the command text (a closed panel leaves an
     // empty composer); /undo recall replaces it with the recalled
@@ -2066,7 +2106,53 @@ fn send_current(s: &mut State, tx: &mut Tx) {
     s.popup_dismissed = None;
     s.recall_back = None;
     s.draft.clear();
-    tx.scroll_to_bottom("messages");
+    // Send scroll anchor (Claude-style): arm, then land the new user row
+    // at the top of the transcript once it exists (demo: now; live: when
+    // the daemon's `user_message` / snapshot folds it in `poll`).
+    s.send_anchor = Some((prev_user, s.clock_t));
+    try_send_anchor(s, tx);
+}
+
+/// Gap between the transcript top and an anchored user row: clears the
+/// floating centre pill (10 px inset + 36 px pill + breathing room).
+const SEND_ANCHOR_GAP: f32 = 56.0;
+
+/// Key of the last user item in a transcript.
+fn last_user_key(items: &[Item]) -> Option<String> {
+    items.iter().rev().find_map(|it| match it {
+        Item::User { key, .. } => Some(key.clone()),
+        _ => None,
+    })
+}
+
+/// Pure send-anchor target: the newest user item, only once it differs
+/// from the one that was last before the send (i.e. the sent message has
+/// been folded in). `None` while the send is still in flight.
+fn send_anchor_target(items: &[Item], prev_last_user: Option<&str>) -> Option<String> {
+    let last = last_user_key(items)?;
+    (Some(last.as_str()) != prev_last_user).then_some(last)
+}
+
+/// Resolve a pending send anchor: scroll the new user row to the top
+/// (`Tx::scroll_key_to`) and release bottom-follow so the streaming
+/// reply grows below without chasing. Manual scroll stays free (wheel to
+/// the end re-arms stick-bottom per Rune). Gives up after 15 s.
+fn try_send_anchor(s: &mut State, tx: &mut Tx) {
+    let Some((prev, armed)) = s.send_anchor.clone() else {
+        return;
+    };
+    if s.clock_t - armed > 15.0 {
+        s.send_anchor = None;
+        return;
+    }
+    let target = s
+        .cur()
+        .and_then(|x| send_anchor_target(&x.items, prev.as_deref()));
+    if let Some(key) = target {
+        tx.release_stick_bottom("messages");
+        tx.scroll_key_to(format!("urow/{key}"), SEND_ANCHOR_GAP);
+        s.send_anchor = None;
+    }
 }
 
 /// Stop the current session's running turn (composer Stop slot).
@@ -2512,6 +2598,445 @@ fn assistant_run_last(items: &[Item], idx: usize) -> bool {
         }
     }
     true
+}
+
+// --- Latest run: working avatar + message actions (Claude-style) -------
+
+/// Index of the first item of the latest wot activity run: the first
+/// assistant/tool item after the last user/relay turn boundary. `None`
+/// when nothing has answered the latest user turn yet.
+fn latest_run_start(items: &[Item]) -> Option<usize> {
+    let boundary = items
+        .iter()
+        .rposition(|it| matches!(it, Item::User { .. } | Item::Relay { .. }))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    (boundary..items.len())
+        .find(|&i| matches!(items[i], Item::Assistant { .. } | Item::Tool { .. }))
+}
+
+/// Assistant item keys and texts of the latest run (from its start to the
+/// end of the transcript), in order.
+fn latest_run_texts(items: &[Item]) -> Vec<(String, String)> {
+    let Some(start) = latest_run_start(items) else {
+        return Vec::new();
+    };
+    items[start..]
+        .iter()
+        .filter_map(|it| match it {
+            Item::Assistant { key, text, .. } => Some((key.clone(), text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Muted relative time for the action row; `None` when the ts is unknown
+/// (`<= 0`), so the row omits it instead of inventing one.
+fn rel_time(ts_ms: i64, now_ms: i64) -> Option<String> {
+    if ts_ms <= 0 {
+        return None;
+    }
+    let secs = (now_ms - ts_ms).max(0) / 1000;
+    Some(if secs < 60 {
+        "Just now".to_string()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    })
+}
+
+/// Like / dislike toggle stored in `expanded` as `like/{key}` /
+/// `dislike/{key}`; the two are mutually exclusive.
+fn toggle_reaction(set: &mut HashSet<String>, key: &str, like: bool) {
+    let (on, off) = if like {
+        (format!("like/{key}"), format!("dislike/{key}"))
+    } else {
+        (format!("dislike/{key}"), format!("like/{key}"))
+    };
+    set.remove(&off);
+    if !set.remove(&on) {
+        set.insert(on);
+    }
+}
+
+/// The bot's own face once, leading the latest run (or the pending
+/// thinking row). Working: a breathing scale loop plus a tiny accent
+/// orbit; finished: the plain face. All loops fps 30.
+fn latest_avatar_view(bot: Option<&Bot>, working: bool, accent_hex: &str) -> El {
+    let face = match bot {
+        Some(b) => avatar(b, 28.0, 0, working),
+        None => el()
+            .key("latest-face-fallback")
+            .size(28.0, 28.0)
+            .radius(14.0)
+            .fill(c(accent_hex)),
+    };
+    let mut slot = el().key("latest-avatar-slot").size(36.0, 36.0).shrink();
+    let mut face_wrap = el().key("latest-face").absolute(4.0, 4.0).size(28.0, 28.0);
+    if working {
+        face_wrap = face_wrap.looping(LoopSpec::scale(1.6, 0.0, 0.95, 1.06).fps(30.0));
+        let mut orbit = el()
+            .key("latest-orbit")
+            .absolute(0.0, 0.0)
+            .size(36.0, 36.0)
+            .looping(LoopSpec::rotation(2.4).fps(30.0));
+        for i in 0..3 {
+            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * 0.55;
+            orbit = orbit.child(
+                el().key(format!("latest-orbit-dot-{i}"))
+                    .absolute(18.0 + 17.0 * a.cos() - 1.5, 18.0 + 17.0 * a.sin() - 1.5)
+                    .size(3.0, 3.0)
+                    .radius(1.5)
+                    .fill(c(accent_hex))
+                    .opacity(1.0 - i as f32 * 0.3),
+            );
+        }
+        slot = slot.child(orbit);
+    }
+    slot = slot.child(face_wrap.child(face));
+    row()
+        .key("latest-avatar-row")
+        .w_full()
+        .justify_start()
+        .ml(-4.0)
+        .transition(enter_snap())
+        .enter_in_instant()
+        .child(slot)
+}
+
+/// Drawn copy icon: two overlapping outlined rounded squares (16 px).
+fn copy_icon(key: &str, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(
+            el().key(format!("{key}-back"))
+                .absolute(1.0, 1.0)
+                .size(9.0, 10.0)
+                .radius(2.5)
+                .border(1.5, c(colour)),
+        )
+        .child(
+            el().key(format!("{key}-front"))
+                .absolute(5.5, 5.0)
+                .size(9.0, 10.0)
+                .radius(2.5)
+                .fill(c(APP_BG))
+                .border(1.5, c(colour)),
+        )
+}
+
+/// Drawn thumb (16 px): cuff + palm + raised thumb; `down` turns it
+/// over. Active is filled ("expressed"), resting is outlined.
+fn thumb_icon(key: &str, colour: &str, active: bool, down: bool) -> El {
+    let part = |k: &str, x: f32, y: f32, w: f32, h: f32, r: f32| {
+        let e = el()
+            .key(format!("{key}-{k}"))
+            .absolute(x, y)
+            .size(w, h)
+            .radius(r);
+        if active {
+            e.fill(c(colour))
+        } else {
+            e.border(1.5, c(colour))
+        }
+    };
+    let mut icon = el()
+        .key(key.to_string())
+        .size(16.0, 16.0)
+        .shrink()
+        .child(part("cuff", 0.5, 7.0, 3.5, 8.0, 1.0))
+        .child(part("thumb", 6.0, 0.5, 4.0, 7.5, 2.0).rotate(0.3))
+        .child(part("palm", 5.0, 6.5, 10.0, 8.5, 2.5));
+    if down {
+        icon = icon.rotate(std::f32::consts::PI);
+    }
+    icon
+}
+
+fn action_button(
+    key: String,
+    label: &str,
+    icon: El,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_string())
+        .size(28.0, 28.0)
+        .center()
+        .radius(8.0)
+        .hover_fill(c(SURFACE))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .on_press(on_press)
+        .child(icon)
+}
+
+/// Claude-style quiet action row under the latest finished run: Copy
+/// (real clipboard via `Tx::copy_then`), Like / Dislike toggles and the
+/// muted relative time when the message ts is known.
+fn message_actions_view(s: &State, ses: &Session) -> Option<El> {
+    let texts = latest_run_texts(&ses.items);
+    let (last_key, _) = texts.last()?.clone();
+    let copy_text = texts
+        .iter()
+        .map(|(_, t)| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let liked = s.expanded.contains(&format!("like/{last_key}"));
+    let disliked = s.expanded.contains(&format!("dislike/{last_key}"));
+    let copied = s.expanded.contains(&format!("copied/{last_key}"));
+    let ck = last_key.clone();
+    let copy_btn = action_button(
+        format!("act-copy/{last_key}"),
+        if copied { "Copied" } else { "Copy" },
+        if copied {
+            text("Copied")
+                .key("act-copied")
+                .font(body(12.0, 500.0))
+                .color(c(TEXT2))
+        } else {
+            copy_icon("act-copy-icon", TEXT3)
+        },
+        move |_st: &mut State, tx: &mut Tx| {
+            let k = ck.clone();
+            tx.copy_then(
+                copy_text.clone(),
+                move |st: &mut State, res, _tx: &mut Tx| {
+                    if res.is_ok() {
+                        st.expanded.insert(format!("copied/{k}"));
+                    }
+                },
+            );
+        },
+    );
+    let copy_btn = if copied { copy_btn.w(56.0) } else { copy_btn };
+    let lk = last_key.clone();
+    let like_btn = action_button(
+        format!("act-like/{last_key}"),
+        "Like",
+        thumb_icon(
+            "act-like-icon",
+            if liked { TEXT } else { TEXT3 },
+            liked,
+            false,
+        ),
+        move |st: &mut State, _tx: &mut Tx| toggle_reaction(&mut st.expanded, &lk, true),
+    );
+    let dk = last_key.clone();
+    let dislike_btn = action_button(
+        format!("act-dislike/{last_key}"),
+        "Dislike",
+        thumb_icon(
+            "act-dislike-icon",
+            if disliked { TEXT } else { TEXT3 },
+            disliked,
+            true,
+        ),
+        move |st: &mut State, _tx: &mut Tx| toggle_reaction(&mut st.expanded, &dk, false),
+    );
+    let mut r = row()
+        .key("message-actions")
+        .gap(2.0) // 28 px hit slots around 16 px icons: 14 px visual gap
+        .center_y()
+        .ml(-6.0)
+        .transition(enter_snap())
+        .enter_in_instant()
+        .enter_delay(0.08)
+        .child(copy_btn)
+        .child(like_btn)
+        .child(dislike_btn);
+    let ts = ses.msg_ts.get(&last_key).copied().unwrap_or(0);
+    if let Some(word) = rel_time(ts, now_ms()) {
+        r = r.child(
+            text(word)
+                .key("act-time")
+                .ml(6.0)
+                .font(body(12.0, 400.0))
+                .color(c(TEXT3)),
+        );
+    }
+    Some(
+        row()
+            .key("message-actions-row")
+            .w_full()
+            .justify_start()
+            .child(r),
+    )
+}
+
+// --- Living sidebar: per-wot activity from real state ------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BotActivity {
+    Thinking,
+    Tool,
+    Editing,
+    Memory,
+    NeedsApproval,
+    Error,
+}
+
+/// Activity class of a running tool label.
+fn tool_activity_kind(label: &str) -> BotActivity {
+    match tool_name_of(label) {
+        "write" | "edit" | "patch" => BotActivity::Editing,
+        "memory" | "skill" => BotActivity::Memory,
+        _ => BotActivity::Tool,
+    }
+}
+
+/// A wot's live activity, derived ONLY from real state: its loaded
+/// sessions (running tool row, streaming turn, approvals, paused reason)
+/// and, for wots whose sessions are not loaded, the aggregated
+/// `Bot.status` from the daemon's session list. `None` = idle (the
+/// static row). The verb is `Some` only when it is actually known.
+fn bot_activity(bot_status: &str, sessions: &[&Session]) -> Option<(BotActivity, Option<String>)> {
+    for ses in sessions {
+        if !ses.approvals.is_empty() || ses.status == "awaiting_approval" {
+            return Some((BotActivity::NeedsApproval, Some("Needs approval".into())));
+        }
+        if ses.status == "paused" {
+            let needs = ses
+                .paused_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("needs_approval"));
+            return Some(if needs {
+                (BotActivity::NeedsApproval, Some("Needs approval".into()))
+            } else {
+                (BotActivity::Error, None)
+            });
+        }
+    }
+    for ses in sessions {
+        if ses.status != "running" {
+            continue;
+        }
+        let running_tool = ses.items.iter().rev().find_map(|it| match it {
+            Item::Tool {
+                ok: None, label, ..
+            } => Some(label.clone()),
+            _ => None,
+        });
+        if let Some(label) = running_tool {
+            let kind = tool_activity_kind(&label);
+            let verb = match kind {
+                BotActivity::Editing => "Editing file…".to_string(),
+                BotActivity::Memory if tool_name_of(&label) == "memory" => {
+                    "Recalling memory…".into()
+                }
+                BotActivity::Memory => "Using a skill…".into(),
+                _ => match tool_name_of(&label) {
+                    "glob" | "grep" | "search" | "find" | "search_files" | "find_files" => {
+                        "Searching folders…".into()
+                    }
+                    _ => format!("{}…", tool_step_phrase(&label)),
+                },
+            };
+            return Some((kind, Some(verb)));
+        }
+        if ses.streaming_turn.is_some() {
+            return Some((BotActivity::Thinking, Some("Writing…".into())));
+        }
+        return Some((BotActivity::Thinking, Some("Thinking…".into())));
+    }
+    match bot_status {
+        "running" => Some((BotActivity::Thinking, Some("Working…".into()))),
+        "awaiting_approval" => Some((BotActivity::NeedsApproval, Some("Needs approval".into()))),
+        "paused" => Some((BotActivity::Error, None)),
+        _ => None,
+    }
+}
+
+/// Animated sidebar indicator for a known activity (replaces the static
+/// dot): accent orbit (thinking), spinning asterisk (tool), wiggling
+/// pencil bar (editing), star pulse (memory/skill), amber pulse (needs
+/// approval), static red (error). 12 px slot, loops fps 30.
+fn activity_indicator(kind: BotActivity, accent_hex: &str) -> El {
+    let accent = c(accent_hex);
+    let slot = el()
+        .key("botrow-activity")
+        .size(12.0, 12.0)
+        .ml(8.0)
+        .shrink();
+    match kind {
+        BotActivity::Thinking => {
+            let mut orbit = el()
+                .key("act-orbit")
+                .absolute(0.0, 0.0)
+                .size(12.0, 12.0)
+                .looping(LoopSpec::rotation(1.4).fps(30.0));
+            for i in 0..3 {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 3.0;
+                orbit = orbit.child(
+                    el().key(format!("act-orbit-{i}"))
+                        .absolute(6.0 + 4.0 * a.cos() - 1.5, 6.0 + 4.0 * a.sin() - 1.5)
+                        .size(3.0, 3.0)
+                        .radius(1.5)
+                        .fill(accent),
+                );
+            }
+            slot.looping(LoopSpec::scale(1.4, 0.0, 0.85, 1.1).fps(30.0))
+                .child(orbit)
+        }
+        BotActivity::Tool => {
+            let mut star = el()
+                .key("act-asterisk")
+                .absolute(0.0, 0.0)
+                .size(12.0, 12.0)
+                .looping(LoopSpec::rotation(1.6).fps(30.0));
+            for i in 0..3 {
+                star = star.child(
+                    el().key(format!("act-asterisk-{i}"))
+                        .absolute(5.0, 0.5)
+                        .size(2.0, 11.0)
+                        .radius(1.0)
+                        .fill(accent)
+                        .rotate(i as f32 * std::f32::consts::PI / 3.0),
+                );
+            }
+            slot.child(star)
+        }
+        BotActivity::Editing => slot.child(
+            el().key("act-pencil")
+                .absolute(1.0, 4.5)
+                .size(10.0, 3.0)
+                .radius(1.5)
+                .fill(accent)
+                .rotate(-0.6)
+                .looping(LoopSpec::slide(0.9, [-1.5, 0.0], [1.5, 0.0]).fps(30.0)),
+        ),
+        BotActivity::Memory => slot.child(
+            el().key("act-star")
+                .absolute(2.0, 2.0)
+                .size(8.0, 8.0)
+                .radius(1.5)
+                .fill(accent)
+                .rotate(std::f32::consts::FRAC_PI_4)
+                .looping(LoopSpec::scale(1.2, 0.0, 0.7, 1.15).fps(30.0)),
+        ),
+        BotActivity::NeedsApproval => slot.child(
+            el().key("act-amber")
+                .absolute(2.0, 2.0)
+                .size(8.0, 8.0)
+                .radius(4.0)
+                .fill(c(AMBER))
+                .looping(LoopSpec::opacity(1.1, 0.0, 0.3, 1.0).fps(30.0)),
+        ),
+        BotActivity::Error => slot.child(
+            el().key("act-red")
+                .absolute(2.0, 2.0)
+                .size(8.0, 8.0)
+                .radius(4.0)
+                .fill(c(RED)),
+        ),
+    }
 }
 
 // --- Tool activity groups (Claude-style grouped steps) -----------------
@@ -3830,14 +4355,16 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             ..
         } => {
             let editing = s.editing.as_deref() == Some(item.key());
-            let bubble_fill = if editing { c("#2c2c2c") } else { c(TEXT) };
+            // Claude-style user bubble (design §3): small dark raised
+            // fill, body-white text, radius 18, ~70% of the 720 column.
+            let bubble_fill = if editing { c("#2c2c2c") } else { c(BUBBLE_BOT) };
             let mut bubble = col()
                 .key(key.clone())
-                .radius(if editing { 16.0 } else { 28.0 })
+                .radius(if editing { 16.0 } else { USER_BUBBLE_RADIUS })
                 .fill(bubble_fill)
-                .px(18.0)
-                .py(11.0)
-                .max_w(640.0)
+                .px(14.0)
+                .py(10.0)
+                .max_w(if editing { 640.0 } else { USER_BUBBLE_MAX_W })
                 .motion(motion::MORPH)
                 .transition(enter_rise())
                 .enter_in_instant()
@@ -3893,7 +4420,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 bubble = bubble.child(wrap_text(
                     &format!("wrap/{key}"),
                     txt,
-                    c(APP_BG),
+                    c(TEXT),
                     body(15.0, 400.0),
                     Some(&s.bots),
                 ));
@@ -4488,8 +5015,51 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         "paused" => c(RED),
         _ => c(BORDER3),
     };
+    // Living row (design §3): activity only from real state; idle rows
+    // are exactly the static row.
+    let bot_sessions: Vec<&Session> = s.sessions.iter().filter(|x| x.bot == bot.id).collect();
+    let activity = bot_activity(&bot.status, &bot_sessions);
+    let accent_hex = ACCENTS[bot.accent % ACCENTS.len()].0;
+    let mut face = avatar(bot, 28.0, idx, bot.status == "running");
+    if matches!(
+        activity,
+        Some((
+            BotActivity::Thinking | BotActivity::Tool | BotActivity::Editing | BotActivity::Memory,
+            _
+        ))
+    ) {
+        face = el()
+            .key("botrow-face-breathe")
+            .size(28.0, 28.0)
+            .shrink()
+            .looping(LoopSpec::scale(1.6, idx as f64 * 0.2, 0.95, 1.06).fps(30.0))
+            .child(face);
+    }
+    let preview = match &activity {
+        Some((_, Some(verb))) => text(verb.clone())
+            .key(format!("bot-activity/{verb}"))
+            .font(body(13.0, 400.0))
+            .color(c(TEXT3))
+            .truncate()
+            .looping(LoopSpec::opacity(1.6, 0.0, 0.5, 1.0).fps(30.0)),
+        _ => text(bot.preview.clone())
+            .key("bot-preview")
+            .font(body(13.0, 400.0))
+            .color(c(TEXT3))
+            .truncate(),
+    };
+    let trailing = match activity {
+        Some((kind, _)) => activity_indicator(kind, accent_hex),
+        None => el()
+            .key("botrow-dot")
+            .size(8.0, 8.0)
+            .radius(4.0)
+            .fill(dot_fill)
+            .ml(8.0)
+            .shrink(),
+    };
     row_el
-        .child(avatar(bot, 28.0, idx, bot.status == "running"))
+        .child(face)
         .child(
             col()
                 .grow(1.0)
@@ -4503,22 +5073,9 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
                         .color(c(TEXT))
                         .truncate(),
                 )
-                .child(
-                    text(bot.preview.clone())
-                        .key("bot-preview")
-                        .font(body(13.0, 400.0))
-                        .color(c(TEXT3))
-                        .truncate(),
-                ),
+                .child(preview),
         )
-        .child(
-            el().key("botrow-dot")
-                .size(8.0, 8.0)
-                .radius(4.0)
-                .fill(dot_fill)
-                .ml(8.0)
-                .shrink(),
-        )
+        .child(trailing)
 }
 
 fn mini_pill(key: &str, label: &str, accent: bool, on_press: impl Fn(&mut State) + 'static) -> El {
@@ -6741,8 +7298,18 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         let ranges = tool_activity_ranges(&x.items, &approval_calls);
         let range_by_start: HashMap<usize, (usize, usize)> =
             ranges.iter().map(|range| (range.0, *range)).collect();
+        // Latest working avatar (design §3): the wot's face once, before
+        // the latest run (or before the thinking row while nothing has
+        // answered yet). Older runs carry no face.
+        let run_start = latest_run_start(&x.items);
+        let working = x.status == "running";
+        let chat_bot = s.bot(&x.bot);
         let mut idx = 0usize;
         while idx < x.items.len() {
+            if Some(idx) == run_start {
+                stream_inner =
+                    stream_inner.child(latest_avatar_view(chat_bot, working, accent_hex));
+            }
             if let Some(&(start, end)) = range_by_start.get(&idx) {
                 stream_inner = stream_inner.child(tool_group_view(s, x, start, end, accent_hex));
                 idx = end;
@@ -6756,6 +7323,12 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 stream_inner = stream_inner.child(message_view(s, x, &x.items[idx], idx));
             }
             idx += 1;
+        }
+        // Quiet action row under the latest finished run only.
+        if run_start.is_some() && !working && x.status != "paused" {
+            if let Some(actions) = message_actions_view(s, x) {
+                stream_inner = stream_inner.child(actions);
+            }
         }
         for (i, a) in x.approvals.iter().enumerate() {
             stream_inner = stream_inner.child(approval_view(x, a, i));
@@ -6791,6 +7364,10 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 "Working".into()
             };
             let verb = thinking_label(&verb, x.run_started_t, s.clock_t);
+            if run_start.is_none() {
+                stream_inner =
+                    stream_inner.child(latest_avatar_view(chat_bot, working, accent_hex));
+            }
             stream_inner = stream_inner.child(thinking_row(&verb, accent_hex));
         }
         if x.status == "paused" {
@@ -7171,6 +7748,10 @@ fn main() {
                 begin_edit(s, "msg/t2");
             }),
             ("approval", |_s: &mut State| {}),
+            // Finished latest run: latest face + quiet action row.
+            ("actions", |s: &mut State| {
+                s.sel = Sel::Session("demo-chat-1".into());
+            }),
             ("paused", |s: &mut State| {
                 if let Some(x) = s.cur_mut() {
                     x.approvals.clear();
@@ -8402,5 +8983,154 @@ mod tests {
         }
         assert_eq!(r.state.draft.text, "/usage", "keys reach the composer");
         assert!(popup_open(&r.state).is_some(), "next slash popup opens");
+    }
+
+    fn t_user(k: &str) -> Item {
+        Item::User {
+            key: k.into(),
+            turn: k.into(),
+            text: "hi".into(),
+            reacted: false,
+        }
+    }
+    fn t_asst(k: &str, text: &str) -> Item {
+        Item::Assistant {
+            key: k.into(),
+            turn: k.into(),
+            text: text.into(),
+            worked_s: None,
+        }
+    }
+    fn t_tool(k: &str, label: &str, ok: Option<bool>) -> Item {
+        Item::Tool {
+            key: k.into(),
+            call: k.into(),
+            label: label.into(),
+            ok,
+            output: String::new(),
+            guardian: None,
+        }
+    }
+
+    #[test]
+    fn send_anchor_waits_for_the_new_user_row() {
+        let mut items = vec![t_user("msg/a"), t_asst("msg/b", "x")];
+        let prev = last_user_key(&items);
+        assert_eq!(
+            send_anchor_target(&items, prev.as_deref()),
+            None,
+            "in flight"
+        );
+        items.push(t_user("msg/c"));
+        assert_eq!(
+            send_anchor_target(&items, prev.as_deref()).as_deref(),
+            Some("msg/c")
+        );
+        assert_eq!(
+            send_anchor_target(&[t_user("msg/z")], None).as_deref(),
+            Some("msg/z")
+        );
+    }
+
+    #[test]
+    fn demo_send_arms_and_resolves_anchor_immediately() {
+        let mut s = demo_state();
+        s.draft = TextEdit::new("hello there");
+        let mut tx = Tx::default();
+        send_current(&mut s, &mut tx);
+        assert!(s.send_anchor.is_none(), "demo row exists, anchor resolved");
+    }
+
+    #[test]
+    fn latest_run_detection() {
+        let items = vec![
+            t_user("msg/u1"),
+            t_asst("msg/a1", "old"),
+            t_user("msg/u2"),
+            t_tool("tool/1", "read {}", Some(true)),
+            t_asst("msg/a2", "one"),
+            t_asst("msg/a3", "two"),
+        ];
+        assert_eq!(latest_run_start(&items), Some(3));
+        let texts = latest_run_texts(&items);
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[1].0, "msg/a3");
+        assert_eq!(latest_run_start(&items[..3]), None, "nothing answered yet");
+        assert_eq!(latest_run_start(&[]), None);
+    }
+
+    #[test]
+    fn relative_time_words() {
+        let now = 10_000_000_000;
+        assert_eq!(rel_time(0, now), None);
+        assert_eq!(rel_time(now - 5_000, now).as_deref(), Some("Just now"));
+        assert_eq!(rel_time(now + 5_000, now).as_deref(), Some("Just now"));
+        assert_eq!(rel_time(now - 120_000, now).as_deref(), Some("2m ago"));
+        assert_eq!(
+            rel_time(now - 3 * 3_600_000, now).as_deref(),
+            Some("3h ago")
+        );
+        assert_eq!(
+            rel_time(now - 2 * 86_400_000, now).as_deref(),
+            Some("2d ago")
+        );
+    }
+
+    #[test]
+    fn like_dislike_are_exclusive_toggles() {
+        let mut set = HashSet::new();
+        toggle_reaction(&mut set, "msg/a", true);
+        assert!(set.contains("like/msg/a"));
+        toggle_reaction(&mut set, "msg/a", false);
+        assert!(set.contains("dislike/msg/a") && !set.contains("like/msg/a"));
+        toggle_reaction(&mut set, "msg/a", false);
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn sidebar_activity_only_from_real_state() {
+        let mut ses = Session::default();
+        ses.bot = "b".into();
+        ses.status = "idle".into();
+        assert_eq!(bot_activity("idle", &[&ses]), None, "idle stays static");
+        assert_eq!(bot_activity("", &[]), None);
+        ses.status = "running".into();
+        assert_eq!(
+            bot_activity("running", &[&ses]),
+            Some((BotActivity::Thinking, Some("Thinking…".into())))
+        );
+        ses.items
+            .push(t_tool("tool/1", "grep {\"pattern\":\"x\"}", None));
+        assert_eq!(
+            bot_activity("running", &[&ses]),
+            Some((BotActivity::Tool, Some("Searching folders…".into())))
+        );
+        ses.items
+            .push(t_tool("tool/2", "edit {\"path\":\"a.rs\"}", None));
+        assert_eq!(
+            bot_activity("running", &[&ses]).map(|a| a.0),
+            Some(BotActivity::Editing)
+        );
+        ses.items.push(t_tool("tool/3", "memory {}", None));
+        assert_eq!(
+            bot_activity("running", &[&ses]),
+            Some((BotActivity::Memory, Some("Recalling memory…".into())))
+        );
+        ses.status = "paused".into();
+        ses.paused_reason = Some("needs_approval".into());
+        assert_eq!(
+            bot_activity("paused", &[&ses]).map(|a| a.0),
+            Some(BotActivity::NeedsApproval)
+        );
+        ses.paused_reason = Some("stuck".into());
+        assert_eq!(
+            bot_activity("paused", &[&ses]),
+            Some((BotActivity::Error, None))
+        );
+        // Unloaded sessions: only the daemon's aggregated status, no invented verb detail.
+        assert_eq!(
+            bot_activity("running", &[]),
+            Some((BotActivity::Thinking, Some("Working…".into())))
+        );
     }
 }
