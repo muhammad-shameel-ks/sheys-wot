@@ -1070,6 +1070,10 @@ impl Agent {
             return self.secret_request(session, turn, &id, &args, cancel).await;
         }
 
+        if name == "react" {
+            return self.react_to_message(session, turn, &id, &args).await;
+        }
+
         let free = matches!(
             (self.cfg.approval, tool.risk(&args, &self.cfg.workspace)),
             (ApprovalPolicy::Yolo, _)
@@ -1411,6 +1415,78 @@ impl Agent {
         self.append(session, finished(ok, text))?;
         Ok(CallFlow::Proceed)
     }
+
+    /// `react`: append `MessageReacted` for the turn in progress (the
+    /// user's latest message), unless the emoji is invalid, already
+    /// used on this message, or the message is at the distinct-reaction
+    /// cap. Like `secret request`, the loop handles it because it owns
+    /// the journal, session and turn; `ToolCtx` has none of them.
+    async fn react_to_message(
+        &self,
+        session: &SessionId,
+        turn: &TurnId,
+        id: &ToolCallId,
+        args: &Value,
+    ) -> Result<CallFlow, AgentError> {
+        let finished = |ok: bool, output: String| SessionEvent::ToolCallFinished {
+            turn: turn.clone(),
+            call: id.clone(),
+            ok,
+            output,
+        };
+        let Some(raw) = args.get("emoji").and_then(Value::as_str) else {
+            self.append(
+                session,
+                finished(
+                    false,
+                    "`emoji` must be a string: pass exactly one emoji".into(),
+                ),
+            )?;
+            return Ok(CallFlow::Proceed);
+        };
+        let emoji = match crate::tools::react::validate_emoji(raw) {
+            Ok(e) => e,
+            Err(reason) => {
+                self.append(session, finished(false, reason))?;
+                return Ok(CallFlow::Proceed);
+            }
+        };
+        let events = crate::state::active_events(&self.journal.store().events_since(session, 0)?);
+        let mut existing: Vec<String> = Vec::new();
+        for (_, ev) in &events {
+            if let SessionEvent::MessageReacted { turn: t, emoji: e } = ev
+                && t == turn
+                && !existing.contains(e)
+            {
+                existing.push(e.clone());
+            }
+        }
+        match crate::tools::react::decide(&existing, &emoji) {
+            Ok(crate::tools::react::ReactionDecision::Already) => {
+                self.append(
+                    session,
+                    finished(true, format!("Already reacted with {emoji}")),
+                )?;
+            }
+            Ok(crate::tools::react::ReactionDecision::Append) => {
+                self.append(
+                    session,
+                    SessionEvent::MessageReacted {
+                        turn: turn.clone(),
+                        emoji: emoji.clone(),
+                    },
+                )?;
+                self.append(
+                    session,
+                    finished(true, format!("Reacted {emoji} to the user's message")),
+                )?;
+            }
+            Err(reason) => {
+                self.append(session, finished(false, reason))?;
+            }
+        }
+        Ok(CallFlow::Proceed)
+    }
 }
 
 #[cfg(test)]
@@ -1533,7 +1609,7 @@ mod tests {
                 .unwrap()
                 .contains("wrote")
         );
-        assert_eq!(reqs[0].tools.len(), 4);
+        assert_eq!(reqs[0].tools.len(), 5);
         assert_eq!(
             h.journal
                 .store()
@@ -1560,6 +1636,90 @@ mod tests {
         assert!(!h.dir.path().join("a.txt").exists());
         let tool_msg = &h.llm.requests()[1].messages[3];
         assert!(tool_msg.content.as_deref().unwrap().contains("denied"));
+    }
+
+    #[tokio::test]
+    async fn react_appends_once_and_lands_in_the_snapshot() {
+        let h = harness(
+            vec![call("c1", "react", json!({"emoji": "👍"})), say("nice one")],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |_| {},
+        );
+        assert_eq!(h.run("look at this", "k").await, TurnOutcome::Completed);
+        assert_eq!(
+            h.kinds().iter().filter(|k| *k == "message_reacted").count(),
+            1
+        );
+        let snap = h.journal.store().snapshot(&h.session).unwrap().0;
+        assert_eq!(snap.messages[0].reactions, ["👍"]);
+        let result = h.llm.requests()[1]
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .clone()
+            .unwrap();
+        assert!(result.contains("Reacted 👍"), "{result}");
+    }
+
+    #[tokio::test]
+    async fn react_rejects_plain_text_and_dedupes() {
+        let h = harness(
+            vec![
+                call("c1", "react", json!({"emoji": "hello"})),
+                call("c2", "react", json!({"emoji": "👍"})),
+                call("c3", "react", json!({"emoji": "👍"})),
+                say("done"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |_| {},
+        );
+        assert_eq!(h.run("hi", "k").await, TurnOutcome::Completed);
+        assert_eq!(
+            h.kinds().iter().filter(|k| *k == "message_reacted").count(),
+            1
+        );
+        let snap = h.journal.store().snapshot(&h.session).unwrap().0;
+        assert_eq!(snap.messages[0].reactions, ["👍"]);
+        let reqs = h.llm.requests();
+        let at = |i: usize| reqs[i].messages.last().unwrap().content.clone().unwrap();
+        assert!(at(1).contains("not plain text"), "{}", at(1));
+        assert!(at(2).contains("Reacted 👍"), "{}", at(2));
+        assert!(at(3).contains("Already reacted with 👍"), "{}", at(3));
+    }
+
+    #[tokio::test]
+    async fn react_caps_at_eight_distinct_emojis() {
+        let emojis = ["👍", "❤️", "🎉", "🔥", "💯", "👏", "🚀", "✨", "😀"];
+        let mut scripts: Vec<Result<Vec<LlmEvent>, LlmError>> = emojis
+            .iter()
+            .enumerate()
+            .map(|(i, e)| call(&format!("c{i}"), "react", json!({"emoji": e})))
+            .collect();
+        scripts.push(say("done"));
+        let h = harness(
+            scripts,
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |_| {},
+        );
+        assert_eq!(h.run("wow", "k").await, TurnOutcome::Completed);
+        assert_eq!(
+            h.kinds().iter().filter(|k| *k == "message_reacted").count(),
+            8
+        );
+        let snap = h.journal.store().snapshot(&h.session).unwrap().0;
+        assert_eq!(snap.messages[0].reactions.len(), 8);
+        let reqs = h.llm.requests();
+        let result = reqs
+            .last()
+            .unwrap()
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .clone()
+            .unwrap();
+        assert!(result.contains("already has 8 reactions"), "{result}");
     }
 
     #[tokio::test]
@@ -2222,7 +2382,7 @@ mod tests {
         assert_eq!(h.run("echo please", "k").await, TurnOutcome::Completed);
         let reqs = h.llm.requests();
         let names: Vec<_> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names.len(), 9, "{names:?}");
+        assert_eq!(names.len(), 10, "{names:?}");
         assert!(names.contains(&"mcp__fake__echo"));
         let kinds = h.kinds();
         assert_eq!(kinds[0], "user_message");
@@ -2310,7 +2470,7 @@ mod tests {
             },
         );
         h.run("first", "k1").await;
-        assert_eq!(h.llm.requests()[0].tools.len(), 5);
+        assert_eq!(h.llm.requests()[0].tools.len(), 6);
         assert!(!h.kinds().contains(&"mcp_tools_changed".to_owned()));
 
         // someone adds a server while the session is open
@@ -2326,7 +2486,7 @@ mod tests {
         let reqs = h.llm.requests();
         assert_eq!(
             reqs[1].tools.len(),
-            9,
+            10,
             "new tools reach the very next request"
         );
         let out = reqs[2].messages.last().unwrap().content.clone().unwrap();
@@ -2420,10 +2580,10 @@ mod tests {
             TurnOutcome::Completed
         );
         let reqs = h.llm.requests();
-        assert_eq!(reqs[0].tools.len(), 5, "4 built-in + the mcp tool");
+        assert_eq!(reqs[0].tools.len(), 6, "5 built-in + the mcp tool");
         assert_eq!(
             reqs[1].tools.len(),
-            9,
+            10,
             "the new tools arrive on the very next step"
         );
         let added = reqs[1].messages.last().unwrap().content.clone().unwrap();
@@ -2568,11 +2728,11 @@ mod tests {
             mcp_cfg(m.hub.clone()),
         );
         h.run("one", "k1").await;
-        assert_eq!(h.llm.requests()[0].tools.len(), 9);
+        assert_eq!(h.llm.requests()[0].tools.len(), 10);
         h.run("opt out", "k2").await;
         assert_eq!(
             h.llm.requests()[2].tools.len(),
-            5,
+            6,
             "the global server is off for this wot"
         );
         // other wots keep it
@@ -2581,7 +2741,7 @@ mod tests {
             .await;
         assert_eq!(m.hub.snapshot("other").len(), 4);
         h.run("opt back in", "k3").await;
-        assert_eq!(h.llm.requests().last().unwrap().tools.len(), 9);
+        assert_eq!(h.llm.requests().last().unwrap().tools.len(), 10);
     }
 
     #[tokio::test]

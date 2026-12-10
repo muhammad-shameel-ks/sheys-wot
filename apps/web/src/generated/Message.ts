@@ -11,4 +11,11 @@ export type Message = { turn: TurnId, role: Role, text: string,
  * turn is the run's worked time. `0` when unknown or the turn never
  * completed (snapshots written by older daemons carry no timestamp).
  */
-ts_ms: number, };
+ts_ms: number, 
+/**
+ * Emoji the wot reacted to this message with, in the order they
+ * were added (no duplicates). Empty for assistant messages and
+ * for snapshots written by older daemons. Meaningful on user
+ * messages.
+ */
+reactions: Array<string>, };

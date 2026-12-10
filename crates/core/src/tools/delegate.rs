@@ -29,7 +29,7 @@ pub struct SubSpec {
 
 /// Expand tool presets (`read_only`) and validate names against what a sub-agent can ever have.
 pub fn expand_tools(requested: &[String]) -> Result<Vec<String>, String> {
-    const KNOWN: [&str; 8] = [
+    const KNOWN: [&str; 9] = [
         "read",
         "write",
         "edit",
@@ -38,6 +38,7 @@ pub fn expand_tools(requested: &[String]) -> Result<Vec<String>, String> {
         "skill",
         "http",
         "mcp_tools",
+        "react",
     ];
     let mut out: Vec<String> = Vec::new();
     for t in requested {
@@ -150,7 +151,7 @@ impl Tool for DelegateTool {
                     "wait": {"type": "boolean", "description": "start: wait for the report (default true)"},
                     "model": {"type": "string", "description": "start: model id for the sub-agent (default: yours)"},
                     "effort": {"type": "string", "enum": ["auto", "low", "medium", "high"], "description": "start: thinking effort (default: yours)"},
-                    "tools": {"type": "array", "items": {"type": "string"}, "description": "start: tools it may use: read_only (preset) or any of read, write, edit, bash, memory, skill, http, mcp_tools (all your MCP tools), mcp__<server> (one server's tools). Default: all"},
+                    "tools": {"type": "array", "items": {"type": "string"}, "description": "start: tools it may use: read_only (preset) or any of read, write, edit, bash, memory, skill, http, react, mcp_tools (all your MCP tools), mcp__<server> (one server's tools). Default: all"},
                     "id": {"type": "string", "description": "get / cancel: the run id"}
                 },
                 "required": ["action"]
@@ -278,8 +279,10 @@ mod mcp_tool_tests {
     fn mcp_tools_are_opt_in_when_narrowing() {
         let ro = expand_tools(&["read_only".into()]).unwrap();
         assert!(!ro.iter().any(|t| t.starts_with("mcp")));
+        assert!(!ro.contains(&"react".to_owned()));
         let all = expand_tools(&["all".into()]).unwrap();
         assert!(all.contains(&"mcp_tools".to_owned()));
+        assert!(all.contains(&"react".to_owned()));
         let one = expand_tools(&["read".into(), "mcp__github".into()]).unwrap();
         assert_eq!(one, ["read", "mcp__github"]);
         assert!(expand_tools(&["nonsense".into()]).is_err());
