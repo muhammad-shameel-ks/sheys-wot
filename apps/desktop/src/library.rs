@@ -85,6 +85,15 @@ pub struct MemoryState {
     /// resurrect) until the flush sends the op and clears the entry, or
     /// Undo cancels it and no op is ever sent.
     pub pending_forget: Vec<PendingForget>,
+    /// Master-detail selection (M3): the explicitly clicked fact id.
+    /// `None` (or an id no longer in the filtered list) resolves to the
+    /// first filtered fact — see `mem_resolved_selection`.
+    pub selected_fact: Option<i64>,
+    /// Segment counts snapshot from the last *unfiltered* (empty-query)
+    /// list reply, so search never shrinks the segment counts: search
+    /// filters the list, the counts always describe every loaded fact.
+    /// `[0; 4]` (never loaded unfiltered) falls back to counting `facts`.
+    pub counts_all: [usize; 4],
     /// Measured fact-row widths (fact id → laid-out row width in window
     /// points), fed by each row's `on_layout_tx` (B-D2). The 3-line
     /// clamp budgets against the measured width once reported; before
@@ -111,6 +120,8 @@ impl Default for MemoryState {
             load_failed: false,
             query: TextEdit::new(""),
             pending_forget: Vec::new(),
+            selected_fact: None,
+            counts_all: [0; 4],
             row_widths: HashMap::new(),
         }
     }
@@ -254,6 +265,95 @@ pub fn tick_memory(s: &mut State) {
         return;
     }
     flush_expired_pending_forgets(s, Instant::now());
+}
+
+/// Demo-only (M3 scenes): mark fact `id` pending-forgotten with a far
+/// deadline so proof frames show the forgotten row without the 5s undo
+/// window expiring mid-snap. Never called on live data paths.
+pub fn demo_mark_pending_forget(s: &mut State, id: i64) {
+    let bot = s.library.memory.loaded_bot.clone();
+    let fact = s.library.memory.facts.iter().find(|f| f.id == id).cloned();
+    if let Some(fact) = fact {
+        s.library
+            .memory
+            .pending_forget
+            .retain(|p| !(p.bot == bot && p.fact.id == id));
+        s.library.memory.pending_forget.push(PendingForget {
+            fact,
+            bot,
+            deadline: Instant::now() + Duration::from_secs(3600),
+        });
+    }
+}
+
+/// Undo a pending forget for the loaded wot (shared by the pinned
+/// undo bar, forgotten rows and the detail pane). Past the deadline
+/// the window is closed: flush the real op instead of pretending Undo
+/// still works; inside it, cancel the pending entry so no op is ever
+/// sent — "Kept", never "Restored".
+fn mem_do_undo(st: &mut State, fid: i64) {
+    let bot = st.library.memory.loaded_bot.clone();
+    let window_closed = st
+        .library
+        .memory
+        .pending_forget
+        .iter()
+        .any(|p| p.bot == bot && p.fact.id == fid && Instant::now() >= p.deadline);
+    if window_closed {
+        flush_expired_pending_forgets(st, Instant::now());
+    } else if cancel_undo(&mut st.library.memory.pending_forget, &bot, fid) {
+        st.library.memory.status = format!("Kept #{fid}.");
+    }
+}
+
+/// Share/unshare toggle (existing `move_memory` handler, shared by the
+/// detail actions): connected sends the op and re-lists; offline/demo
+/// flips the local row. Status is set before the re-list, as before.
+fn mem_do_share(st: &mut State, fid: i64, was_shared: bool) {
+    let bot = st.library.memory.loaded_bot.clone();
+    if bot.is_empty() {
+        return;
+    }
+    if st.connected {
+        let _ = send_op(
+            st,
+            serde_json::json!({
+                "type": "move_memory", "bot": bot, "id": fid,
+                "shared": !was_shared,
+            }),
+        );
+    } else if let Some(x) = st.library.memory.facts.iter_mut().find(|x| x.id == fid) {
+        x.shared = !was_shared;
+    }
+    st.library.memory.status = if was_shared {
+        format!("#{fid} is now private.")
+    } else {
+        format!("#{fid} is now shared with every wot.")
+    };
+    refresh_memory(st);
+}
+
+/// Forget (existing B-B1 handler): mark pending only — no
+/// `forget_memory` op is sent here, so Undo (pinned bar / row) cancels
+/// a real pending entry inside the undo window.
+fn mem_do_forget(st: &mut State, fid: i64) {
+    let bot = st.library.memory.loaded_bot.clone();
+    let snapshot = st
+        .library
+        .memory
+        .facts
+        .iter()
+        .find(|x| x.id == fid)
+        .cloned();
+    if let Some(fact) = snapshot {
+        mark_forget(
+            &mut st.library.memory.pending_forget,
+            fact,
+            bot,
+            Instant::now(),
+        );
+    }
+    st.library.memory.status = format!("Will forget #{fid} \u{2014} Undo keeps it.");
 }
 
 #[derive(Clone, Debug, Default)]
@@ -410,7 +510,16 @@ pub fn memory_on_open(s: &mut State) {
     // forgets (flush uses each entry's own bot, so do this before
     // `loaded_bot` switches to the newly displayed wot).
     flush_expired_pending_forgets(s, Instant::now());
-    s.library.memory.loaded_bot = s.display_bot();
+    let new_bot = s.display_bot();
+    let old_bot = s.library.memory.loaded_bot.clone();
+    // Per-wot ids collide across wots: a selection (or armed share
+    // confirm) from the previous wot must not carry into this one.
+    s.library.memory.selected_fact =
+        mem_selection_for_bot_change(s.library.memory.selected_fact, &old_bot, &new_bot);
+    if old_bot != new_bot {
+        s.expanded.retain(|k| !k.starts_with("memsharearm:"));
+    }
+    s.library.memory.loaded_bot = new_bot;
     s.library.memory.drafts_for_bot.clear();
     s.library.memory.block_drafts.clear();
     if !s.connected {
@@ -518,6 +627,11 @@ pub fn handle_memory(s: &mut State, msg: &Value) -> bool {
             m.stats_superseded = field_u32(&stats, "superseded");
             m.stats_messages = field_u32(&stats, "messages");
             m.stats_undigested = field_u32(&stats, "undigested");
+            // Unfiltered replies refresh the segment-count snapshot;
+            // search replies leave it alone (counts stay unfiltered).
+            if m.query.text.trim().is_empty() {
+                m.counts_all = memory_segment_counts(&m.facts);
+            }
             true
         }
         "dreamed" => {
@@ -632,7 +746,24 @@ fn seed_memory_demo(s: &mut State) {
     ];
     m.block_drafts = vec![TextEdit::new(user_text), TextEdit::new(memory_text)];
     m.drafts_for_bot = m.loaded_bot.clone();
+    // M3 demo seed: mixed kinds/shared/stars, one superseded (#9).
+    // Demo-only #14 is marked pending-forgotten by the memory-v3 scenes
+    // (`demo_mark_pending_forget`), never by this seed, so the plain
+    // demo page still shows it as a normal fact.
     m.facts = vec![
+        MemoryFact {
+            id: 12,
+            kind: "fact".into(),
+            text: "Pendel Arc launched on Thursday; launch emails get the most opens at 9 AM in Europe/Paris, so launches always land before the morning review.".into(),
+            tags: vec!["launch".into()],
+            importance: 5,
+            updated_at_ms: now - 5 * 3_600_000,
+            use_count: 12,
+            shared: true,
+            superseded_by: None,
+            source: Some("demo-launch".into()),
+            score: None,
+        },
         MemoryFact {
             id: 11,
             kind: "preference".into(),
@@ -644,20 +775,6 @@ fn seed_memory_demo(s: &mut State) {
             shared: false,
             superseded_by: None,
             source: Some("dream".into()),
-            score: None,
-        },
-        MemoryFact {
-            id: 12,
-            kind: "fact".into(),
-            text: "Pendel Arc launched on Thursday; launch emails get the most opens at 9 AM."
-                .into(),
-            tags: vec!["launch".into()],
-            importance: 5,
-            updated_at_ms: now - 5 * 3_600_000,
-            use_count: 12,
-            shared: true,
-            superseded_by: None,
-            source: Some("demo-launch".into()),
             score: None,
         },
         MemoryFact {
@@ -673,6 +790,19 @@ fn seed_memory_demo(s: &mut State) {
             source: None,
             score: None,
         },
+        MemoryFact {
+            id: 14,
+            kind: "episode".into(),
+            text: "Early subject lines leaned on superlatives and had to be rewritten plainly.".into(),
+            tags: vec!["launch".into()],
+            importance: 3,
+            updated_at_ms: now - 9 * 86_400_000,
+            use_count: 2,
+            shared: false,
+            superseded_by: None,
+            source: Some("demo-launch".into()),
+            score: None,
+        },
     ];
     m.history = vec![HistoryHit {
         session: "demo-launch".into(),
@@ -682,6 +812,7 @@ fn seed_memory_demo(s: &mut State) {
         ts_ms: 1,
     }];
     m.query.clear();
+    m.counts_all = memory_segment_counts(&m.facts);
     m.stats_active = 12;
     m.stats_superseded = 3;
     m.stats_messages = 480;
@@ -806,6 +937,15 @@ fn bot_chips(s: &State, prefix: &str, active: &str, memory: bool) -> El {
             active == b.id,
             move |st: &mut State| {
                 if is_memory {
+                    let old_bot = st.library.memory.loaded_bot.clone();
+                    st.library.memory.selected_fact = mem_selection_for_bot_change(
+                        st.library.memory.selected_fact,
+                        &old_bot,
+                        &id,
+                    );
+                    if old_bot != id {
+                        st.expanded.retain(|k| !k.starts_with("memsharearm:"));
+                    }
                     st.library.memory.loaded_bot = id.clone();
                     st.library.memory.drafts_for_bot.clear();
                     st.library.memory.block_drafts.clear();
@@ -859,27 +999,71 @@ fn fact_source_label(source: &Option<String>) -> String {
     }
 }
 
-/// Honest footer age from `updated_at_ms` (last-update time, never
-/// creation): short segment in the design's "2 d ago" style, or `None`
-/// for a missing/zero timestamp so nothing is faked. Pure: callers inject
-/// `now_ms` (the render site reads the system clock via `now_ms` below).
-fn fact_updated_label(updated_at_ms: i64, now_ms: i64) -> Option<String> {
+/// Short source word for row micro-meta (`dreamed` / `learned`);
+/// empty when the source was not recorded (honest omission).
+fn fact_source_short(source: &Option<String>) -> String {
+    match source.as_deref() {
+        Some("dream") => "dreamed".to_string(),
+        Some(_) => "learned".to_string(),
+        None => String::new(),
+    }
+}
+
+/// Bare age from `updated_at_ms` ("5 h ago", "2 d ago", "just now") —
+/// the detail meta value with no "updated" prefix duplication. `None`
+/// for a missing/zero timestamp so nothing is faked. Pure.
+fn fact_age_label(updated_at_ms: i64, now_ms: i64) -> Option<String> {
     if updated_at_ms <= 0 {
         return None;
     }
     let ago_ms = now_ms.saturating_sub(updated_at_ms);
     let label = if ago_ms < 60_000 {
-        "updated just now".to_string()
+        "just now".to_string()
     } else if ago_ms < 3_600_000 {
-        format!("updated {} m ago", ago_ms / 60_000)
+        format!("{} m ago", ago_ms / 60_000)
     } else if ago_ms < 86_400_000 {
-        format!("updated {} h ago", ago_ms / 3_600_000)
+        format!("{} h ago", ago_ms / 3_600_000)
     } else if ago_ms < 604_800_000 {
-        format!("updated {} d ago", ago_ms / 86_400_000)
+        format!("{} d ago", ago_ms / 86_400_000)
     } else {
-        format!("updated {} w ago", ago_ms / 604_800_000)
+        format!("{} w ago", ago_ms / 604_800_000)
     };
     Some(label)
+}
+
+/// Compact age for row micro-meta (`5h`, `2d`, `now`). Pure.
+fn fact_age_short(updated_at_ms: i64, now_ms: i64) -> Option<String> {
+    if updated_at_ms <= 0 {
+        return None;
+    }
+    let ago_ms = now_ms.saturating_sub(updated_at_ms);
+    let label = if ago_ms < 60_000 {
+        "now".to_string()
+    } else if ago_ms < 3_600_000 {
+        format!("{}m", ago_ms / 60_000)
+    } else if ago_ms < 86_400_000 {
+        format!("{}h", ago_ms / 3_600_000)
+    } else if ago_ms < 604_800_000 {
+        format!("{}d", ago_ms / 86_400_000)
+    } else {
+        format!("{}w", ago_ms / 604_800_000)
+    };
+    Some(label)
+}
+
+/// Row micro-meta in one glanceable string: `★4 · 2d · dreamed`.
+/// Parts are omitted honestly when unknown (no source, no timestamp).
+/// Pure: the caller injects `now_ms`.
+fn mem_row_meta(f: &MemoryFact, now_ms: i64) -> String {
+    let mut parts = vec![format!("\u{2605}{}", f.importance.min(5))];
+    if let Some(age) = fact_age_short(f.updated_at_ms, now_ms) {
+        parts.push(age);
+    }
+    let source = fact_source_short(&f.source);
+    if !source.is_empty() {
+        parts.push(source);
+    }
+    parts.join(" \u{b7} ")
 }
 
 /// System clock in epoch ms, read only at render call sites (mirrors the
@@ -938,17 +1122,32 @@ fn memory_clamp_width(s: &State, fid: i64) -> f32 {
     (MEM_PAGE_MAX_W - 2.0 * MEM_PAGE_PX).min(MEM_NARROW_TIER_W - 2.0 * MEM_PAGE_PX)
 }
 
-/// Manual 3-line clamp: char-budget cut at a word boundary (the budget
-/// itself is measured-width-derived, see `memory_clamp_width`).
-fn memory_clamp_chars(source: &str, max_chars: usize) -> String {
-    if source.chars().count() <= max_chars {
+/// Head+tail preview for long facts (M3 rows): the first `head_chars`
+/// (cut at a word boundary when one exists in the taken head) + "…" +
+/// the last `tail_chars` (started at a word boundary when the first
+/// space sits in its first half), so distinguishing tails ("opens at
+/// 9 AM") stay visible without clicking. Text that fits head+ellipsis+
+/// tail is returned unchanged. Pure.
+fn mem_head_tail_preview(source: &str, head_chars: usize, tail_chars: usize) -> String {
+    let head_n = head_chars.max(1);
+    let tail_n = tail_chars.max(1);
+    let total = source.chars().count();
+    if total <= head_n + 1 + tail_n {
         return source.to_string();
     }
-    let head: String = source.chars().take(max_chars).collect();
-    match head.rfind(' ') {
-        Some(at) => format!("{}\u{2026}", head[..at].trim_end()),
-        None => format!("{head}\u{2026}"),
-    }
+    let chars: Vec<char> = source.chars().collect();
+    let head_raw: String = chars[..head_n].iter().collect();
+    let head = match head_raw.rfind(' ') {
+        Some(at) if at > 0 => head_raw[..at].trim_end().to_string(),
+        _ => head_raw,
+    };
+    let tail_start = total - tail_n;
+    let tail_raw: String = chars[tail_start..].iter().collect();
+    let tail = match tail_raw.find(' ') {
+        Some(at) if at > 0 && at < tail_n / 2 => tail_raw[at + 1..].to_string(),
+        _ => tail_raw.trim_start().to_string(),
+    };
+    format!("{head}\u{2026}{tail}")
 }
 
 /// Word-span wrapping row (the main.rs `rich_text` mechanism): every word
@@ -1023,7 +1222,11 @@ fn mem_kind_icon(key: String, is_preference: bool, fg: &str) -> El {
 
 /// Small neutral kind chip: drawn icon + word. Fact on SURFACE2/TEXT2;
 /// Preference one surface step up (BUBBLE_BOT/TEXT) — no hue per kind.
-fn mem_kind_chip(key: String, kind_label: &str, forgotten: bool) -> El {
+/// Sizing (user-reported crowding fix): the old h24/px8 chip squeezed
+/// "Preference" against its border; the standard chip is now min-height
+/// 28, px 12, gap 8, radius 14, and the detail pane uses the same
+/// component at 32px tall (radius 16).
+fn mem_kind_chip_sized(key: String, kind_label: &str, forgotten: bool, height: f32) -> El {
     let is_preference = kind_label == "Preference";
     let (fill, line, glyph_fg, word_fg) = if forgotten {
         (SURFACE, BORDER, MUTED, MUTED)
@@ -1035,11 +1238,12 @@ fn mem_kind_chip(key: String, kind_label: &str, forgotten: bool) -> El {
     let icon_key = format!("{key}-icon");
     row()
         .key(key)
-        .h(24.0)
-        .px(8.0)
-        .gap(6.0)
+        .h(height)
+        .min_h(height)
+        .px(12.0)
+        .gap(8.0)
         .center_y()
-        .radius(12.0)
+        .radius(height / 2.0)
         .fill(c(fill))
         .border(1.0, c(line))
         .child(mem_kind_icon(icon_key, is_preference, glyph_fg))
@@ -1050,6 +1254,30 @@ fn mem_kind_chip(key: String, kind_label: &str, forgotten: bool) -> El {
                 .color(c(word_fg))
                 .shrink(),
         )
+}
+
+/// Standard 28px kind chip.
+fn mem_kind_chip(key: String, kind_label: &str, forgotten: bool) -> El {
+    mem_kind_chip_sized(key, kind_label, forgotten, 28.0)
+}
+
+/// Large 32px kind chip for the detail pane header.
+fn mem_kind_chip_large(key: String, kind_label: &str, forgotten: bool) -> El {
+    mem_kind_chip_sized(key, kind_label, forgotten, 32.0)
+}
+
+/// Title-case kind word ("fact" -> "Fact", empty -> "Fact"), the one
+/// naming style for chips, rows and meta.
+fn mem_kind_label(kind: &str) -> String {
+    let mut label = if kind.is_empty() {
+        "Fact".to_string()
+    } else {
+        kind.to_string()
+    };
+    if let Some(first) = label.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    label
 }
 
 /// Importance stars as labelled data: filled in TEXT2, empty in TEXT3.
@@ -1167,55 +1395,47 @@ fn mem_section_label(key: &str, label: &str) -> El {
         .color(c(MUTED))
 }
 
-const MEM_REVEAL_PREFIX: &str = "memreveal:";
-
-/// B12 group reveal: the row is a kit hover group (`hover_group` on
-/// `fact/{id}`), so pointer-over-row — or keyboard focus landing inside
-/// it, which lights the group the same way (`:is(:hover,
-/// :has(:focus-visible))`) — fades share/Forget in via `group_opacity`
-/// + `group_motion` (150ms; see `mem_reveal_fade`).
-///
-/// A press-revealed row renders its actions at full opacity instead, no
-/// fade group.
-///
-/// B12 press-reveal state (the tap fallback): while the user has pressed
-/// a row, exactly its `memreveal:` key is present (exclusive, like moving
-/// focus between rows); before any press, the first shown row starts
-/// revealed. Pressing the meta line (`fact-meta/{id}`) or body
-/// (`fact-text/{id}`) toggles it in the real page (B-C4: the revealed
-/// state is capturable by tapping a row, no specimen). Show all/less and
-/// Undo stay pinned in both states.
-fn mem_reveal_fade(action: El, revealed: bool) -> El {
-    if revealed {
-        action
-    } else {
-        // Kit-native group fade (B12): rest transparent, full opacity
-        // while the row's hover group is lit by pointer or focus.
-        // 150ms ease is the kit's own group-fade example curve; opacity
-        // tracks reduce under Reduce Motion in the Rune classes.
-        let fade = Curve::tween(0.15, Easing::EASE_IN_OUT);
-        action.group_opacity(0.0, 1.0).group_motion(fade, fade)
-    }
-}
-fn mem_revealed(s: &State, id: i64, is_first: bool) -> bool {
-    let any = s.expanded.iter().any(|k| k.starts_with(MEM_REVEAL_PREFIX));
-    if any {
-        s.expanded.contains(&format!("{MEM_REVEAL_PREFIX}{id}"))
-    } else {
-        is_first
-    }
+/// One detail-pane meta cell: muted 13px label above its value.
+/// Values are built by the caller (text, stars, …) so each cell keeps
+/// its own a11y label.
+fn mem_meta_item(key: &str, label: &str, value: El) -> El {
+    col()
+        .key(key.to_string())
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(label.to_string())
+                .key(format!("{key}-label"))
+                .font(body(13.0, 600.0))
+                .color(c(MUTED))
+                .shrink(),
+        )
+        .child(value)
 }
 
-fn mem_toggle_reveal(st: &mut State, id: i64, is_first: bool) {
-    let now_revealed = mem_revealed(st, id, is_first);
-    st.expanded.retain(|k| !k.starts_with(MEM_REVEAL_PREFIX));
-    if now_revealed {
-        // Explicit "none revealed" sentinel: without it, clearing every
-        // key would fall back to the first-row default on the next frame.
-        st.expanded.insert(format!("{MEM_REVEAL_PREFIX}none"));
+/// Visibility as a word in semibold body text, never a green pill
+/// (design §3): "Shared" or "Private" on EVERY row at a glance —
+/// including forgotten rows (muted there, but never suppressed).
+fn mem_visibility_word(key: String, shared: bool, forgotten: bool) -> El {
+    let (word, fg, label) = if forgotten {
+        if shared {
+            ("Shared", MUTED, "Shared with every wot")
+        } else {
+            ("Private", MUTED, "Private")
+        }
+    } else if shared {
+        ("Shared", TEXT2, "Shared with every wot")
     } else {
-        st.expanded.insert(format!("{MEM_REVEAL_PREFIX}{id}"));
-    }
+        ("Private", TEXT3, "Private")
+    };
+    text(word.to_string())
+        .key(key)
+        .label(label.to_string())
+        .font(body(13.0, 600.0))
+        .color(c(fg))
+        .shrink()
 }
 
 /// Selected filter segment; no `memseg:` key means All facts (default).
@@ -1240,6 +1460,97 @@ fn memory_fact_matches(segment: &str, kind: &str, shared: bool) -> bool {
         "shared" => shared,
         _ => true,
     }
+}
+
+/// Segment counts over the loaded facts, in segment order
+/// (all, facts, preferences, shared) for the segmented row labels.
+fn memory_segment_counts(facts: &[MemoryFact]) -> [usize; 4] {
+    let mut counts = [0usize; 4];
+    for f in facts {
+        counts[0] += 1;
+        if f.kind == "preference" {
+            counts[2] += 1;
+        } else {
+            counts[1] += 1;
+        }
+        if f.shared {
+            counts[3] += 1;
+        }
+    }
+    counts
+}
+
+/// Master-detail selection fallback (pure): the explicitly selected id
+/// when it is still in the filtered list (an explicit click wins even
+/// on a superseded/forgotten fact — the user asked for it), else the
+/// first ACTIVE filtered fact (not superseded, not pending-forgotten),
+/// else the first filtered fact, else `None`. Entries are
+/// `(id, superseded, forgotten)`. Derived at render time, so changing
+/// the filter/search never leaves a stale selection pointing at a fact
+/// that is not shown, and the default never lands on a dead fact when
+/// a live one is listed.
+fn mem_resolved_selection(selected: Option<i64>, filtered: &[(i64, bool, bool)]) -> Option<i64> {
+    if let Some(id) = selected {
+        if filtered.iter().any(|(fid, _, _)| *fid == id) {
+            return Some(id);
+        }
+    }
+    filtered
+        .iter()
+        .find(|(_, superseded, forgotten)| !superseded && !forgotten)
+        .map(|(fid, _, _)| *fid)
+        .or_else(|| filtered.first().map(|(fid, _, _)| *fid))
+}
+
+/// Selection on a bot switch (pure): ids are per-wot rows, so a
+/// selection from the previous wot must never carry over (it would
+/// collide with an unrelated fact id on the new wot).
+fn mem_selection_for_bot_change(
+    selected: Option<i64>,
+    old_bot: &str,
+    new_bot: &str,
+) -> Option<i64> {
+    if old_bot == new_bot { selected } else { None }
+}
+
+/// Whole seconds left in the undo window, rounded up (a sub-second
+/// remainder still reads as a second to undo). Pure.
+fn mem_countdown_secs(deadline: Instant, now: Instant) -> u64 {
+    let remaining = deadline.saturating_duration_since(now);
+    remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
+}
+
+/// Short countdown label for the pinned undo bar (`5s`, `2m`, `1h` —
+/// the hour form only shows for far demo deadlines; the real window
+/// is seconds). Pure.
+fn mem_countdown_label(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h", secs / 3600)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// The pending forget expiring soonest for `bot` (drives the pinned
+/// undo bar). Pure.
+fn mem_soonest_pending<'a>(pending: &'a [PendingForget], bot: &str) -> Option<&'a PendingForget> {
+    pending
+        .iter()
+        .filter(|p| p.bot == bot)
+        .min_by_key(|p| p.deadline)
+}
+
+/// Select a fact and reset the segment filter to All, so jumps
+/// (Related / Superseded-by) land on a visible row even when the
+/// current segment would hide the target.
+fn mem_select_fact(st: &mut State, id: i64) {
+    st.library.memory.selected_fact = Some(id);
+    for other in ["all", "facts", "preferences", "shared"] {
+        st.expanded.remove(&format!("memseg:{other}"));
+    }
+    st.expanded.insert("memseg:all".to_string());
 }
 
 /// Segmented kind filter: full-width neutral track, equal segments, one
@@ -1314,6 +1625,17 @@ fn memory_segmented(s: &State) -> El {
                 .h(28.0),
         );
     }
+    // Counts describe ALL loaded facts (last unfiltered snapshot when
+    // present); an active search filters the list, never the counts.
+    let counts = if s.library.memory.counts_all[0] > 0 {
+        s.library.memory.counts_all
+    } else {
+        memory_segment_counts(&s.library.memory.facts)
+    };
+    let label_all = format!("All facts \u{b7} {}", counts[0]);
+    let label_facts = format!("Facts \u{b7} {}", counts[1]);
+    let label_prefs = format!("Preferences \u{b7} {}", counts[2]);
+    let label_shared = format!("Shared \u{b7} {}", counts[3]);
     let label_row = row()
         .key("memory-filter-labels")
         .w_full()
@@ -1321,14 +1643,14 @@ fn memory_segmented(s: &State) -> El {
         .px(4.0)
         .gap(4.0)
         .center_y()
-        .child(seg("memory-filter-all", "all", "All facts"))
-        .child(seg("memory-filter-facts", "facts", "Facts"))
+        .child(seg("memory-filter-all", "all", &label_all))
+        .child(seg("memory-filter-facts", "facts", &label_facts))
         .child(seg(
             "memory-filter-preferences",
             "preferences",
-            "Preferences",
+            &label_prefs,
         ))
-        .child(seg("memory-filter-shared", "shared", "Shared"));
+        .child(seg("memory-filter-shared", "shared", &label_shared));
     el().key("memory-filter")
         .w_full()
         .h(36.0)
@@ -1340,305 +1662,110 @@ fn memory_segmented(s: &State) -> El {
         .child(label_row.absolute(0.0, 0.0))
 }
 
-/// One Memory B fact row over live `MemoryFact` data: meta line (kind
-/// chip · stars · #id · Shared · #tags), body 14px clamped to 3 lines
-/// against the row's measured width (B-D2), bottom line
-/// (recalled/learned left, actions right). Share and Forget fade in on
-/// row hover/focus-within (B12 group reveal; press meta/body keeps the
-/// row pinned revealed as the tap fallback); Show all/less stays pinned
-/// whenever the row can expand; a forgotten row keeps its body muted
-/// with Forgotten + Undo pinned on the bottom line.
-fn fact_row(s: &State, f: &MemoryFact, idx: usize, is_first: bool) -> El {
+/// Compact selectable memory row (M3 left pane, ~340px) built for
+/// list-glance: top line is the 28px kind chip + an explicit visibility
+/// word (Shared/Private on EVERY row, forgotten included) + #id; then
+/// a 3-line head+tail preview so distinguishing tails stay visible;
+/// then a micro-meta line (`★4 · 2d · dreamed`, SR label "Importance
+/// 4 of 5") with tags and any superseded state. A pending-forgotten
+/// row adds an always-visible Forgotten tag + Undo (never hover-only).
+/// Clicking the row selects the fact (`selected_fact`).
+fn mem_row(s: &State, f: &MemoryFact, idx: usize, selected: bool) -> El {
     let fid = f.id;
     let superseded = f.superseded_by.is_some();
-    // B-B1: "forgotten" is a pending local mark only — the op has not
-    // been sent yet and Undo (`cancel_undo`) cancels it for real.
     let forgotten = is_pending_forget(s, fid);
-    let revealed = mem_revealed(s, fid, is_first);
-    let showall_key = format!("memshow:{fid}");
-    let expanded_toggled = s.expanded.contains(&showall_key);
-    let style = body(14.0, 400.0);
-    let clamp_w = memory_clamp_width(s, fid);
-    let clamped = memory_clamp_chars(&f.text, memory_clamp_budget_chars(clamp_w, 14.0));
-    let is_clamped = clamped.chars().count() < f.text.chars().count();
-    let shown = if expanded_toggled || !is_clamped {
-        f.text.clone()
-    } else {
-        clamped
-    };
-    let meta_dim = if forgotten { c(MUTED) } else { c(TEXT3) };
-    // One naming style everywhere: kinds are title case like headings.
-    let mut kind_label = if f.kind.is_empty() {
-        "Fact".to_string()
-    } else {
-        f.kind.clone()
-    };
-    if let Some(first) = kind_label.get_mut(0..1) {
-        first.make_ascii_uppercase();
-    }
+    let kind_label = mem_kind_label(&f.kind);
+    // 3-line preview budget from the measured row width (capped at the
+    // 340px pane's text width so the tier fallback cannot overfill),
+    // rendered head+tail: ~budget-41 head chars + "…" + 40 tail chars.
+    let clamp_w = memory_clamp_width(s, fid).min(300.0);
+    let budget_3line = memory_clamp_budget_chars(clamp_w, 13.0).max(3);
+    let tail_n = 40.min(budget_3line / 3).max(1);
+    let head_n = budget_3line.saturating_sub(tail_n + 1).max(1);
+    let preview = mem_head_tail_preview(&f.text, head_n, tail_n);
 
-    let seg = |key: String, txt: String, fg: Color, wt: f32| {
-        text(txt).key(key).font(body(13.0, wt)).color(fg).shrink()
-    };
-    let sep = |key: String| seg(key, " \u{b7} ".to_string(), meta_dim, 400.0);
-
-    // Pressing the meta line toggles this row's pinned revealed state
-    // (the tap fallback under the hover/focus group reveal; see
-    // `mem_revealed`).
-    let mut meta = row()
-        .key(format!("fact-meta/{fid}"))
+    let mut top = row()
+        .key(format!("memrow-top/{fid}"))
         .w_full()
-        .flex_wrap()
-        .gap(0.0)
+        .gap(8.0)
         .center_y()
-        .on_press(move |st: &mut State| mem_toggle_reveal(st, fid, is_first))
         .child(mem_kind_chip(
-            format!("fact-kind/{fid}"),
+            format!("memrow-kind/{fid}"),
             &kind_label,
             forgotten,
         ))
-        .child(sep(format!("fact-sep1/{fid}")))
-        .child(mem_stars(
-            format!("fact-stars/{fid}"),
-            f.importance,
+        .child(mem_visibility_word(
+            format!("memrow-vis/{fid}"),
+            f.shared,
             forgotten,
-        ))
-        .child(sep(format!("fact-sep2/{fid}")))
-        .child(seg(
-            format!("fact-id/{fid}"),
-            format!("#{fid}"),
-            meta_dim,
-            400.0,
         ));
-    // "Shared" is a word in TEXT2 semibold, never green. A forgotten row
-    // says "Forgotten" once, on its bottom line.
-    if !forgotten && f.shared {
-        meta = meta.child(sep(format!("fact-sep3/{fid}"))).child(seg(
-            format!("fact-shared/{fid}"),
-            "Shared".to_string(),
-            c(TEXT2),
-            600.0,
-        ));
-    }
-    if superseded {
-        meta = meta
-            .child(sep(format!("fact-superseded-sep/{fid}")))
-            .child(seg(
-                format!("fact-superseded/{fid}"),
-                "superseded".to_string(),
-                meta_dim,
-                400.0,
-            ));
-    }
-    if !f.tags.is_empty() {
-        meta = meta.child(sep(format!("fact-sep-tags/{fid}")));
-        for (ti, tag) in f.tags.iter().enumerate() {
-            if ti > 0 {
-                meta = meta.child(seg(
-                    format!("fact-tagsep/{fid}/{ti}"),
-                    " ".to_string(),
-                    meta_dim,
-                    400.0,
-                ));
-            }
-            meta = meta.child(seg(
-                format!("fact-tag/{fid}/{ti}"),
-                format!("#{tag}"),
-                meta_dim,
-                400.0,
-            ));
-        }
-    }
+    top = top
+        .child(el().key(format!("memrow-spacer/{fid}")).grow(1.0))
+        .child(
+            text(format!("#{fid}"))
+                .key(format!("memrow-id/{fid}"))
+                .font(body(13.0, 400.0))
+                .color(c(MUTED))
+                .shrink(),
+        );
 
-    // Bottom line, two clusters: recalled/learned left, actions right
-    // after a flexible spacer. Inside the cluster the gap is 8px, with
-    // one extra 8px spacer before Forget; Show all/less is pinned at
-    // the cluster's right edge in both reveal states.
-    let mut bottom = row()
-        .key(format!("fact-bottom/{fid}"))
+    let mut micro = row()
+        .key(format!("memrow-micro/{fid}"))
         .w_full()
-        .flex_wrap()
         .gap(8.0)
         .center_y()
-        .transition(enter_snap());
-    if forgotten {
-        // The fact prints once, muted, in the body above; this line is
-        // only "Forgotten" + Undo. Undo is a neutral raised pill. The
-        // forget is still only pending here (B-B1): Undo cancels the
-        // pending entry and no op ever goes out, so "Kept" is the truth
-        // (the old code had already sent `forget_memory` and then lied
-        // with a `remember_memory` "restore" the next list dropped).
-        bottom = bottom
-            .child(
-                text("Forgotten")
-                    .key(format!("fact-forgotten/{fid}"))
-                    .font(body(13.0, 600.0))
-                    .color(c(MUTED))
-                    .shrink(),
-            )
-            .child(el().key(format!("fact-undo-spacer/{fid}")).grow(1.0))
-            .child(mem_action(
-                format!("fact-undo/{fid}"),
-                "Undo",
-                c(TEXT),
-                true,
-                move |st: &mut State| {
-                    let bot = st.library.memory.loaded_bot.clone();
-                    // Past the deadline the window is closed: flush the
-                    // real op instead of pretending Undo still works.
-                    let window_closed =
-                        st.library.memory.pending_forget.iter().any(|p| {
-                            p.bot == bot && p.fact.id == fid && Instant::now() >= p.deadline
-                        });
-                    if window_closed {
-                        flush_expired_pending_forgets(st, Instant::now());
-                    } else if cancel_undo(&mut st.library.memory.pending_forget, &bot, fid) {
-                        // Nothing was ever sent, so the fact was never
-                        // forgotten — "Kept", never "Restored".
-                        st.library.memory.status = format!("Kept #{fid}.");
-                    }
-                },
-            ));
-    } else {
-        let mut left_parts: Vec<String> = vec![format!("recalled \u{d7}{}", f.use_count)];
-        let source = fact_source_label(&f.source);
-        left_parts.push(if source.is_empty() {
-            "learned".to_string()
-        } else {
-            source
-        });
-        if let Some(updated) = fact_updated_label(f.updated_at_ms, now_ms()) {
-            left_parts.push(updated);
-        }
-        if let Some(by) = f.superseded_by {
-            left_parts.push(format!("replaced by #{by}"));
-        }
-        let mut actions = row().key(format!("fact-actions/{fid}")).gap(8.0).center_y();
-        if !superseded {
-            // Share/Forget always render (B12): unrevealed rows fade
-            // them to transparent through the row's hover group (see
-            // `mem_reveal_fade`); a press-revealed row keeps them at
-            // full opacity. Share sends `move_memory` now and re-lists;
-            // Forget only marks the row pending (B-B1) — the
-            // `forget_memory` op is deferred behind the undo window and
-            // sent by `flush_expired_pending_forgets` at expiry.
-            let was_shared = f.shared;
-            actions = actions
-                .child(mem_reveal_fade(
-                    mem_action(
-                        format!("fact-share/{fid}"),
-                        if was_shared {
-                            "Make private"
-                        } else {
-                            "Make shared"
-                        },
-                        c(TEXT2),
-                        false,
-                        move |st: &mut State| {
-                            let bot = st.library.memory.loaded_bot.clone();
-                            if bot.is_empty() {
-                                return;
-                            }
-                            if st.connected {
-                                let _ = send_op(
-                                    st,
-                                    serde_json::json!({
-                                        "type": "move_memory", "bot": bot, "id": fid,
-                                        "shared": !was_shared,
-                                    }),
-                                );
-                            } else if let Some(x) =
-                                st.library.memory.facts.iter_mut().find(|x| x.id == fid)
-                            {
-                                x.shared = !was_shared;
-                            }
-                            st.library.memory.status = if was_shared {
-                                format!("#{fid} is now private.")
-                            } else {
-                                format!("#{fid} is now shared with every wot.")
-                            };
-                            refresh_memory(st);
-                        },
-                    ),
-                    revealed,
-                ))
-                .child(el().key(format!("fact-share-gap/{fid}")).w(8.0))
-                .child(mem_reveal_fade(
-                    mem_action(
-                        format!("fact-forget/{fid}"),
-                        "Forget",
-                        c(TEXT3),
-                        false,
-                        move |st: &mut State| {
-                            // B-B1: defer the op. Mark pending only — no
-                            // `forget_memory` is sent here, so Undo cancels a
-                            // real pending entry. The snapshot is taken from
-                            // the loaded rows at press time.
-                            let bot = st.library.memory.loaded_bot.clone();
-                            let snapshot = st
-                                .library
-                                .memory
-                                .facts
-                                .iter()
-                                .find(|x| x.id == fid)
-                                .cloned();
-                            if let Some(fact) = snapshot {
-                                mark_forget(
-                                    &mut st.library.memory.pending_forget,
-                                    fact,
-                                    bot,
-                                    Instant::now(),
-                                );
-                            }
-                            st.library.memory.status =
-                                format!("Will forget #{fid} \u{2014} Undo keeps it.");
-                        },
-                    ),
-                    revealed,
-                ));
-        }
-        if is_clamped || expanded_toggled {
-            let showall_toggle = showall_key.clone();
-            actions = actions.child(mem_action(
-                format!("fact-showtoggle/{fid}"),
-                if expanded_toggled {
-                    "Show less"
-                } else {
-                    "Show all"
-                },
-                c(TEXT3),
-                false,
-                move |st: &mut State| toggle_key(st, &showall_toggle),
-            ));
-        }
-        bottom = bottom
-            .child(
-                text(left_parts.join(" \u{b7} "))
-                    .key(format!("fact-used/{fid}"))
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT3))
-                    .shrink(),
-            )
-            .child(el().key(format!("fact-actions-spacer/{fid}")).grow(1.0))
-            .child(actions);
+        .child(
+            text(mem_row_meta(f, now_ms()))
+                .key(format!("memrow-meta/{fid}"))
+                .label(format!("Importance {} of 5", f.importance.min(5)))
+                .font(body(13.0, 400.0))
+                .color(if forgotten { c(MUTED) } else { c(TEXT3) })
+                .shrink(),
+        );
+    if superseded {
+        micro = micro.child(
+            text("superseded".to_string())
+                .key(format!("memrow-superseded/{fid}"))
+                .font(body(13.0, 400.0))
+                .color(c(MUTED))
+                .shrink(),
+        );
+    }
+    micro = micro.child(el().key(format!("memrow-micro-spacer/{fid}")).grow(1.0));
+    if !f.tags.is_empty() {
+        let tags = f
+            .tags
+            .iter()
+            .map(|t| format!("#{t}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        micro = micro.child(
+            text(tags)
+                .key(format!("memrow-tags/{fid}"))
+                .font(body(13.0, 400.0))
+                .color(c(MUTED))
+                .shrink(),
+        );
     }
 
-    // The body press toggles the pinned reveal too (same exclusive
-    // toggle as the meta press; tap fallback under the hover/focus
-    // group reveal); bottom-line buttons keep their own presses.
-    // REFLOW so Show all/less height changes animate instead of jumping.
-    let mut row_el = col()
-        .key(format!("fact/{fid}"))
+    let mut col_el = col()
+        .key(format!("memrow/{fid}"))
+        .role("button")
+        .label(format!("Select fact #{fid}"))
         .w_full()
-        .py(12.0)
-        .gap(8.0)
-        // B12: pointer over the row — or keyboard focus landing inside
-        // it — lights this hover group, fading share/Forget in (see
-        // `mem_reveal_fade`). Paint-only tracking; takes no presses.
-        .hover_group()
-        // B-D2: report the row's laid-out width so the clamp budgets
-        // against the real row width. Unchanged widths (scroll moves
-        // included) are live-only: no view re-run, no clamp churn.
+        .px(12.0)
+        .py(10.0)
+        .gap(6.0)
+        .radius(10.0)
+        .hover_fill(c(SURFACE2))
+        .press_scale(0.99)
+        .motion(motion::SNAP)
+        .transition(enter_snap())
+        .enter_in_instant()
+        .enter_delay(idx as f32 * 0.03)
+        .on_press(move |st: &mut State| {
+            st.library.memory.selected_fact = Some(fid);
+        })
         .on_layout_tx(move |st: &mut State, rect: [f32; 4], tx: &mut Tx| {
             let w = rect[2];
             let old = st.library.memory.row_widths.get(&fid).copied();
@@ -1649,34 +1776,416 @@ fn fact_row(s: &State, f: &MemoryFact, idx: usize, is_first: bool) -> El {
                 }
             }
         })
-        .motion(motion::REFLOW)
+        .child(top)
+        .child(mem_wrap_text(
+            format!("memrow-text/{fid}"),
+            &preview,
+            if forgotten {
+                c(MUTED)
+            } else if superseded {
+                c(TEXT3)
+            } else {
+                c(TEXT2)
+            },
+            body(13.0, 400.0),
+            false,
+        ))
+        .child(micro);
+
+    if forgotten {
+        col_el = col_el.child(
+            row()
+                .key(format!("memrow-forgotline/{fid}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Forgotten".to_string())
+                        .key(format!("memrow-forgotten/{fid}"))
+                        .font(body(13.0, 600.0))
+                        .color(c(MUTED))
+                        .shrink(),
+                )
+                .child(el().key(format!("memrow-forgot-spacer/{fid}")).grow(1.0))
+                .child(mem_action(
+                    format!("memrow-undo/{fid}"),
+                    "Undo",
+                    c(TEXT),
+                    true,
+                    move |st: &mut State| mem_do_undo(st, fid),
+                )),
+        );
+    }
+    if selected {
+        col_el = col_el.fill(c(SURFACE2)).border(1.0, c(BORDER2));
+    } else {
+        col_el = col_el.fill(c(SURFACE));
+    }
+    col_el
+}
+
+/// Ids of facts sharing at least one tag with `f` (excluding itself),
+/// in list order — the detail pane's Related section. Pure.
+fn mem_related_ids(facts: &[MemoryFact], f: &MemoryFact) -> Vec<i64> {
+    if f.tags.is_empty() {
+        return Vec::new();
+    }
+    facts
+        .iter()
+        .filter(|other| other.id != f.id && other.tags.iter().any(|t| f.tags.contains(t)))
+        .map(|other| other.id)
+        .collect()
+}
+
+/// Right-hand detail pane for the selected fact (M3): large kind chip
+/// header (the chip says the kind — no duplicated Kind meta or
+/// visibility word), full content, bare-valued meta grid, a Related
+/// section (tag-sharing facts, clickable), a clickable Superseded-by
+/// jump when present, provenance, and the real action row. Sharing
+/// arms an inline confirm first; Forget goes through the deferred
+/// pending-forget (Undo lives in the pinned bar + on the row).
+/// Superseded facts keep their honest note + jump and no actions.
+fn mem_detail_pane(s: &State, f: &MemoryFact) -> El {
+    let fid = f.id;
+    let superseded = f.superseded_by.is_some();
+    let forgotten = is_pending_forget(s, fid);
+    let kind_label = mem_kind_label(&f.kind);
+    let bot = effective_bot(&s.library.memory.loaded_bot, s);
+
+    let meta_text = |key: String, txt: String, fg: &str, wt: f32| {
+        text(txt)
+            .key(key)
+            .font(body(13.0, wt))
+            .color(c(fg))
+            .shrink()
+    };
+
+    let head = row()
+        .key(format!("memdetail-head/{fid}"))
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(mem_kind_chip_large(
+            format!("memdetail-kind/{fid}"),
+            &kind_label,
+            forgotten,
+        ))
+        .child(el().key(format!("memdetail-spacer/{fid}")).grow(1.0))
+        .child(
+            text(format!("#{fid}"))
+                .key(format!("memdetail-id/{fid}"))
+                .font(body(13.0, 400.0))
+                .color(c(MUTED))
+                .shrink(),
+        );
+
+    let mut pane = col()
+        .key(format!("memdetail/{fid}"))
+        .w_full()
+        .px(16.0)
+        .py(16.0)
+        .gap(8.0)
+        .motion(motion::SNAP)
         .transition(enter_snap())
         .enter_in_instant()
-        .enter_delay(idx as f32 * 0.03)
-        .child(meta)
-        .child(
-            mem_wrap_text(
-                format!("fact-text/{fid}"),
-                &shown,
-                if forgotten {
-                    c(MUTED)
-                } else if superseded {
-                    c(TEXT3)
-                } else {
-                    c(TEXT)
-                },
-                style,
+        .child(head)
+        .child(mem_wrap_text(
+            format!("memdetail-text/{fid}"),
+            &f.text,
+            if forgotten {
+                c(MUTED)
+            } else if superseded {
+                c(TEXT3)
+            } else {
+                c(TEXT)
+            },
+            body(14.0, 400.0),
+            false,
+        ));
+
+    if superseded {
+        if let Some(by) = f.superseded_by {
+            pane = pane.child(mem_wrap_text(
+                format!("memdetail-superseded-note/{fid}"),
+                &format!(
+                    "Superseded \u{2014} replaced by #{by}. This is the old wording, kept for the record; it takes no actions."
+                ),
+                c(MUTED),
+                body(13.0, 400.0),
                 false,
-            )
-            .on_press(move |st: &mut State| mem_toggle_reveal(st, fid, is_first)),
-        )
-        .child(bottom);
-    // Revealed row: one surface step so focus-within reads at a glance;
-    // hidden rows keep the borderless hairline anatomy.
-    if revealed && !forgotten {
-        row_el = row_el.fill(c(SURFACE)).radius(10.0);
+            ));
+            pane = pane.child(
+                el().key(format!("memdetail-superseded-jump/{fid}"))
+                    .role("button")
+                    .label(format!("View fact #{by}"))
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .hover_fill(c(SURFACE2))
+                    .press_scale(0.99)
+                    .motion(motion::SNAP)
+                    .on_press(move |st: &mut State| mem_select_fact(st, by))
+                    .child(
+                        text(format!("Superseded by \u{2192} #{by}"))
+                            .key(format!("memdetail-superseded-jump-text/{fid}"))
+                            .font(body(13.0, 600.0))
+                            .color(c(TEXT2))
+                            .shrink(),
+                    ),
+            );
+        }
     }
-    row_el
+    if forgotten {
+        pane = pane.child(mem_wrap_text(
+            format!("memdetail-forgotten-note/{fid}"),
+            "Forgotten \u{2014} Undo keeps it; nothing has been sent yet.",
+            c(MUTED),
+            body(13.0, 400.0),
+            false,
+        ));
+    }
+
+    let source = fact_source_label(&f.source);
+    let importance_value = row()
+        .key(format!("memdetail-importance/{fid}"))
+        .gap(8.0)
+        .center_y()
+        .child(mem_stars(
+            format!("memdetail-stars/{fid}"),
+            f.importance,
+            forgotten,
+        ))
+        .child(meta_text(
+            format!("memdetail-importance-n/{fid}"),
+            format!("{} of 5", f.importance.min(5)),
+            MUTED,
+            400.0,
+        ));
+    let visibility = if f.shared {
+        "All wots can use this".to_string()
+    } else {
+        format!("Private to @{bot}")
+    };
+    let tags_value = if f.tags.is_empty() {
+        None
+    } else {
+        Some(
+            f.tags
+                .iter()
+                .map(|t| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join(" \u{b7} "),
+        )
+    };
+    let grid = col()
+        .key(format!("memdetail-meta/{fid}"))
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .key(format!("memdetail-meta-row1/{fid}"))
+                .w_full()
+                .gap(16.0)
+                .child(mem_meta_item(
+                    &format!("memdetail-meta-visibility/{fid}"),
+                    "Visibility",
+                    meta_text(
+                        format!("memdetail-meta-visibility-v/{fid}"),
+                        visibility,
+                        TEXT2,
+                        400.0,
+                    ),
+                ))
+                .child(mem_meta_item(
+                    &format!("memdetail-meta-importance/{fid}"),
+                    "Importance",
+                    importance_value,
+                )),
+        )
+        .child(
+            row()
+                .key(format!("memdetail-meta-row2/{fid}"))
+                .w_full()
+                .gap(16.0)
+                .child(mem_meta_item(
+                    &format!("memdetail-meta-source/{fid}"),
+                    "Source",
+                    meta_text(
+                        format!("memdetail-meta-source-v/{fid}"),
+                        if source.is_empty() {
+                            "\u{2014}".to_string()
+                        } else {
+                            source
+                        },
+                        TEXT2,
+                        400.0,
+                    ),
+                ))
+                .child(mem_meta_item(
+                    &format!("memdetail-meta-updated/{fid}"),
+                    "Updated",
+                    meta_text(
+                        format!("memdetail-meta-updated-v/{fid}"),
+                        fact_age_label(f.updated_at_ms, now_ms())
+                            .unwrap_or_else(|| "\u{2014}".to_string()),
+                        TEXT2,
+                        400.0,
+                    ),
+                )),
+        )
+        .child(
+            row()
+                .key(format!("memdetail-meta-row3/{fid}"))
+                .w_full()
+                .gap(16.0)
+                .child(mem_meta_item(
+                    &format!("memdetail-meta-recalled/{fid}"),
+                    "Recalled",
+                    meta_text(
+                        format!("memdetail-meta-recalled-v/{fid}"),
+                        format!("\u{d7}{}", f.use_count),
+                        TEXT2,
+                        400.0,
+                    ),
+                ))
+                .child(match &tags_value {
+                    Some(tags) => mem_meta_item(
+                        &format!("memdetail-meta-tags/{fid}"),
+                        "Tags",
+                        meta_text(
+                            format!("memdetail-meta-tags-v/{fid}"),
+                            tags.clone(),
+                            TEXT3,
+                            400.0,
+                        ),
+                    ),
+                    None => el()
+                        .key(format!("memdetail-meta-tags-spacer/{fid}"))
+                        .grow(1.0),
+                }),
+        );
+    pane = pane.child(grid);
+
+    // Related: facts sharing a tag, clickable to select (and reset the
+    // segment filter so the target is visible).
+    let related_ids = mem_related_ids(&s.library.memory.facts, f);
+    if !related_ids.is_empty() {
+        let mut related = col()
+            .key(format!("memdetail-related/{fid}"))
+            .w_full()
+            .gap(2.0)
+            .child(mem_section_label(
+                &format!("memdetail-related-head/{fid}"),
+                "Related",
+            ));
+        for rid in related_ids {
+            if let Some(rf) = s.library.memory.facts.iter().find(|x| x.id == rid) {
+                let rkind = mem_kind_label(&rf.kind);
+                let rpreview = mem_head_tail_preview(&rf.text, 44, 15);
+                related = related.child(
+                    el().key(format!("memdetail-related/{rid}"))
+                        .role("button")
+                        .label(format!("View related fact #{rid}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(8.0)
+                        .hover_fill(c(SURFACE2))
+                        .press_scale(0.99)
+                        .motion(motion::SNAP)
+                        .on_press(move |st: &mut State| mem_select_fact(st, rid))
+                        .child(
+                            text(format!("#{rid} {rkind} \u{b7} {rpreview}"))
+                                .key(format!("memdetail-related-text/{rid}"))
+                                .font(body(13.0, 400.0))
+                                .color(c(TEXT2))
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        ),
+                );
+            }
+        }
+        pane = pane.child(related);
+    }
+
+    // Action row: real buttons. Forgotten facts are handled by the
+    // pinned undo bar (below the scrolling pane) and their row Undo;
+    // superseded facts take no actions (note + jump above).
+    if !forgotten && !superseded {
+        let was_shared = f.shared;
+        let arm_key = format!("memsharearm:{fid}");
+        let armed = s.expanded.contains(&arm_key);
+        if !was_shared && armed {
+            let confirm_key = arm_key.clone();
+            let cancel_key = arm_key.clone();
+            pane = pane.child(
+                row()
+                    .key(format!("memdetail-actions/{fid}"))
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("Share with all wots?")
+                            .key(format!("memdetail-share-confirm-text/{fid}"))
+                            .font(body(13.0, 600.0))
+                            .color(c(TEXT))
+                            .shrink(),
+                    )
+                    .child(pill_button(
+                        format!("memdetail-share-confirm/{fid}"),
+                        "Confirm".into(),
+                        false,
+                        move |st: &mut State| {
+                            st.expanded.remove(&confirm_key);
+                            mem_do_share(st, fid, false);
+                        },
+                    ))
+                    .child(pill_button(
+                        format!("memdetail-share-cancel/{fid}"),
+                        "Cancel".into(),
+                        false,
+                        move |st: &mut State| {
+                            st.expanded.remove(&cancel_key);
+                        },
+                    )),
+            );
+        } else {
+            let share_label = if was_shared {
+                format!("Make private to @{bot}")
+            } else {
+                "Share with every wot".to_string()
+            };
+            let arm_key_press = arm_key.clone();
+            pane = pane.child(
+                row()
+                    .key(format!("memdetail-actions/{fid}"))
+                    .gap(8.0)
+                    .center_y()
+                    .child(pill_button(
+                        format!("memdetail-share/{fid}"),
+                        share_label,
+                        false,
+                        move |st: &mut State| {
+                            if was_shared {
+                                mem_do_share(st, fid, true);
+                            } else {
+                                // Sharing is the wide door: arm an inline
+                                // confirm; the second click executes.
+                                st.expanded.insert(arm_key_press.clone());
+                            }
+                        },
+                    ))
+                    .child(pill_button(
+                        format!("memdetail-forget/{fid}"),
+                        "Forget".into(),
+                        false,
+                        move |st: &mut State| mem_do_forget(st, fid),
+                    )),
+            );
+        }
+    }
+    pane
 }
 
 /// Gentle float for the Empty state's centred owner bot: y 0 -> -4 -> 0
@@ -2015,6 +2524,32 @@ pub fn memory_view(s: &State) -> El {
     // ---- facts: segmented filter, then the list area (loading /
     // error / empty / no-results states replace the list in place).
     page = page.child(memory_segmented(s));
+    // Core-notes anchor above the panes: jumps the page scroll to the
+    // notes section below (`Tx::scroll_key_to`, the mcp-edit pattern).
+    page = page.child(
+        row()
+            .key("memory-notes-anchor")
+            .role("button")
+            .label("Core notes — jump to USER.md and MEMORY.md")
+            .h(28.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(8.0)
+            .hover_fill(c(SURFACE2))
+            .press_scale(0.99)
+            .motion(motion::SNAP)
+            .on_press(|_st: &mut State, tx: &mut Tx| {
+                tx.scroll_key_to("memory-notes-head", 16.0);
+            })
+            .child(
+                text("Core notes \u{2193} USER.md \u{b7} MEMORY.md")
+                    .key("memory-notes-anchor-text")
+                    .font(body(13.0, 600.0))
+                    .color(c(TEXT2))
+                    .shrink(),
+            ),
+    );
     let seg = memory_segment(s);
     let query_text = m.query.text.trim().to_string();
     let filtered: Vec<&MemoryFact> = m
@@ -2115,19 +2650,127 @@ pub fn memory_view(s: &State) -> El {
                 ),
         );
     } else {
-        let mut list = col().key("memory-facts").w_full().gap(0.0);
+        // M3 master-detail: LEFT selectable list (~340px, own scroll),
+        // RIGHT detail pane for the resolved selection (own scroll,
+        // with a pinned undo bar under it while a forget is pending).
+        // Selection is derived (`mem_resolved_selection`): an explicit
+        // click wins while still filtered in, else the first ACTIVE
+        // filtered fact.
+        let filtered_state: Vec<(i64, bool, bool)> = filtered
+            .iter()
+            .map(|f| (f.id, f.superseded_by.is_some(), is_pending_forget(s, f.id)))
+            .collect();
+        let resolved_id = mem_resolved_selection(m.selected_fact, &filtered_state);
+        let selected_fact = filtered.iter().find(|f| Some(f.id) == resolved_id).copied();
+        let mut list = col().key("memory-facts").w_full().px(8.0).py(8.0).gap(4.0);
         for (shown_idx, f) in filtered.iter().enumerate() {
-            if shown_idx > 0 {
-                list = list.child(
-                    el().key(format!("memory-hairline/{}", f.id))
+            list = list.child(mem_row(s, f, shown_idx, Some(f.id) == resolved_id));
+        }
+        let list_pane = col()
+            .key("memory-list-pane")
+            .w(340.0)
+            .h_full()
+            .shrink()
+            .min_h(0.0)
+            .radius(12.0)
+            .fill(c(SURFACE))
+            .border(1.0, c(BORDER2))
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list);
+        let detail_scroll = col()
+            .key("memory-detail-scroll")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(match selected_fact {
+                Some(f) => mem_detail_pane(s, f),
+                None => col()
+                    .key("memdetail-empty")
+                    .w_full()
+                    .px(16.0)
+                    .py(16.0)
+                    .child(
+                        text("Select a fact to see it here.")
+                            .key("memdetail-empty-text")
+                            .font(body(13.0, 400.0))
+                            .color(c(TEXT3))
+                            .shrink(),
+                    ),
+            });
+        let mut detail_pane = col()
+            .key("memory-detail-pane")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .radius(12.0)
+            .fill(c(SURFACE))
+            .border(1.0, c(BORDER2))
+            .child(detail_scroll);
+        // Pinned undo bar: while any forget for this wot is pending it
+        // stays at the pane bottom with its countdown + Undo, surviving
+        // selection and filter changes (the soonest-expiring wins).
+        let pending_bot = if m.loaded_bot.is_empty() {
+            bot.clone()
+        } else {
+            m.loaded_bot.clone()
+        };
+        if let Some(pf) = mem_soonest_pending(&m.pending_forget, &pending_bot) {
+            let pfid = pf.fact.id;
+            let secs = mem_countdown_secs(pf.deadline, Instant::now());
+            detail_pane = detail_pane
+                .child(
+                    el().key("memdetail-undobar-line")
                         .w_full()
                         .h(1.0)
-                        .fill(c(BORDER)),
+                        .fill(c(BORDER2)),
+                )
+                .child(
+                    row()
+                        .key(format!("memdetail-undobar/{pfid}"))
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .fill(c(SURFACE2))
+                        .child(
+                            text(format!(
+                                "Forgotten #{pfid} \u{2014} {} to undo",
+                                mem_countdown_label(secs)
+                            ))
+                            .key(format!("memdetail-undobar-text/{pfid}"))
+                            .font(body(13.0, 400.0))
+                            .color(c(TEXT2))
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                        )
+                        .child(pill_button(
+                            format!("memdetail-undobar-undo/{pfid}"),
+                            "Undo".into(),
+                            false,
+                            move |st: &mut State| mem_do_undo(st, pfid),
+                        )),
                 );
-            }
-            list = list.child(fact_row(s, f, shown_idx, shown_idx == 0));
         }
-        page = page.child(list);
+        page = page.child(
+            row()
+                .key("memory-panes")
+                .w_full()
+                .h(440.0)
+                .gap(16.0)
+                .child(list_pane)
+                .child(detail_pane),
+        );
     }
 
     // ---- core notes (below the fact list, B-B3; editors + Save stay
@@ -2289,8 +2932,8 @@ pub fn memory_view(s: &State) -> El {
                     .radius(12.0)
                     .fill(c(SURFACE))
                     .border(1.0, c(BORDER2))
-                    .px(14.0)
-                    .py(11.0)
+                    .px(12.0)
+                    .py(8.0)
                     .gap(6.0)
                     .motion(motion::SNAP)
                     .transition(enter_snap())
@@ -3136,23 +3779,45 @@ mod tests {
     }
 
     #[test]
-    fn memory_clamp_budget_and_cut() {
+    fn memory_clamp_budget() {
         // Tier width (800 - 48) / (0.55 * 14) = 97 chars/line, x 3 lines.
         assert_eq!(memory_clamp_budget_chars(752.0, 14.0), 291);
         // A narrower measured row budgets fewer chars per line (B-D2):
         // 400 / 7.7 = 51 chars/line, x 3 lines.
         assert_eq!(memory_clamp_budget_chars(400.0, 14.0), 153);
         assert!(memory_clamp_budget_chars(400.0, 14.0) < 291);
-        assert_eq!(memory_clamp_chars("short fact", 291), "short fact");
-        let long = "word ".repeat(200);
-        let cut = memory_clamp_chars(long.trim(), 291);
-        assert!(cut.ends_with('\u{2026}'));
-        assert!(cut.chars().count() <= 292);
-        // No space in budget: hard cut at the budget, ellipsis appended.
+    }
+
+    #[test]
+    fn mem_head_tail_preview_keeps_distinguishing_tail() {
+        // Short text fits head+ellipsis+tail: unchanged.
+        assert_eq!(mem_head_tail_preview("short fact", 90, 40), "short fact");
+        // Exact fit boundary: total == head+1+tail fits unchanged.
+        let exact = "x".repeat(131);
+        assert_eq!(mem_head_tail_preview(&exact, 90, 40), exact);
+        // Hard cut with no spaces: head 90 + … + last 40.
         let token = "x".repeat(400);
-        let cut_token = memory_clamp_chars(&token, 291);
-        assert_eq!(cut_token.chars().count(), 292);
-        assert!(cut_token.starts_with(&"x".repeat(291)));
+        let cut = mem_head_tail_preview(&token, 90, 40);
+        assert_eq!(cut.chars().count(), 131);
+        assert!(cut.starts_with(&"x".repeat(90)));
+        assert!(cut.ends_with(&"x".repeat(40)));
+        assert!(cut.contains('\u{2026}'));
+        // Word boundaries: the head backs off to its last space and
+        // the tail still ends with the source's distinguishing ending.
+        let long = format!(
+            "{} opens at 9 AM in Europe/Paris",
+            "word ".repeat(40).trim()
+        );
+        let cut = mem_head_tail_preview(&long, 90, 40);
+        assert!(cut.contains('\u{2026}'));
+        assert!(cut.ends_with("9 AM in Europe/Paris"), "tail kept: {cut}");
+        assert!(cut.chars().count() <= 131, "budget kept: {cut}");
+        assert!(cut.starts_with("word word"), "head kept: {cut}");
+        // Small explicit budgets (related-row previews).
+        assert_eq!(
+            mem_head_tail_preview("0123456789ABCDEFGHIJ", 5, 4),
+            "01234\u{2026}GHIJ"
+        );
     }
 
     #[test]
@@ -3169,18 +3834,365 @@ mod tests {
     }
 
     #[test]
-    fn memory_reveal_defaults_first_and_is_exclusive() {
+    fn mem_resolved_selection_falls_back_to_first_filtered() {
+        // Entries are (id, superseded, forgotten).
+        let active = [(12, false, false), (11, false, false), (9, true, false)];
+        // No explicit click: first filtered fact.
+        assert_eq!(mem_resolved_selection(None, &active), Some(12));
+        // Explicit selection still filtered in: it wins.
+        assert_eq!(mem_resolved_selection(Some(11), &active), Some(11));
+        // Explicit click on a superseded fact still wins (user asked).
+        assert_eq!(mem_resolved_selection(Some(9), &active), Some(9));
+        // Selection filtered out by segment/search: fall back.
+        assert_eq!(
+            mem_resolved_selection(Some(11), &[(12, false, false), (9, true, false)]),
+            Some(12)
+        );
+        assert_eq!(
+            mem_resolved_selection(Some(99), &[(12, false, false)]),
+            Some(12)
+        );
+        // Empty list: no selection.
+        assert_eq!(mem_resolved_selection(Some(11), &[]), None);
+        assert_eq!(mem_resolved_selection(None, &[]), None);
+    }
+
+    #[test]
+    fn mem_resolved_selection_default_prefers_first_active() {
+        // First fact superseded, second forgotten: default lands on the
+        // first ACTIVE fact, never a dead one.
+        let mixed = [
+            (9, true, false),
+            (14, false, true),
+            (11, false, false),
+            (12, false, false),
+        ];
+        assert_eq!(mem_resolved_selection(None, &mixed), Some(11));
+        // Selection filtered out also falls back to first active.
+        assert_eq!(mem_resolved_selection(Some(99), &mixed), Some(11));
+        // All dead: fall back to the first filtered fact anyway.
+        let dead = [(9, true, false), (14, false, true)];
+        assert_eq!(mem_resolved_selection(None, &dead), Some(9));
+    }
+
+    #[test]
+    fn mem_selection_cleared_on_bot_change() {
+        assert_eq!(
+            mem_selection_for_bot_change(Some(11), "launch-bot", "launch-bot"),
+            Some(11)
+        );
+        assert_eq!(
+            mem_selection_for_bot_change(Some(11), "launch-bot", "data-bot"),
+            None
+        );
+        assert_eq!(mem_selection_for_bot_change(None, "a", "b"), None);
+        // Integration: memory_on_open onto a different display bot
+        // clears the previous wot's selection + armed share confirms.
         let mut s = crate::demo_state();
-        // Before any press, the first shown row starts revealed.
-        assert!(mem_revealed(&s, 11, true));
-        assert!(!mem_revealed(&s, 12, false));
-        mem_toggle_reveal(&mut s, 12, false);
-        assert!(!mem_revealed(&s, 11, true));
-        assert!(mem_revealed(&s, 12, false));
-        // Pressing the revealed row hides every row's actions.
-        mem_toggle_reveal(&mut s, 12, false);
-        assert!(!mem_revealed(&s, 12, false));
-        assert!(!mem_revealed(&s, 11, true));
+        s.library.memory.loaded_bot = "data-bot".to_string();
+        s.library.memory.selected_fact = Some(11);
+        s.expanded.insert("memsharearm:11".to_string());
+        s.expanded.insert("memseg:all".to_string());
+        memory_on_open(&mut s);
+        assert_eq!(s.library.memory.loaded_bot, s.display_bot());
+        assert_eq!(s.library.memory.selected_fact, None);
+        assert!(!s.expanded.contains("memsharearm:11"));
+    }
+
+    #[test]
+    fn mem_segment_counts_ignore_search() {
+        // Unfiltered reply snapshots the counts; a later search reply
+        // (daemon-filtered facts) must not shrink them.
+        let mut s = crate::demo_state();
+        s.library.memory.loaded_bot = "launch-bot".to_string();
+        let fact = |id: i64, kind: &str, shared: bool| {
+            json!({
+                "id": id, "kind": kind, "text": "A fact.", "tags": [],
+                "importance": 1, "updated_at_ms": 1, "use_count": 0,
+                "shared": shared, "superseded_by": null, "source": null, "score": null
+            })
+        };
+        let all = json!({
+            "type": "memory", "blocks": [],
+            "facts": [fact(12, "fact", true), fact(11, "preference", false), fact(9, "episode", false)],
+            "history": [], "stats": { "active": 3, "superseded": 0, "messages": 0, "undigested": 0 }
+        });
+        assert!(handle_memory(&mut s, &all));
+        assert_eq!(s.library.memory.counts_all, [3, 2, 1, 1]);
+        s.library.memory.query = TextEdit::new("launch");
+        let filtered_reply = json!({
+            "type": "memory", "blocks": [],
+            "facts": [fact(12, "fact", true)],
+            "history": [], "stats": { "active": 3, "superseded": 0, "messages": 0, "undigested": 0 }
+        });
+        assert!(handle_memory(&mut s, &filtered_reply));
+        assert_eq!(s.library.memory.facts.len(), 1);
+        assert_eq!(
+            s.library.memory.counts_all,
+            [3, 2, 1, 1],
+            "counts stay unfiltered under search"
+        );
+    }
+
+    #[test]
+    fn mem_countdown_and_soonest_pending() {
+        let now = Instant::now();
+        assert_eq!(mem_countdown_secs(now + Duration::from_secs(5), now), 5);
+        assert_eq!(
+            mem_countdown_secs(now + Duration::from_millis(1500), now),
+            2
+        );
+        assert_eq!(mem_countdown_secs(now, now), 0);
+        assert_eq!(mem_countdown_label(5), "5s");
+        assert_eq!(mem_countdown_label(125), "2m");
+        assert_eq!(mem_countdown_label(3600), "1h");
+        let mut pending = Vec::new();
+        let mk = |id: i64, bot: &str, secs: u64| PendingForget {
+            fact: MemoryFact {
+                id,
+                ..Default::default()
+            },
+            bot: bot.to_string(),
+            deadline: now + Duration::from_secs(secs),
+        };
+        pending.push(mk(12, "launch-bot", 30));
+        pending.push(mk(11, "launch-bot", 5));
+        pending.push(mk(9, "other-bot", 1));
+        assert_eq!(
+            mem_soonest_pending(&pending, "launch-bot").map(|p| p.fact.id),
+            Some(11)
+        );
+        assert!(mem_soonest_pending(&pending, "nobody").is_none());
+    }
+
+    #[test]
+    fn memory_segment_counts_by_kind_and_shared() {
+        let facts = vec![
+            MemoryFact {
+                kind: "fact".into(),
+                shared: true,
+                ..Default::default()
+            },
+            MemoryFact {
+                kind: "preference".into(),
+                shared: true,
+                ..Default::default()
+            },
+            MemoryFact {
+                kind: "episode".into(),
+                shared: false,
+                ..Default::default()
+            },
+            MemoryFact {
+                kind: "preference".into(),
+                shared: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(memory_segment_counts(&facts), [4, 2, 2, 2]);
+        assert_eq!(memory_segment_counts(&[]), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn memory_m3_row_click_selects_fact_in_detail_pane() {
+        // Runtime proof: clicking the second master row selects it and
+        // the detail pane (large kind chip + full content + actions)
+        // switches to that fact.
+        let mut s = crate::demo_state();
+        s.page = Page::Memory;
+        s.last_page = Page::Memory;
+        let bot = s.display_bot();
+        s.last_page_bot = bot.clone();
+        s.library.memory.loaded_bot = bot;
+        seed_memory_demo(&mut s);
+        s.last_page = Page::Memory;
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        // Default selection: first filtered fact (#12).
+        assert_eq!(r.state.library.memory.selected_fact, None);
+        assert!(r.find("memory-panes").is_some(), "panes row");
+        assert!(r.find("memory-list-pane").is_some(), "list pane");
+        assert!(r.find("memory-detail-pane").is_some(), "detail pane");
+        assert!(r.find("memrow/12").is_some(), "first row");
+        assert!(r.find("memdetail-text/12").is_some(), "first fact detail");
+        assert!(r.find("memdetail-share/12").is_some(), "share action");
+        // List glance: explicit visibility on every row + ★ micro-meta.
+        assert!(r.find("memory-notes-anchor").is_some(), "core notes anchor");
+        assert!(r.find("memrow-vis/12").is_some(), "shared word on #12");
+        assert!(r.find("memrow-vis/11").is_some(), "private word on #11");
+        assert!(r.find("memrow-meta/12").is_some(), "star micro-meta #12");
+        assert!(r.find("memrow-meta/11").is_some(), "star micro-meta #11");
+        // Detail de-dupe: no Kind meta cell (chip says it), visibility
+        // stated once in the grid, Related section for tag-sharers.
+        assert!(r.find("memdetail-meta-kind/12").is_none(), "no Kind meta");
+        assert!(
+            r.find("memdetail-meta-visibility-v/12").is_some(),
+            "visibility meta"
+        );
+        assert!(r.find("memdetail-related/9").is_some(), "related #9 row");
+        // Large kind chip in the detail pane is 32px tall (the 28px
+        // standard chip's detail variant — the crowding fix).
+        let chip_h = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("memdetail-kind/12") && !e.exiting)
+            .map(|e| e.rect[3])
+            .unwrap_or(0.0);
+        assert!(chip_h >= 31.0, "detail chip height {chip_h}");
+
+        // Click the second row (#11, the Preference fact).
+        let (x, y) = r.find("memrow/11").expect("second row");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.library.memory.selected_fact, Some(11));
+        assert!(r.find("memdetail-text/11").is_some(), "detail switched");
+        assert!(r.find("memdetail-text/12").is_none(), "old detail gone");
+        assert!(r.find("memdetail-kind/11").is_some(), "preference chip");
+        assert!(
+            r.find("memdetail-share/11").is_some(),
+            "actions for selected fact"
+        );
+        assert!(r.find("memdetail-forget/11").is_some(), "forget action");
+
+        // Superseded fact: selecting #9 shows its note and no actions.
+        let (x, y) = r.find("memrow/9").expect("superseded row");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.library.memory.selected_fact, Some(9));
+        assert!(r.find("memdetail-superseded-note/9").is_some(), "note");
+        assert!(r.find("memdetail-share/9").is_none(), "no share");
+        assert!(r.find("memdetail-forget/9").is_none(), "no forget");
+
+        // Superseded-by jump: clicking it selects the replacement fact.
+        assert!(r.find("memdetail-superseded-jump/9").is_some(), "jump row");
+        skills_press_key(&mut r, "memdetail-superseded-jump/9");
+        assert_eq!(r.state.library.memory.selected_fact, Some(12));
+        assert!(r.find("memdetail-text/12").is_some(), "jumped to #12");
+    }
+
+    fn mem_runtime() -> rune::Runtime<State> {
+        let mut s = crate::demo_state();
+        s.page = Page::Memory;
+        s.last_page = Page::Memory;
+        let bot = s.display_bot();
+        s.last_page_bot = bot.clone();
+        s.library.memory.loaded_bot = bot;
+        seed_memory_demo(&mut s);
+        s.last_page = Page::Memory;
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        r
+    }
+
+    #[test]
+    fn memory_m3_share_requires_inline_confirm() {
+        let mut r = mem_runtime();
+        // Select private Preference #11 and press Share: first click
+        // only arms the confirm, nothing is shared yet.
+        skills_press_key(&mut r, "memrow/11");
+        assert_eq!(r.state.library.memory.selected_fact, Some(11));
+        skills_press_key(&mut r, "memdetail-share/11");
+        assert!(
+            r.find("memdetail-share-confirm-text/11").is_some(),
+            "confirm text armed"
+        );
+        assert!(
+            r.find("memdetail-share-confirm/11").is_some(),
+            "confirm btn"
+        );
+        assert!(r.find("memdetail-share-cancel/11").is_some(), "cancel btn");
+        let shared = r
+            .state
+            .library
+            .memory
+            .facts
+            .iter()
+            .find(|f| f.id == 11)
+            .map(|f| f.shared);
+        assert_eq!(shared, Some(false), "not shared on first click");
+        // Cancel disarms without sharing.
+        skills_press_key(&mut r, "memdetail-share-cancel/11");
+        assert!(r.find("memdetail-share-confirm/11").is_none(), "disarmed");
+        // Arm again, then Confirm executes the existing handler.
+        skills_press_key(&mut r, "memdetail-share/11");
+        skills_press_key(&mut r, "memdetail-share-confirm/11");
+        let shared = r
+            .state
+            .library
+            .memory
+            .facts
+            .iter()
+            .find(|f| f.id == 11)
+            .map(|f| f.shared);
+        assert_eq!(shared, Some(true), "shared on confirm (offline demo)");
+        assert_eq!(
+            r.state.library.memory.status,
+            "#11 is now shared with every wot."
+        );
+    }
+
+    #[test]
+    fn memory_m3_forget_pinned_undo_bar_and_row_undo() {
+        let mut r = mem_runtime();
+        // Forget the selected fact (#12 by default): the pinned undo
+        // bar appears at the detail pane bottom, and its row gains an
+        // always-visible Forgotten + Undo affordance.
+        skills_press_key(&mut r, "memdetail-forget/12");
+        assert!(
+            r.state
+                .library
+                .memory
+                .pending_forget
+                .iter()
+                .any(|p| p.fact.id == 12),
+            "pending forget armed"
+        );
+        assert!(r.find("memdetail-undobar/12").is_some(), "pinned undo bar");
+        assert!(r.find("memdetail-undobar-undo/12").is_some(), "bar undo");
+        assert!(r.find("memrow-undo/12").is_some(), "row undo visible");
+        assert!(r.find("memrow-forgotten/12").is_some(), "forgotten tag");
+        // The bar survives a selection change while pending.
+        skills_press_key(&mut r, "memrow/11");
+        assert_eq!(r.state.library.memory.selected_fact, Some(11));
+        assert!(r.find("memdetail-undobar/12").is_some(), "bar survives");
+        // Row Undo cancels the pending entry (no op ever sent).
+        skills_press_key(&mut r, "memrow-undo/12");
+        assert!(
+            r.state.library.memory.pending_forget.is_empty(),
+            "undo cancelled pending forget"
+        );
+        assert_eq!(r.state.library.memory.status, "Kept #12.");
+        assert!(r.find("memdetail-undobar/12").is_none(), "bar gone");
     }
 
     #[test]
@@ -3393,56 +4405,35 @@ mod tests {
     }
 
     #[test]
-    fn fact_updated_label_thresholds() {
+    fn fact_age_label_thresholds() {
         let now: i64 = 1_700_000_000_000;
-        let label = |updated_at_ms: i64| fact_updated_label(updated_at_ms, now);
+        let label = |updated_at_ms: i64| fact_age_label(updated_at_ms, now);
         // Missing/zero (and negative) never fakes an age.
         assert_eq!(label(0), None);
         assert_eq!(label(-1), None);
         // Future/clock-skew and under a minute read as just now.
-        assert_eq!(label(now).as_deref(), Some("updated just now"));
-        assert_eq!(label(now - 30_000).as_deref(), Some("updated just now"));
-        assert_eq!(label(now + 60_000).as_deref(), Some("updated just now"));
+        assert_eq!(label(now).as_deref(), Some("just now"));
+        assert_eq!(label(now - 30_000).as_deref(), Some("just now"));
+        assert_eq!(label(now + 60_000).as_deref(), Some("just now"));
         // Minutes, floored, up to 59 m.
-        assert_eq!(label(now - 60_000).as_deref(), Some("updated 1 m ago"));
-        assert_eq!(label(now - 5 * 60_000).as_deref(), Some("updated 5 m ago"));
+        assert_eq!(label(now - 60_000).as_deref(), Some("1 m ago"));
+        assert_eq!(label(now - 5 * 60_000).as_deref(), Some("5 m ago"));
         assert_eq!(
             label(now - (59 * 60_000 + 59_000)).as_deref(),
-            Some("updated 59 m ago")
+            Some("59 m ago")
         );
         // Hours, floored, up to 23 h.
-        assert_eq!(label(now - 3_600_000).as_deref(), Some("updated 1 h ago"));
-        assert_eq!(
-            label(now - 23 * 3_600_000).as_deref(),
-            Some("updated 23 h ago")
-        );
+        assert_eq!(label(now - 3_600_000).as_deref(), Some("1 h ago"));
+        assert_eq!(label(now - 23 * 3_600_000).as_deref(), Some("23 h ago"));
         // Days in the design's "2 d ago" style, up to 6 d.
-        assert_eq!(label(now - 86_400_000).as_deref(), Some("updated 1 d ago"));
-        assert_eq!(
-            label(now - 2 * 86_400_000).as_deref(),
-            Some("updated 2 d ago")
-        );
-        assert_eq!(
-            label(now - 6 * 86_400_000).as_deref(),
-            Some("updated 6 d ago")
-        );
+        assert_eq!(label(now - 86_400_000).as_deref(), Some("1 d ago"));
+        assert_eq!(label(now - 2 * 86_400_000).as_deref(), Some("2 d ago"));
+        assert_eq!(label(now - 6 * 86_400_000).as_deref(), Some("6 d ago"));
         // Weeks from 7 d on, floored.
-        assert_eq!(
-            label(now - 7 * 86_400_000).as_deref(),
-            Some("updated 1 w ago")
-        );
-        assert_eq!(
-            label(now - 13 * 86_400_000).as_deref(),
-            Some("updated 1 w ago")
-        );
-        assert_eq!(
-            label(now - 14 * 86_400_000).as_deref(),
-            Some("updated 2 w ago")
-        );
-        assert_eq!(
-            label(now - 30 * 86_400_000).as_deref(),
-            Some("updated 4 w ago")
-        );
+        assert_eq!(label(now - 7 * 86_400_000).as_deref(), Some("1 w ago"));
+        assert_eq!(label(now - 13 * 86_400_000).as_deref(), Some("1 w ago"));
+        assert_eq!(label(now - 14 * 86_400_000).as_deref(), Some("2 w ago"));
+        assert_eq!(label(now - 30 * 86_400_000).as_deref(), Some("4 w ago"));
     }
 
     #[test]
