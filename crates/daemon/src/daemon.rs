@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio_util::sync::CancellationToken;
 use wot_core::agent::{
@@ -30,8 +30,10 @@ use wot_protocol::{
     SessionStatus, SessionSummary, SessionUsage, SkillChange, SkillInfo, TurnId, TurnOptions,
 };
 
+use wot_core::tools::wots::{SessionMeta, WotInfo, WotStatus, WotsProvider};
+
 use crate::approvals::ApprovalHub;
-use crate::bots::{BotError, Bots, parse_mention};
+use crate::bots::{BotError, Bots, leading_mention, parse_mention, valid_name};
 
 const MAX_MESSAGE_BYTES: usize = 200 * 1024;
 /// Consecutive wot-to-wot messages allowed before the chain is cut (a human message resets it).
@@ -144,6 +146,12 @@ enum Work {
 
 type SettingsFn = Arc<dyn Fn() -> Settings + Send + Sync>;
 
+/// Parsed `jobs.json` plus the file key (mtime + length) it was parsed at.
+type JobsCache = Option<(Option<(SystemTime, u64)>, Arc<Vec<wot_core::jobs::Job>>)>;
+
+/// Parsed `settings.json` plus the file key (mtime + length) it was read at.
+type SettingsCache = Option<(Option<(SystemTime, u64)>, Settings)>;
+
 /// What a session's system prompt was built with, kept so it never changes mid-session.
 struct Frozen {
     text: String,
@@ -190,6 +198,12 @@ pub struct Daemon {
     approvals: Arc<ApprovalHub>,
     /// Recurring jobs (`<data>/jobs.json`).
     pub(crate) jobs: Arc<wot_core::jobs::Jobs>,
+    /// The jobs file, for the parsed-list cache in `jobs.rs`.
+    pub(crate) jobs_path: PathBuf,
+    /// Parsed jobs keyed by the file's (mtime, len); invalidated explicitly
+    /// after daemon-initiated saves and implicitly on any other write
+    /// (the CLI writes the same file).
+    pub(crate) jobs_cache: Mutex<JobsCache>,
     /// This daemon, for the sub-agent tool (set when the `Arc` is built).
     me: std::sync::Weak<Daemon>,
     /// API keys entrusted to wots (`<data>/vault`); values never leave the daemon.
@@ -205,6 +219,10 @@ pub struct Daemon {
     pub(crate) running: Mutex<HashMap<SessionId, CancellationToken>>,
     /// Per-turn options of queued messages (in memory; a restart falls back to the defaults).
     queue_options: Mutex<HashMap<(SessionId, String), TurnOptions>>,
+    /// Hop count of queued bot-to-bot messages, beside `queue_options`:
+    /// restored as the session's hop when the message drains, so a queued
+    /// hop still counts toward `MAX_HOPS`. Human messages have no entry.
+    queue_hops: Mutex<HashMap<(SessionId, String), u32>>,
     /// Queued message that must run next, set by "send immediately" while the turn is stopping.
     urgent: Mutex<HashMap<SessionId, String>>,
     /// Last OpenCode Go usage fetch and when it landed (`Op::GetGoUsage`
@@ -237,6 +255,40 @@ impl GoUsageData {
 /// How long a Go usage reply is reused before refetching.
 const GO_USAGE_CACHE_TTL: Duration = Duration::from_secs(300);
 
+/// A settings reader that re-reads `settings.json` only when the file
+/// changes (mtime + length key) instead of on every call — the settings
+/// were consulted several times per turn. CLI edits still apply live on
+/// the next turn, exactly as the old read-every-time closure behaved;
+/// a missing or unreadable file still falls back to the defaults.
+pub(crate) fn cached_settings(
+    store: SettingsStore,
+) -> impl Fn() -> Settings + Send + Sync + 'static {
+    fn key_of(store: &SettingsStore) -> Option<(SystemTime, u64)> {
+        std::fs::metadata(store.path())
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (t, m.len())))
+    }
+    let cache: Arc<Mutex<SettingsCache>> = Arc::new(Mutex::new(None));
+    move || {
+        let before = key_of(&store);
+        {
+            let cached = cache.lock().expect("settings cache poisoned");
+            if let Some((key, settings)) = cached.as_ref()
+                && *key == before
+            {
+                return settings.clone();
+            }
+        }
+        let settings = store.load().unwrap_or_default();
+        // Only cache when the file stood still across the read; if it
+        // changed underneath us the next call re-reads anyway.
+        if key_of(&store) == before {
+            *cache.lock().expect("settings cache poisoned") = Some((before, settings.clone()));
+        }
+        settings
+    }
+}
+
 /// True when `root`'s host is opencode.ai (or a subdomain). Anything
 /// else is a proxy/test root: usage is not fetched from it.
 fn go_root_is_opencode_ai(root: &str) -> bool {
@@ -268,6 +320,37 @@ fn go_windows_of(report: &opencode::UsageReport) -> Vec<GoWindow> {
         })
     })
     .collect()
+}
+
+/// What the `wots` tool uses to reach the daemon's live roster and sessions.
+struct WotsHandle(std::sync::Weak<Daemon>);
+
+impl WotsProvider for WotsHandle {
+    fn list(&self) -> Vec<WotInfo> {
+        self.0.upgrade().map(|d| d.wot_infos()).unwrap_or_default()
+    }
+
+    fn status(&self, caller: &str, bot: &str) -> WotStatus {
+        match self.0.upgrade() {
+            Some(d) => d.wot_status(caller, bot),
+            None => WotStatus {
+                name: bot.to_owned(),
+                exists: false,
+                is_default: false,
+                workspace: None,
+                running_sessions: 0,
+                total_sessions: 0,
+                latest: None,
+            },
+        }
+    }
+
+    fn sessions(&self, caller: &str, bot: &str, limit: usize) -> Vec<SessionMeta> {
+        self.0
+            .upgrade()
+            .map(|d| d.wot_sessions(caller, bot, limit))
+            .unwrap_or_default()
+    }
 }
 
 impl Daemon {
@@ -305,10 +388,11 @@ impl Daemon {
         bots.ensure_default();
         // `USER.md` used to be per wot; it is shared now.
         let old_notes: Vec<PathBuf> = bots
-            .list()
+            .names()
             .into_iter()
-            .map(|(n, _)| bots.dir(&n).join("memory"))
+            .map(|n| bots.dir(&n).join("memory"))
             .collect();
+        let jobs_path = shared_dir_for_vault.with_file_name("jobs.json");
         wot_core::memory::blocks::migrate_user_notes(&old_notes, &shared_dir);
         let daemon = Arc::new_cyclic(|me| Self {
             journal,
@@ -327,9 +411,9 @@ impl Daemon {
             dreaming: Mutex::new(std::collections::HashSet::new()),
             hops: Mutex::new(HashMap::new()),
             approvals: Arc::new(ApprovalHub::default()),
-            jobs: Arc::new(wot_core::jobs::Jobs::open(
-                shared_dir_for_vault.with_file_name("jobs.json"),
-            )),
+            jobs: Arc::new(wot_core::jobs::Jobs::open(jobs_path.clone())),
+            jobs_path,
+            jobs_cache: Mutex::new(None),
             me: me.clone(),
             vault,
             mcp,
@@ -339,6 +423,7 @@ impl Daemon {
             precompact: wot_core::compact::PreCache::default(),
             running: Mutex::new(HashMap::new()),
             queue_options: Mutex::new(HashMap::new()),
+            queue_hops: Mutex::new(HashMap::new()),
             urgent: Mutex::new(HashMap::new()),
             go_usage_cache: Mutex::new(None),
             shutdown: CancellationToken::new(),
@@ -357,7 +442,7 @@ impl Daemon {
         let daemon = Self::new(
             journal,
             Arc::new(OpenCodeProvider),
-            || SettingsStore::default_location().load().unwrap_or_default(),
+            cached_settings(SettingsStore::default_location()),
             wot_core::paths::bots_dir(),
             memory,
         );
@@ -397,6 +482,92 @@ impl Daemon {
                 id: BotId(name),
             })
             .collect()
+    }
+
+    /// Live roster for the `wots` tool: wots on disk, plus names that only
+    /// survive in old sessions (a wot whose directory was deleted).
+    fn wot_infos(&self) -> Vec<WotInfo> {
+        let default = self.default_bot();
+        let mut out: Vec<WotInfo> = self
+            .bots
+            .list()
+            .into_iter()
+            .map(|(name, _)| WotInfo {
+                is_default: name == default,
+                exists: true,
+                workspace: Some(self.bots.dir(&name).to_string_lossy().into_owned()),
+                name,
+            })
+            .collect();
+        let known: HashSet<String> = out.iter().map(|w| w.name.clone()).collect();
+        if let Ok(sessions) = self.journal.store().list_sessions() {
+            let mut gone: Vec<String> = sessions
+                .into_iter()
+                .map(|s| s.bot.0)
+                .filter(|b| !known.contains(b))
+                .collect();
+            gone.sort();
+            gone.dedup();
+            out.extend(gone.into_iter().map(|name| WotInfo {
+                is_default: false,
+                exists: false,
+                workspace: None,
+                name,
+            }));
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Recent sessions of one wot, newest first. A chat's title is its opening
+    /// message, so it is only handed out when `caller` is that wot itself.
+    fn wot_sessions(&self, caller: &str, bot: &str, limit: usize) -> Vec<SessionMeta> {
+        let running: HashSet<SessionId> = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        self.journal
+            .store()
+            .list_sessions()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.bot.0 == bot)
+            .take(limit)
+            .map(|s| SessionMeta {
+                status: if running.contains(&s.id) {
+                    "running".into()
+                } else {
+                    serde_json::to_value(s.status)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default()
+                },
+                title: if caller == bot { s.title.clone() } else { None },
+                id: s.id.0.clone(),
+                kind: s.kind.clone(),
+                bot: s.bot.0.clone(),
+                updated_at_ms: s.updated_at_ms,
+            })
+            .collect()
+    }
+
+    fn wot_status(&self, caller: &str, bot: &str) -> WotStatus {
+        let exists = self.bots.exists(bot);
+        let sessions = self.wot_sessions(caller, bot, usize::MAX);
+        let running_sessions = sessions.iter().filter(|s| s.status == "running").count();
+        let total_sessions = sessions.len();
+        WotStatus {
+            is_default: exists && bot == self.default_bot(),
+            workspace: exists.then(|| self.bots.dir(bot).to_string_lossy().into_owned()),
+            latest: sessions.into_iter().next(),
+            running_sessions,
+            total_sessions,
+            exists,
+            name: bot.to_owned(),
+        }
     }
 
     /// Everything except `Hello` / `Subscribe` / `Unsubscribe`, which need connection state.
@@ -551,17 +722,24 @@ impl Daemon {
                         memory::now_ms(),
                     )
                     .map_err(|e| OpError::new(ErrorCode::BadRequest, e.to_string()))?;
+                self.invalidate_jobs_cache();
                 self.job_reply(Some(&bot.0))
             }
             Op::SetJob { id, enabled } => {
                 match self.jobs.set_enabled(&id, None, enabled, memory::now_ms()) {
-                    Ok(true) => self.job_reply(None),
+                    Ok(true) => {
+                        self.invalidate_jobs_cache();
+                        self.job_reply(None)
+                    }
                     Ok(false) => Err(OpError::new(ErrorCode::NotFound, "no such job")),
                     Err(e) => Err(OpError::new(ErrorCode::BadRequest, e.to_string())),
                 }
             }
             Op::DeleteJob { id } => match self.jobs.remove(&id, None) {
-                Ok(true) => self.job_reply(None),
+                Ok(true) => {
+                    self.invalidate_jobs_cache();
+                    self.job_reply(None)
+                }
                 Ok(false) => Err(OpError::new(ErrorCode::NotFound, "no such job")),
                 Err(e) => Err(OpError::new(ErrorCode::Internal, e.to_string())),
             },
@@ -653,6 +831,10 @@ impl Daemon {
                 self.queue_options
                     .lock()
                     .expect("queue options poisoned")
+                    .remove(&(session.clone(), id.clone()));
+                self.queue_hops
+                    .lock()
+                    .expect("queue hops poisoned")
                     .remove(&(session.clone(), id.clone()));
                 if self.queued(&session)?.iter().any(|q| q.id == id) {
                     self.journal
@@ -1028,7 +1210,12 @@ impl Daemon {
     /// prompt + events — the same number the agent loop logs before
     /// each request) runs only for sessions that already have events,
     /// i.e. a prompt was already frozen by a real turn.
-    pub(crate) fn enrich_snapshot_usage(&self, session: &SessionId, snap: &mut SessionSnapshot) {
+    pub(crate) fn enrich_snapshot_usage(
+        &self,
+        session: &SessionId,
+        snap: &mut SessionSnapshot,
+        events: &[(u64, SessionEvent)],
+    ) {
         let usage = snap.usage.get_or_insert_with(SessionUsage::default);
         let settings = (self.settings)();
         let model = settings.model_or_fallback();
@@ -1052,11 +1239,12 @@ impl Daemon {
             usage.compaction_threshold = Some(threshold);
         }
         usage.guard_cap = settings.guard.as_ref().and_then(|g| g.max_run_tokens);
-        if let Ok(events) = self.journal.store().events_since(session, 0)
-            && !events.is_empty()
-        {
+        // `events` is the log the snapshot was just folded from (threaded
+        // through by the caller), so this no longer re-loads and re-parses
+        // the whole session log on every subscribe.
+        if !events.is_empty() {
             let system = self.system_prompt(&snap.bot, session);
-            let est = wot_core::compact::context_tokens(&system, &events);
+            let est = wot_core::compact::context_tokens(&system, events);
             if est > 0 {
                 usage.context_tokens = Some(est);
             }
@@ -1248,7 +1436,7 @@ impl Daemon {
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
             .map_or(IDLE_BEFORE_DREAM_MS, |s| s * 1000);
-        for (name, _) in self.bots.list() {
+        for name in self.bots.names() {
             let bot = BotId(name);
             // Skill housekeeping, at most daily and without a model call.
             let tidy_due = {
@@ -1341,13 +1529,26 @@ impl Daemon {
     }
 
     /// Index a session's messages so they can be recalled across sessions and dreamed over.
-    pub(crate) fn index_session(&self, session: &SessionId) {
+    /// Only messages after `since_seq` (the log position when the turn being
+    /// indexed started) are folded and upserted — earlier messages were
+    /// indexed by the turns that produced them, so re-indexing the whole
+    /// history after every turn was pure waste. A turn's messages all land
+    /// after its start seq, so the indexed set is unchanged.
+    pub(crate) fn index_session(&self, session: &SessionId, since_seq: u64) {
         let Ok((bot, _)) = self.journal.store().session_info(session) else {
             return;
         };
-        let Ok((snapshot, _)) = self.journal.store().snapshot(session) else {
+        let Ok(events) = self.journal.store().events_since(session, since_seq) else {
             return;
         };
+        if events.is_empty() {
+            return;
+        }
+        let snapshot = wot_core::state::fold_numbered(
+            session.clone(),
+            bot.clone(),
+            events.iter().map(|(s, e)| (*s, e)),
+        );
         let now = memory::now_ms();
         for m in &snapshot.messages {
             let role = match m.role {
@@ -1375,7 +1576,7 @@ impl Daemon {
                     .exists(crate::bots::DEFAULT_BOT)
                     .then(|| crate::bots::DEFAULT_BOT.to_owned())
             })
-            .or_else(|| self.bots.list().into_iter().next().map(|(n, _)| n))
+            .or_else(|| self.bots.names().into_iter().next())
             .unwrap_or_else(|| crate::bots::DEFAULT_BOT.to_owned())
     }
 
@@ -1565,6 +1766,15 @@ impl Daemon {
             embedder: self.embedder(),
             read_only: false,
         });
+        // Past-session recall for every kind, attended or not: the bot comes
+        // from this session's row (`bot` above), never from the model, and
+        // the tool is read-only, so unattended runs may use it safely. It is
+        // set outside the run-kind branch below on purpose.
+        cfg.sessions = Some(wot_core::tools::sessions::SessionsCtx {
+            journal: self.journal.clone(),
+            bot: bot.0.clone(),
+            messages: Some(self.memory.clone()),
+        });
         if let Some(first) = cfg.models.first() {
             cfg.compaction = Some(settings.compaction_for(first));
         }
@@ -1596,6 +1806,12 @@ impl Daemon {
         }
         cfg.mcp = Some(wot_core::agent::McpCtx {
             hub: self.mcp.clone(),
+            bot: bot.0.clone(),
+        });
+        // Read-only live roster/session state, for attended and unattended
+        // runs alike; the caller's identity is its own bot, from here.
+        cfg.wots = Some(wot_core::tools::wots::WotsCtx {
+            provider: Arc::new(WotsHandle(self.me.clone())),
             bot: bot.0.clone(),
         });
         cfg.vault = Some(wot_core::vault::VaultCtx {
@@ -1664,8 +1880,9 @@ impl Daemon {
             .lock()
             .expect("running map poisoned")
             .contains_key(&session);
-        if busy || !self.queued(&session)?.is_empty() {
-            if !self.queued(&session)?.iter().any(|q| q.id == key) {
+        let queue = self.queued(&session)?;
+        if busy || !queue.is_empty() {
+            if !queue.iter().any(|q| q.id == key) {
                 self.queue_options
                     .lock()
                     .expect("queue options poisoned")
@@ -1735,7 +1952,8 @@ impl Daemon {
     }
 
     fn queued(&self, session: &SessionId) -> Result<Vec<wot_protocol::QueuedMessage>, OpError> {
-        Ok(self.journal.store().snapshot(session)?.0.queue)
+        // Kind-filtered store query instead of folding a whole snapshot.
+        Ok(self.journal.store().queued_messages(session)?)
     }
 
     /// "Send immediately": run this queued message next, stopping the running turn.
@@ -1784,12 +2002,18 @@ impl Daemon {
         let Some(next) = next else {
             return;
         };
+        let queued_key = (session.clone(), next.id.clone());
         let options = self
             .queue_options
             .lock()
             .expect("queue options poisoned")
-            .remove(&(session.clone(), next.id.clone()))
+            .remove(&queued_key)
             .unwrap_or_default();
+        let queued_hop = self
+            .queue_hops
+            .lock()
+            .expect("queue hops poisoned")
+            .remove(&queued_key);
         let prepared = self
             .llm
             .backend()
@@ -1798,6 +2022,17 @@ impl Daemon {
         let (backend, cfg) = match prepared {
             Ok(p) => p,
             Err(e) => {
+                // Nothing was dequeued: put the per-message state back.
+                self.queue_options
+                    .lock()
+                    .expect("queue options poisoned")
+                    .insert(queued_key.clone(), options);
+                if let Some(hop) = queued_hop {
+                    self.queue_hops
+                        .lock()
+                        .expect("queue hops poisoned")
+                        .insert(queued_key, hop);
+                }
                 tracing::warn!(%session, error = %e.message, "queued message stays queued");
                 return;
             }
@@ -1810,7 +2045,18 @@ impl Daemon {
             },
             None,
         );
-        self.hops.lock().expect("hops poisoned").remove(session);
+        // A queued bot message keeps its hop count; a human message resets it.
+        match queued_hop {
+            Some(hop) => {
+                self.hops
+                    .lock()
+                    .expect("hops poisoned")
+                    .insert(session.clone(), hop);
+            }
+            None => {
+                self.hops.lock().expect("hops poisoned").remove(session);
+            }
+        }
         let work = Work::Send {
             text: next.text.clone(),
             key: next.id.clone(),
@@ -1819,7 +2065,17 @@ impl Daemon {
             .spawn_turn(session.clone(), work, backend, cfg)
             .is_err()
         {
-            // Another turn took the slot first: put the message back.
+            // Another turn took the slot first: put the message back, hop included.
+            self.queue_options
+                .lock()
+                .expect("queue options poisoned")
+                .insert(queued_key.clone(), options);
+            if let Some(hop) = queued_hop {
+                self.queue_hops
+                    .lock()
+                    .expect("queue hops poisoned")
+                    .insert(queued_key, hop);
+            }
             let _ = self.journal.append(
                 session,
                 &SessionEvent::MessageQueued {
@@ -1919,9 +2175,8 @@ impl Daemon {
         );
         let others: Vec<String> = self
             .bots
-            .list()
+            .names()
             .into_iter()
-            .map(|(n, _)| n)
             .filter(|n| *n != bot.0)
             .map(|n| format!("@{n}"))
             .collect();
@@ -1936,7 +2191,8 @@ impl Daemon {
                  and then you can report back to the user once it answers.\n\
                  - A message that starts with `From @name:` was sent by that teammate. To answer it, start your reply with `@name`.\n\
                  - A reply that does not start with a mention is a normal reply to the user. \
-                 Only message a teammate when you need something from it, and stop once the matter is resolved.",
+                 Only message a teammate when you need something from it, and stop once the matter is resolved.\n\
+                 - Memory and transcripts may be stale — check live state with the `wots` tool before answering about other wots or their sessions.",
                 others.join(", ")
             ));
         }
@@ -1952,7 +2208,48 @@ impl Daemon {
         self.compose_prompt(bot, session, &format!("# You are @{bot}"), &body)
     }
 
-    /// Hand `body` from session `from` to wot `to`, starting a turn there.
+    /// Queue a bot-to-bot delivery behind the target's current turn, keeping its hop
+    /// count beside `queue_options` so `drain_queue` restores it instead of resetting
+    /// the chain like a human message. The queue starts only once nothing is running
+    /// and the session is neither paused nor awaiting approval — those stay queued
+    /// until the user resumes or answers.
+    fn enqueue_bot_message(
+        self: &Arc<Self>,
+        target: &SessionId,
+        text: String,
+        key: String,
+        hop: u32,
+    ) -> Result<(), OpError> {
+        self.queue_hops
+            .lock()
+            .expect("queue hops poisoned")
+            .insert((target.clone(), key.clone()), hop);
+        self.journal
+            .append(target, &SessionEvent::MessageQueued { id: key, text }, None)
+            .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
+        // The turn may have ended while we were queueing; then nothing else would start it.
+        let running = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .contains_key(target);
+        let waiting_on_user = self
+            .journal
+            .store()
+            .snapshot(target)
+            .is_ok_and(|(snap, _)| {
+                !snap.pending_approvals.is_empty()
+                    || snap.status == SessionStatus::AwaitingApproval
+                    || snap.status == SessionStatus::Paused
+            });
+        if !running && !waiting_on_user {
+            self.drain_queue(target, false);
+        }
+        Ok(())
+    }
+
+    /// Hand `body` from session `from` to wot `to`, starting a turn there (or queueing
+    /// behind its current turn — see `enqueue_bot_message`).
     fn deliver(
         self: &Arc<Self>,
         from: &SessionId,
@@ -1986,8 +2283,13 @@ impl Daemon {
             ));
         }
 
-        // Replying to whoever opened our session goes back to that session; otherwise reuse the
-        // session this sender already has with the target, or open a new one.
+        // Replying to whoever opened our session goes back to that session. Otherwise deliver
+        // into the target's main (user-visible) session — creating one (origin-less, so it
+        // *is* the main) when the target has none — so a turn that needs approval waits where
+        // the user can see and answer it, not in a hidden per-sender peer session.
+        // Trade-off: replies from that main then go to the sender bot's main, not back into a
+        // quick chat the exchange started in; reply-to-origin applies only when the origin
+        // session's bot is the target (e.g. a legacy peer session replying to its opener).
         let store = self.journal.store();
         let origin = store.session_origin(from)?;
         let reply_target = match origin {
@@ -1996,46 +2298,95 @@ impl Daemon {
         };
         let target = match reply_target {
             Some(t) => t,
-            None => match store.find_peer_session(to, from)? {
+            None => match store.find_main_session(to)? {
                 Some(t) => t,
                 None => {
                     let dir = self.bots.dir(&to.0);
-                    store.create_session_from(to, Some(&dir.to_string_lossy()), Some(from))?
+                    store.create_session_from(to, Some(&dir.to_string_lossy()), None)?
                 }
             },
         };
 
         let cfg = self.turn_config(&target, &TurnOptions::default())?;
+        let text = format!("From @{from_bot}: {body}");
+        let key = TurnId::new().to_string();
+        // Never interrupt and never drop: while the target is running, has messages
+        // queued, is paused, or is awaiting approval, the delivery waits in its queue.
+        let (snapshot, _) = store.snapshot(&target)?;
+        let blocked = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .contains_key(&target)
+            || !snapshot.queue.is_empty()
+            || !snapshot.pending_approvals.is_empty()
+            || snapshot.status == SessionStatus::AwaitingApproval
+            || snapshot.status == SessionStatus::Paused;
+        if blocked {
+            self.enqueue_bot_message(&target, text, key, hop)?;
+            return Ok(target);
+        }
         self.hops
             .lock()
             .expect("hops poisoned")
             .insert(target.clone(), hop);
-        let text = format!("From @{from_bot}: {body}");
-        let key = TurnId::new().to_string();
-        if let Err(e) = self.spawn_turn(target.clone(), Work::Send { text, key }, backend, cfg) {
+        if self
+            .spawn_turn(
+                target.clone(),
+                Work::Send {
+                    text: text.clone(),
+                    key: key.clone(),
+                },
+                backend,
+                cfg,
+            )
+            .is_err()
+        {
+            // Another turn took the slot first: queue the delivery instead of dropping it.
             self.hops.lock().expect("hops poisoned").remove(&target);
-            return Err(e);
+            self.enqueue_bot_message(&target, text, key, hop)?;
         }
         Ok(target)
     }
 
     /// After a turn: if the wot's final reply starts with `@other`, deliver it to that wot.
     fn route_reply(self: &Arc<Self>, session: &SessionId) {
-        let Ok((snapshot, _)) = self.journal.store().snapshot(session) else {
+        let store = self.journal.store();
+        let Ok((bot, _)) = store.session_info(session) else {
             return;
         };
-        let Some(last) = snapshot
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::Assistant)
-        else {
+        // The last assistant message, via a targeted query instead of a
+        // full snapshot fold of the log.
+        let Ok(Some(last_text)) = store.last_assistant_text(session) else {
             return;
         };
-        let Some((target, body)) = parse_mention(&last.text, |n| self.bots.exists(n)) else {
+        let Some((target, body)) = parse_mention(&last_text, |n| self.bots.exists(n)) else {
+            // A leading @mention of a wot that does not exist is a dropped
+            // delivery (the wot was deleted, or never existed). Say so in the
+            // sender's own session — a `TurnFailed` note, the same visible
+            // mechanism the hop limit uses — instead of dropping it silently.
+            // History ignores `TurnFailed`, so the prompt is unchanged.
+            if let Some((name, _)) = leading_mention(&last_text)
+                && name != bot.0
+                && valid_name(&name)
+            {
+                tracing::warn!(%session, target = %name, "wot message not delivered: no such wot");
+                let _ = self.journal.append(
+                    session,
+                    &SessionEvent::TurnFailed {
+                        turn: TurnId::new(),
+                        message: format!(
+                            "message to @{name} was not delivered: @{name} does not exist — \
+                             never existed or was deleted; I can't confirm which. \
+                             Check with the `wots` tool."
+                        ),
+                    },
+                    None,
+                );
+            }
             return;
         };
-        if target == snapshot.bot.0 {
+        if target == bot.0 {
             return;
         }
         let backend = match self.llm.backend() {
@@ -2228,7 +2579,7 @@ impl Daemon {
             };
             let outcome = result.as_ref().ok().copied();
             let completed = outcome == Some(TurnOutcome::Completed);
-            me.index_session(&session);
+            me.index_session(&session, start_seq);
             match result {
                 Ok(outcome) => tracing::debug!(%session, ?outcome, "turn finished"),
                 Err(e) => {
@@ -2313,5 +2664,204 @@ mod go_usage_tests {
         assert_eq!(windows[1].key, "monthly");
         assert_eq!(windows[1].status, "rate-limited");
         assert!(go_windows_of(&opencode::UsageReport::default()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use wot_core::journal::Journal;
+    use wot_core::settings::{CompactionSettings, GuardSettings};
+    use wot_core::store::Store;
+    use wot_core::testing::ScriptedLlm;
+
+    fn test_daemon(root: &std::path::Path, settings: Settings) -> (Arc<Daemon>, Arc<Journal>) {
+        let journal = Arc::new(Journal::new(Store::open_in_memory().unwrap()));
+        let daemon = Daemon::new(
+            journal.clone(),
+            Arc::new(FixedProvider(ScriptedLlm::new(vec![]))),
+            move || settings.clone(),
+            root.join("bots"),
+            Arc::new(MemoryStore::open_in_memory().unwrap()),
+        );
+        (daemon, journal)
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wot-perf-{tag}-{}", TurnId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn settings_cache_picks_up_a_cli_write() {
+        let dir = temp_root("settings");
+        let writer = SettingsStore::at(&dir);
+        writer
+            .save(&Settings {
+                default_model: Some("model-a".into()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let read = cached_settings(SettingsStore::at(&dir));
+        assert_eq!(read().default_model.as_deref(), Some("model-a"));
+        assert_eq!(read().default_model.as_deref(), Some("model-a"));
+
+        // A CLI-style rewrite (different length, so the mtime+len key
+        // changes even on coarse timestamp filesystems) applies live.
+        writer
+            .save(&Settings {
+                default_model: Some("model-bb-longer".into()),
+                ..Settings::default()
+            })
+            .unwrap();
+        assert_eq!(read().default_model.as_deref(), Some("model-bb-longer"));
+
+        // Deleting the file falls back to defaults, as the old closure did.
+        std::fs::remove_file(writer.path()).unwrap();
+        assert_eq!(
+            read().model_or_fallback(),
+            wot_core::settings::FALLBACK_MODEL
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn enrich_fills_usage_from_the_threaded_events() {
+        let root = temp_root("enrich");
+        let settings = Settings {
+            compaction: Some(CompactionSettings {
+                window: Some(200_000),
+                ..CompactionSettings::default()
+            }),
+            guard: Some(GuardSettings {
+                max_run_tokens: Some(999),
+                ..GuardSettings::default()
+            }),
+            ..Settings::default()
+        };
+        let (daemon, journal) = test_daemon(&root, settings);
+        let store = journal.store();
+        let session = store
+            .create_session(
+                &BotId("default".into()),
+                Some(root.to_string_lossy().as_ref()),
+            )
+            .unwrap();
+        let t = TurnId::new();
+        store
+            .append(
+                &session,
+                &SessionEvent::UserMessage {
+                    turn: t.clone(),
+                    text: "hi".into(),
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .append(
+                &session,
+                &SessionEvent::AssistantTextDelta {
+                    turn: t.clone(),
+                    text: "hello".into(),
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .append(&session, &SessionEvent::TurnCompleted { turn: t }, None)
+            .unwrap();
+
+        // The snapshot half is byte-identical to the plain snapshot; only
+        // the daemon enrichment (usage fields) differs, fed by the
+        // already-loaded events instead of a second load.
+        let (expected, _) = store.snapshot(&session).unwrap();
+        let (mut snap, _, events) = store.snapshot_with_events(&session).unwrap();
+        assert_eq!(
+            serde_json::to_string(&snap).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+        daemon.enrich_snapshot_usage(&session, &mut snap, &events);
+        let usage = snap.usage.expect("enrichment installs usage");
+        assert_eq!(usage.window, Some(200_000));
+        assert_eq!(usage.window_source.as_deref(), Some("settings"));
+        assert!(usage.compaction_threshold.is_some());
+        assert_eq!(usage.guard_cap, Some(999));
+        let system = daemon.system_prompt(&BotId("default".into()), &session);
+        assert_eq!(
+            usage.context_tokens,
+            Some(wot_core::compact::context_tokens(&system, &events))
+        );
+        assert!(usage.context_tokens.unwrap() > 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn index_session_indexes_only_messages_since_the_turn() {
+        let root = temp_root("index");
+        let (daemon, journal) = test_daemon(&root, Settings::default());
+        let store = journal.store();
+        let session = store
+            .create_session(
+                &BotId("default".into()),
+                Some(root.to_string_lossy().as_ref()),
+            )
+            .unwrap();
+        let turn = |store: &Store, user: &str, assistant: &str| {
+            let t = TurnId::new();
+            store
+                .append(
+                    &session,
+                    &SessionEvent::UserMessage {
+                        turn: t.clone(),
+                        text: user.into(),
+                    },
+                    None,
+                )
+                .unwrap();
+            store
+                .append(
+                    &session,
+                    &SessionEvent::AssistantTextDelta {
+                        turn: t.clone(),
+                        text: assistant.into(),
+                    },
+                    None,
+                )
+                .unwrap();
+            store
+                .append(&session, &SessionEvent::TurnCompleted { turn: t }, None)
+                .unwrap();
+            store.last_seq(&session).unwrap()
+        };
+
+        turn(store, "does the cache use sqlite", "sqlite yes");
+        let after_first = store.last_seq(&session).unwrap();
+        daemon.index_session(&session, 0);
+        assert_eq!(daemon.memory.stats("default").unwrap().messages, 2);
+
+        turn(store, "and postgres", "postgres too");
+        daemon.index_session(&session, after_first);
+        assert_eq!(
+            daemon.memory.stats("default").unwrap().messages,
+            4,
+            "only the second turn's messages were indexed this time"
+        );
+        // Re-indexing the same window is idempotent, and both turns are
+        // searchable with their original content.
+        daemon.index_session(&session, after_first);
+        assert_eq!(daemon.memory.stats("default").unwrap().messages, 4);
+        let hits = daemon
+            .memory
+            .search_messages("default", "sqlite", 10)
+            .unwrap();
+        assert!(hits.iter().any(|h| h.text.contains("sqlite")));
+        let hits = daemon
+            .memory
+            .search_messages("default", "postgres", 10)
+            .unwrap();
+        assert!(hits.iter().any(|h| h.text.contains("postgres")));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
