@@ -29,7 +29,7 @@ pub struct SubSpec {
 
 /// Expand tool presets (`read_only`) and validate names against what a sub-agent can ever have.
 pub fn expand_tools(requested: &[String]) -> Result<Vec<String>, String> {
-    const KNOWN: [&str; 9] = [
+    const KNOWN: [&str; 11] = [
         "read",
         "write",
         "edit",
@@ -37,14 +37,16 @@ pub fn expand_tools(requested: &[String]) -> Result<Vec<String>, String> {
         "memory",
         "skill",
         "http",
+        "sessions",
         "mcp_tools",
         "react",
+        "wots",
     ];
     let mut out: Vec<String> = Vec::new();
     for t in requested {
         let t = t.trim().to_lowercase();
         let names: Vec<&str> = match t.as_str() {
-            "read_only" | "readonly" => vec!["read", "memory", "skill"],
+            "read_only" | "readonly" => vec!["read", "memory", "skill", "sessions"],
             "all" => KNOWN.to_vec(),
             n if KNOWN.contains(&n) => vec![KNOWN[KNOWN.iter().position(|k| *k == n).unwrap()]],
             // One MCP server (`mcp__github`) or one MCP tool (`mcp__github__create_issue`).
@@ -151,7 +153,7 @@ impl Tool for DelegateTool {
                     "wait": {"type": "boolean", "description": "start: wait for the report (default true)"},
                     "model": {"type": "string", "description": "start: model id for the sub-agent (default: yours)"},
                     "effort": {"type": "string", "enum": ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "start: thinking effort (default: yours; availability depends on the model)"},
-                    "tools": {"type": "array", "items": {"type": "string"}, "description": "start: tools it may use: read_only (preset) or any of read, write, edit, bash, memory, skill, http, react, mcp_tools (all your MCP tools), mcp__<server> (one server's tools). Default: all"},
+                    "tools": {"type": "array", "items": {"type": "string"}, "description": "start: tools it may use: read_only (preset) or any of read, write, edit, bash, memory, skill, http, sessions, react, wots, mcp_tools (all your MCP tools), mcp__<server> (one server's tools). Default: all"},
                     "id": {"type": "string", "description": "get / cancel: the run id"}
                 },
                 "required": ["action"]
@@ -283,6 +285,8 @@ mod mcp_tool_tests {
         let all = expand_tools(&["all".into()]).unwrap();
         assert!(all.contains(&"mcp_tools".to_owned()));
         assert!(all.contains(&"react".to_owned()));
+        assert!(all.contains(&"wots".to_owned()));
+        assert_eq!(expand_tools(&["wots".into()]).unwrap(), ["wots"]);
         let one = expand_tools(&["read".into(), "mcp__github".into()]).unwrap();
         assert_eq!(one, ["read", "mcp__github"]);
         assert!(expand_tools(&["nonsense".into()]).is_err());

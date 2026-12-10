@@ -384,11 +384,40 @@ fn fields_from_state(s: &State) -> Result<SettingsFields, String> {
     })
 }
 
-/// Load `settings.json` into the form fields. A missing file means the
-/// built-in defaults. A broken file keeps `doc = {}` in memory and reports
-/// the error — the file itself is only replaced when the user presses Save.
-pub fn on_open(s: &mut State) {
-    s.settings.saved_flash = false;
+/// Sanitize the just-loaded saved effort (and any armed one-shot picker
+/// effort, against the model it belongs to) for the effective default
+/// model: a level the model doesn't offer resets to Auto (`None`).
+fn sanitize_saved_defaults(s: &mut State) {
+    let model = effective_default_model(s);
+    let prev = s.settings.default_effort.take();
+    s.settings.default_effort = effort_after_model_change(&model, &s.models, prev);
+    let draft_model = picker_chosen_model(s);
+    let prev_draft = s.draft_effort.take();
+    s.draft_effort = effort_after_model_change(&draft_model, &s.models, prev_draft);
+}
+
+/// Reload the saved defaults from a parsed `settings.json` document into
+/// the form fields, then sanitize the effort for the effective model.
+/// Split from [`reload_saved_defaults`] so tests can drive the reload
+/// (the same code `open_panel` runs before the picker) without touching
+/// the real settings file.
+pub(crate) fn reload_saved_defaults_from_doc(s: &mut State, v: &Value) {
+    let f = fields_from_doc(v);
+    s.settings.doc = v.clone();
+    fill_settings(&mut s.settings, &f);
+    s.settings.status.clear();
+    s.settings.status_error = false;
+    sanitize_saved_defaults(s);
+}
+
+/// Reload the saved defaults from `settings.json` into the form fields
+/// and sanitize the effort. Used by [`on_open`] and by the `/models`
+/// picker (`open_panel`, before it asks for models) so a chat opened
+/// before Settings ever was still sees the saved model/effort. A missing
+/// file means the built-in defaults. A broken file keeps `doc = {}` in
+/// memory and reports the error — the file itself is only replaced when
+/// the user presses Save.
+pub(crate) fn reload_saved_defaults(s: &mut State) {
     let load_defaults = |s: &mut State, status: String, error: bool| {
         s.settings.doc = Value::Object(Map::new());
         fill_settings(&mut s.settings, &SettingsFields::default());
@@ -397,13 +426,7 @@ pub fn on_open(s: &mut State) {
     };
     match std::fs::read_to_string(settings_path()) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(v) if v.is_object() => {
-                let f = fields_from_doc(&v);
-                s.settings.doc = v;
-                fill_settings(&mut s.settings, &f);
-                s.settings.status.clear();
-                s.settings.status_error = false;
-            }
+            Ok(v) if v.is_object() => reload_saved_defaults_from_doc(s, &v),
             Ok(_) => load_defaults(
                 s,
                 "settings.json isn't a JSON object — it's left untouched until you press Save."
@@ -423,6 +446,14 @@ pub fn on_open(s: &mut State) {
         }
         Err(e) => load_defaults(s, format!("Couldn't read settings.json: {e}"), true),
     }
+    sanitize_saved_defaults(s);
+}
+
+/// Load `settings.json` into the form fields (see
+/// [`reload_saved_defaults`]).
+pub fn on_open(s: &mut State) {
+    s.settings.saved_flash = false;
+    reload_saved_defaults(s);
 }
 
 /// Validate the form and atomically write the patched document. Invalid
@@ -590,10 +621,11 @@ fn set_vision(s: &mut State, v: &str) {
 //
 // Settings A winner (round7 8.1) ported onto the real fields:
 // - 200px rail with drawn-shape 16px icons; selecting a rail item filters
-//   the pane to its group. Each field's editable home is exactly one
-//   destination (S-B5): Basics owns model/effort/approval/default-wot
-//   controls, General owns the global prompt plus a read-only defaults
-//   summary, and the rest show their own group.
+//   the pane to its group. The shared model/default-wot dropdown fields
+//   render in both General and Basics (same builders/handlers; the
+//   rail filter means they never render together); effort/approval
+//   controls live in Basics (read-only values on General), and the
+//   rest show their own group.
 // - Matched-pill segmented controls, label-above dropdown pills with a
 //   floating popover menu, neutral switches on `super::SWITCH_ON_TRACK`,
 //   hairline groups, and a pinned footer save bar (status / Revert / Save).
@@ -1112,6 +1144,7 @@ fn segmented(key: &str, options: &[(&str, &str, bool)], setter: fn(&mut State, &
                     .radius(15.0)
                     .fill(c(BUBBLE_BOT))
                     .matched(format!("{key}/selection"))
+                    .matched_in_place()
                     .matched_motion(motion::SNAP),
             );
         }
@@ -1341,10 +1374,9 @@ fn default_wot_value(s: &State) -> String {
         .unwrap_or_else(|| "No wots yet".to_string())
 }
 
-/// Read-only defaults shown on General (S-B5): label + current value for
-/// each Basics-owned default, as plain text — never the editable controls,
-/// which live in Basics only. Pure: display labels come from the same
-/// mappings Basics edits through.
+/// Display labels for the defaults: General reads the effort/approval
+/// entries (indices 1–2) as plain text, Basics edits through the same
+/// mappings. Pure.
 fn general_default_values(
     model: &str,
     models: &[ModelEntry],
@@ -1396,7 +1428,7 @@ fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
             st.expanded.remove(MODEL_MENU_OPEN);
             st.expanded.remove(WOT_MENU_OPEN);
             st.expanded.remove(EFFORT_MENU_OPEN);
-            if label == "Basics" {
+            if label == "Basics" || label == "General" {
                 request_models(st);
             }
         });
@@ -1407,6 +1439,7 @@ fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
                 .radius(10.0)
                 .fill(c(BUBBLE_BOT))
                 .matched("settings-rail-selection")
+                .matched_in_place()
                 .matched_motion(motion::SNAP),
         );
     }
@@ -1690,7 +1723,12 @@ fn tokens_row(s: &State) -> El {
     )
 }
 
-fn basics_group(s: &State) -> El {
+/// Shared Default-model dropdown field: label-above pill whose menu
+/// picks via [`pick_model`] (Save-gated, like every settings field;
+/// picking also resets an effort the new model doesn't offer).
+/// Rendered by both Basics and General — they never render together
+/// (rail filter), so the keys are shared safely.
+fn default_model_field(s: &State) -> El {
     let st = &s.settings;
     let model_opts: Vec<(String, String)> = model_options(&st.default_model.text, &s.models)
         .into_iter()
@@ -1698,7 +1736,7 @@ fn basics_group(s: &State) -> El {
         .collect();
     let model_value = model_display(&st.default_model.text);
     let model_enabled = dropdown_pill_enabled(model_opts.len(), st.saving);
-    let model_col = col()
+    col()
         .key("settings-field-model")
         .grow(1.0)
         .shrink()
@@ -1727,7 +1765,14 @@ fn basics_group(s: &State) -> El {
                 )),
             )
             .mt(6.0),
-        );
+        )
+}
+
+/// Shared Default-wot dropdown field: label-above pill whose menu
+/// picks via [`pick_wot`] (immediate daemon op, no Save). Rendered by
+/// both Basics and General.
+fn default_wot_field(s: &State) -> El {
+    let st = &s.settings;
     // Default wot applies immediately via the daemon (no Save).
     let current_bot = s
         .bots
@@ -1744,7 +1789,7 @@ fn basics_group(s: &State) -> El {
     let wot_selected = current_bot.map(|b| b.id.clone()).unwrap_or_default();
     // Disabled on a real field until wots load: no bots, nothing to pick.
     let wot_enabled = dropdown_pill_enabled(wot_opts.len(), st.saving);
-    let wot_col = col()
+    col()
         .key("settings-field-wot")
         .grow(1.0)
         .shrink()
@@ -1780,8 +1825,13 @@ fn basics_group(s: &State) -> El {
                 "New chats open with this wot. Applies right away, no Save needed.",
             )
             .mt(6.0),
-        );
-    let fields_block = col()
+        )
+}
+
+/// The shared model + wot fields row (the same block Basics has always
+/// shown), reused verbatim by General.
+fn default_fields_block(s: &State) -> El {
+    col()
         .key("settings-fields")
         .w_full()
         .py(10.0)
@@ -1790,8 +1840,8 @@ fn basics_group(s: &State) -> El {
                 .key("settings-fields-row")
                 .w_full()
                 .gap(16.0)
-                .child(model_col)
-                .child(wot_col),
+                .child(default_model_field(s))
+                .child(default_wot_field(s)),
         )
         .child(
             wrap(
@@ -1799,7 +1849,13 @@ fn basics_group(s: &State) -> El {
                 "Used when a chat doesn't name a model. Empty uses the built-in fallback (kimi-k3).",
             )
             .mt(8.0),
-        );
+        )
+}
+
+fn basics_group(s: &State) -> El {
+    let st = &s.settings;
+    let fields_block = default_fields_block(s);
+    let model_value = model_display(&st.default_model.text);
     let mode_now = st.default_mode.as_deref().unwrap_or("ask");
     let mode_help = match mode_now {
         "auto" => "Auto — Ask, plus file writes and edits inside the workspace run freely.",
@@ -1998,12 +2054,13 @@ fn embeddings_group(s: &State) -> El {
     )
 }
 
-/// General's own group (S-B5): a read-only summary of the current
-/// defaults (the editable controls for these live in Basics only, so no
-/// field renders as a control in two rail sections). Values render in
-/// TEXT at the Basics pill size/weight, so one data item keeps one
-/// prominence across destinations (S-C3). The global prompt editor
-/// follows as its own group in `global_group`.
+/// General's own group: the shared editable Default-model and
+/// Default-wot pills (the exact fields Basics renders, via
+/// [`default_fields_block`] — same Save-gated model pick, same
+/// immediate wot op), plus read-only Effort/Approval-mode values
+/// (their editable controls live in Basics). Read-only values render
+/// in TEXT at the Basics pill size/weight (S-C3). The global prompt
+/// editor follows as its own group in `global_group`.
 fn general_group(s: &State) -> El {
     let st = &s.settings;
     let values = general_default_values(
@@ -2013,11 +2070,12 @@ fn general_group(s: &State) -> El {
         st.default_mode.as_deref(),
         &default_wot_value(s),
     );
-    let summaries = [
-        "Used when a chat doesn't name a model.",
-        "How hard the model thinks by default.",
-        "How tool approvals are handled by default.",
-        "New chats open with this wot.",
+    // Effort + approval mode stay read-only summaries here (indices
+    // 1 and 2 of the shared display mapping); model/wot are editable
+    // pills above instead of plain-text rows.
+    let readonly: [(usize, &str); 2] = [
+        (1, "How hard the model thinks by default."),
+        (2, "How tool approvals are handled by default."),
     ];
     let mut rows = vec![
         col()
@@ -2026,26 +2084,26 @@ fn general_group(s: &State) -> El {
             .py(10.0)
             .child(wrap(
                 "settings-general-intro-text",
-                "Your current defaults at a glance. Edit the defaults themselves in Basics.",
+                "Your defaults. The model applies on Save; the wot applies right away.",
             )),
+        default_fields_block(s),
     ];
-    rows.extend(values.iter().zip(summaries.iter()).enumerate().map(
-        |(i, ((label, value), summary))| {
-            let value_el = text(value.clone())
-                .key(format!("settings-general-value-{i}"))
-                .font(body(13.5, 500.0))
-                .color(c(TEXT))
-                .shrink()
-                .min_w(0.0)
-                .truncate();
-            row_control(
-                &format!("settings-general-row-{i}"),
-                label,
-                summary,
-                value_el,
-            )
-        },
-    ));
+    rows.extend(readonly.iter().map(|&(i, summary)| {
+        let (label, value) = &values[i];
+        let value_el = text(value.clone())
+            .key(format!("settings-general-value-{i}"))
+            .font(body(13.5, 500.0))
+            .color(c(TEXT))
+            .shrink()
+            .min_w(0.0)
+            .truncate();
+        row_control(
+            &format!("settings-general-row-{i}"),
+            label,
+            summary,
+            value_el,
+        )
+    }));
     group("settings-general", "General", 0, rows)
 }
 
@@ -2302,9 +2360,10 @@ pub fn view(s: &State) -> El {
                 .truncate()
                 .mt(4.0),
         );
-    // S-B5: General shows its own content (defaults summary + Global
-    // prompt); Basics alone holds the editable model/effort/approval/
-    // default-wot controls. No group renders under two destinations.
+    // General shows its own content (shared model/wot controls +
+    // read-only effort/approval values + Global prompt); Basics holds
+    // the same model/wot fields plus editable effort/approval. No
+    // *group* renders under two destinations.
     for gid in rail_groups(rail_sel).iter() {
         inner = match *gid {
             "learning" => inner.child(learning_group(s).mt(16.0)),
@@ -2756,5 +2815,68 @@ mod tests {
         // covers "xlarge" -> None).
         let weird = fields_from_doc(&json!({ "default_effort": "turbo" }));
         assert_eq!(weird.default_effort, None);
+    }
+
+    #[test]
+    fn reload_saved_defaults_sanitizes_effort_for_saved_model() {
+        // The picker-before-Settings path: `open_panel` reloads the saved
+        // defaults (this helper is the file-free half of that reload) on
+        // a state whose settings were never loaded. Flash offers
+        // low/high/max only: saved (and armed) "high" is kept, "xhigh"
+        // drops to Auto.
+        let mut s = crate::demo_state();
+        s.models = vec![meta_entry(
+            "deepseek-v4.1-flash",
+            &["low", "high", "max"],
+            true,
+        )];
+        reload_saved_defaults_from_doc(
+            &mut s,
+            &json!({ "default_model": "deepseek-v4.1-flash", "default_effort": "high" }),
+        );
+        assert_eq!(s.settings.default_model.text, "deepseek-v4.1-flash");
+        assert_eq!(s.settings.default_effort.as_deref(), Some("high"));
+
+        s.draft_effort = Some("xhigh".to_string());
+        reload_saved_defaults_from_doc(
+            &mut s,
+            &json!({ "default_model": "deepseek-v4.1-flash", "default_effort": "xhigh" }),
+        );
+        assert_eq!(s.settings.default_effort, None, "xhigh dropped for Flash");
+        assert_eq!(s.draft_effort, None, "armed xhigh resets to Auto for Flash");
+
+        s.draft_effort = Some("high".to_string());
+        reload_saved_defaults_from_doc(
+            &mut s,
+            &json!({ "default_model": "deepseek-v4.1-flash", "default_effort": "high" }),
+        );
+        assert_eq!(s.settings.default_effort.as_deref(), Some("high"));
+        assert_eq!(
+            s.draft_effort.as_deref(),
+            Some("high"),
+            "armed high kept for Flash"
+        );
+    }
+
+    #[test]
+    fn picking_a_model_on_general_resets_unsupported_effort() {
+        // General renders the shared `default_model_field`, whose menu
+        // picks through `pick_model` — the same handler Basics uses.
+        // Flash has no "medium": it must reset to Auto (None).
+        let mut s = crate::demo_state();
+        s.models = vec![meta_entry(
+            "deepseek-v4.1-flash",
+            &["low", "high", "max"],
+            true,
+        )];
+        s.settings.default_model.text = "kimi-k3".to_string();
+        s.settings.default_effort = Some("medium".to_string());
+        pick_model(&mut s, "deepseek-v4.1-flash");
+        assert_eq!(s.settings.default_model.text, "deepseek-v4.1-flash");
+        assert_eq!(s.settings.default_effort, None, "medium resets to Auto");
+        // A supported effort carries over the same pick.
+        s.settings.default_effort = Some("high".to_string());
+        pick_model(&mut s, "deepseek-v4.1-flash");
+        assert_eq!(s.settings.default_effort.as_deref(), Some("high"));
     }
 }
