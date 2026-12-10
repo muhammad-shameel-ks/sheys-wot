@@ -41,6 +41,23 @@ pub enum ServerMessage {
         #[serde(default)]
         models: Vec<ModelInfo>,
     },
+    /// Reply to `Op::GetGoUsage`: the account's OpenCode Go rate-limit
+    /// windows (only the ones the provider reported), when they were
+    /// fetched, and — when they could not be — the error kind
+    /// (`invalid_key` | `no_subscription` | `unavailable`) with a
+    /// human-readable message. Windows may accompany an error when a
+    /// refetch fails after an earlier success (stale value).
+    GoUsage {
+        req_id: ReqId,
+        #[serde(default)]
+        windows: Vec<GoWindow>,
+        #[ts(type = "number")]
+        fetched_at_ms: i64,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+    },
     /// Reply to `Op::GetGlobalPrompt` (the user-defined global system prompt; empty when unset).
     GlobalPrompt {
         req_id: ReqId,
@@ -318,6 +335,10 @@ pub struct SessionSnapshot {
     pub messages: Vec<Message>,
     pub pending_approvals: Vec<PendingApproval>,
     pub spend: Spend,
+    /// Per-session usage counters and context estimates for the usage
+    /// panel. Absent on snapshots from older daemons.
+    #[serde(default)]
+    pub usage: Option<SessionUsage>,
     /// Durable moments in the chat that are not messages (compactions, skills learned), so a
     /// client that connects later can show them where they happened.
     #[serde(default)]
@@ -399,6 +420,79 @@ pub struct PendingApproval {
     pub tool: String,
     /// Human-readable summary of what will happen (command line, file diff, ...).
     pub summary: String,
+}
+
+/// One OpenCode Go rate-limit window (`GET /v1/usage`): `key` is
+/// `rolling` | `weekly` | `monthly`; `percent` is provider-reported
+/// (0–100, fractional); `status` is the provider's word (`ok`,
+/// `rate-limited`, ...).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct GoWindow {
+    pub key: String,
+    pub percent: f64,
+    #[serde(default)]
+    pub status: String,
+    /// Provider reset instant (RFC 3339), when reported.
+    #[serde(default)]
+    pub resets_at: Option<String>,
+}
+
+/// Usage counters and context estimates for one session, folded from
+/// its event log (core) and enriched by the daemon (window, threshold,
+/// guard cap, context size). Counters count `ToolCallStarted` events
+/// over the active (post-rewind) log; `compaction_saved_total` sums
+/// `tokens_before - tokens_after` over `Compacted` and `Shaken` events.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct SessionUsage {
+    /// Current context size in tokens (daemon estimate, or the last
+    /// provider-reported prompt size as fallback). `None` when unknown.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub context_tokens: Option<u64>,
+    /// Resolved context window in tokens.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub window: Option<u64>,
+    /// Where `window` came from: `settings` (user-set) or `model`.
+    #[serde(default)]
+    pub window_source: Option<String>,
+    /// Auto-compaction trigger in tokens for `window`.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub compaction_threshold: Option<u64>,
+    /// Input+output tokens since the current run started.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub run_tokens: u64,
+    /// Guard run-token cap, when set.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub guard_cap: Option<u64>,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub tool_calls: u64,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub skill_calls: u64,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub mcp_calls: u64,
+    /// MCP server names behind `mcp_calls`, in first-use order.
+    #[serde(default)]
+    pub mcp_servers: Vec<String>,
+    /// Total tokens freed by compactions (`tokens_before - tokens_after`).
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub compaction_saved_total: Option<u64>,
+    /// Most recent compaction's before/after sizes.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub compaction_last_before: Option<u64>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub compaction_last_after: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, TS)]
@@ -649,6 +743,64 @@ mod tests {
         assert!(json.contains(r#""ts_ms":1700000000000"#), "json: {json}");
         let back: Message = serde_json::from_str(&json).unwrap();
         assert_eq!(back, stamped);
+    }
+
+    #[test]
+    fn snapshot_without_usage_parses_as_none_and_roundtrips_with_usage() {
+        // Snapshots from older daemons carry no `usage` field.
+        let old: SessionSnapshot = serde_json::from_str(
+            r#"{"id":"s1","bot":"b1","status":"idle","messages":[],"pending_approvals":[],
+                "spend":{"input_tokens":1,"output_tokens":2,"cached_tokens":0,"cost_micro_usd":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.usage, None);
+
+        let mut stamped = old.clone();
+        stamped.usage = Some(SessionUsage {
+            context_tokens: Some(42_000),
+            window: Some(128_000),
+            window_source: Some("settings".into()),
+            compaction_threshold: Some(108_800),
+            run_tokens: 7,
+            guard_cap: None,
+            tool_calls: 3,
+            skill_calls: 1,
+            mcp_calls: 2,
+            mcp_servers: vec!["github".into()],
+            compaction_saved_total: Some(900),
+            compaction_last_before: Some(1000),
+            compaction_last_after: Some(100),
+        });
+        let json = serde_json::to_string(&stamped).unwrap();
+        let back: SessionSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, stamped);
+    }
+
+    #[test]
+    fn go_usage_message_roundtrips() {
+        let msg = ServerMessage::GoUsage {
+            req_id: ReqId("r1".into()),
+            windows: vec![GoWindow {
+                key: "rolling".into(),
+                percent: 12.5,
+                status: "ok".into(),
+                resets_at: Some("2026-12-09T10:00:00Z".into()),
+            }],
+            fetched_at_ms: 1_700_000_000_000,
+            error: None,
+            message: None,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains(r#""type":"go_usage""#), "json: {json}");
+        assert!(json.contains(r#""percent":12.5"#), "json: {json}");
+        let back: ServerMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, msg);
+
+        let op = crate::Op::GetGoUsage;
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(json, r#"{"type":"get_go_usage"}"#);
+        let back: crate::Op = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, op);
     }
 
     #[test]

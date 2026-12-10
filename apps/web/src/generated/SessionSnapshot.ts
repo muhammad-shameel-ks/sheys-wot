@@ -7,9 +7,15 @@ import type { QueuedMessage } from "./QueuedMessage";
 import type { SecretRequest } from "./SecretRequest";
 import type { SessionId } from "./SessionId";
 import type { SessionStatus } from "./SessionStatus";
+import type { SessionUsage } from "./SessionUsage";
 import type { Spend } from "./Spend";
 
 export type SessionSnapshot = { id: SessionId, bot: BotId, status: SessionStatus, messages: Array<Message>, pending_approvals: Array<PendingApproval>, spend: Spend, 
+/**
+ * Per-session usage counters and context estimates for the usage
+ * panel. Absent on snapshots from older daemons.
+ */
+usage: SessionUsage | null, 
 /**
  * Durable moments in the chat that are not messages (compactions, skills learned), so a
  * client that connects later can show them where they happened.

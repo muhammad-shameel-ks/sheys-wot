@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 use wot_core::agent::{
@@ -25,9 +25,9 @@ use wot_core::skills::{self, Skills};
 use wot_core::skills_review;
 use wot_core::store::StoreError;
 use wot_protocol::{
-    ApprovalMode, BotId, BotInfo, DreamSummary, EffortChoice, ErrorCode, MemoryBlockInfo,
-    MemoryFact, MemoryMessage, MemoryStats, Op, Role, SessionEvent, SessionId, SessionStatus,
-    SessionSummary, SkillChange, SkillInfo, TurnId, TurnOptions,
+    ApprovalMode, BotId, BotInfo, DreamSummary, EffortChoice, ErrorCode, GoWindow, MemoryBlockInfo,
+    MemoryFact, MemoryMessage, MemoryStats, Op, Role, SessionEvent, SessionId, SessionSnapshot,
+    SessionStatus, SessionSummary, SessionUsage, SkillChange, SkillInfo, TurnId, TurnOptions,
 };
 
 use crate::approvals::ApprovalHub;
@@ -207,7 +207,67 @@ pub struct Daemon {
     queue_options: Mutex<HashMap<(SessionId, String), TurnOptions>>,
     /// Queued message that must run next, set by "send immediately" while the turn is stopping.
     urgent: Mutex<HashMap<SessionId, String>>,
+    /// Last OpenCode Go usage fetch and when it landed (`Op::GetGoUsage`
+    /// cache, 300s TTL; successes and errors alike).
+    go_usage_cache: Mutex<Option<(Instant, GoUsageData)>>,
     pub(crate) shutdown: CancellationToken,
+}
+
+/// `Op::GetGoUsage` payload (everything but the reply's `req_id`).
+#[derive(Debug, Clone)]
+pub(crate) struct GoUsageData {
+    pub windows: Vec<GoWindow>,
+    pub fetched_at_ms: i64,
+    /// Error kind: `invalid_key` | `no_subscription` | `unavailable`.
+    pub error: Option<String>,
+    pub message: Option<String>,
+}
+
+impl GoUsageData {
+    fn unavailable(message: impl Into<String>) -> Self {
+        GoUsageData {
+            windows: Vec::new(),
+            fetched_at_ms: 0,
+            error: Some("unavailable".into()),
+            message: Some(message.into()),
+        }
+    }
+}
+
+/// How long a Go usage reply is reused before refetching.
+const GO_USAGE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// True when `root`'s host is opencode.ai (or a subdomain). Anything
+/// else is a proxy/test root: usage is not fetched from it.
+fn go_root_is_opencode_ai(root: &str) -> bool {
+    let host = root
+        .split("://")
+        .nth(1)
+        .unwrap_or(root)
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("");
+    host == "opencode.ai" || host.ends_with(".opencode.ai")
+}
+
+/// The report's present windows, in rolling/weekly/monthly order;
+/// missing windows are skipped, never zero-filled.
+fn go_windows_of(report: &opencode::UsageReport) -> Vec<GoWindow> {
+    [
+        ("rolling", &report.rolling),
+        ("weekly", &report.weekly),
+        ("monthly", &report.monthly),
+    ]
+    .into_iter()
+    .filter_map(|(key, w)| {
+        w.as_ref().map(|w| GoWindow {
+            key: key.into(),
+            percent: w.percent,
+            status: w.status.clone(),
+            resets_at: w.resets_at.clone(),
+        })
+    })
+    .collect()
 }
 
 impl Daemon {
@@ -280,6 +340,7 @@ impl Daemon {
             running: Mutex::new(HashMap::new()),
             queue_options: Mutex::new(HashMap::new()),
             urgent: Mutex::new(HashMap::new()),
+            go_usage_cache: Mutex::new(None),
             shutdown: CancellationToken::new(),
         });
         daemon.sweep_empty_chats();
@@ -647,6 +708,7 @@ impl Daemon {
             | Op::McpAuthCallback { .. }
             | Op::McpSignOut { .. }
             | Op::ListModels
+            | Op::GetGoUsage
             | Op::Dream { .. } => Err(OpError::new(ErrorCode::BadRequest, "not valid here")),
         }
     }
@@ -883,6 +945,120 @@ impl Daemon {
             Err(_) => {
                 eprintln!("wotd: list_models: fetch timed out after 10s");
                 Vec::new()
+            }
+        }
+    }
+
+    /// The account's OpenCode Go rate-limit windows for
+    /// `Op::GetGoUsage`. Resolves credentials exactly like
+    /// `list_model_infos`; a non-opencode.ai root (proxy/test) is
+    /// reported `unavailable` without fetching. Replies are cached
+    /// for [`GO_USAGE_CACHE_TTL`] (successes and errors alike).
+    pub(crate) async fn go_usage(&self) -> GoUsageData {
+        {
+            let cache = self.go_usage_cache.lock().expect("go usage cache poisoned");
+            if let Some((at, data)) = cache.as_ref()
+                && at.elapsed() < GO_USAGE_CACHE_TTL
+            {
+                return data.clone();
+            }
+        }
+        let data = self.fetch_go_usage().await;
+        let mut cache = self.go_usage_cache.lock().expect("go usage cache poisoned");
+        *cache = Some((Instant::now(), data.clone()));
+        data
+    }
+
+    async fn fetch_go_usage(&self) -> GoUsageData {
+        let root = opencode::go_root();
+        if !go_root_is_opencode_ai(&root) {
+            return GoUsageData::unavailable("usage is only available on opencode.ai");
+        }
+        let store = CredentialStore::default_location();
+        let key = match credentials::resolve(&store, OPENCODE_GO, OPENCODE_KEY_ENV) {
+            Ok(Some(k)) => k,
+            Ok(None) => {
+                eprintln!("wotd: go_usage: no OpenCode Go key configured");
+                return GoUsageData::unavailable("no OpenCode Go key configured (run wot login)");
+            }
+            Err(e) => {
+                eprintln!("wotd: go_usage: reading credentials: {e}");
+                return GoUsageData::unavailable("could not reach OpenCode Go");
+            }
+        };
+        let fetched =
+            tokio::time::timeout(Duration::from_secs(8), opencode::check_key(&root, &key.key))
+                .await;
+        match fetched {
+            Ok(Ok(report)) => GoUsageData {
+                windows: go_windows_of(&report),
+                fetched_at_ms: memory::now_ms(),
+                error: None,
+                message: None,
+            },
+            Ok(Err(opencode::KeyCheckError::Invalid)) => GoUsageData {
+                windows: Vec::new(),
+                fetched_at_ms: 0,
+                error: Some("invalid_key".into()),
+                message: Some("OpenCode rejected this key (401)".into()),
+            },
+            Ok(Err(opencode::KeyCheckError::NoSubscription(message))) => GoUsageData {
+                windows: Vec::new(),
+                fetched_at_ms: 0,
+                error: Some("no_subscription".into()),
+                message: Some(message),
+            },
+            Ok(Err(e)) => {
+                eprintln!("wotd: go_usage: fetch failed: {e}");
+                GoUsageData::unavailable("could not reach OpenCode Go")
+            }
+            Err(_) => {
+                eprintln!("wotd: go_usage: fetch timed out after 8s");
+                GoUsageData::unavailable("could not reach OpenCode Go")
+            }
+        }
+    }
+
+    /// Fill `snap.usage`'s daemon-resolved fields (window + source,
+    /// compaction threshold, guard cap, context size) from settings
+    /// and the session's event log. Never fails the snapshot: every
+    /// step is best-effort and the core fold's last-`Usage` context
+    /// fallback stands when the estimate is unreachable. The context
+    /// estimate (`compact::context_tokens` over the frozen system
+    /// prompt + events — the same number the agent loop logs before
+    /// each request) runs only for sessions that already have events,
+    /// i.e. a prompt was already frozen by a real turn.
+    pub(crate) fn enrich_snapshot_usage(&self, session: &SessionId, snap: &mut SessionSnapshot) {
+        let usage = snap.usage.get_or_insert_with(SessionUsage::default);
+        let settings = (self.settings)();
+        let model = settings.model_or_fallback();
+        match settings
+            .compaction
+            .as_ref()
+            .and_then(|c| c.window)
+            .filter(|w| *w > 0)
+        {
+            Some(w) => {
+                usage.window = Some(w);
+                usage.window_source = Some("settings".into());
+            }
+            None => {
+                usage.window = Some(wot_core::compact::context_window(&model));
+                usage.window_source = Some("model".into());
+            }
+        }
+        let threshold = settings.compaction_for(&model).threshold();
+        if threshold > 0 {
+            usage.compaction_threshold = Some(threshold);
+        }
+        usage.guard_cap = settings.guard.as_ref().and_then(|g| g.max_run_tokens);
+        if let Ok(events) = self.journal.store().events_since(session, 0)
+            && !events.is_empty()
+        {
+            let system = self.system_prompt(&snap.bot, session);
+            let est = wot_core::compact::context_tokens(&system, &events);
+            if est > 0 {
+                usage.context_tokens = Some(est);
             }
         }
     }
@@ -2083,5 +2259,57 @@ impl Daemon {
             }
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod go_usage_tests {
+    use super::*;
+
+    #[test]
+    fn go_root_must_be_opencode_ai() {
+        assert!(go_root_is_opencode_ai("https://opencode.ai/inference/go"));
+        assert!(go_root_is_opencode_ai("https://opencode.ai"));
+        assert!(go_root_is_opencode_ai(
+            "https://staging.opencode.ai:8443/go"
+        ));
+        assert!(!go_root_is_opencode_ai(
+            "http://127.0.0.1:8911/inference/go"
+        ));
+        assert!(!go_root_is_opencode_ai("https://proxy.example.com/go"));
+        assert!(!go_root_is_opencode_ai("https://evilopencode.ai/go"));
+        assert!(!go_root_is_opencode_ai("https://opencode.ai.evil.com/go"));
+    }
+
+    #[test]
+    fn go_windows_skip_missing_and_keep_order() {
+        let report = opencode::UsageReport {
+            rolling: Some(opencode::Window {
+                status: "ok".into(),
+                percent: 12.5,
+                resets_at: Some("2026-12-09T10:00:00Z".into()),
+            }),
+            weekly: None,
+            monthly: Some(opencode::Window {
+                status: "rate-limited".into(),
+                percent: 97.0,
+                resets_at: None,
+            }),
+        };
+        let windows = go_windows_of(&report);
+        assert_eq!(
+            windows.len(),
+            2,
+            "missing weekly is skipped, not zero-filled"
+        );
+        assert_eq!(windows[0].key, "rolling");
+        assert_eq!(windows[0].percent, 12.5);
+        assert_eq!(
+            windows[0].resets_at.as_deref(),
+            Some("2026-12-09T10:00:00Z")
+        );
+        assert_eq!(windows[1].key, "monthly");
+        assert_eq!(windows[1].status, "rate-limited");
+        assert!(go_windows_of(&opencode::UsageReport::default()).is_empty());
     }
 }
