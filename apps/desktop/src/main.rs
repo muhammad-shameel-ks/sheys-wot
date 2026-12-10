@@ -365,6 +365,31 @@ struct State {
     /// layout. Sizes the trailing bottom spacer (see
     /// `bottom_spacer_height`) and arms its stick-bottom stop guard.
     messages_viewport_h: Option<f32>,
+    /// Session whose transcript scroller was last laid out (`None` on the
+    /// empty-draft column); a change means the scroller remounted for a
+    /// new session, so its layout report re-lands at the latest message
+    /// (see `messages_viewport_layout`).
+    messages_scroller_session: Option<String>,
+    /// Bottom-spacer deflation (M-E1 follow-up): the viewport-tall trailing
+    /// spacer that lets a send anchor land the newest user row at the top
+    /// also lets manual scrolling travel a full viewport into blank space
+    /// below the last message. Once the reader crosses the real content
+    /// bottom downward (see `on_messages_tail_gap`) the spacer collapses
+    /// to height 0 (it stays mounted so its key/guard still resolve) until
+    /// the next send arms its anchor or the session changes.
+    spacer_deflated: bool,
+    /// Last `far` report from the transcript scroller's tail-gap observer
+    /// (`on_scroll_tail_gap_if`, margin = the full spacer height): the
+    /// deflate trigger is its true→false crossing. `None` until the first
+    /// report (and reset on session change, whose remount re-reports).
+    tail_far_prev: Option<bool>,
+    /// Last scroll-motion source for the transcript scroller, fed by its
+    /// `on_scroll_offset` observer (the only scroller observer that
+    /// cannot touch state, hence the shared cell). Lets the deflate
+    /// triggers tell a programmatic anchor glide (whose own crossing
+    /// must not deflate — it would collapse the spacer mid-landing)
+    /// from manual wheel/touch scrolling (`Direct`/`Momentum`).
+    scroll_source: Arc<Mutex<rune::ScrollSource>>,
     search_open: bool,
     search: TextEdit,
     suppress_edit: Option<(String, String)>, // (turn, text) of a locally-applied edit
@@ -1401,6 +1426,10 @@ fn demo_state() -> State {
         send_anchor: None,
         relay_widths: HashMap::new(),
         messages_viewport_h: None,
+        messages_scroller_session: None,
+        spacer_deflated: false,
+        tail_far_prev: None,
+        scroll_source: Arc::new(Mutex::new(rune::ScrollSource::None)),
         search_open: false,
         search: TextEdit::new(""),
         suppress_edit: None,
@@ -2794,6 +2823,11 @@ fn send_current(s: &mut State, tx: &mut Tx) {
     // at the top of the transcript once it exists (demo: now; live: when
     // the daemon's `user_message` / snapshot folds it in `poll`).
     s.send_anchor = Some((prev_user, s.cur().map(|x| x.id.clone()), s.clock_t));
+    // Re-inflate the bottom spacer: the anchor needs the full spacer
+    // below the new user row to land it at the transcript top. The
+    // anchor merely resolving/consuming must not deflate it again —
+    // only a later tail-gap crossing does (see `on_messages_tail_gap`).
+    s.spacer_deflated = false;
     try_send_anchor(s, tx);
 }
 
@@ -2803,6 +2837,16 @@ const SEND_ANCHOR_GAP: f32 = 56.0;
 
 /// Key of the trailing bottom spacer in the transcript (M-E1).
 const BOTTOM_SPACER_KEY: &str = "messages-bottom-spacer";
+
+/// Key of a session's transcript scroller. Per-session keying means
+/// opening a session mounts a fresh `stick_bottom` viewport (pinned load,
+/// stopped by the M-E1 guard at the real content bottom) instead of
+/// inheriting the offset the previous session was left at. The
+/// no-session/empty-draft column keeps the plain `"messages"` key (that
+/// column is not a scroller).
+fn messages_scroller_key(session_id: &str) -> String {
+    format!("messages/{session_id}")
+}
 /// Fallback transcript viewport height (window points) assumed for the
 /// bottom spacer before the `messages` column's first layout report
 /// (M-E1): an ordinary desktop window's transcript pane is near this.
@@ -2823,6 +2867,66 @@ fn bottom_spacer_height(viewport_h: Option<f32>) -> f32 {
     measured_viewport_h(viewport_h).unwrap_or(BOTTOM_SPACER_FALLBACK_VIEWPORT_H) - SEND_ANCHOR_GAP
 }
 
+/// Tail-gap report from the transcript scroller (kit
+/// `on_scroll_tail_gap_if`, margin = the full spacer height for the
+/// measured viewport): `far` is `end − offset > margin`, reported once
+/// after first layout then only on change. With the spacer inflated,
+/// `end − offset` at the pinned guard landing (real content bottom at
+/// the viewport's bottom edge) is the spacer height plus the stream
+/// column's 16 pt bottom padding — just above the margin — so the
+/// true→false crossing fires exactly when the reader scrolls down past
+/// the real content bottom. Deflate the spacer then, capping the
+/// scrollable range at the content bottom instead of a blank viewport
+/// of spacer. Returns true only when the flag actually changed (the
+/// view-affecting mutation), so other reports rebuild nothing; the
+/// `tail_far_prev` bookkeeping always records.
+/// Whether the transcript scroller's last reported motion was
+/// programmatic (an anchor glide, a landing, stick-follow) rather
+/// than manual. Deflate triggers ignore crossings from those frames:
+/// an anchor glide toward a short below-row tail crosses the margin
+/// by itself, and deflating mid-glide would collapse the spacer the
+/// landing needs. A poisoned cell reads as manual (fail open).
+fn scroll_was_programmatic(s: &State) -> bool {
+    matches!(
+        s.scroll_source.lock().map(|g| *g),
+        Ok(rune::ScrollSource::Programmatic)
+    )
+}
+
+fn on_messages_tail_gap(s: &mut State, far: bool) -> bool {
+    let crossed_down = s.tail_far_prev == Some(true) && !far;
+    s.tail_far_prev = Some(far);
+    if crossed_down && s.send_anchor.is_none() && !s.spacer_deflated && !scroll_was_programmatic(s)
+    {
+        s.spacer_deflated = true;
+        return true;
+    }
+    false
+}
+
+/// Backstop deflate trigger (kit `on_at_bottom_if`): reaching the
+/// inflated scroll max while the tail-gap already reports not-far.
+/// Covers the send-from-bottom path the crossing cannot: after the
+/// anchor lands a new user row whose short reply leaves only ~a
+/// reply-height of content below the viewport, `far` is false at the
+/// anchor and stays false to the max, so no crossing ever reports —
+/// yet wheeling to that max shows a blank spacer viewport. Deflating
+/// there settles back at the content bottom. The `tail_far_prev ==
+/// Some(false)` condition keeps the pinned-load transient (stick at
+/// max before the guard detaches, no tail report yet) from deflating.
+fn on_messages_at_bottom(s: &mut State, at: bool) -> bool {
+    if at
+        && s.tail_far_prev == Some(false)
+        && s.send_anchor.is_none()
+        && !s.spacer_deflated
+        && !scroll_was_programmatic(s)
+    {
+        s.spacer_deflated = true;
+        return true;
+    }
+    false
+}
+
 /// `messages` column layout report (M-E1): keep the measured viewport
 /// height fresh for the bottom spacer. Unchanged heights (scroll moves
 /// included) are live-only, like the relay-width report. The first
@@ -2830,8 +2934,32 @@ fn bottom_spacer_height(viewport_h: Option<f32>) -> f32 {
 /// the viewport's bottom edge, correcting the fallback-height frame
 /// that preceded it (a missing spacer — the empty-draft column — is a
 /// quiet no-op).
+///
+/// A session change lands the same way: the scroller is keyed per
+/// session, but Rune restores a returning key's cached offset across
+/// unmounts (scrolling up in A, visiting B, coming back would restore
+/// A's mid-transcript offset), so the first layout report for a new
+/// session explicitly re-lands at the guard position. Opening a
+/// session therefore always shows its latest message; a same-session
+/// reload (reconnect/snapshot) keeps its key and tracker value, so its
+/// offset is preserved.
 fn messages_viewport_layout(st: &mut State, rect: [f32; 4], tx: &mut Tx) {
     let h = rect[3];
+    let cur_id = st.cur().map(|x| x.id.clone());
+    if st.messages_scroller_session != cur_id {
+        st.messages_scroller_session = cur_id;
+        // Fresh session, fresh scroller: re-inflate the bottom spacer.
+        // The landing below targets the spacer's top either way. The
+        // tail-gap report is deliberately left alone here: the kit
+        // dispatches a mount's first report before this layout handler,
+        // and resetting it would erase that report's prev value.
+        st.spacer_deflated = false;
+        st.messages_viewport_h = Some(h);
+        if measured_viewport_h(Some(h)).is_some() {
+            tx.scroll_key_to(BOTTOM_SPACER_KEY, h);
+        }
+        return;
+    }
     match st.messages_viewport_h {
         Some(old) if (old - h).abs() <= 0.5 => tx.live_only(),
         Some(_) => st.messages_viewport_h = Some(h),
@@ -2887,7 +3015,14 @@ fn try_send_anchor(s: &mut State, tx: &mut Tx) {
         .cur()
         .and_then(|x| send_anchor_target(&x.items, prev.as_deref()));
     if let Some(key) = target {
-        tx.release_stick_bottom("messages");
+        // The scroller is keyed per session (see `messages_scroller_key`);
+        // releasing the plain `"messages"` key would miss it and the next
+        // layout would pin the anchored transcript back to the bottom.
+        let scroller_key = s
+            .cur()
+            .map(|x| messages_scroller_key(&x.id))
+            .unwrap_or_else(|| "messages".to_string());
+        tx.release_stick_bottom(scroller_key);
         tx.scroll_key_to(format!("urow/{key}"), SEND_ANCHOR_GAP);
         s.send_anchor = None;
     }
@@ -3965,6 +4100,180 @@ fn tool_step_phrase(label: &str) -> String {
     }
 }
 
+/// One-line intent phrase for a collapsed multi-step tool group: what
+/// the wot is doing in human words, never the tool name or a raw
+/// command/URL. Pure mapping from the tool label (kind + args), reusing
+/// `tool_step_phrase` only for the unknown-tool fallback (which shows
+/// the humanised tool name, never its args).
+fn tool_intent_phrase(label: &str) -> String {
+    let tool = tool_name_of(label);
+    if tool.is_empty() {
+        return tool_step_phrase(label);
+    }
+    let args = tool_args_of(label);
+    let bare = arg_bare_text(args);
+    let file = arg_string_field(args, &["path", "file", "filename", "file_path", "filepath"])
+        .map(|path| display_filename(&path))
+        .or_else(|| {
+            bare.as_deref()
+                .filter(|text| !text.chars().any(|c| c.is_whitespace()))
+                .map(display_filename)
+        });
+    let action = arg_string_field(args, &["action", "op", "mode"])
+        .unwrap_or_default()
+        .to_lowercase();
+    let hay = args.to_lowercase();
+    match tool {
+        "memory" => {
+            if action.contains("forget") {
+                "Updating memory".to_string()
+            } else if ["remember", "save", "share", "block"]
+                .iter()
+                .any(|a| action.contains(a))
+            {
+                "Saving to memory".to_string()
+            } else {
+                "Checking memory".to_string()
+            }
+        }
+        "skill" => {
+            if action.contains("rate") {
+                "Rating a skill".to_string()
+            } else if action.contains("load") || action.contains("use") {
+                "Loading a skill".to_string()
+            } else if ["create", "patch", "update", "save"]
+                .iter()
+                .any(|a| action.contains(a))
+            {
+                "Updating a skill".to_string()
+            } else {
+                tool_step_phrase(label)
+            }
+        }
+        "read" => match &file {
+            Some(name) => format!("Reading {name}"),
+            None => "Reading a file".to_string(),
+        },
+        "write" | "edit" | "patch" => match &file {
+            Some(name) => format!("Editing {name}"),
+            None => "Editing a file".to_string(),
+        },
+        "glob" | "grep" | "search" | "find" | "list" | "ls" | "search_files" | "find_files" => {
+            "Searching your files".to_string()
+        }
+        "delegate" => "Handing work to a sub-agent".to_string(),
+        "job" => "Running a scheduled job".to_string(),
+        "task" | "background" => "Running in the background".to_string(),
+        "secret" | "secret_request" | "request_secret" => "Using a secret".to_string(),
+        "bash" | "shell" => {
+            let background = serde_json::from_str::<serde_json::Value>(args.trim())
+                .ok()
+                .and_then(|v| v.get("background").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            if background {
+                return "Running in the background".to_string();
+            }
+            let command = arg_string_field(args, &["command", "cmd", "script"])
+                .or_else(|| bare.clone())
+                .unwrap_or_else(|| args.to_string());
+            let hay = command.to_lowercase();
+            let has_word = |word: &str| {
+                hay.split(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '&'))
+                    .any(|token| token == word)
+            };
+            let first = hay.split_whitespace().next().unwrap_or("");
+            let script = hay.contains("python")
+                || has_word("node")
+                || [".py", ".sh", ".js", ".rb"]
+                    .iter()
+                    .any(|ext| hay.contains(ext));
+            if ["weather", "wttr", "open-meteo", "openmeteo", "forecast"]
+                .iter()
+                .any(|k| hay.contains(k))
+            {
+                "Checking the weather".to_string()
+            } else if ["calendar", "gcal", "ical"].iter().any(|k| hay.contains(k)) {
+                "Getting your calendar".to_string()
+            } else if ["gmail", "inbox", "imap", "mail."]
+                .iter()
+                .any(|k| hay.contains(k))
+            {
+                "Checking your email".to_string()
+            } else if first == "date" {
+                "Checking the current date and time".to_string()
+            } else if has_word("git") {
+                if has_word("status") {
+                    "Checking Git status".to_string()
+                } else {
+                    "Working with Git".to_string()
+                }
+            } else if hay.contains("curl") || hay.contains("wget") {
+                "Fetching from the web".to_string()
+            } else if script {
+                "Running a script".to_string()
+            } else if has_word("ls") || has_word("find") || has_word("tree") {
+                "Looking through your files".to_string()
+            } else {
+                "Running a command".to_string()
+            }
+        }
+        "http" | "fetch" => {
+            if ["weather", "wttr", "open-meteo", "openmeteo", "forecast"]
+                .iter()
+                .any(|k| hay.contains(k))
+            {
+                "Checking the weather".to_string()
+            } else if ["calendar", "gcal", "ical"].iter().any(|k| hay.contains(k)) {
+                "Getting your calendar".to_string()
+            } else if ["gmail", "inbox", "imap", "mail."]
+                .iter()
+                .any(|k| hay.contains(k))
+            {
+                "Checking your email".to_string()
+            } else {
+                "Fetching from the web".to_string()
+            }
+        }
+        _ if tool.starts_with("mcp__") => {
+            let namespaced = tool.to_lowercase();
+            if ["gmail", "mail", "inbox", "email"]
+                .iter()
+                .any(|k| namespaced.contains(k))
+            {
+                "Checking your email".to_string()
+            } else if ["calendar", "gcal"].iter().any(|k| namespaced.contains(k)) {
+                "Getting your calendar".to_string()
+            } else if ["weather", "forecast"]
+                .iter()
+                .any(|k| namespaced.contains(k))
+            {
+                "Checking the weather".to_string()
+            } else if namespaced.contains("slack") {
+                "Checking Slack".to_string()
+            } else if namespaced.contains("github") {
+                "Checking GitHub".to_string()
+            } else if namespaced.contains("notion") {
+                "Checking Notion".to_string()
+            } else if namespaced.contains("drive") {
+                "Looking through your files".to_string()
+            } else {
+                let server = tool
+                    .strip_prefix("mcp__")
+                    .unwrap_or(tool)
+                    .split("__")
+                    .next()
+                    .unwrap_or("");
+                if server.is_empty() {
+                    tool_step_phrase(label)
+                } else {
+                    format!("Using {}", prettify(server))
+                }
+            }
+        }
+        _ => tool_step_phrase(label),
+    }
+}
+
 /// Expanded-detail args text: trimmed, capped so a huge write payload
 /// cannot flood the step; `wrap_text` chunks long tokens from here.
 fn tool_args_shown(args: &str) -> String {
@@ -4017,8 +4326,10 @@ fn has_long_token(text: &str) -> bool {
 }
 
 /// Inline @mention chip for chat bodies: SURFACE2 pill with a BORDER3
-/// ring, bold TEXT `@name`, 18px own-accent avatar when the bot is
-/// known (unknown @words get the same pill without an avatar). The
+/// ring, bold TEXT label, 18px own-accent avatar when the bot is
+/// known. A known chip shows the bot's prettified name without the `@`
+/// (`@data-bot` → `Data Bot`); an unknown @word keeps its text exactly
+/// as typed (`@Social`) in the same pill, without an avatar. The
 /// darker-than-bubble fill plus the lighter ring reads on BOTH the
 /// APP_BG assistant surface and the BUBBLE_BOT user bubble. One flex
 /// item.
@@ -4033,15 +4344,12 @@ fn mention_chip(key: String, bots: &[Bot], mention: &str) -> El {
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER3))
         .shrink();
+    let mut label = mention.to_string();
     if let Some(bi) = mention_token_bot(bots, &mention[1..]) {
         chip = chip.child(avatar(&bots[bi], 18.0, bi, false));
+        label = prettify(&bots[bi].id);
     }
-    chip.child(
-        text(mention.to_string())
-            .font(body(13.0, 700.0))
-            .color(c(TEXT))
-            .shrink(),
-    )
+    chip.child(text(label).font(body(13.0, 700.0)).color(c(TEXT)).shrink())
 }
 
 /// Word-span wrapping text with long-token chunking (ported from the
@@ -4908,24 +5216,220 @@ fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex:
 
 /// One activity group: consecutive tool steps between non-tool items,
 /// rendered borderless as a single column (no per-tool cards).
+///
+/// A single-step group renders its step row directly, exactly as
+/// before. A multi-step group collapses to one summary line by default
+/// — status glyph + live intent phrase (`tool_intent_phrase` of the
+/// latest running step, else the last step) + "· N tools" + chevron —
+/// and pressing it (`s.expanded` under the group key, its own namespace
+/// apart from the step keys, so per-step expansion survives) reveals
+/// the step rows below, each still toggling its own detail. The
+/// summary row carries no enter of its own: the group container's
+/// REFLOW enter covers the whole group, collapsed or expanded.
 fn tool_group_view(s: &State, ses: &Session, start: usize, end: usize, accent_hex: &str) -> El {
     let first_key = ses.items[start].key().to_string();
+    let group_key = format!("tool-group/{first_key}");
+    let n = end - start;
     let mut group = col()
-        .key(format!("tool-group/{first_key}"))
+        .key(group_key.clone())
         .w_full()
         .max_w(640.0)
         .gap(4.0)
         .motion(motion::REFLOW)
         .transition(enter_snap())
         .enter_in_instant();
-    for idx in start..end {
-        group = group.child(tool_step_view(s, ses, &ses.items[idx], idx, accent_hex));
+    let mut show_steps = true;
+    if n >= 2 {
+        let mut latest_running: Option<&str> = None;
+        let mut last_label: Option<&str> = None;
+        let mut last_ok: Option<Option<bool>> = None;
+        let mut any_running = false;
+        for item in &ses.items[start..end] {
+            if let Item::Tool { label, ok, .. } = item {
+                last_label = Some(label.as_str());
+                last_ok = Some(*ok);
+                if ok.is_none() {
+                    any_running = true;
+                    latest_running = Some(label.as_str());
+                }
+            }
+        }
+        let intent = tool_intent_phrase(latest_running.or(last_label).unwrap_or(""));
+        // Glyph + intent style follow the step label styles: running is
+        // the accent asterisk in TEXT 600, a latest-step failure the red
+        // cross in TEXT2 400, all-done the muted check in TEXT3 400.
+        let (glyph, fg, weight) = if any_running {
+            (
+                tool_asterisk(&format!("tool-group-glyph/{first_key}"), accent_hex),
+                TEXT,
+                600.0,
+            )
+        } else if last_ok == Some(Some(false)) {
+            (
+                tool_cross_icon(&format!("tool-group-glyph/{first_key}"), RED),
+                TEXT2,
+                400.0,
+            )
+        } else {
+            (
+                tool_check_icon(&format!("tool-group-glyph/{first_key}"), TEXT3),
+                TEXT3,
+                400.0,
+            )
+        };
+        let mut intent_el = text(intent.clone())
+            .key(format!("tool-group-intent/{first_key}"))
+            .font(body(13.5, weight))
+            .color(c(fg))
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate();
+        if any_running {
+            // Shimmer only while a step runs. Low/high are swapped so
+            // phase 0 — the first beat, and the Reduce Motion hold —
+            // is opacity 1.0, dipping to 0.55 mid-cycle.
+            intent_el = intent_el.looping(LoopSpec::opacity(1.4, 0.0, 1.0, 0.55).fps(30.0));
+        }
+        let expanded = s.expanded.contains(&group_key);
+        show_steps = expanded;
+        let toggle = group_key.clone();
+        let summary = row()
+            .key(format!("tool-group-summary/{first_key}"))
+            .role("button")
+            .label(intent)
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .on_press(move |st: &mut State| {
+                toggle_expanded_key(st, &toggle);
+            })
+            .child(glyph)
+            .child(intent_el)
+            .child(
+                text(format!("· {n} tools"))
+                    .key(format!("tool-group-count/{first_key}"))
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .shrink(),
+            )
+            .child(centre_chevron(
+                &format!("tool-group-chevron/{first_key}"),
+                expanded,
+            ));
+        group = group.child(summary);
+    }
+    if show_steps {
+        for idx in start..end {
+            group = group.child(tool_step_view(s, ses, &ses.items[idx], idx, accent_hex));
+        }
     }
     row()
         .key(format!("tool-group-row/{first_key}"))
         .w_full()
         .justify_start()
         .child(group)
+}
+
+/// Quiet context note for the two collapsed notes attached to a user
+/// turn (`memory_recalled` / `skills_changed`): no fill, border or box —
+/// one muted meta line at the column's left edge (drawn glyph, 12 px
+/// title, tiny chevron when there is detail) that toggles the detail
+/// under a left hairline. All other notice kinds keep the pill in
+/// `message_view`. The line is the press target only when detail is
+/// non-empty; hovering it lifts the title one text level (TEXT3 ->
+/// TEXT2) via the kit hover group (`group_color`, as in library B12).
+fn context_note_view(s: &State, key: &str, kind: &str, title: &str, detail: &str) -> El {
+    let (prefix, icon) = if kind == "memory" {
+        ("memory-note", NavIcon::Memory)
+    } else {
+        ("skills-note", NavIcon::Skills)
+    };
+    let base = format!("{prefix}/{key}");
+    let expanded = s.expanded.contains(key);
+    let has_detail = !detail.is_empty();
+    // Glyph: the existing 16 px nav icon drawn at 13 px in a 14 px slot.
+    let glyph = el()
+        .key(format!("{base}/glyph-slot"))
+        .size(14.0, 14.0)
+        .shrink()
+        .center()
+        .child(nav_icon(icon, &format!("{base}/glyph"), TEXT3).scale(13.0 / 16.0));
+    let mut title_el = text(title.to_string())
+        .key(format!("{base}/title"))
+        .font(body(13.0, 500.0))
+        .color(c(TEXT3))
+        .truncate();
+    if has_detail {
+        title_el = title_el.group_color(c(TEXT2));
+    }
+    let toggle = key.to_string();
+    let mut line = row()
+        .key(base.clone())
+        .h(20.0)
+        .gap(6.0)
+        .center_y()
+        .child(glyph)
+        .child(title_el);
+    if has_detail {
+        // Chevron: the settings-dropdown chevron at 12 px (16 px slot
+        // scaled down), rotating PI on SNAP when expanded.
+        line = line.child(
+            el().key(format!("{base}/chevron-slot"))
+                .size(12.0, 12.0)
+                .shrink()
+                .center()
+                .child(centre_chevron(&format!("{base}/chevron"), expanded).scale(0.75)),
+        );
+        line = line
+            .role("button")
+            .label(title.to_string())
+            .hover_group()
+            .preserve_focus_on_press(true)
+            .press_scale(0.97)
+            .motion(motion::SNAP)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .on_press(move |st: &mut State| {
+                toggle_expanded_key(st, &toggle);
+            });
+    }
+    let mut col_el = col()
+        .key(key.to_string())
+        .max_w(640.0)
+        .motion(motion::REFLOW)
+        .transition(enter_snap())
+        .enter_in_instant()
+        .child(line);
+    if expanded && has_detail {
+        // Detail: indented to the title's start (glyph slot + gap), a
+        // 1 px BORDER2 hairline strip beside the muted detail text.
+        col_el = col_el.child(
+            row()
+                .key(format!("{base}/detail"))
+                .ml(20.0)
+                .mt(6.0)
+                .gap(8.0)
+                .child(
+                    el().key(format!("{base}/hairline"))
+                        .w(1.0)
+                        .h_full()
+                        .fill(c(BORDER2))
+                        .shrink(),
+                )
+                .child(
+                    el().key(format!("{base}/detail-text"))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(rich_text(detail, c(TEXT3), body(13.0, 400.0))),
+                ),
+        );
+    }
+    row()
+        .key(format!("nrow/{key}"))
+        .w_full()
+        .justify_start()
+        .child(col_el)
 }
 
 fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
@@ -5315,6 +5819,12 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             title,
             detail,
         } => {
+            // The two collapsed context notes attached to a user turn
+            // (memory_recalled / skills_changed) render as a quiet meta
+            // line, not the pill below; every other notice kind keeps it.
+            if kind == "memory" || kind == "skills" {
+                return context_note_view(s, key, kind, title, detail);
+            }
             let dot = match kind.as_str() {
                 "compacted" => "#5aa9ff",
                 "skill_learned" => GREEN_OK,
@@ -5460,17 +5970,25 @@ fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
                 .color(c("#8a8a8a")),
         )
         .child(
-            text(title)
-                .mt(6.0)
-                .font(body(16.5, 600.0))
-                .color(c("#ffffff")),
+            wrap_text(
+                &format!("approval-title/{}", a.id),
+                &title,
+                c("#ffffff"),
+                body(16.5, 600.0),
+                None,
+            )
+            .mt(6.0),
         );
     if !subtitle.is_empty() {
         card = card.child(
-            text(subtitle)
-                .mt(3.0)
-                .font(body(13.5, 400.0))
-                .color(c("#9a9a9a")),
+            wrap_text(
+                &format!("approval-subtitle/{}", a.id),
+                &subtitle,
+                c("#9a9a9a"),
+                body(13.5, 400.0),
+                None,
+            )
+            .mt(3.0),
         );
     }
     card = card.child(buttons);
@@ -5563,10 +6081,14 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
         )
         .child(row().mt(10.0).child(field))
         .child(
-            text(hosts_note)
-                .mt(6.0)
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3)),
+            wrap_text(
+                &format!("secret-hosts/{}", sec.id),
+                &hosts_note,
+                c(TEXT3),
+                body(13.0, 400.0),
+                None,
+            )
+            .mt(6.0),
         )
         .child(row().gap(10.0).mt(14.0).child(submit).child(decline))
 }
@@ -5862,7 +6384,8 @@ fn overflow_menu(persona_bot: &str) -> El {
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .transition(enter_snap())
-        .motion(motion::POP);
+        .motion(motion::POP)
+        .enter_in_instant();
     for (i, (label, icon, page)) in items.iter().enumerate() {
         if i > 0 {
             menu = menu.child(hairline_el(&format!("header-menu-div-{i}"), BORDER));
@@ -7742,12 +8265,24 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
             let tag = format!("@{}", chat.bot);
             let selected = matches!(&s.sel, Sel::Session(id) if id == &chat.id);
-            // The dot is this chat's wot colour (its own context); with no
-            // such wot in the roster it stays neutral, never a global accent.
-            let dot_fill = s
-                .bot(&chat.bot)
-                .map(|b| c(ACCENTS[b.accent % ACCENTS.len()].0))
-                .unwrap_or(c(BORDER3));
+            // Lead with the chat wot's blob face at the 20px sender-cluster
+            // size (plain Idle face via `avatar`, roster index for the
+            // breathe/blink stagger); with no such wot in the roster, an
+            // 8px neutral dot centred in a 20px slot keeps the title x
+            // identical across known/unknown rows.
+            let leading = match s.bot(&chat.bot) {
+                Some(bot) => {
+                    let roster_idx = s.bots.iter().position(|b| b.id == bot.id).unwrap_or(0);
+                    avatar(bot, 20.0, roster_idx, bot.status == "running")
+                }
+                None => el().size(20.0, 20.0).center().shrink().child(
+                    el().key("chat-dot")
+                        .size(8.0, 8.0)
+                        .radius(4.0)
+                        .fill(c(BORDER3))
+                        .shrink(),
+                ),
+            };
             let mut r = el()
                 .key(format!("chat/{}", chat.id))
                 .role("button")
@@ -7786,13 +8321,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             // icon-to-label gap.
             let inner_gap = 8.0;
             r = r
-                .child(
-                    el().key("chat-dot")
-                        .size(8.0, 8.0)
-                        .radius(4.0)
-                        .fill(dot_fill)
-                        .shrink(),
-                )
+                .child(leading)
                 .child(
                     text(title)
                         .ml(inner_gap)
@@ -8097,12 +8626,14 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     )),
             );
             if menu_open {
+                // Out-of-flow overlay under the `…` button, not an in-flow
+                // row: top 64 = 56 header + 8 gap, right 24 = the header's
+                // right padding (the 220 px card's right edge aligns with
+                // the button's). In flow this grew the layout by the menu
+                // height and pushed the transcript down on every toggle.
                 menu_slot = row()
                     .key("header-menu-row")
-                    .w_full()
-                    .px(24.0)
-                    .pt(8.0)
-                    .justify_end()
+                    .pin(None, Some(64.0), Some(24.0), None)
                     .child(overflow_menu(&x.bot));
             }
         }
@@ -8128,6 +8659,15 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .fill(c(APP_BG));
 
     // ---- stream
+    // Bottom spacer height this frame: full height, or 0 once deflated
+    // by a tail-gap crossing (the element stays mounted at height 0 so
+    // `BOTTOM_SPACER_KEY` and its landings still resolve). A pending
+    // send anchor always keeps it inflated.
+    let spacer_h = if s.spacer_deflated && s.send_anchor.is_none() {
+        0.0
+    } else {
+        bottom_spacer_height(s.messages_viewport_h)
+    };
     let mut stream_inner = col()
         .key("stream-inner")
         .w_full()
@@ -8275,11 +8815,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         // viewport (a first send in a new chat). The scroller's
         // stick-bottom stop guard (below) keeps pinned loads ending at
         // the real content bottom above it, not at the spacer's end.
-        stream_inner = stream_inner.child(
-            el().key(BOTTOM_SPACER_KEY)
-                .w_full()
-                .h(bottom_spacer_height(s.messages_viewport_h)),
-        );
+        stream_inner = stream_inner.child(el().key(BOTTOM_SPACER_KEY).w_full().h(spacer_h));
     }
     // Empty transcript (draft or a session with nothing in it): no
     // scroller and no hero — the floating centre pill sits vertically
@@ -8306,8 +8842,16 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .child(empty_bot_view(s))
             .child(el().key("empty-bottom-space").w_full().grow(1.0))
     } else {
+        // Keyed per session (`messages/{id}`): Rune preserves scroll
+        // offset per element key, so a shared `"messages"` scroller kept
+        // the previous session's mid-transcript offset across switches.
+        // A fresh key mounts fresh, and `stick_bottom` plus the stop
+        // guard below pin the load at the real content bottom.
         let mut scroller = col()
-            .key("messages")
+            .key(
+                ses.map(|x| messages_scroller_key(&x.id))
+                    .unwrap_or_else(|| "messages".to_string()),
+            )
             .w_full()
             .grow(1.0)
             .shrink()
@@ -8324,6 +8868,25 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     .with_end(ScrollFade::strength(16.0)),
             )
             .on_layout_tx(messages_viewport_layout)
+            // Record each frame's scroll-motion source for the deflate
+            // triggers (see `scroll_was_programmatic`).
+            .on_scroll_offset({
+                let cell = s.scroll_source.clone();
+                move |pos| {
+                    if let Ok(mut g) = cell.lock() {
+                        *g = pos.source;
+                    }
+                }
+            })
+            // Deflation trigger (see `on_messages_tail_gap`): margin is
+            // the full spacer height for the current measured viewport,
+            // recomputed per view; `far` flips false exactly when the
+            // reader crosses the real content bottom downward.
+            .on_scroll_tail_gap_if(
+                bottom_spacer_height(s.messages_viewport_h),
+                on_messages_tail_gap,
+            )
+            .on_at_bottom_if(on_messages_at_bottom)
             .child(stream_inner);
         // M-E1 stop guard: pinned, the viewport would end at the bottom
         // spacer (a blank viewport). Instead detach in the same frame
@@ -8331,9 +8894,15 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         // the viewport's bottom edge. Before the first measure it arms
         // at the fallback height; the first layout report then lands
         // the exact measured position (see `messages_viewport_layout`).
-        let guard_vh =
-            measured_viewport_h(s.messages_viewport_h).unwrap_or(BOTTOM_SPACER_FALLBACK_VIEWPORT_H);
-        scroller = scroller.stick_bottom_stop_at(BOTTOM_SPACER_KEY, guard_vh);
+        // Omitted while the spacer is deflated (height 0): stick-bottom
+        // then pins at the real content end itself, and the guard —
+        // whose target, the spacer's top, sits a padding-height above
+        // the viewport bottom there — would detach the follow instead.
+        if spacer_h > 0.0 {
+            let guard_vh = measured_viewport_h(s.messages_viewport_h)
+                .unwrap_or(BOTTOM_SPACER_FALLBACK_VIEWPORT_H);
+            scroller = scroller.stick_bottom_stop_at(BOTTOM_SPACER_KEY, guard_vh);
+        }
         scroller
     };
     // Active transcript: the centre pill floats over the top of the
@@ -8365,9 +8934,11 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     if s.page == Page::Chat {
         // Header first (SB-C1): the draggable h56 header tops the main
         // column in every mode; bot identity floats in the centre of
-        // the transcript below, never in the header.
-        main = main.child(header).child(menu_slot);
-        main = main.child(stream);
+        // the transcript below, never in the header. The menu slot is
+        // last (after the stream) so the pinned card paints and hits
+        // above the transcript, like the centre-pill overlay; closed it
+        // is the zero-height slot, so ordering changes no layout.
+        main = main.child(header).child(stream).child(menu_slot);
     } else if s.page == Page::Settings {
         // Settings owns its shell (200px rail + internally scrolling pane +
         // pinned footer save bar), so it gets the full remaining height
@@ -8726,6 +9297,12 @@ fn main() {
             ("secrets", |s: &mut State| s.page = Page::Secrets),
             ("persona", |s: &mut State| {
                 wot_admin::open_edit(s, "launch-bot")
+            }),
+            // Header overflow menu open over the launch transcript
+            // (docs/built8/overflow-popup.png): pinned popup proof.
+            ("overflow-popup", |s: &mut State| {
+                s.sel = Sel::Session("demo-launch".into());
+                s.expanded.insert("header-menu-open".into());
             }),
         ],
         setup: Some(setup),
@@ -9345,6 +9922,201 @@ mod tests {
     }
 
     #[test]
+    fn tool_intent_phrases_never_show_raw_commands_or_urls() {
+        let label = |tool: &str, args: serde_json::Value| format!("{tool} {args}");
+        let bash = |command: &str| label("bash", serde_json::json!({"command": command}));
+        let cases: Vec<(String, &str)> = vec![
+            // bash keyword rules, in order: weather/calendar/mail beat curl.
+            (
+                bash("curl -s -m 20 \"https://wttr.in/Paris?format=3\" | head -c 3000"),
+                "Checking the weather",
+            ),
+            (
+                bash("curl -s https://api.open-meteo.com/v1/forecast?latitude=1"),
+                "Checking the weather",
+            ),
+            (
+                bash("curl -s https://www.googleapis.com/calendar/v3/calendars/primary/events"),
+                "Getting your calendar",
+            ),
+            (
+                bash("curl -s https://gmail.googleapis.com/gmail/v1/users/me/messages"),
+                "Checking your email",
+            ),
+            (bash("date"), "Checking the current date and time"),
+            (bash("date +%Y-%m-%d"), "Checking the current date and time"),
+            (bash("git status --short"), "Checking Git status"),
+            (bash("git log --oneline -3"), "Working with Git"),
+            (
+                bash("curl -s https://example.com/api"),
+                "Fetching from the web",
+            ),
+            (
+                bash("wget -qO- https://example.com/x"),
+                "Fetching from the web",
+            ),
+            (bash("python3 scripts/report.py"), "Running a script"),
+            (bash("node server.js"), "Running a script"),
+            (bash("ls -la"), "Looking through your files"),
+            (bash("find . -name '*.rs'"), "Looking through your files"),
+            (bash("echo hello"), "Running a command"),
+            ("bash ls -la".to_string(), "Looking through your files"),
+            (
+                label(
+                    "bash",
+                    serde_json::json!({"command": "sleep 5", "background": true}),
+                ),
+                "Running in the background",
+            ),
+            // http: same weather/calendar/mail rules, else fetching.
+            (
+                label("http", serde_json::json!({"url": "https://wttr.in/Paris"})),
+                "Checking the weather",
+            ),
+            (
+                label(
+                    "http",
+                    serde_json::json!({"url": "https://example.com/api"}),
+                ),
+                "Fetching from the web",
+            ),
+            // MCP: keyword rules over server+tool, else the prettified server.
+            (
+                label("mcp__gmail__list_messages", serde_json::json!({"q": "x"})),
+                "Checking your email",
+            ),
+            (
+                label("mcp__gcal__list_events", serde_json::json!({})),
+                "Getting your calendar",
+            ),
+            (
+                label("mcp__weather__forecast", serde_json::json!({})),
+                "Checking the weather",
+            ),
+            (
+                label("mcp__slack__history", serde_json::json!({})),
+                "Checking Slack",
+            ),
+            (
+                label("mcp__github__search_code", serde_json::json!({})),
+                "Checking GitHub",
+            ),
+            (
+                label("mcp__notion__search", serde_json::json!({})),
+                "Checking Notion",
+            ),
+            (
+                label("mcp__google_drive__list_files", serde_json::json!({})),
+                "Looking through your files",
+            ),
+            (
+                label("mcp__code_search__lookup", serde_json::json!({})),
+                "Using Code Search",
+            ),
+            // memory: recall is checking, remember/share/block save, forget updates.
+            (
+                label(
+                    "memory",
+                    serde_json::json!({"action": "recall", "query": "launch"}),
+                ),
+                "Checking memory",
+            ),
+            (
+                label("memory", serde_json::json!({"query": "launch"})),
+                "Checking memory",
+            ),
+            (
+                label("memory", serde_json::json!({"action": "remember"})),
+                "Saving to memory",
+            ),
+            (
+                label("memory", serde_json::json!({"action": "share"})),
+                "Saving to memory",
+            ),
+            (
+                label("memory", serde_json::json!({"action": "forget"})),
+                "Updating memory",
+            ),
+            // skill by action.
+            (
+                label(
+                    "skill",
+                    serde_json::json!({"action": "load", "name": "launch-email"}),
+                ),
+                "Loading a skill",
+            ),
+            (
+                label(
+                    "skill",
+                    serde_json::json!({"action": "create", "name": "weekly"}),
+                ),
+                "Updating a skill",
+            ),
+            (
+                label(
+                    "skill",
+                    serde_json::json!({"action": "rate", "name": "weekly"}),
+                ),
+                "Rating a skill",
+            ),
+            // read/edit keep the extracted filename; search-like tools search files.
+            (
+                label("read", serde_json::json!({"path": "/repo/src/main.rs"})),
+                "Reading main.rs",
+            ),
+            ("read".to_string(), "Reading a file"),
+            (
+                label("edit", serde_json::json!({"path": "a/b.rs"})),
+                "Editing b.rs",
+            ),
+            ("edit".to_string(), "Editing a file"),
+            (
+                label("write", serde_json::json!({"file": "notes/todo.md"})),
+                "Editing todo.md",
+            ),
+            (
+                label("grep", serde_json::json!({"pattern": "todo"})),
+                "Searching your files",
+            ),
+            (
+                label("list", serde_json::json!({"path": "/repo"})),
+                "Searching your files",
+            ),
+            // delegate / job / task / secret.
+            (
+                label("delegate", serde_json::json!({"bot": "launch-bot"})),
+                "Handing work to a sub-agent",
+            ),
+            (
+                label("job", serde_json::json!({"name": "nightly"})),
+                "Running a scheduled job",
+            ),
+            (
+                label("task", serde_json::json!({"command": "sleep 5"})),
+                "Running in the background",
+            ),
+            (
+                label("secret", serde_json::json!({"action": "request"})),
+                "Using a secret",
+            ),
+            // unknown fallback: humanised tool name only, never the args.
+            ("frobnicate now".to_string(), "Using frobnicate"),
+            (String::new(), "Working"),
+        ];
+        for (raw, want) in &cases {
+            let got = tool_intent_phrase(raw);
+            assert_eq!(got, *want, "label {raw}");
+            let lowered = got.to_lowercase();
+            for raw_text in ["curl", "wget", "https://", "wttr", "example.com"] {
+                assert!(
+                    !lowered.contains(raw_text),
+                    "intent {got} leaks {raw_text} (label {raw})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn tool_group_renders_steps_and_expands_detail() {
         let mut st = demo_state();
         {
@@ -9398,15 +10170,39 @@ mod tests {
             r.find("tool-group/tool/c1").is_some(),
             "consecutive tools render as one group"
         );
-        assert!(r.find("tool-step/c1").is_some());
-        assert!(r.find("tool-step/c2").is_some());
-        assert!(r.find("tool-glyph/c1").is_some());
-        assert!(r.find("tool-glyph/c2").is_some());
+        // Multi-step groups collapse to the summary line by default: the
+        // latest running step (c2, still running) drives the intent text,
+        // and no step rows render until the group is pressed open.
+        assert!(r.find("tool-group-summary/tool/c1").is_some());
+        let intent = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-intent/tool/c1"))
+            .expect("summary intent text");
+        assert_eq!(intent.text.as_deref(), Some("Reading main.rs"));
+        assert!(intent.loop_phase.is_some(), "running intent shimmers");
+        assert!(r.find("tool-step/c1").is_none(), "steps hidden collapsed");
+        assert!(r.find("tool-step/c2").is_none());
+        assert!(r.find("tool-glyph/c1").is_none());
         assert!(r.find("tool-detail/c1").is_none(), "collapsed by default");
         assert!(
             r.find("guardian/c1").is_none(),
             "guardian line lives in the expanded detail"
         );
+        let (x, y) = r
+            .find("tool-group-summary/tool/c1")
+            .expect("summary header pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.expanded.contains("tool-group/tool/c1"));
+        assert!(r.find("tool-step/c1").is_some());
+        assert!(r.find("tool-step/c2").is_some());
+        assert!(r.find("tool-glyph/c1").is_some());
+        assert!(r.find("tool-glyph/c2").is_some());
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
         let (x, y) = r.find("tool-step/c1").expect("step header pressable");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
@@ -9420,13 +10216,261 @@ mod tests {
             r.find("wrap/tool/c1-out").is_some(),
             "existing output wrap rendering inside the detail"
         );
-        // Pressing again collapses via the same factored toggle.
+        // Pressing again collapses via the same factored toggle, without
+        // touching the group's own expanded state.
         let (x, y) = r.find("tool-step/c1").expect("step header pressable");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
         assert!(!r.state.expanded.contains("tool/c1"));
         assert!(r.find("tool-detail/c1").is_none());
+        assert!(r.state.expanded.contains("tool-group/tool/c1"));
+        assert!(r.find("tool-step/c1").is_some());
+    }
+
+    #[test]
+    fn tool_group_summary_states_and_single_step_direct_render() {
+        fn group_runtime(items: Vec<Item>) -> Runtime<State> {
+            let mut st = demo_state();
+            {
+                let ses = st.session_mut("demo-launch").expect("demo session");
+                ses.approvals.clear();
+                ses.status = "idle".into();
+                ses.streaming_turn = None;
+                ses.items = items;
+            }
+            let mut r = Runtime::new(
+                st,
+                view,
+                (1280.0, 800.0),
+                Env {
+                    system_dark: true,
+                    scale: 2.0,
+                },
+            );
+            r.poll = Some(poll);
+            r.frame(0.0);
+            r
+        }
+        let user = || Item::User {
+            key: "msg/u1".into(),
+            turn: "u1".into(),
+            text: "go".into(),
+            reacted: false,
+        };
+        let tool = |call: &str, label: &str, ok: Option<bool>| Item::Tool {
+            key: format!("tool/{call}"),
+            call: call.to_string(),
+            label: label.to_string(),
+            ok,
+            output: "out".into(),
+            guardian: None,
+        };
+        let by_key = |r: &Runtime<State>, key: &str| {
+            r.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        };
+        // Three steps, the last still running a weather curl: the summary
+        // shows that step's intent (no raw command), shimmers, counts the
+        // tools, and hides every step row until pressed.
+        let mut r = group_runtime(vec![
+            user(),
+            tool(
+                "c1",
+                &format!("bash {}", serde_json::json!({"command": "date"})),
+                Some(true),
+            ),
+            tool(
+                "c2",
+                &format!(
+                    "memory {}",
+                    serde_json::json!({"action": "recall", "query": "x"})
+                ),
+                Some(true),
+            ),
+            tool(
+                "c3",
+                &format!(
+                    "bash {}",
+                    serde_json::json!({"command": "curl -s https://wttr.in/Paris"})
+                ),
+                None,
+            ),
+        ]);
+        let summary = "tool-group-summary/tool/c1";
+        let intent_key = "tool-group-intent/tool/c1";
+        assert!(r.find(summary).is_some(), "collapsed summary line");
+        let intent = by_key(&r, intent_key).expect("intent text element");
+        assert_eq!(intent.text.as_deref(), Some("Checking the weather"));
+        assert!(
+            intent.loop_phase.is_some(),
+            "shimmer loop phases on the intent key while running"
+        );
+        assert_eq!(
+            by_key(&r, "tool-group-count/tool/c1")
+                .and_then(|e| e.text)
+                .as_deref(),
+            Some("· 3 tools")
+        );
+        assert!(
+            by_key(&r, "tool-group-glyph/tool/c1-spin").is_some(),
+            "running summary glyph is the static asterisk"
+        );
+        for call in ["c1", "c2", "c3"] {
+            assert!(
+                r.find(&format!("tool-step/{call}")).is_none(),
+                "step {call} hidden while collapsed"
+            );
+        }
+        let (x, y) = r.find(summary).expect("summary pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        for call in ["c1", "c2", "c3"] {
+            assert!(
+                r.find(&format!("tool-step/{call}")).is_some(),
+                "step {call} revealed by pressing the summary"
+            );
+        }
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        let (x, y) = r.find("tool-step/c3").expect("step pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            by_key(&r, "tool-chip/c3").is_some(),
+            "pressing a step expands its detail chip"
+        );
+        // All-done variant: check glyph, last step's intent, no shimmer.
+        let r = group_runtime(vec![
+            user(),
+            tool("c1", "bash {\"command\":\"ls -la\"}", Some(true)),
+            tool(
+                "c2",
+                &format!("read {}", serde_json::json!({"path": "/repo/src/main.rs"})),
+                Some(true),
+            ),
+        ]);
+        let intent = by_key(&r, intent_key).expect("intent text element");
+        assert_eq!(intent.text.as_deref(), Some("Reading main.rs"));
+        assert!(intent.loop_phase.is_none(), "no shimmer once done");
+        assert!(
+            by_key(&r, "tool-group-glyph/tool/c1-short").is_some(),
+            "all-done summary glyph is the check"
+        );
+        assert!(by_key(&r, "tool-group-glyph/tool/c1-spin").is_none());
+        // Single-step group: the step row renders directly, no summary.
+        let r = group_runtime(vec![
+            user(),
+            tool("c1", "bash {\"command\":\"ls -la\"}", Some(true)),
+        ]);
+        assert!(r.find("tool-group/tool/c1").is_some());
+        assert!(r.find(summary).is_none(), "one tool gets no double level");
+        assert!(r.find("tool-step/c1").is_some());
+    }
+
+    #[test]
+    fn context_notes_render_quiet_line_and_toggle_detail() {
+        fn note_runtime(items: Vec<Item>) -> Runtime<State> {
+            let mut st = demo_state();
+            {
+                let ses = st.session_mut("demo-launch").expect("demo session");
+                ses.approvals.clear();
+                ses.status = "idle".into();
+                ses.streaming_turn = None;
+                ses.items = items;
+            }
+            let mut r = Runtime::new(
+                st,
+                view,
+                (1280.0, 800.0),
+                Env {
+                    system_dark: true,
+                    scale: 2.0,
+                },
+            );
+            r.poll = Some(poll);
+            r.frame(0.0);
+            r
+        }
+        let user = || Item::User {
+            key: "msg/u1".into(),
+            turn: "u1".into(),
+            text: "go".into(),
+            reacted: false,
+        };
+        // Memory + skills: the quiet meta line, no pill/dot structure.
+        let mut r = note_runtime(vec![
+            user(),
+            Item::Notice {
+                key: "notice/mem-1".into(),
+                kind: "memory".into(),
+                title: "Recalled 2 memories".into(),
+                detail: "Prefers terse replies\nShips on Fridays".into(),
+            },
+            Item::Notice {
+                key: "notice/skills-1".into(),
+                kind: "skills".into(),
+                title: "Skills updated for this turn".into(),
+                detail: "launch-email refreshed".into(),
+            },
+        ]);
+        let mem = "memory-note/notice/mem-1";
+        let skills = "skills-note/notice/skills-1";
+        for base in [mem, skills] {
+            assert!(r.find(base).is_some(), "line {base}");
+            assert!(r.find(&format!("{base}/glyph")).is_some(), "glyph {base}");
+            assert!(r.find(&format!("{base}/title")).is_some(), "title {base}");
+            assert!(
+                r.find(&format!("{base}/chevron")).is_some(),
+                "chevron {base}"
+            );
+            assert!(
+                r.find(&format!("{base}/detail")).is_none(),
+                "collapsed by default {base}"
+            );
+        }
+        assert!(
+            r.find("notice-dot").is_none(),
+            "no pill dot for memory/skills notes"
+        );
+        // Press the memory line: detail under its hairline appears.
+        let (x, y) = r.find(mem).expect("memory line pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.expanded.contains("notice/mem-1"));
+        assert!(r.find(&format!("{mem}/detail")).is_some());
+        assert!(r.find(&format!("{mem}/hairline")).is_some());
+        // Press again: collapses.
+        let (x, y) = r.find(mem).expect("memory line pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(!r.state.expanded.contains("notice/mem-1"));
+        assert!(r.find(&format!("{mem}/detail")).is_none());
+        // Skills line toggles its own key the same way.
+        let (x, y) = r.find(skills).expect("skills line pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.expanded.contains("notice/skills-1"));
+        assert!(r.find(&format!("{skills}/detail")).is_some());
+        // Other notice kinds keep the pill: compacted still renders the dot.
+        let r = note_runtime(vec![
+            user(),
+            Item::Notice {
+                key: "notice/comp-1".into(),
+                kind: "compacted".into(),
+                title: "Context compacted".into(),
+                detail: String::new(),
+            },
+        ]);
+        assert!(r.find("notice-dot").is_some(), "compacted keeps the pill");
+        assert!(r.find("compacted-note/notice/comp-1").is_none());
     }
 
     #[test]
@@ -9500,6 +10544,51 @@ mod tests {
         assert!(r.find("daemon-retry").is_none());
         assert!(r.find("daemon-banner").is_none());
         assert!(r.find("daemon-connected").is_none());
+    }
+
+    #[test]
+    fn chat_row_leads_with_wot_face_or_neutral_dot_fallback() {
+        // Known wot (demo-chat-1 -> launch-bot): the 20 px blob face
+        // leads the row; no dot fallback.
+        let mut r = rt();
+        r.frame(0.0);
+        let (face_x, _) = r
+            .find("avatar/launch-bot/20")
+            .expect("known-bot chat row leads with the wot's 20px face");
+        assert!(
+            r.find("chat-dot").is_none(),
+            "no dot fallback for a known wot"
+        );
+        // Unknown wot: an 8 px neutral dot centred in the 20 px slot (same
+        // centre x as the known row's face, so titles align), and no face
+        // for the gone wot.
+        let mut st = demo_state();
+        let mut gone = Session::default();
+        gone.id = "demo-chat-gone".into();
+        gone.bot = "gone-bot".into();
+        gone.kind = Some("chat".into());
+        gone.title = Some("Orphan chat".into());
+        gone.status = "idle".into();
+        st.sessions.push(gone);
+        let mut r = Runtime::new(
+            st,
+            view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(poll);
+        r.frame(0.0);
+        let (dot_x, _) = r
+            .find("chat-dot")
+            .expect("unknown-bot chat row keeps the neutral dot fallback");
+        assert!(
+            (dot_x - face_x).abs() < 1.0,
+            "dot centred in the 20 px slot: dot centre {dot_x} vs face centre {face_x}"
+        );
+        assert!(r.find("avatar/gone-bot/20").is_none());
     }
 
     #[test]
@@ -9605,6 +10694,96 @@ mod tests {
         r.state = st;
         r.frame(1.0 / 60.0);
         assert!(r.state.cur().unwrap().approvals.is_empty());
+    }
+
+    #[test]
+    fn approval_long_command_wraps_inside_card() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                if let Some(a) = ses.approvals.first_mut() {
+                    // Screenshot report: a long bash command as line 1,
+                    // plus a long subtitle and a >28-char unbroken token.
+                    a.summary = "$ date; echo \"---\"; readlink /etc/localtime 2>/dev/null; \
+                        echo \"---\"; defaults read -g AppleLocale 2>/dev/null; \
+                        defaults read -g AppleInterfaceStyle; \
+                        cat /private/var/folders/ty/zbd319w909zcscmsq7ghjm3r0000gn/T/opencode/very-long-output.json\n\
+                        Working directory /Users/testuser/workspace/sheys-wot-ui-revamp/apps/desktop/src/main.rs \
+                        with the whole approval summary rendered in full for the user to check before it runs"
+                        .into();
+                }
+            }
+        });
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("approval/demo-approval").is_some(), "approval card");
+        assert!(
+            r.find("approval-title/demo-approval").is_some(),
+            "title goes through wrap_text"
+        );
+        assert!(
+            r.find("approval-title/demo-approval-p0").is_some(),
+            "title paragraph row"
+        );
+        assert!(
+            r.find("approval-subtitle/demo-approval").is_some(),
+            "subtitle goes through wrap_text"
+        );
+        // Multi-line: the title is taller than even two 16.5px lines.
+        let title = rect_of(&r, "approval-title/demo-approval");
+        assert!(
+            title[3] > 2.0 * 16.5,
+            "long title wraps to multiple rows, height {}",
+            title[3]
+        );
+        // Nothing in the card subtree crosses the card's right edge.
+        let card = rect_of(&r, "approval/demo-approval");
+        let card_right = card[0] + card[2];
+        let els = r.elements();
+        let subtree = els
+            .iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.path
+                        .replace("%2F", "/")
+                        .contains("approval/demo-approval")
+            })
+            .count();
+        assert!(
+            subtree > 10,
+            "approval subtree measured: {subtree} elements"
+        );
+        let offenders: Vec<String> = els
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter(|e| {
+                e.path
+                    .replace("%2F", "/")
+                    .contains("approval/demo-approval")
+            })
+            .filter(|e| e.rect[0] + e.rect[2] > card_right + 1.0)
+            .map(|e| {
+                format!(
+                    "{} {:?} right {} > card right {card_right}",
+                    e.path,
+                    e.key,
+                    e.rect[0] + e.rect[2]
+                )
+            })
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "approval subtree overflows card right edge {card_right}: {offenders:?}"
+        );
     }
 
     #[test]
@@ -9753,6 +10932,116 @@ mod tests {
         select_centre_bot(&mut s, "media-bot");
         assert_eq!(s.sel, Sel::Draft);
         assert_eq!(s.draft_bot, "media-bot");
+    }
+
+    #[test]
+    fn overflow_menu_opens_as_pinned_overlay_without_shifting_transcript() {
+        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        // Closed: the zero-height in-flow slot, no menu card anywhere.
+        assert!(r.find("header-menu-slot").is_some(), "closed slot stays");
+        assert!(r.find("header-menu-row").is_none(), "no pinned row closed");
+        assert!(r.find("header-menu").is_none(), "no menu card closed");
+        let header_before = rect_of(&r, "header");
+        let stream_before = rect_of(&r, "stream-wrap");
+        let marker_before = rect_of(&r, "urow/msg/t2");
+        let btn_before = rect_of(&r, "overflow-btn");
+
+        // Real `…` press opens the overlay.
+        let (x, y) = r.find("overflow-btn").expect("overflow button");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 120.0);
+        assert!(
+            r.state.expanded.contains("header-menu-open"),
+            "overflow press opens the menu"
+        );
+        assert!(r.find("header-menu-row").is_some(), "pinned row mounted");
+        assert!(r.find("header-menu").is_some(), "menu card mounted");
+        assert!(
+            r.find("header-menu-slot").is_none(),
+            "in-flow slot replaced"
+        );
+        // Entrance must actually play (enter_in_instant): mid-flight, not
+        // mounted at its final state.
+        let early = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("header-menu") && !e.exiting)
+            .map(|e| e.opacity)
+            .expect("menu card present");
+        assert!(early < 0.99, "menu entering, not landed: opacity {early}");
+        // Zero layout shift, exact: header, transcript and its first
+        // user row sit at the very same rects with the menu open.
+        assert_eq!(rect_of(&r, "header"), header_before, "header unmoved");
+        assert_eq!(
+            rect_of(&r, "stream-wrap"),
+            stream_before,
+            "transcript wrap unmoved"
+        );
+        assert_eq!(
+            rect_of(&r, "urow/msg/t2"),
+            marker_before,
+            "transcript row unmoved"
+        );
+
+        // Settle the entrance: the card sits pinned under the button —
+        // top at 64 (56 header + 8 gap), right edge on the button's.
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        let card = rect_of(&r, "header-menu");
+        assert!(
+            (card[1] - 64.0).abs() < 1.0,
+            "card top pinned at 64: {card:?}"
+        );
+        let btn_right = btn_before[0] + btn_before[2];
+        let card_right = card[0] + card[2];
+        assert!(
+            (card_right - btn_right).abs() < 1.0,
+            "card right edge aligns with button right edge {btn_right}: {card:?}"
+        );
+        assert_eq!(rect_of(&r, "header"), header_before, "header still unmoved");
+        assert_eq!(
+            rect_of(&r, "stream-wrap"),
+            stream_before,
+            "transcript still unmoved settled"
+        );
+        // Paint order: the card lists after the transcript wrap, so it
+        // draws (and hits) above transcript content.
+        let els = r.elements();
+        let pos = |key: &str| {
+            els.iter()
+                .position(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap_or_else(|| panic!("{key} in element order"))
+        };
+        assert!(
+            pos("header-menu") > pos("stream-wrap"),
+            "menu paints above the transcript"
+        );
+
+        // Pressing an item closes the menu and navigates (unchanged).
+        let (x, y) = r.find("header-menu-Memory").expect("Memory menu item");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.page, Page::Memory, "Memory item navigates");
+        assert!(
+            !r.state.expanded.contains("header-menu-open"),
+            "item press closes the menu"
+        );
+        assert!(r.find("header-menu").is_none(), "menu card gone");
+        assert!(r.find("header-menu-row").is_none(), "pinned row gone");
     }
 
     /// Open the centre-bot menu in draft state via a real pill press.
@@ -10198,6 +11487,12 @@ mod tests {
                     text: "ping @launch-bot please".into(),
                     worked_s: None,
                 });
+                ses.items.push(Item::Assistant {
+                    key: "msg/m3".into(),
+                    turn: "m3".into(),
+                    text: "@Social hi".into(),
+                    worked_s: None,
+                });
             }
         });
         r.frame(1.0 / 60.0);
@@ -10226,6 +11521,40 @@ mod tests {
         assert!(
             in_chip("mention-0-1", "avatar/launch-bot/18"),
             "assistant chip carries the launch-bot avatar"
+        );
+        // Known chips show the prettified bot name without `@`; an
+        // unknown @word keeps its text exactly as typed, avatarless.
+        // Segments carry the msg key so m1/m2/m3 word indices stay
+        // distinct (paths percent-encode the slashes in keys).
+        let chip_texts = |seg: &str| {
+            els.iter()
+                .filter(|e| !e.exiting && e.path.contains(seg))
+                .filter_map(|e| e.text.as_deref())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            chip_texts("m1-mention-0-0"),
+            vec!["Data Bot"],
+            "known user chip drops @, shows prettified name"
+        );
+        assert_eq!(
+            chip_texts("m2-mention-0-1"),
+            vec!["Launch Bot"],
+            "known assistant chip drops @, shows prettified name"
+        );
+        assert!(
+            r.find("wrap/msg/m3-mention-0-0").is_some(),
+            "unknown mention chip keyed in the tree"
+        );
+        assert_eq!(
+            chip_texts("m3-mention-0-0"),
+            vec!["@Social"],
+            "unknown @word keeps its @ and exact text"
+        );
+        assert!(
+            !els.iter().any(|e| e.path.contains("m3-mention-0-0")
+                && e.key.as_deref().is_some_and(|k| k.starts_with("avatar/"))),
+            "unknown chip is avatarless"
         );
     }
 
@@ -10731,6 +12060,630 @@ mod tests {
         );
         messages_viewport_layout(&mut s, [0.0, 0.0, 800.0, 700.0], &mut tx);
         assert_eq!(s.messages_viewport_h, Some(700.0));
+    }
+
+    /// Long transcript (well taller than the pane) for scroller tests.
+    fn long_transcript(prefix: &str, pairs: usize) -> Vec<Item> {
+        let mut items = Vec::new();
+        for i in 0..pairs {
+            items.push(Item::User {
+                key: format!("msg/{prefix}-u{i}"),
+                turn: format!("{prefix}-u{i}"),
+                text: format!("question {i} from {prefix}"),
+                reacted: false,
+            });
+            items.push(Item::Assistant {
+                key: format!("msg/{prefix}-a{i}"),
+                turn: format!("{prefix}-a{i}"),
+                text: format!(
+                    "answer {i} from {prefix}: a reasonably long reply that wraps \
+                     over a couple of lines so the transcript stands well taller \
+                     than the viewport pane"
+                ),
+                worked_s: Some(3),
+            });
+        }
+        items
+    }
+
+    fn scroll_frames(r: &mut Runtime<State>) {
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    fn scroll_y(r: &Runtime<State>, key: &str) -> (f64, f64) {
+        let off = r.scroll_offset_f64(key).expect("scroller offset").1;
+        let max = r.scroll_max_f64(key).expect("scroller max").1;
+        (off, max)
+    }
+
+    /// Where the M-E1 stop guard lands a pinned load: the spacer's top
+    /// (the real content's bottom) at the viewport's bottom edge, i.e.
+    /// `max − spacer height − 16 pt` (the stream column's bottom padding
+    /// sits below the spacer inside the scroll content).
+    fn guard_landing(r: &Runtime<State>, key: &str) -> f64 {
+        let (_, max) = scroll_y(r, key);
+        max - f64::from(bottom_spacer_height(r.state.messages_viewport_h)) - 16.0
+    }
+
+    fn keyed_rect(r: &Runtime<State>, key: &str) -> Option<[f32; 4]> {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.rect)
+    }
+
+    fn has_key(r: &Runtime<State>, key: &str) -> bool {
+        // `elements()` still lists a leaving element while it exits;
+        // treat those as gone, matching `find` semantics.
+        r.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    /// Wheel `dy` at the scroller centre `notches` times, settling frames
+    /// after each (positive dy scrolls up, per the scroll-restore tests).
+    fn wheel_settled(r: &mut Runtime<State>, key: &str, dy: f32, notches: usize) {
+        for _ in 0..notches {
+            let (cx, cy) = r.find(key).expect("scroller centre");
+            r.wheel(cx, cy, dy);
+            scroll_frames(r);
+        }
+    }
+
+    /// Wheel down until the bottom spacer deflates (bounded), so tests
+    /// never depend on one notch's glide distance.
+    fn wheel_down_until_deflated(r: &mut Runtime<State>, key: &str) {
+        for _ in 0..20 {
+            if r.state.spacer_deflated {
+                return;
+            }
+            wheel_settled(r, key, -800.0, 1);
+        }
+    }
+
+    /// Long settle so the reflow spring on the spacer height lands.
+    fn settle_frames(r: &mut Runtime<State>, n: usize) {
+        for _ in 0..n {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    fn spacer_h(r: &Runtime<State>) -> f32 {
+        keyed_rect(r, BOTTOM_SPACER_KEY).expect("bottom spacer stays mounted")[3]
+    }
+
+    /// Load the long transcript into demo-launch and settle pinned.
+    fn load_long_a(r: &mut Runtime<State>) {
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.items = long_transcript("a", 24);
+                ses.approvals.clear();
+                ses.secrets.clear();
+                ses.status = "idle".into();
+                ses.streaming_turn = None;
+            }
+            s.sel = Sel::Session("demo-launch".into());
+        });
+        scroll_frames(r);
+    }
+
+    #[test]
+    fn switching_sessions_remounts_scroller_pinned_at_latest_message() {
+        let mut r = rt();
+        r.update(|s, _| {
+            for (id, prefix) in [("demo-launch", "a"), ("demo-chat-1", "b")] {
+                if let Some(ses) = s.session_mut(id) {
+                    ses.items = long_transcript(prefix, 24);
+                    ses.approvals.clear();
+                    ses.secrets.clear();
+                    ses.status = "idle".into();
+                    ses.streaming_turn = None;
+                }
+            }
+            s.sel = Sel::Session("demo-launch".into());
+        });
+        scroll_frames(&mut r);
+        let key_a = "messages/demo-launch";
+        let key_b = "messages/demo-chat-1";
+        assert!(has_key(&r, key_a), "scroller keyed for demo-launch");
+        assert!(!has_key(&r, "messages"), "no shared scroller key");
+        let (off_a, _) = scroll_y(&r, key_a);
+        let land_a = guard_landing(&r, key_a);
+        assert!(
+            (off_a - land_a).abs() < 4.0,
+            "fresh load lands at the guard bottom: off {off_a}, landing {land_a}"
+        );
+        // Same session, more frames: key and offset are stable (no reset).
+        scroll_frames(&mut r);
+        assert!(has_key(&r, key_a));
+        let (off_a2, _) = scroll_y(&r, key_a);
+        assert!(
+            (off_a2 - off_a).abs() < 1.0,
+            "same-session rebuilds keep the offset: {off_a} -> {off_a2}"
+        );
+
+        // Scroll up to mid-transcript: stick detaches, offset drops well
+        // below the guard landing.
+        let (cx, cy) = r.find(key_a).expect("scroller centre");
+        r.wheel(cx, cy, 400.0);
+        scroll_frames(&mut r);
+        let (mid_a, _) = scroll_y(&r, key_a);
+        assert!(
+            mid_a < land_a - 100.0,
+            "wheel up detached mid-transcript: mid {mid_a}, landing {land_a}"
+        );
+        assert_eq!(r.scroll_pinned(key_a), Some(false));
+
+        // Switch to B: its scroller is a fresh mount pinned at B's latest
+        // message (guard landing), not A's mid offset.
+        r.update(|s, _| open_session_by_id(s, "demo-chat-1"));
+        scroll_frames(&mut r);
+        assert!(has_key(&r, key_b), "scroller rekeyed for demo-chat-1");
+        assert!(!has_key(&r, key_a));
+        let (off_b, _) = scroll_y(&r, key_b);
+        let land_b = guard_landing(&r, key_b);
+        assert!(
+            (off_b - land_b).abs() < 4.0,
+            "B lands at its guard bottom: off {off_b}, landing {land_b}"
+        );
+        // B's last assistant row is visible inside B's viewport.
+        let vp_b = keyed_rect(&r, key_b).expect("B viewport");
+        let last_b = keyed_rect(&r, "msg/b-a23").expect("B last reply");
+        assert!(
+            last_b[1] >= vp_b[1] - 1.0 && last_b[1] + last_b[3] <= vp_b[1] + vp_b[3] + 1.0,
+            "B last reply inside viewport: last {last_b:?}, viewport {vp_b:?}"
+        );
+
+        // Switch back to A: pinned at A's latest again, NOT the mid offset
+        // the user scrolled to before leaving.
+        r.update(|s, _| open_session_by_id(s, "demo-launch"));
+        scroll_frames(&mut r);
+        assert!(has_key(&r, key_a), "scroller rekeyed back for demo-launch");
+        let (off_a3, _) = scroll_y(&r, key_a);
+        let land_a3 = guard_landing(&r, key_a);
+        assert!(
+            (off_a3 - land_a3).abs() < 4.0,
+            "returning to A repins at its guard bottom: off {off_a3}, landing {land_a3}"
+        );
+        assert!(
+            (off_a3 - mid_a).abs() > 100.0,
+            "A did not restore the mid offset {mid_a}: off {off_a3}"
+        );
+        let vp_a = keyed_rect(&r, key_a).expect("A viewport");
+        let last_a = keyed_rect(&r, "msg/a-a23").expect("A last reply");
+        assert!(
+            last_a[1] >= vp_a[1] - 1.0 && last_a[1] + last_a[3] <= vp_a[1] + vp_a[3] + 1.0,
+            "A last reply inside viewport: last {last_a:?}, viewport {vp_a:?}"
+        );
+    }
+
+    #[test]
+    fn draft_first_send_mounts_session_scroller_and_anchors_new_row() {
+        let mut r = rt();
+        r.update(|s, _| new_chat(s));
+        scroll_frames(&mut r);
+        assert!(has_key(&r, "messages"), "empty draft keeps the plain key");
+        assert!(!has_key(&r, "messages/demo-chat-101"));
+
+        r.update(|s, tx| {
+            s.draft = TextEdit::new("first draft message");
+            send_current(s, tx);
+        });
+        scroll_frames(&mut r);
+        assert!(matches!(r.state.sel, Sel::Session(ref id) if id == "demo-chat-101"));
+        assert!(
+            r.state.send_anchor.is_none(),
+            "anchor resolved on the new row"
+        );
+        assert!(
+            has_key(&r, "messages/demo-chat-101"),
+            "first send remounts as the new session's scroller"
+        );
+        assert!(
+            !has_key(&r, "messages"),
+            "draft column replaced by the scroller"
+        );
+        let vp = keyed_rect(&r, "messages/demo-chat-101").expect("viewport");
+        let urow = keyed_rect(&r, "urow/msg/demo-101").expect("new user row");
+        assert!(
+            urow[1] >= vp[1] - 1.0 && urow[1] <= vp[1] + SEND_ANCHOR_GAP + 8.0,
+            "new user row anchored at the transcript top: row {urow:?}, viewport {vp:?}"
+        );
+    }
+
+    #[test]
+    fn send_anchor_releases_the_per_session_scroller_stick() {
+        let mut r = rt();
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.items = long_transcript("a", 24);
+                ses.approvals.clear();
+                ses.secrets.clear();
+                ses.status = "idle".into();
+                ses.streaming_turn = None;
+            }
+            s.sel = Sel::Session("demo-launch".into());
+        });
+        scroll_frames(&mut r);
+        let key_a = "messages/demo-launch";
+        assert!(has_key(&r, key_a));
+
+        r.update(|s, tx| {
+            s.draft = TextEdit::new("brand new question");
+            send_current(s, tx);
+        });
+        scroll_frames(&mut r);
+        assert!(r.state.send_anchor.is_none(), "demo anchor resolved");
+        assert_eq!(
+            r.scroll_pinned(key_a),
+            Some(false),
+            "anchor released this session's scroller stick"
+        );
+        let vp = keyed_rect(&r, key_a).expect("viewport");
+        let urow = keyed_rect(&r, "urow/msg/demo-101").expect("new user row");
+        assert!(
+            (urow[1] - (vp[1] + SEND_ANCHOR_GAP)).abs() < 6.0,
+            "new user row at viewport top + gap: row {urow:?}, viewport {vp:?}"
+        );
+        let (anchored, _) = scroll_y(&r, key_a);
+
+        // Streaming growth below must not pull the anchored reader along:
+        // the stick release targeted this session's scroller key.
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                for i in 0..6 {
+                    ses.items.push(Item::Assistant {
+                        key: format!("msg/g{i}"),
+                        turn: format!("g{i}"),
+                        text: "streaming reply growth that extends the transcript \
+                               well past the anchored row so a following \
+                               stick-bottom would visibly move the viewport"
+                            .into(),
+                        worked_s: None,
+                    });
+                }
+            }
+        });
+        scroll_frames(&mut r);
+        let (after, _) = scroll_y(&r, key_a);
+        assert!(
+            (after - anchored).abs() < 2.0,
+            "growth did not drag the anchored viewport: {anchored} -> {after}"
+        );
+    }
+
+    #[test]
+    fn tail_gap_handler_deflates_only_on_downward_crossing_without_anchor() {
+        let mut s = demo_state();
+        // First report (far): records prev, deflates nothing, no rebuild.
+        assert!(!on_messages_tail_gap(&mut s, true));
+        assert_eq!(s.tail_far_prev, Some(true));
+        assert!(!s.spacer_deflated);
+        // Downward crossing true→false: deflates, reports the change.
+        assert!(on_messages_tail_gap(&mut s, false));
+        assert!(s.spacer_deflated);
+        assert_eq!(s.tail_far_prev, Some(false));
+        // Crossing again while already deflated: no view change reported.
+        assert!(!on_messages_tail_gap(&mut s, true));
+        assert!(!on_messages_tail_gap(&mut s, false));
+        assert!(s.spacer_deflated);
+        // Re-inflated (send arm) but anchor pending: crossing must not
+        // deflate; prev still records so a later crossing can.
+        s.spacer_deflated = false;
+        s.send_anchor = Some((None, Some("demo-launch".to_string()), s.clock_t));
+        assert!(!on_messages_tail_gap(&mut s, true));
+        assert!(!on_messages_tail_gap(&mut s, false));
+        assert!(!s.spacer_deflated, "anchor pending blocks deflation");
+        s.send_anchor = None;
+        assert!(!on_messages_tail_gap(&mut s, true));
+        assert!(on_messages_tail_gap(&mut s, false));
+        assert!(s.spacer_deflated, "crossing after anchor consumed deflates");
+        // At-bottom backstop: no tail report yet (pinned-load transient)
+        // must not deflate; a not-far tail report first, then reaching
+        // the inflated max, deflates; a pending anchor blocks it.
+        let mut s = demo_state();
+        assert!(!on_messages_at_bottom(&mut s, true));
+        assert!(!s.spacer_deflated, "load transient (prev None) ignored");
+        assert!(!on_messages_tail_gap(&mut s, false));
+        assert!(on_messages_at_bottom(&mut s, true));
+        assert!(
+            s.spacer_deflated,
+            "at inflated max with not-far tail deflates"
+        );
+        let mut s = demo_state();
+        s.send_anchor = Some((None, None, s.clock_t));
+        assert!(!on_messages_tail_gap(&mut s, false));
+        assert!(!on_messages_at_bottom(&mut s, true));
+        assert!(!s.spacer_deflated, "anchor pending blocks the backstop too");
+        assert!(!on_messages_at_bottom(&mut s, false));
+        // Programmatic motion (anchor glide) suppresses both triggers;
+        // manual motion records the crossing and deflates on the next.
+        let mut s = demo_state();
+        *s.scroll_source.lock().unwrap() = rune::ScrollSource::Programmatic;
+        assert!(!on_messages_tail_gap(&mut s, true));
+        assert!(!on_messages_tail_gap(&mut s, false));
+        assert!(!s.spacer_deflated, "glide crossing recorded, not deflated");
+        assert!(!on_messages_at_bottom(&mut s, true));
+        assert!(!s.spacer_deflated, "backstop also suppressed mid-glide");
+        *s.scroll_source.lock().unwrap() = rune::ScrollSource::Direct;
+        assert!(!on_messages_tail_gap(&mut s, true));
+        assert!(on_messages_tail_gap(&mut s, false));
+        assert!(s.spacer_deflated, "manual crossing deflates");
+    }
+
+    #[test]
+    fn wheel_down_past_last_message_deflates_spacer_and_caps_at_content_bottom() {
+        let mut r = rt();
+        load_long_a(&mut r);
+        let key = "messages/demo-launch";
+        let guard = guard_landing(&r, key);
+        let (off0, max0) = scroll_y(&r, key);
+        assert!(
+            (off0 - guard).abs() < 4.0,
+            "pinned load at guard landing: off {off0}, guard {guard}, max {max0}"
+        );
+        assert!(
+            spacer_h(&r) > 100.0,
+            "spacer inflated on load: h {}",
+            spacer_h(&r)
+        );
+        assert_eq!(
+            r.state.tail_far_prev,
+            Some(true),
+            "pinned inflated landing reports far (end−offset = spacer + 16 > margin)"
+        );
+
+        wheel_down_until_deflated(&mut r, key);
+        assert!(
+            r.state.spacer_deflated,
+            "wheel down past the last message deflated the spacer"
+        );
+        settle_frames(&mut r, 120);
+        assert!(
+            has_key(&r, BOTTOM_SPACER_KEY),
+            "spacer element stays mounted while deflated"
+        );
+        assert!(
+            spacer_h(&r) < 1.0,
+            "deflated spacer height 0: h {}",
+            spacer_h(&r)
+        );
+        let (off1, max1) = scroll_y(&r, key);
+        // Deflated max = inflated max − spacer height = guard + 16 pt
+        // bottom padding, and the offset sits at that max: the content
+        // bottom, never a blank viewport into the spacer.
+        assert!(
+            (max1 - off1).abs() < 4.0,
+            "deflated offset at max: off {off1}, max {max1} (inflated max {max0})"
+        );
+        assert!(
+            off1 >= guard - 4.0 && off1 <= guard + 24.0,
+            "deflated stop at guard landing (+16 padding): off {off1}, guard {guard}"
+        );
+
+        // Further wheel-downs cannot move past the content bottom.
+        wheel_settled(&mut r, key, -800.0, 6);
+        let (off2, max2) = scroll_y(&r, key);
+        assert!(
+            (off2 - off1).abs() < 2.0 && (max2 - max1).abs() < 2.0,
+            "extra wheel-downs stay capped: off {off1}->{off2}, max {max1}->{max2}"
+        );
+        // The latest message is still on screen (no blank viewport).
+        let vp = keyed_rect(&r, key).expect("viewport");
+        let last = keyed_rect(&r, "msg/a-a23").expect("last reply");
+        assert!(
+            last[1] >= vp[1] - 1.0 && last[1] + last[3] <= vp[1] + vp[3] + 1.0,
+            "last reply inside viewport: last {last:?}, viewport {vp:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_up_mid_then_wheel_down_stops_at_content_bottom_not_blank() {
+        let mut r = rt();
+        load_long_a(&mut r);
+        let key = "messages/demo-launch";
+        let guard = guard_landing(&r, key);
+
+        wheel_settled(&mut r, key, 400.0, 2);
+        let (mid, _) = scroll_y(&r, key);
+        assert!(
+            mid < guard - 100.0,
+            "scrolled up mid-transcript: mid {mid}, guard {guard}"
+        );
+        assert!(!r.state.spacer_deflated, "still inflated mid-transcript");
+        assert_eq!(r.state.tail_far_prev, Some(true));
+
+        wheel_down_until_deflated(&mut r, key);
+        wheel_settled(&mut r, key, -800.0, 4);
+        settle_frames(&mut r, 120);
+        let (off, max) = scroll_y(&r, key);
+        assert!(r.state.spacer_deflated, "deflated after crossing down");
+        assert!(
+            spacer_h(&r) < 1.0,
+            "spacer height 0 at bottom: h {}",
+            spacer_h(&r)
+        );
+        assert!(
+            (max - off).abs() < 4.0 && off >= guard - 4.0 && off <= guard + 24.0,
+            "stopped at content bottom: off {off}, max {max}, guard {guard}"
+        );
+        let vp = keyed_rect(&r, key).expect("viewport");
+        let last = keyed_rect(&r, "msg/a-a23").expect("last reply");
+        assert!(
+            last[1] >= vp[1] - 1.0 && last[1] + last[3] <= vp[1] + vp[3] + 1.0,
+            "last reply inside viewport: last {last:?}, viewport {vp:?}"
+        );
+    }
+
+    #[test]
+    fn send_from_deflated_state_reinflates_anchors_and_deflates_again() {
+        let mut r = rt();
+        load_long_a(&mut r);
+        let key = "messages/demo-launch";
+        wheel_down_until_deflated(&mut r, key);
+        assert!(r.state.spacer_deflated, "deflated before send");
+
+        r.update(|s, tx| {
+            s.draft = TextEdit::new("brand new question");
+            send_current(s, tx);
+        });
+        scroll_frames(&mut r);
+        assert!(r.state.send_anchor.is_none(), "demo anchor resolved");
+        assert!(
+            !r.state.spacer_deflated,
+            "send arm re-inflated the spacer (consuming the anchor did not deflate)"
+        );
+        assert!(
+            spacer_h(&r) > 100.0,
+            "spacer inflated again after send: h {}",
+            spacer_h(&r)
+        );
+        let vp = keyed_rect(&r, key).expect("viewport");
+        let urow = keyed_rect(&r, "urow/msg/demo-101").expect("new user row");
+        assert!(
+            (urow[1] - (vp[1] + SEND_ANCHOR_GAP)).abs() < 6.0,
+            "anchor landed new row at top + gap: row {urow:?}, viewport {vp:?}"
+        );
+
+        // Scrolling to the (new) bottom deflates again. Settle first so
+        // the spacer's reinflation spring (and any reply growth) lands
+        // before capturing the guard offset.
+        settle_frames(&mut r, 120);
+        let guard = guard_landing(&r, key);
+        wheel_down_until_deflated(&mut r, key);
+        wheel_settled(&mut r, key, -800.0, 4);
+        settle_frames(&mut r, 120);
+        let (off, max) = scroll_y(&r, key);
+        assert!(r.state.spacer_deflated, "deflated again at the new bottom");
+        assert!(
+            (max - off).abs() < 4.0 && off >= guard - 4.0 && off <= guard + 24.0,
+            "new bottom cap: off {off}, max {max}, guard {guard}"
+        );
+    }
+
+    #[test]
+    fn session_switch_from_deflated_state_lands_at_latest_message() {
+        let mut r = rt();
+        r.update(|s, _| {
+            for (id, prefix) in [("demo-launch", "a"), ("demo-chat-1", "b")] {
+                if let Some(ses) = s.session_mut(id) {
+                    ses.items = long_transcript(prefix, 24);
+                    ses.approvals.clear();
+                    ses.secrets.clear();
+                    ses.status = "idle".into();
+                    ses.streaming_turn = None;
+                }
+            }
+            s.sel = Sel::Session("demo-launch".into());
+        });
+        scroll_frames(&mut r);
+        let key_a = "messages/demo-launch";
+        let key_b = "messages/demo-chat-1";
+        wheel_down_until_deflated(&mut r, key_a);
+        assert!(r.state.spacer_deflated, "A deflated before switch");
+
+        r.update(|s, _| open_session_by_id(s, "demo-chat-1"));
+        scroll_frames(&mut r);
+        let (off_b, _) = scroll_y(&r, key_b);
+        let land_b = guard_landing(&r, key_b);
+        assert!(
+            !r.state.spacer_deflated,
+            "session change re-inflated the spacer"
+        );
+        assert!(
+            spacer_h(&r) > 100.0,
+            "B spacer inflated: h {}",
+            spacer_h(&r)
+        );
+        assert!(
+            (off_b - land_b).abs() < 4.0,
+            "B lands at its latest message: off {off_b}, landing {land_b}"
+        );
+        let vp_b = keyed_rect(&r, key_b).expect("B viewport");
+        let last_b = keyed_rect(&r, "msg/b-a23").expect("B last reply");
+        assert!(
+            last_b[1] >= vp_b[1] - 1.0 && last_b[1] + last_b[3] <= vp_b[1] + vp_b[3] + 1.0,
+            "B last reply inside viewport: last {last_b:?}, viewport {vp_b:?}"
+        );
+    }
+
+    #[test]
+    fn deflated_bottom_follows_streaming_growth() {
+        let mut r = rt();
+        load_long_a(&mut r);
+        let key = "messages/demo-launch";
+        wheel_down_until_deflated(&mut r, key);
+        assert!(r.state.spacer_deflated, "deflated at bottom");
+        let (off0, max0) = scroll_y(&r, key);
+
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.status = "running".into();
+                for i in 0..6 {
+                    ses.items.push(Item::Assistant {
+                        key: format!("msg/g{i}"),
+                        turn: format!("g{i}"),
+                        text: "streaming reply growth that extends the transcript \
+                               well past the previous bottom so a following \
+                               stick-bottom would visibly move the viewport"
+                            .into(),
+                        worked_s: None,
+                    });
+                }
+            }
+        });
+        scroll_frames(&mut r);
+        scroll_frames(&mut r);
+        let (off1, max1) = scroll_y(&r, key);
+        assert!(
+            off1 > off0 + 50.0,
+            "growth followed at deflated bottom: off {off0}->{off1}, max {max0}->{max1}"
+        );
+        assert!(
+            (max1 - off1).abs() < 4.0,
+            "still at the (new) bottom after growth: off {off1}, max {max1}"
+        );
+        let vp = keyed_rect(&r, key).expect("viewport");
+        let last = keyed_rect(&r, "msg/g5").expect("latest growth row");
+        assert!(
+            last[1] >= vp[1] - 1.0 && last[1] + last[3] <= vp[1] + vp[3] + 1.0,
+            "latest growth inside viewport: last {last:?}, viewport {vp:?}"
+        );
+    }
+
+    #[test]
+    fn short_transcript_wheel_down_stays_bounded_with_content_visible() {
+        let mut r = rt();
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.items = vec![t_user("msg/only")];
+                ses.approvals.clear();
+                ses.secrets.clear();
+                ses.status = "idle".into();
+                ses.streaming_turn = None;
+            }
+            s.sel = Sel::Session("demo-launch".into());
+        });
+        scroll_frames(&mut r);
+        let key = "messages/demo-launch";
+        let (off0, max0) = scroll_y(&r, key);
+        wheel_settled(&mut r, key, -800.0, 6);
+        let (off1, max1) = scroll_y(&r, key);
+        assert!(
+            off1 <= max0 + 1.0 && max1 <= max0 + 1.0,
+            "wheel down never exceeds the short transcript's range: \
+             off {off0}->{off1}, max {max0}->{max1}, deflated {}",
+            r.state.spacer_deflated
+        );
+        let vp = keyed_rect(&r, key).expect("viewport");
+        let only = keyed_rect(&r, "urow/msg/only").expect("only row");
+        assert!(
+            only[1] + only[3] > vp[1] && only[1] < vp[1] + vp[3],
+            "only row intersects viewport (not scrolled away into blank): \
+             row {only:?}, viewport {vp:?}"
+        );
     }
 
     #[test]
