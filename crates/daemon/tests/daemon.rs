@@ -896,8 +896,11 @@ async fn ask_mode_runs_read_only_commands_without_asking() {
 async fn auto_mode_skips_edits_but_still_asks_for_other_commands() {
     let env = start(vec![
         call("c1", "write", json!({"path": "a", "content": "1"})),
+        // `touch` writes inside the workspace: free in auto (WorkspaceWrite tier).
         call("c2", "bash", json!({"command": "touch b"})),
-        call("c3", "bash", json!({"command": "ls"})),
+        // Deletion stays Other: still asks, even in auto.
+        call("c3", "bash", json!({"command": "rm a"})),
+        call("c4", "bash", json!({"command": "ls"})),
         say("done"),
     ])
     .await;
@@ -910,9 +913,9 @@ async fn auto_mode_skips_edits_but_still_asks_for_other_commands() {
     };
     send(&mut c, &s, "go", "k", opts).await.unwrap();
     let events = drain(&mut c, ApprovalDecision::Deny).await;
-    assert_eq!(approval_count(&events), 1, "only `touch b` should ask");
-    assert!(env.ws.join("a").exists(), "workspace edit ran unasked");
-    assert!(!env.ws.join("b").exists(), "denied command did not run");
+    assert_eq!(approval_count(&events), 1, "only `rm a` should ask");
+    assert!(env.ws.join("a").exists(), "denied `rm a` did not run");
+    assert!(env.ws.join("b").exists(), "workspace touch ran unasked");
 }
 
 #[tokio::test]
@@ -1072,6 +1075,9 @@ async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
     create_bot(&mut c, "ada", "# ada").await;
     create_bot(&mut c, "bob", "# bob").await;
     let ada = session_for(&mut c, "ada", &env.ws).await;
+    // Bob's pre-existing main: the delivery must land here, not in a new
+    // hidden peer session.
+    let bob_main = session_for(&mut c, "bob", &env.ws).await;
 
     send(
         &mut c,
@@ -1099,11 +1105,12 @@ async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
     );
 
     let sessions = env.daemon.journal().store().list_sessions().unwrap();
-    let bob = sessions
-        .iter()
-        .find(|s| s.bot.0 == "bob")
-        .expect("bob got a session");
-    assert_eq!(bob.peer, Some(BotId("ada".into())));
+    assert_eq!(sessions.len(), 2, "no new session was created for bob");
+    let bob_sessions: Vec<_> = sessions.iter().filter(|s| s.bot.0 == "bob").collect();
+    assert_eq!(bob_sessions.len(), 1);
+    let bob = bob_sessions[0];
+    assert_eq!(bob.id, bob_main, "delivery landed in bob's main session");
+    assert_eq!(bob.peer, None, "bob's main has no peer origin");
     assert_eq!(
         texts(&env, &bob.id),
         [
@@ -1111,10 +1118,90 @@ async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
             (Role::Assistant, "@ada it is 4".to_owned()),
         ]
     );
+    // And bob's reply-back landed in ada's main (asserted above via ada).
+    let ada_summary = sessions.iter().find(|s| s.id == ada).unwrap();
+    assert_eq!(ada_summary.peer, None);
     // The user's message ran ada's agent (it was not forwarded behind her back).
     assert_eq!(env.llm.requests().len(), 3);
     let first_system = env.llm.requests()[0].messages[0].content.clone().unwrap();
     assert!(first_system.contains("like teammates"));
+    assert!(
+        first_system.contains(
+            "Memory and transcripts may be stale — check live state with the `wots` tool \
+             before answering about other wots or their sessions."
+        ),
+        "prompt tells wots to check live state: {first_system}"
+    );
+}
+
+#[tokio::test]
+async fn wots_tool_reports_live_status_of_a_created_bot() {
+    let env = start(vec![
+        call("c1", "wots", json!({"action": "status", "bot": "ada"})),
+        say("ada exists"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(
+        &mut c,
+        &s,
+        "is ada still there?",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    let events = env.daemon.journal().store().events_since(&s, 0).unwrap();
+    let output = events.iter().find_map(|(_, e)| match e {
+        SessionEvent::ToolCallFinished { output, .. } => Some(output.clone()),
+        _ => None,
+    });
+    let output = output.expect("the wots tool ran");
+    assert!(output.contains("@ada — exists"), "{output}");
+    assert!(output.contains("0 running session(s)"), "{output}");
+    assert!(output.contains("0 session(s) total"), "{output}");
+}
+
+#[tokio::test]
+async fn a_reply_mentioning_a_missing_wot_leaves_a_visible_note() {
+    let env = start(vec![say("@zed are you there?")]).await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "ask zed please", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    // route_reply runs after the turn completes.
+    let noted = || {
+        env.daemon
+            .journal()
+            .store()
+            .events_since(&s, 0)
+            .unwrap()
+            .iter()
+            .any(|(_, e)| {
+                matches!(e, SessionEvent::TurnFailed { message, .. }
+                    if message.contains("@zed") && message.contains("was not delivered"))
+            })
+    };
+    eventually("the sender is told the message was not delivered", noted).await;
+    // And no session was opened for the missing wot.
+    assert!(
+        env.daemon
+            .journal()
+            .store()
+            .list_sessions()
+            .unwrap()
+            .iter()
+            .all(|x| x.bot.0 != "zed")
+    );
 }
 
 #[tokio::test]
@@ -1159,6 +1246,203 @@ async fn wot_to_wot_chains_are_cut_after_the_hop_limit() {
     assert_eq!(
         env.llm.requests().len(),
         wot_daemon::daemon::MAX_HOPS as usize + 1, // ada's own turn, then the hops
+    );
+    // Bob had no main: the first delivery created one (origin-less, so it is
+    // his main and listed without a peer), and no peer sessions exist.
+    let sessions = env.daemon.journal().store().list_sessions().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|s| s.peer.is_none()));
+}
+
+#[tokio::test]
+async fn a_bot_message_to_a_busy_main_queues_and_its_hop_still_counts() {
+    // 1: bob's user turn (gated on approval)  2: ada asks bob  3: bob's held
+    // turn finishes  4: bob's queued turn replies to ada, then ada/bob swap
+    // hops 2..=8 — the chain must still be cut at MAX_HOPS, proving the
+    // queued hop (1) was preserved across the queue rather than reset.
+    let mut scripts = vec![
+        call("c1", "write", json!({"path": "held.txt", "content": "x\n"})),
+        say("@bob go"),
+        say("held turn done"),
+        say("@ada again"),
+    ];
+    for i in 0..7 {
+        scripts.push(say(if i % 2 == 0 {
+            "@bob again"
+        } else {
+            "@ada again"
+        }));
+    }
+    let env = start(scripts).await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    create_bot(&mut c, "bob", "# bob").await;
+    let ada = session_for(&mut c, "ada", &env.ws).await;
+    let bob = session_for(&mut c, "bob", &env.ws).await;
+
+    // Bob's main is busy: his user turn waits on an approval card.
+    send(&mut c, &bob, "hold", "kb", TurnOptions::default())
+        .await
+        .unwrap();
+    eventually("bob awaits approval", || {
+        !env.daemon
+            .journal()
+            .store()
+            .snapshot(&bob)
+            .unwrap()
+            .0
+            .pending_approvals
+            .is_empty()
+    })
+    .await;
+    let approval = env
+        .daemon
+        .journal()
+        .store()
+        .snapshot(&bob)
+        .unwrap()
+        .0
+        .pending_approvals[0]
+        .id
+        .clone();
+
+    // Ada's bot-to-bot delivery to the busy main queues instead of dropping.
+    send(&mut c, &ada, "ask bob", "ka", TurnOptions::default())
+        .await
+        .unwrap();
+    eventually("ada's message queued in bob's main", || {
+        let (snap, _) = env.daemon.journal().store().snapshot(&bob).unwrap();
+        snap.queue.len() == 1 && snap.queue[0].text == "From @ada: go"
+    })
+    .await;
+    assert!(
+        env.daemon
+            .journal()
+            .store()
+            .events_since(&bob, 0)
+            .unwrap()
+            .iter()
+            .any(|(_, e)| matches!(e, SessionEvent::MessageQueued { text, .. } if text == "From @ada: go")),
+        "a MessageQueued event is in bob main's log"
+    );
+
+    // Answer bob's card: his held turn ends, the queued message runs next,
+    // and the ping-pong continues until the hop limit cuts it.
+    c.request(Op::Approve {
+        approval,
+        decision: ApprovalDecision::ApproveOnce,
+    })
+    .await
+    .unwrap();
+    let stopped = || {
+        env.daemon
+            .journal()
+            .store()
+            .list_sessions()
+            .unwrap()
+            .iter()
+            .any(|s| {
+                env.daemon
+                    .journal()
+                    .store()
+                    .events_since(&s.id, 0)
+                    .unwrap()
+                    .iter()
+                    .any(|(_, e)| matches!(e, SessionEvent::TurnFailed { message, .. } if message.starts_with("stopped")))
+            })
+    };
+    eventually("the chain is cut at the hop limit", stopped).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        env.llm.requests().len(),
+        11,
+        "bob's held call + ada's ask + bob's finish + the queued hop + hops 2..=8"
+    );
+    assert!(env.ws.join("held.txt").exists(), "the held turn completed");
+    assert!(
+        env.daemon
+            .journal()
+            .store()
+            .snapshot(&bob)
+            .unwrap()
+            .0
+            .queue
+            .is_empty(),
+        "the queued delivery drained after bob's turn"
+    );
+}
+
+#[tokio::test]
+async fn a_delivered_turn_needing_approval_waits_in_the_targets_main() {
+    let env = start(vec![
+        say("@bob write it"),
+        call(
+            "c1",
+            "write",
+            json!({"path": "note.txt", "content": "hi\n"}),
+        ),
+        say("wrote it"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    create_bot(&mut c, "bob", "# bob").await;
+    let ada = session_for(&mut c, "ada", &env.ws).await;
+    let bob_main = session_for(&mut c, "bob", &env.ws).await;
+
+    send(&mut c, &ada, "ask bob", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+
+    // The approval card is pending on bob's main snapshot — the session the
+    // user already sees — so it can be opened and answered there.
+    eventually("bob main awaits approval", || {
+        let (snap, _) = env.daemon.journal().store().snapshot(&bob_main).unwrap();
+        snap.status == SessionStatus::AwaitingApproval && !snap.pending_approvals.is_empty()
+    })
+    .await;
+    let sessions = env.daemon.journal().store().list_sessions().unwrap();
+    assert_eq!(
+        sessions.iter().filter(|s| s.bot.0 == "bob").count(),
+        1,
+        "no hidden peer session was created for bob"
+    );
+    assert_eq!(
+        sessions.iter().find(|s| s.id == bob_main).unwrap().peer,
+        None
+    );
+
+    let approval = env
+        .daemon
+        .journal()
+        .store()
+        .snapshot(&bob_main)
+        .unwrap()
+        .0
+        .pending_approvals[0]
+        .id
+        .clone();
+    c.request(Op::Approve {
+        approval,
+        decision: ApprovalDecision::ApproveOnce,
+    })
+    .await
+    .unwrap();
+    eventually("bob main finishes", || {
+        let (snap, _) = env.daemon.journal().store().snapshot(&bob_main).unwrap();
+        snap.status == SessionStatus::Idle && snap.pending_approvals.is_empty()
+    })
+    .await;
+    assert_eq!(
+        texts(&env, &bob_main),
+        [
+            (Role::User, "From @ada: write it".to_owned()),
+            (Role::Assistant, "wrote it".to_owned()),
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.ws.join("note.txt")).unwrap(),
+        "hi\n"
     );
 }
 
@@ -2927,8 +3211,14 @@ async fn script_jobs_run_without_ai_and_record_the_outcome() {
 }
 
 async fn risky_job(judge: &str, then: &str) -> (Env, wot_protocol::RunInfo) {
+    // `install` is not in the classifier's workspace-write tier, so the call is
+    // Other and the guardian decides (a plain `touch` would now run unasked).
     let env = start(vec![
-        call("c1", "bash", json!({"command": "touch made-by-job"})),
+        call(
+            "c1",
+            "bash",
+            json!({"command": "install /dev/null made-by-job"}),
+        ),
         say(judge),
         say(then),
     ])
@@ -3197,7 +3487,7 @@ async fn the_wot_chooses_the_sub_agents_model_effort_and_tools() {
     assert_eq!(sub.model, "cheap-model");
     let mut names: Vec<&str> = sub.tools.iter().map(|t| t.name.as_str()).collect();
     names.sort();
-    assert_eq!(names, ["memory", "read", "skill"]);
+    assert_eq!(names, ["memory", "read", "sessions", "skill"]);
     assert!(main_tools > names.len());
     assert_eq!(
         format!("{:?}", sub.reasoning_effort),
@@ -3992,4 +4282,214 @@ async fn workspace_cascade_and_undo_edit_messages_work() {
         .collect();
     assert_eq!(req3_msgs.len(), 2);
     assert_eq!(req3_msgs[1], "edited first prompt");
+}
+
+#[tokio::test]
+async fn wipe_all_data_deletes_everything_and_the_daemon_stays_responsive() {
+    let env = start(vec![
+        say("hello from ada"), // quick-chat turn
+        call(
+            "c1",
+            "memory",
+            json!({"action":"remember","text":"default remembers the launch"}),
+        ),
+        say("noted"), // default memory turn
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    create_bot(&mut c, "bob", "# bob").await;
+    let _ada_ses = session_for(&mut c, "ada", &env.ws).await;
+
+    // A quick chat (own scratch dir under the data dir).
+    let chat_id = match c
+        .request(Op::StartChat {
+            bot: Some(BotId("ada".into())),
+            text: "hi ada".into(),
+            idempotency_key: "chat1".into(),
+            options: TurnOptions::default(),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMessage::SessionCreated { session, .. } => session,
+        other => panic!("{other:?}"),
+    };
+    // Replay from 0: the turn started before we subscribed.
+    subscribe(&mut c, &chat_id, Some(0)).await;
+    drain(&mut c, ApprovalDecision::Deny).await;
+    let scratch = env._dir.0.join("chats").join(&chat_id.0);
+    assert!(scratch.is_dir(), "chat scratch dir seeded");
+
+    // A durable memory for the default wot.
+    let def_ses = session_for(&mut c, "default", &env.ws).await;
+    subscribe(&mut c, &def_ses, None).await;
+    send(
+        &mut c,
+        &def_ses,
+        "remember this",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    let (_, facts, _, _) = memory_of(&mut c, "default", None).await;
+    assert_eq!(facts.len(), 1, "memory seeded");
+
+    // A shared core note, a vault secret, a job with a finished run, a
+    // per-wot MCP config file and a background-task log.
+    c.request(Op::SetMemoryBlock {
+        bot: BotId("ada".into()),
+        block: "user".into(),
+        text: "- shared user note".into(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        env._dir.0.join("shared").join("USER.md").exists(),
+        "shared note seeded"
+    );
+    c.request(Op::SetSecret {
+        bot: BotId("ada".into()),
+        name: "GH_TOKEN".into(),
+        value: SecretValue("ghp_supersecretvalue".into()),
+        description: "test".into(),
+        shared: false,
+        autonomous: false,
+        hosts: vec![],
+    })
+    .await
+    .unwrap();
+    let jobs = match c
+        .request(Op::CreateJob {
+            bot: BotId("ada".into()),
+            name: "echoer".into(),
+            kind: "script".into(),
+            cron: "0 9 * * *".into(),
+            task: "".into(),
+            script: "echo hello-from-job".into(),
+            secrets: vec![],
+        })
+        .await
+        .unwrap()
+    {
+        ServerMessage::Jobs { jobs, .. } => jobs,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(jobs.len(), 1);
+    c.request(Op::RunJob {
+        id: jobs[0].id.clone(),
+    })
+    .await
+    .unwrap();
+    eventually("the job run is recorded", || {
+        env.daemon
+            .journal()
+            .store()
+            .list_runs(None, None, 10)
+            .map(|r| !r.is_empty())
+            .unwrap_or(false)
+    })
+    .await;
+    let mcp_file = env._dir.0.join("mcp").join("ada.json");
+    std::fs::create_dir_all(mcp_file.parent().unwrap()).unwrap();
+    std::fs::write(&mcp_file, "{}").unwrap();
+    let task_log = env._dir.0.join("tasks").join("bg-seeded.log");
+    std::fs::create_dir_all(task_log.parent().unwrap()).unwrap();
+    std::fs::write(&task_log, "output").unwrap();
+
+    // The wipe itself.
+    match c.request(Op::WipeAllData).await.unwrap() {
+        ServerMessage::Ack { .. } => {}
+        other => panic!("{other:?}"),
+    }
+
+    // Only the built-in default wot remains, fresh as on first run.
+    match c.request(Op::ListBots).await.unwrap() {
+        ServerMessage::Bots { bots, .. } => {
+            assert_eq!(bots.len(), 1, "{bots:?}");
+            assert_eq!(bots[0].id.0, "default");
+            assert!(
+                bots[0].agents_md.contains("dependable"),
+                "default persona recreated: {}",
+                bots[0].agents_md
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    match c.request(Op::ListSessions).await.unwrap() {
+        ServerMessage::Sessions { sessions, .. } => assert!(sessions.is_empty(), "{sessions:?}"),
+        other => panic!("{other:?}"),
+    }
+    match c.request(Op::ListJobs { bot: None }).await.unwrap() {
+        ServerMessage::Jobs { jobs, .. } => assert!(jobs.is_empty(), "{jobs:?}"),
+        other => panic!("{other:?}"),
+    }
+    match c
+        .request(Op::ListRuns {
+            job: None,
+            bot: None,
+            limit: None,
+        })
+        .await
+        .unwrap()
+    {
+        ServerMessage::Runs { runs, .. } => assert!(runs.is_empty(), "{runs:?}"),
+        other => panic!("{other:?}"),
+    }
+    match c
+        .request(Op::ListSecrets {
+            bot: BotId("default".into()),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMessage::Secrets { secrets, .. } => assert!(secrets.is_empty(), "{secrets:?}"),
+        other => panic!("{other:?}"),
+    }
+    let (_, facts, _, _) = memory_of(&mut c, "default", None).await;
+    assert!(facts.is_empty(), "memories erased");
+
+    // On disk: bot trees, chat scratch, shared notes, task logs and the
+    // per-wot MCP config are gone; the secret name is out of the vault.
+    assert!(!env._dir.0.join("bots").join("ada").exists());
+    assert!(!env._dir.0.join("bots").join("bob").exists());
+    assert!(
+        env._dir
+            .0
+            .join("bots")
+            .join("default")
+            .join("AGENTS.md")
+            .exists()
+    );
+    assert!(!scratch.exists(), "chat scratch dir deleted");
+    assert_eq!(
+        std::fs::read_dir(env._dir.0.join("shared"))
+            .map(|r| r.count())
+            .unwrap_or(0),
+        0,
+        "shared dir emptied"
+    );
+    assert!(!task_log.exists());
+    assert!(!mcp_file.exists());
+    let vault_json =
+        std::fs::read_to_string(env._dir.0.join("vault").join("vault.json")).unwrap_or_default();
+    assert!(!vault_json.contains("GH_TOKEN"), "vault entries erased");
+
+    // The daemon is still responsive and functional afterwards.
+    let _fresh = session_for(&mut c, "default", &env.ws).await;
+    match c.request(Op::ListBots).await.unwrap() {
+        ServerMessage::Bots { bots, .. } => assert_eq!(bots.len(), 1),
+        other => panic!("{other:?}"),
+    }
+    // A second wipe is a clean no-op (retry semantics).
+    match c.request(Op::WipeAllData).await.unwrap() {
+        ServerMessage::Ack { .. } => {}
+        other => panic!("{other:?}"),
+    }
+    match c.request(Op::ListSessions).await.unwrap() {
+        ServerMessage::Sessions { sessions, .. } => assert!(sessions.is_empty()),
+        other => panic!("{other:?}"),
+    }
 }

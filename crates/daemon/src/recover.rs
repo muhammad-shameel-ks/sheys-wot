@@ -90,6 +90,7 @@ mod tests {
                     call: ToolCallId::new(),
                     tool: "bash".into(),
                     summary: "rm -rf".into(),
+                    session_approvable: true,
                 },
             },
             None,
