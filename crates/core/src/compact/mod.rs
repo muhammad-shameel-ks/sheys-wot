@@ -251,12 +251,132 @@ fn shaken_set(events: &Events) -> HashSet<String> {
         .collect()
 }
 
+/// `messages_tokens(build_messages(system, events))` computed by walking the
+/// events' lengths only — no `ChatMessage` (or string) is built or cloned.
+/// The walk mirrors `history::build_messages` rule for rule: coalesced
+/// assistant text (one estimate per message, not per delta), recalled/skills
+/// text appended to the last user message, shaken stubs, synthetic results
+/// for unresolved calls, and the compacted-history message with its frames.
+#[allow(unused_assignments)] // the final flush/close resets are never read back
+fn built_messages_tokens(system: &str, events: &Events) -> u64 {
+    let active = crate::state::active_view(events);
+    let events = &active;
+    let mut total = estimate_tokens(system.len()) + 4;
+    let last_compaction = events
+        .iter()
+        .rev()
+        .find_map(|(_, e)| matches!(e, SessionEvent::Compacted { .. }).then_some(e));
+    let (first_kept, mut last_user_len) = match last_compaction {
+        Some(SessionEvent::Compacted {
+            method,
+            summary,
+            frames,
+            first_kept_seq,
+            ..
+        }) => {
+            let len = history::compacted_intro(*method).len() + 2 + summary.len();
+            total += estimate_tokens(len) + 4 + frames.len() as u64 * FRAME_TOKENS;
+            (*first_kept_seq, Some(len))
+        }
+        _ => (0, None),
+    };
+    let shaken: HashSet<&str> = events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            SessionEvent::Shaken { calls, .. } => Some(calls.iter().map(|c| c.0.as_str())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let mut pending_text_len = 0usize;
+    let mut pending_call_count = 0usize;
+    let mut pending_calls_tokens = 0u64;
+    let mut unresolved: Vec<&str> = Vec::new();
+    macro_rules! flush_pending {
+        () => {
+            if pending_text_len > 0 || pending_call_count > 0 {
+                total += estimate_tokens(pending_text_len) + pending_calls_tokens + 4;
+                last_user_len = None;
+                pending_text_len = 0;
+                pending_call_count = 0;
+                pending_calls_tokens = 0;
+            }
+        };
+    }
+    macro_rules! close_unresolved {
+        () => {
+            for _ in unresolved.drain(..) {
+                total += estimate_tokens(history::INTERRUPTED.len()) + 4;
+                last_user_len = None;
+            }
+        };
+    }
+    for (seq, ev) in events.iter() {
+        if *seq < first_kept {
+            continue;
+        }
+        match ev {
+            SessionEvent::UserMessage { text, .. } => {
+                flush_pending!();
+                close_unresolved!();
+                total += estimate_tokens(text.len()) + 4;
+                last_user_len = Some(text.len());
+            }
+            SessionEvent::MemoryRecalled { text, .. }
+            | SessionEvent::SkillsChanged { text, .. } => {
+                if let Some(cur) = last_user_len {
+                    let new_len = cur + 2 + text.len();
+                    total += estimate_tokens(new_len) - estimate_tokens(cur);
+                    last_user_len = Some(new_len);
+                }
+            }
+            SessionEvent::Resumed => {
+                flush_pending!();
+                close_unresolved!();
+            }
+            SessionEvent::AssistantTextDelta { text, .. } => {
+                if pending_call_count > 0 {
+                    flush_pending!();
+                }
+                pending_text_len += text.len();
+            }
+            SessionEvent::ToolCallStarted {
+                call, tool, args, ..
+            } => {
+                let args_len = match args {
+                    serde_json::Value::String(raw) => raw.len(),
+                    v => v.to_string().len(),
+                };
+                pending_call_count += 1;
+                pending_calls_tokens += estimate_tokens(tool.len() + args_len);
+                unresolved.push(call.0.as_str());
+            }
+            SessionEvent::AssistantMessageDone { .. } => flush_pending!(),
+            SessionEvent::ToolCallFinished { call, output, .. } => {
+                flush_pending!();
+                unresolved.retain(|id| *id != call.0.as_str());
+                let len = if shaken.contains(call.0.as_str()) {
+                    history::SHAKE_STUB.len()
+                } else {
+                    output.len()
+                };
+                total += estimate_tokens(len) + 4;
+                last_user_len = None;
+            }
+            _ => {}
+        }
+    }
+    flush_pending!();
+    close_unresolved!();
+    total
+}
+
 /// Best estimate of the prompt size for the next request: the last reported usage plus an
 /// estimate of what was appended since, or a pure estimate right after a compaction/shake.
 pub fn context_tokens(system: &str, events: &Events) -> u64 {
-    let active = crate::state::active_events(events);
+    let active = crate::state::active_view(events);
     let events = &active;
-    let estimate = messages_tokens(&history::build_messages(system, events));
+    let estimate = built_messages_tokens(system, events);
     // The most recent Usage after the last compaction/shake describes a prompt that no longer exists
     // if anything was removed since; only trust it when nothing was.
     let reset = events.iter().rposition(|(_, e)| {
@@ -578,7 +698,7 @@ pub async fn run(
         };
         let mut trial: Vec<(u64, SessionEvent)> = events.to_vec();
         trial.push((events.last().map_or(1, |(s, _)| s + 1), ev.clone()));
-        let after = messages_tokens(&history::build_messages(cx.system, &trial));
+        let after = built_messages_tokens(cx.system, &trial);
         if after >= before {
             // Not worth it (e.g. the frames cost more than the text): next method.
             last_err = Some(CompactError::NoProgress);
@@ -1005,5 +1125,114 @@ mod tests {
         };
         assert!(summary.contains("background summary text"));
         assert_eq!(llm.requests().len(), 1, "no second summarizer call");
+    }
+
+    #[test]
+    fn context_tokens_matches_the_build_based_estimate() {
+        // No `Usage` events: `context_tokens` is exactly the message estimate,
+        // so it must equal the old build-then-sum result on every fixture.
+        let check = |ev: &Events| {
+            assert_eq!(
+                context_tokens("sys", ev),
+                messages_tokens(&history::build_messages("sys", ev)),
+            );
+        };
+        check(&long_log());
+        // Rewound log: the len-only walk sees the same active events.
+        let mut rewound = long_log();
+        let n = rewound.len() as u64;
+        rewound.push((n + 1, SessionEvent::Rewound { to_seq: 10 }));
+        check(&rewound);
+
+        // Split deltas (coalescing/rounding), recalled text riding on a user
+        // message, a raw-string tool call left unresolved (-> synthetic
+        // result), and a shaken output.
+        let t = TurnId::new();
+        let mut ev = vec![
+            user(&t, "hello"),
+            SessionEvent::MemoryRecalled {
+                turn: t.clone(),
+                text: "[Memory] a".into(),
+                count: 1,
+            },
+            SessionEvent::SkillsChanged {
+                turn: t.clone(),
+                text: "[Skills] b".into(),
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t.clone(),
+                text: "a".into(),
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t.clone(),
+                text: "bc".into(),
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t.clone(),
+                text: "defg".into(),
+            },
+            SessionEvent::ToolCallStarted {
+                turn: t.clone(),
+                call: ToolCallId("raw".into()),
+                tool: "bash".into(),
+                args: serde_json::Value::String("{bad json".into()),
+            },
+            SessionEvent::AssistantMessageDone { turn: t.clone() },
+            SessionEvent::ToolCallStarted {
+                turn: t.clone(),
+                call: ToolCallId("done".into()),
+                tool: "read".into(),
+                args: json!({"path": "x".repeat(41)}),
+            },
+            SessionEvent::AssistantMessageDone { turn: t.clone() },
+            SessionEvent::ToolCallFinished {
+                turn: t.clone(),
+                call: ToolCallId("done".into()),
+                ok: true,
+                output: "y".repeat(4000),
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t.clone(),
+                text: "final".into(),
+            },
+            SessionEvent::AssistantMessageDone { turn: t.clone() },
+            user(&TurnId::new(), "next"),
+        ];
+        ev.push(SessionEvent::Shaken {
+            calls: vec![ToolCallId("done".into())],
+            tokens_before: 1,
+            tokens_after: 0,
+        });
+        check(&numbered(ev));
+
+        // Compacted history with image frames replaces everything before
+        // `first_kept_seq`; recalled text after it rides on the summary user
+        // message.
+        let t2 = TurnId::new();
+        let mut evs = vec![user(&t2, "old task")];
+        evs.extend(reply(&t2, "old answer"));
+        let kept_index = evs.len();
+        evs.push(user(&t2, "kept task"));
+        evs.push(SessionEvent::MemoryRecalled {
+            turn: t2.clone(),
+            text: "[Memory] kept".into(),
+            count: 1,
+        });
+        evs.push(SessionEvent::Compacted {
+            method: wot_protocol::CompactMethod::Snap,
+            summary: "the summary".into(),
+            first_kept_seq: kept_index as u64 + 1,
+            tokens_before: 10,
+            tokens_after: 5,
+            files_read: vec![],
+            files_modified: vec![],
+            frames: vec!["aaaa".into(), "bb".into(), "c".into()],
+            archive: String::new(),
+            saved_memories: 0,
+            focus: None,
+            manual: false,
+        });
+        evs.extend(reply(&t2, "kept answer"));
+        check(&numbered(evs));
     }
 }
