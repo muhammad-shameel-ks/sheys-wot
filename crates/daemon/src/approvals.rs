@@ -56,6 +56,15 @@ impl ApprovalHub {
         }
     }
 
+    /// Debug reset: deny every waiter and forget buffered early answers.
+    pub fn cancel_all(&self) {
+        let mut g = self.inner.lock().expect("approval hub poisoned");
+        for (_, tx) in g.waiting.drain() {
+            let _ = tx.send(ApprovalDecision::Deny);
+        }
+        g.early.clear();
+    }
+
     pub fn waiting(&self) -> usize {
         self.inner
             .lock()
@@ -98,6 +107,7 @@ mod tests {
             call: ToolCallId::new(),
             tool: "bash".into(),
             summary: "ls".into(),
+            session_approvable: true,
         }
     }
 

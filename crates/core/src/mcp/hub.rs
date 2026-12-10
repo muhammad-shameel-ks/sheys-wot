@@ -69,6 +69,15 @@ struct BotState {
     servers: BTreeMap<String, Server>,
     /// Stamp of the config files at the last refresh, to notice edits.
     stamp: Option<String>,
+    /// Bumped whenever the offered tool list may have changed; the cached
+    /// defs below are only served while `cached_gen == generation`.
+    generation: u64,
+    /// Last built tool defs, shared so an unchanged snapshot is an `Arc`
+    /// clone instead of a deep clone of every schema.
+    cached_defs: Option<Arc<Vec<ToolDef>>>,
+    cached_gen: u64,
+    /// `hash_defs` of `cached_defs`, computed once when the cache is built.
+    cached_hash: String,
 }
 
 /// A sign-in the user has been sent a link for and has not finished yet.
@@ -109,33 +118,42 @@ impl Hub {
 
     /// The tools `bot` has right now, in a stable order (so the prompt prefix stays stable).
     pub fn snapshot(&self, bot: &str) -> Vec<ToolDef> {
-        let bots = self.bots.lock().expect("mcp hub poisoned");
-        let Some(state) = bots.get(bot) else {
-            return Vec::new();
+        (*self.snapshot_arc(bot)).clone()
+    }
+
+    /// The cached tool defs for `bot`: the same `Arc` (and the same schemas)
+    /// is returned until the generation changes (a refresh, a reconnect, or
+    /// a server's `tools/list_changed`), so per-step syncs are pointer-cheap.
+    pub fn snapshot_arc(&self, bot: &str) -> Arc<Vec<ToolDef>> {
+        let mut bots = self.bots.lock().expect("mcp hub poisoned");
+        let Some(state) = bots.get_mut(bot) else {
+            return Arc::new(Vec::new());
         };
-        let mut out: Vec<ToolDef> = Vec::new();
-        let mut taken: Vec<String> = Vec::new();
-        for (sname, s) in &state.servers {
-            let State::Connected { tools, .. } = &s.state else {
-                continue;
-            };
-            let cfg = &s.resolved.config;
-            let mut sorted: Vec<&RemoteTool> =
-                tools.iter().filter(|t| offered(cfg, &t.name)).collect();
-            sorted.sort_by(|a, b| a.name.cmp(&b.name));
-            for t in sorted {
-                let name = unique_name(&mut taken, sname, &t.name);
-                out.push(ToolDef {
-                    server: sname.clone(),
-                    remote: t.name.clone(),
-                    name,
-                    description: t.description.clone(),
-                    schema: t.schema.clone(),
-                    read_only: t.read_only_hint && cfg.trust_read_only,
-                });
-            }
+        if state.cached_defs.is_none() || state.cached_gen != state.generation {
+            let defs = build_defs(state);
+            state.cached_hash = super::hash_defs(&defs);
+            state.cached_defs = Some(Arc::new(defs));
+            state.cached_gen = state.generation;
         }
-        out
+        state
+            .cached_defs
+            .clone()
+            .expect("cache just built or already present")
+    }
+
+    /// `hash_defs` of the current defs, cached with the defs themselves:
+    /// asking costs no schema serialization when nothing changed.
+    pub fn snapshot_hash(&self, bot: &str) -> String {
+        let _ = self.snapshot_arc(bot);
+        let bots = self.bots.lock().expect("mcp hub poisoned");
+        bots.get(bot)
+            .map_or_else(String::new, |s| s.cached_hash.clone())
+    }
+
+    /// The bot's current tool-list generation (see `BotState::generation`).
+    pub fn generation(&self, bot: &str) -> u64 {
+        let bots = self.bots.lock().expect("mcp hub poisoned");
+        bots.get(bot).map_or(0, |s| s.generation)
     }
 
     pub fn status(&self, bot: &str) -> Vec<ServerStatus> {
@@ -203,10 +221,22 @@ impl Hub {
             match conn.list_tools().await {
                 Ok(tools) => {
                     let mut bots = self.bots.lock().expect("mcp hub poisoned");
-                    if let Some(s) = bots.get_mut(bot).and_then(|b| b.servers.get_mut(&name))
-                        && let State::Connected { tools: slot, .. } = &mut s.state
-                    {
-                        *slot = tools;
+                    let replaced =
+                        bots.get_mut(bot)
+                            .is_some_and(|b| match b.servers.get_mut(&name) {
+                                Some(s) => {
+                                    if let State::Connected { tools: slot, .. } = &mut s.state {
+                                        *slot = tools;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                None => false,
+                            });
+                    if replaced && let Some(b) = bots.get_mut(bot) {
+                        b.generation += 1;
+                        b.cached_defs = None;
                     }
                 }
                 Err(e) => tracing::warn!(server = name, error = e, "mcp re-list failed"),
@@ -228,7 +258,11 @@ impl Hub {
         let stamp = files_stamp(&self.layout, bot);
         let mut old = {
             let mut bots = self.bots.lock().expect("mcp hub poisoned");
-            std::mem::take(&mut bots.entry(bot.to_owned()).or_default().servers)
+            let state = bots.entry(bot.to_owned()).or_default();
+            // The offered list is in flux until the new servers are installed.
+            state.generation += 1;
+            state.cached_defs = None;
+            std::mem::take(&mut state.servers)
         };
         let mut next: BTreeMap<String, Server> = BTreeMap::new();
         let mut todo: Vec<(Resolved, String)> = Vec::new();
@@ -276,6 +310,8 @@ impl Hub {
             let st = bots.entry(bot.to_owned()).or_default();
             st.servers = next;
             st.stamp = Some(stamp);
+            st.generation += 1;
+            st.cached_defs = None;
         }
         self.status(bot)
     }
@@ -444,10 +480,46 @@ impl Hub {
         self.bots.lock().expect("mcp hub poisoned").remove(bot);
     }
 
+    /// Debug reset: drop every connection and pending sign-in. Dropping a
+    /// connection ends its server process; the next `ensure` reconnects
+    /// whatever the (kept) global config still declares.
+    pub fn wipe(&self) {
+        self.bots.lock().expect("mcp hub poisoned").clear();
+        self.pending.lock().expect("pending poisoned").clear();
+    }
+
     /// Drop every connection (daemon shutdown).
     pub fn shutdown(&self) {
         self.bots.lock().expect("mcp hub poisoned").clear();
     }
+}
+
+/// Build the offered defs for one bot from its connected servers, in
+/// `BTreeMap` server order with tools sorted by name: the stable order the
+/// prompt prefix relies on.
+fn build_defs(state: &BotState) -> Vec<ToolDef> {
+    let mut out: Vec<ToolDef> = Vec::new();
+    let mut taken: Vec<String> = Vec::new();
+    for (sname, s) in &state.servers {
+        let State::Connected { tools, .. } = &s.state else {
+            continue;
+        };
+        let cfg = &s.resolved.config;
+        let mut sorted: Vec<&RemoteTool> = tools.iter().filter(|t| offered(cfg, &t.name)).collect();
+        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        for t in sorted {
+            let name = unique_name(&mut taken, sname, &t.name);
+            out.push(ToolDef {
+                server: sname.clone(),
+                remote: t.name.clone(),
+                name,
+                description: t.description.clone(),
+                schema: t.schema.clone(),
+                read_only: t.read_only_hint && cfg.trust_read_only,
+            });
+        }
+    }
+    out
 }
 
 fn offered(cfg: &ServerConfig, tool: &str) -> bool {
