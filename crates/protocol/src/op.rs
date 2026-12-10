@@ -24,6 +24,10 @@ pub enum Op {
         token: Option<String>,
     },
     ListBots,
+    /// Ask the daemon for the provider's model list with each model's
+    /// advertised capabilities (effort ladder, reasoning, context). Replies
+    /// `Models`. Brief asks the daemon to fetch it fresh (with its key).
+    ListModels,
     /// Create a wot with its persona (`agents_md` on the wire). `name` is `[a-z0-9][a-z0-9_-]{0,31}`.
     CreateBot {
         name: String,
@@ -333,15 +337,21 @@ pub enum ApprovalDecision {
     Deny,
 }
 
-/// Thinking effort for one turn. `Auto` means "don't send the parameter".
+/// Thinking effort for one turn. `Auto` means "don't send the parameter";
+/// `None` is the explicit wire `"none"` (thinking off) some models advertise.
+/// The rest mirror the per-model ladders the provider advertises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, export_to = "../../../apps/web/src/generated/")]
 pub enum EffortChoice {
     Auto,
+    None,
+    Minimal,
     Low,
     Medium,
     High,
+    XHigh,
+    Max,
 }
 
 /// How much the agent may do without asking.

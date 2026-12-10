@@ -33,6 +33,14 @@ pub enum ServerMessage {
         req_id: ReqId,
         bots: Vec<BotInfo>,
     },
+    /// Reply to `Op::ListModels`: every model the provider advertises, with
+    /// its reasoning-effort ladder. Empty when the daemon has no key or the
+    /// fetch failed (clients fall back to their built-in knowledge).
+    Models {
+        req_id: ReqId,
+        #[serde(default)]
+        models: Vec<ModelInfo>,
+    },
     /// Reply to `Op::GetGlobalPrompt` (the user-defined global system prompt; empty when unset).
     GlobalPrompt {
         req_id: ReqId,
@@ -120,6 +128,26 @@ pub enum ErrorCode {
     BadRequest,
     Busy,
     Internal,
+}
+
+/// One model the provider advertises, with the effort levels it accepts
+/// (wire strings, e.g. `["low", "high", "max"]`). Mirrors core
+/// `llm::opencode::ModelInfo`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct ModelInfo {
+    pub id: String,
+    /// Advertised reasoning efforts, in the provider's order. Empty for
+    /// toggle-only reasoning models and non-reasoning models.
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    /// Whether the model reasons at all.
+    #[serde(default)]
+    pub reasoning: bool,
+    /// Context window, when the provider reports one.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub context: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
