@@ -377,15 +377,11 @@ impl Conn {
                 // The live subscription above is already registered, so
                 // nothing falls in the gap while this runs.
                 let daemon = self.daemon.clone();
-                let journal = journal.clone();
                 let session_in = session.clone();
                 let loaded = tokio::task::spawn_blocking(move || {
-                    let (mut snapshot, seq, events) = journal
-                        .store()
-                        .snapshot_with_events(&session_in)
-                        .map_err(|e| e.to_string())?;
-                    daemon.enrich_snapshot_usage(&session_in, &mut snapshot, &events);
-                    Ok::<_, String>((snapshot, seq))
+                    // Cached by (session, seq) in the daemon: a repeat
+                    // subscribe at the same seq folds and parses nothing.
+                    daemon.subscribe_snapshot(&session_in)
                 })
                 .await;
                 match loaded {
