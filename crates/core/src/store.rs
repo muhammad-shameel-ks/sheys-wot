@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wot_protocol::{
-    BotId, QueuedMessage, RunInfo, RunStatus, SessionEvent, SessionId, SessionSnapshot,
-    SessionStatus, SessionSummary,
+    BotId, PauseReason, PendingApproval, QueuedMessage, RunInfo, RunStatus, SecretRequest,
+    SessionEvent, SessionId, SessionSnapshot, SessionStatus, SessionSummary, TurnId,
 };
 
 use crate::state;
@@ -58,6 +58,13 @@ pub struct Store {
     /// assert the agent loop loads the log once per run, not once per step.
     #[cfg(test)]
     events_since_calls: std::sync::atomic::AtomicUsize,
+    /// `snapshot_with_events` calls and payload bytes parsed by
+    /// `events_since_timed`, so daemon perf tests can assert a cached
+    /// re-subscribe parses nothing. Unconditional (one atomic add per
+    /// load / per load-batch) because `#[cfg(test)]` counters in a
+    /// library crate are invisible to downstream crates' tests.
+    snapshot_calls: std::sync::atomic::AtomicUsize,
+    payload_bytes_parsed: std::sync::atomic::AtomicUsize,
 }
 
 const SCHEMA: &str = "
@@ -98,6 +105,8 @@ CREATE TABLE IF NOT EXISTS events (
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS events_idem
     ON events(session_id, idem) WHERE idem IS NOT NULL;
+CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_ms DESC);
+CREATE INDEX IF NOT EXISTS events_session_kind ON events(session_id, kind, seq);
 ";
 
 /// Bring databases created by older versions up to date.
@@ -204,6 +213,7 @@ impl Store {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
+             PRAGMA journal_size_limit = 67108864;
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SCHEMA)?;
@@ -212,6 +222,8 @@ impl Store {
             conn: Mutex::new(conn),
             #[cfg(test)]
             events_since_calls: std::sync::atomic::AtomicUsize::new(0),
+            snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+            payload_bytes_parsed: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -593,9 +605,13 @@ impl Store {
             mapped.collect::<std::result::Result<Vec<_>, _>>()?
         };
         let mut out = Vec::with_capacity(rows.len());
+        let mut parsed_bytes = 0usize;
         for (seq, ts_ms, payload) in rows {
+            parsed_bytes += payload.len();
             out.push((seq as u64, ts_ms, serde_json::from_str(&payload)?));
         }
+        self.payload_bytes_parsed
+            .fetch_add(parsed_bytes, std::sync::atomic::Ordering::SeqCst);
         Ok(out)
     }
 
@@ -603,6 +619,18 @@ impl Store {
     #[cfg(test)]
     pub fn events_since_calls_for_test(&self) -> usize {
         self.events_since_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many `snapshot_with_events` folds this store has served (perf tests).
+    pub fn snapshot_calls_for_test(&self) -> usize {
+        self.snapshot_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Payload bytes parsed by timed full-log loads so far (perf tests).
+    pub fn payload_bytes_parsed_for_test(&self) -> usize {
+        self.payload_bytes_parsed
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -628,6 +656,8 @@ impl Store {
     /// The events are the untimed `(seq, event)` pairs of
     /// [`Self::events_since`] over the whole log.
     pub fn snapshot_with_events(&self, session: &SessionId) -> Result<SnapshotWithEvents> {
+        self.snapshot_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let bot: String = self
             .conn()
             .query_row(
@@ -726,6 +756,237 @@ impl Store {
         Ok(queue)
     }
 
+    /// The session's stored status (`sessions.status`, kept in step with
+    /// the log by `append` via the same `next_status` transitions the
+    /// fold applies) — a status-only read that avoids folding the log.
+    /// Errors `NotFound` for an unknown session, like `snapshot`.
+    pub fn session_status(&self, session: &SessionId) -> Result<SessionStatus> {
+        let status: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT status FROM sessions WHERE id = ?1",
+                params![session.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        status
+            .map(|s| status_from_str(&s))
+            .ok_or_else(|| StoreError::NotFound(session.clone()))
+    }
+
+    /// Secret requests still open, oldest first — the fold's
+    /// `pending_secrets` (push on `SecretRequested`, remove on
+    /// `SecretResolved`, pruned among active events by `Rewound`, so
+    /// the kind-filtered rows are replayed with the same pruning)
+    /// without loading the rest of the log.
+    pub fn pending_secret_requests(&self, session: &SessionId) -> Result<Vec<SecretRequest>> {
+        let rows: Vec<(i64, String)> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT seq, payload FROM events
+                 WHERE session_id = ?1 AND kind IN ('secret_requested', 'secret_resolved', 'rewound')
+                 ORDER BY seq",
+            )?;
+            let mapped = stmt.query_map(params![session.0], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut active: Vec<(i64, SecretRequest)> = Vec::new();
+        for (seq, payload) in &rows {
+            match serde_json::from_str::<SessionEvent>(payload)? {
+                SessionEvent::SecretRequested { request } => active.push((*seq, request)),
+                SessionEvent::SecretResolved { id, .. } => active.retain(|(_, r)| r.id != id),
+                SessionEvent::Rewound { to_seq } => active.retain(|(s, _)| *s <= to_seq as i64),
+                _ => {}
+            }
+        }
+        Ok(active.into_iter().map(|(_, r)| r).collect())
+    }
+
+    /// One open secret request by id (see [`Self::pending_secret_requests`]).
+    pub fn pending_secret_request(
+        &self,
+        session: &SessionId,
+        id: &str,
+    ) -> Result<Option<SecretRequest>> {
+        Ok(self
+            .pending_secret_requests(session)?
+            .into_iter()
+            .find(|r| r.id == id))
+    }
+
+    /// Approvals still open, oldest first — the fold's
+    /// `pending_approvals`, replayed kind-filtered with `Rewound`
+    /// pruning exactly as in [`Self::pending_secret_requests`].
+    pub fn pending_approvals(&self, session: &SessionId) -> Result<Vec<PendingApproval>> {
+        let rows: Vec<(i64, String)> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT seq, payload FROM events
+                 WHERE session_id = ?1 AND kind IN ('approval_requested', 'approval_resolved', 'rewound')
+                 ORDER BY seq",
+            )?;
+            let mapped = stmt.query_map(params![session.0], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut active: Vec<(i64, PendingApproval)> = Vec::new();
+        for (seq, payload) in &rows {
+            match serde_json::from_str::<SessionEvent>(payload)? {
+                SessionEvent::ApprovalRequested { approval } => active.push((*seq, approval)),
+                SessionEvent::ApprovalResolved { approval, .. } => {
+                    active.retain(|(_, p)| p.id != approval)
+                }
+                SessionEvent::Rewound { to_seq } => active.retain(|(s, _)| *s <= to_seq as i64),
+                _ => {}
+            }
+        }
+        Ok(active.into_iter().map(|(_, p)| p).collect())
+    }
+
+    /// Seq of a user message in the active (post-`Rewound`) log: the one
+    /// belonging to `turn` when given, else the latest user message —
+    /// the target a rewind needs. Reads only `user_message`/`rewound`
+    /// rows (via `json_extract`, no payload parse) and replays the
+    /// rewind pruning over `(seq, turn)` pairs, which is exactly
+    /// `state::active_events` restricted to those rows. Errors
+    /// `NotFound` for an unknown session, like `snapshot`.
+    pub fn active_user_message_seq(
+        &self,
+        session: &SessionId,
+        turn: Option<&TurnId>,
+    ) -> Result<Option<u64>> {
+        let conn = self.conn();
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT id FROM sessions WHERE id = ?1",
+                params![session.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound(session.clone()));
+        }
+        let mut stmt = conn.prepare(
+            "SELECT seq, kind, json_extract(payload, '$.turn'), json_extract(payload, '$.to_seq')
+             FROM events
+             WHERE session_id = ?1 AND kind IN ('user_message', 'rewound')
+             ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![session.0], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?;
+        let mut active: Vec<(i64, Option<String>)> = Vec::new();
+        for row in rows {
+            let (seq, kind, turn_id, to_seq) = row?;
+            if kind == "rewound" {
+                let kept = to_seq.unwrap_or(0);
+                active.retain(|(s, _)| *s <= kept);
+            } else {
+                active.push((seq, turn_id));
+            }
+        }
+        let found = match turn {
+            // Earliest match, as the daemon's old active-log scan found.
+            Some(t) => active
+                .iter()
+                .find(|(_, ut)| ut.as_deref() == Some(t.to_string().as_str())),
+            None => active.last(),
+        };
+        Ok(found.map(|(seq, _)| *seq as u64))
+    }
+
+    /// Message of the latest `TurnFailed` event, if any — the scan a
+    /// finished sub-agent's outcome makes over the whole log, narrowed
+    /// to the one newest `turn_failed` row. (Raw-log semantics, as the
+    /// caller's scan had: rewound-away failures still count.)
+    pub fn last_turn_failed_message(&self, session: &SessionId) -> Result<Option<String>> {
+        let payload: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT payload FROM events WHERE session_id = ?1 AND kind = 'turn_failed' ORDER BY seq DESC LIMIT 1",
+                params![session.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match payload {
+            Some(p) => match serde_json::from_str::<SessionEvent>(&p)? {
+                SessionEvent::TurnFailed { message, .. } => Ok(Some(message)),
+                _ => Ok(None),
+            },
+            None => Ok(None),
+        }
+    }
+
+    /// Reason of the latest `Paused` event, if any (see
+    /// [`Self::last_turn_failed_message`] for the semantics).
+    pub fn last_pause_reason(&self, session: &SessionId) -> Result<Option<PauseReason>> {
+        let payload: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT payload FROM events WHERE session_id = ?1 AND kind = 'paused' ORDER BY seq DESC LIMIT 1",
+                params![session.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match payload {
+            Some(p) => match serde_json::from_str::<SessionEvent>(&p)? {
+                SessionEvent::Paused { reason } => Ok(Some(reason)),
+                _ => Ok(None),
+            },
+            None => Ok(None),
+        }
+    }
+
+    /// Every distinct `bot` named by any session row, sorted — the
+    /// roster fallback for wots whose directory is gone, without
+    /// scanning every session summary.
+    pub fn distinct_bots(&self) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT DISTINCT bot FROM sessions ORDER BY bot ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// `(total, stored_running)` session counts for one bot, in SQL.
+    pub fn bot_session_totals(&self, bot: &BotId) -> Result<(u64, u64)> {
+        let (total, running): (i64, i64) = self.conn().query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0)
+             FROM sessions WHERE bot = ?1",
+            params![bot.0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((total as u64, running as u64))
+    }
+
+    /// `(id, bot, stored status)` for the given sessions that exist, in
+    /// one query — one pass over a caller-supplied (small, live) id set,
+    /// e.g. the daemon's running turns, instead of a lookup per id.
+    pub fn sessions_bot_status(
+        &self,
+        ids: &[SessionId],
+    ) -> Result<Vec<(SessionId, BotId, SessionStatus)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, bot, status FROM sessions WHERE id IN ({placeholders})"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter().map(|i| &i.0)), |r| {
+            Ok((
+                SessionId(r.get(0)?),
+                BotId(r.get(1)?),
+                status_from_str(&r.get::<_, String>(2)?),
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -808,7 +1069,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wot_protocol::{Role, TurnId};
+    use wot_protocol::{ApprovalId, Role, ToolCallId, TurnId};
 
     fn bot() -> BotId {
         BotId("test".into())
@@ -1372,5 +1633,233 @@ mod tests {
         .unwrap();
         assert!(s.queued_messages(&id).unwrap().is_empty());
         assert!(s.queued_messages(&SessionId::new()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn targeted_reads_match_the_fold_on_a_mixed_log() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_session(&bot(), None).unwrap();
+        let (t1, t2, t3) = (TurnId::new(), TurnId::new(), TurnId::new());
+        let user = |turn: &TurnId, text: &str| SessionEvent::UserMessage {
+            turn: turn.clone(),
+            text: text.into(),
+        };
+        let secret_req = |id_: &str, turn: &TurnId| SessionEvent::SecretRequested {
+            request: SecretRequest {
+                id: id_.into(),
+                turn: turn.clone(),
+                call: ToolCallId::new(),
+                name: "GITHUB_TOKEN".into(),
+                description: "for tests".into(),
+                shared: false,
+                hosts: vec![],
+            },
+        };
+        let approval_req = |turn: &TurnId| SessionEvent::ApprovalRequested {
+            approval: PendingApproval {
+                id: ApprovalId::new(),
+                turn: turn.clone(),
+                call: ToolCallId::new(),
+                tool: "bash".into(),
+                summary: "rm -rf".into(),
+                session_approvable: true,
+            },
+        };
+        // Every append: the status-only read, both pending lists and
+        // the rewind seq lookup must agree with a full fold / scan.
+        let check = |s: &Store| {
+            let (snap, _) = s.snapshot(&id).unwrap();
+            assert_eq!(s.session_status(&id).unwrap(), snap.status);
+            assert_eq!(
+                s.pending_secret_requests(&id).unwrap(),
+                snap.pending_secrets
+            );
+            assert_eq!(s.pending_approvals(&id).unwrap(), snap.pending_approvals);
+            let events = s.events_since(&id, 0).unwrap();
+            let active = state::active_events(&events);
+            let oracle = |turn: Option<&TurnId>| match turn {
+                Some(t) => active.iter().find_map(|(seq, e)| match e {
+                    SessionEvent::UserMessage { turn: ut, .. } if ut == t => Some(*seq),
+                    _ => None,
+                }),
+                None => active.iter().rev().find_map(|(seq, e)| match e {
+                    SessionEvent::UserMessage { .. } => Some(*seq),
+                    _ => None,
+                }),
+            };
+            for t in [None, Some(&t1), Some(&t2), Some(&t3)] {
+                assert_eq!(s.active_user_message_seq(&id, t).unwrap(), oracle(t));
+            }
+            let failed = events.iter().rev().find_map(|(_, e)| match e {
+                SessionEvent::TurnFailed { message, .. } => Some(message.clone()),
+                _ => None,
+            });
+            assert_eq!(s.last_turn_failed_message(&id).unwrap(), failed);
+            let paused = events.iter().rev().find_map(|(_, e)| match e {
+                SessionEvent::Paused { reason } => Some(reason.clone()),
+                _ => None,
+            });
+            assert_eq!(s.last_pause_reason(&id).unwrap(), paused);
+        };
+
+        s.append(&id, &user(&t1, "one"), None).unwrap(); // 1 running
+        check(&s);
+        s.append(&id, &secret_req("r1", &t1), None).unwrap(); // 2 awaiting
+        s.append(&id, &approval_req(&t1), None).unwrap(); // 3 awaiting
+        check(&s);
+        assert_eq!(s.pending_secret_requests(&id).unwrap().len(), 1);
+        assert_eq!(s.pending_approvals(&id).unwrap().len(), 1);
+        s.append(&id, &SessionEvent::Rewound { to_seq: 1 }, None)
+            .unwrap(); // 4 idle, prunes both pendings
+        check(&s);
+        assert!(
+            s.pending_secret_requests(&id).unwrap().is_empty(),
+            "the rewind pruned r1 from the active log"
+        );
+        s.append(&id, &user(&t2, "two"), None).unwrap(); // 5
+        s.append(&id, &secret_req("r2", &t2), None).unwrap(); // 6
+        s.append(&id, &approval_req(&t2), None).unwrap(); // 7
+        s.append(
+            &id,
+            &SessionEvent::SecretResolved {
+                id: "r2".into(),
+                stored: true,
+            },
+            None,
+        )
+        .unwrap(); // 8
+        check(&s);
+        assert_eq!(s.pending_secret_request(&id, "r2").unwrap(), None);
+        assert_eq!(s.pending_approvals(&id).unwrap().len(), 1);
+        // Second rewind to seq 3 must not resurrect the approval at
+        // seq 3 (pruned by the first rewind, before t2 even existed)
+        // — a latest-rewind-only window `{seq <= 3} ∪ {seq > 10}`
+        // would wrongly bring it back, and would keep t2's approval.
+        s.append(&id, &user(&t3, "three"), None).unwrap(); // 9
+        s.append(&id, &SessionEvent::Rewound { to_seq: 3 }, None)
+            .unwrap(); // 10
+        check(&s);
+        assert_eq!(s.active_user_message_seq(&id, Some(&t2)).unwrap(), None);
+        assert_eq!(s.active_user_message_seq(&id, Some(&t3)).unwrap(), None);
+        assert!(
+            s.pending_approvals(&id).unwrap().is_empty(),
+            "neither approval is resurrected or kept"
+        );
+        s.append(
+            &id,
+            &SessionEvent::TurnFailed {
+                turn: t3.clone(),
+                message: "boom".into(),
+            },
+            None,
+        )
+        .unwrap(); // 11 idle
+        s.append(
+            &id,
+            &SessionEvent::Paused {
+                reason: PauseReason::SpendCap {
+                    detail: "cap".into(),
+                },
+            },
+            None,
+        )
+        .unwrap(); // 12 paused
+        check(&s);
+        assert_eq!(
+            s.last_turn_failed_message(&id).unwrap().as_deref(),
+            Some("boom")
+        );
+        assert_eq!(
+            s.last_pause_reason(&id).unwrap(),
+            Some(PauseReason::SpendCap {
+                detail: "cap".into()
+            })
+        );
+
+        // Unknown session: status/rewind lookups error like snapshot.
+        let unknown = SessionId::new();
+        assert!(matches!(
+            s.session_status(&unknown),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            s.active_user_message_seq(&unknown, None),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(s.pending_secret_requests(&unknown).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bot_totals_and_distinct_bots_match_a_scan() {
+        let s = Store::open_in_memory().unwrap();
+        let ada = BotId("ada".into());
+        let bob = BotId("bob".into());
+        let a1 = s.create_session(&ada, None).unwrap(); // idle
+        let a2 = s.create_session(&ada, None).unwrap(); // running (stored)
+        s.append(
+            &a2,
+            &SessionEvent::UserMessage {
+                turn: TurnId::new(),
+                text: "x".into(),
+            },
+            None,
+        )
+        .unwrap();
+        let b1 = s.create_session(&bob, None).unwrap(); // paused (stored)
+        s.append(
+            &b1,
+            &SessionEvent::Paused {
+                reason: PauseReason::User,
+            },
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(s.bot_session_totals(&ada).unwrap(), (2, 1));
+        assert_eq!(s.bot_session_totals(&bob).unwrap(), (1, 0));
+        assert_eq!(s.bot_session_totals(&BotId("zed".into())).unwrap(), (0, 0));
+        assert_eq!(s.distinct_bots().unwrap(), ["ada", "bob"]);
+
+        let got = s
+            .sessions_bot_status(&[a1.clone(), a2.clone(), b1.clone()])
+            .unwrap();
+        assert_eq!(got.len(), 3);
+        let status_of = |id: &SessionId| {
+            got.iter()
+                .find(|(i, _, _)| i == id)
+                .map(|(_, b, st)| (b.clone(), *st))
+        };
+        assert_eq!(status_of(&a1), Some((ada.clone(), SessionStatus::Idle)));
+        assert_eq!(status_of(&a2), Some((ada, SessionStatus::Running)));
+        assert_eq!(status_of(&b1), Some((bob, SessionStatus::Paused)));
+        assert!(s.sessions_bot_status(&[]).unwrap().is_empty());
+        assert!(
+            s.sessions_bot_status(&[SessionId::new()])
+                .unwrap()
+                .is_empty(),
+            "unknown ids are skipped, as a per-id lookup scan would skip them"
+        );
+    }
+
+    #[test]
+    fn perf_indexes_exist_and_old_rows_survive() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_session(&bot(), None).unwrap();
+        s.append(&id, &SessionEvent::Resumed, None).unwrap();
+        let names: Vec<String> = {
+            let conn = s.conn();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'index'
+                     AND name IN ('sessions_updated', 'events_session_kind')",
+                )
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(names.len(), 2, "both perf indexes created: {names:?}");
+        assert_eq!(s.events_since(&id, 0).unwrap().len(), 1);
     }
 }

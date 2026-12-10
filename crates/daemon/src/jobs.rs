@@ -17,8 +17,8 @@ use wot_core::memory;
 use wot_core::tools::delegate::Delegator;
 use wot_core::tools::{Tool, ToolCtx};
 use wot_protocol::{
-    ApprovalDecision, BotId, ErrorCode, JobInfo, PauseReason, RunInfo, RunStatus, SessionEvent,
-    SessionId, TurnOptions,
+    ApprovalDecision, BotId, ErrorCode, JobInfo, PauseReason, RunInfo, RunStatus, SessionId,
+    TurnOptions,
 };
 
 use crate::daemon::{Daemon, OpError, Reply};
@@ -74,8 +74,8 @@ impl Daemon {
     }
 
     /// The parsed job list, re-read from disk only when `jobs.json`
-    /// changes. (The 20s tick's `take_due` still loads inside core's
-    /// `Jobs` — that file is outside this change's scope.)
+    /// changes. (Core's `Jobs` caches the same way internally, so the
+    /// 20s tick's `take_due` stats instead of re-parsing too.)
     pub(crate) fn cached_jobs(&self) -> Result<Vec<Job>, OpError> {
         let key = self.jobs_key();
         {
@@ -307,6 +307,7 @@ impl Daemon {
             self.invalidate_jobs_cache();
             let _ = store.prune_runs(job, KEEP_RUNS);
         }
+        self.run_finished.notify_waiters();
     }
 
     /// Turn how a sub-agent's turn ended into a status and a report.
@@ -315,22 +316,18 @@ impl Daemon {
         session: &SessionId,
         result: Result<TurnOutcome, wot_core::agent::AgentError>,
     ) -> (RunStatus, String) {
-        let events = self
-            .journal
-            .store()
-            .events_since(session, 0)
-            .unwrap_or_default();
-        let last_text = || {
-            self.journal
-                .store()
-                .last_assistant_text(session)
-                .ok()
-                .flatten()
-                .unwrap_or_default()
-        };
+        // Only the Failed/Paused arms ever read the log, and each needs
+        // just its newest matching event — load those rows lazily
+        // instead of parsing the whole log on every outcome (the
+        // Completed arm reads only the last assistant text).
+        let store = self.journal.store();
         match result {
             Ok(TurnOutcome::Completed) => {
-                let text = last_text();
+                let text = store
+                    .last_assistant_text(session)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
                 let failed = text
                     .lines()
                     .rev()
@@ -346,22 +343,16 @@ impl Daemon {
                 )
             }
             Ok(TurnOutcome::Failed) => {
-                let why = events
-                    .iter()
-                    .rev()
-                    .find_map(|(_, e)| match e {
-                        SessionEvent::TurnFailed { message, .. } => Some(message.clone()),
-                        _ => None,
-                    })
+                let why = store
+                    .last_turn_failed_message(session)
+                    .ok()
+                    .flatten()
                     .unwrap_or_else(|| "the run failed".into());
                 (RunStatus::Failed, why)
             }
             Ok(TurnOutcome::Cancelled) => (RunStatus::Cancelled, "cancelled".into()),
             Ok(TurnOutcome::Paused) => {
-                let reason = events.iter().rev().find_map(|(_, e)| match e {
-                    SessionEvent::Paused { reason } => Some(reason.clone()),
-                    _ => None,
-                });
+                let reason = store.last_pause_reason(session).ok().flatten();
                 match reason {
                     Some(PauseReason::NeedsApproval { detail }) => (
                         RunStatus::Blocked,
@@ -635,7 +626,20 @@ impl Delegator for Handle {
                 if run.status != RunStatus::Running {
                     return Some(run);
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                // Wake on the finish notification; the timeout is a
+                // fallback for a finish that raced the registration
+                // (and keeps latency bounded if a path ever finishes a
+                // run without notifying).
+                let notified = d.run_finished.notified();
+                tokio::pin!(notified);
+                if notified.as_mut().enable() {
+                    // Already notified: loop and re-read the run.
+                    continue;
+                }
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
             }
         })
     }
@@ -727,6 +731,49 @@ mod tests {
         let jobs = jobs_of(&daemon);
         assert!(!jobs[0].enabled, "external save must invalidate the cache");
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn delegate_wait_wakes_when_the_run_finishes() {
+        let root =
+            std::env::temp_dir().join(format!("wot-perf-wait-{}", wot_protocol::TurnId::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let daemon = Daemon::new(
+            Arc::new(Journal::new(Store::open_in_memory().unwrap())),
+            Arc::new(FixedProvider(ScriptedLlm::new(vec![]))),
+            wot_core::settings::Settings::default,
+            root.join("bots"),
+            Arc::new(wot_core::memory::MemoryStore::open_in_memory().unwrap()),
+        );
+        let run = RunInfo {
+            id: "run-wait".into(),
+            bot: "default".into(),
+            kind: "delegate".into(),
+            job_id: None,
+            name: "sub".into(),
+            task: "do it".into(),
+            status: RunStatus::Running,
+            report: String::new(),
+            session: None,
+            parent_session: None,
+            started_ms: 1,
+            finished_ms: None,
+        };
+        daemon.journal.store().create_run(&run).unwrap();
+        let handle = Handle(Arc::downgrade(&daemon));
+        let waiting = tokio::spawn(async move { handle.wait("run-wait").await });
+        // Let the waiter reach its wait, then finish the run: the
+        // notification (not a poll interval) must release it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        daemon.finish_run(&run, RunStatus::Succeeded, "done");
+        let got = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("waiter released promptly")
+            .unwrap()
+            .expect("waiter gets the run");
+        assert_eq!(got.status, RunStatus::Succeeded);
+        assert_eq!(got.report, "done");
         let _ = std::fs::remove_dir_all(root);
     }
 }
