@@ -39,7 +39,7 @@ enum Cmd {
     Status,
     /// Pick your default model (type to search), or list the models your key can use
     Models(auth::ModelsArgs),
-    /// Choose how hard the model thinks (low / medium / high / auto)
+    /// Choose how hard the model thinks (levels depend on the model; run `wot effort` to see yours)
     Effort(auth::EffortCmdArgs),
     /// Choose how much the agent may do without asking (ask / auto / yolo)
     Mode(auth::ModeCmdArgs),
@@ -85,7 +85,7 @@ async fn main() -> ExitCode {
         Cmd::Logout => auth::logout().map(|_| ExitCode::SUCCESS),
         Cmd::Status => auth::status().await.map(|_| ExitCode::SUCCESS),
         Cmd::Models(a) => auth::models(a).await.map(|_| ExitCode::SUCCESS),
-        Cmd::Effort(a) => auth::effort(a).map(|_| ExitCode::SUCCESS),
+        Cmd::Effort(a) => auth::effort(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Mode(a) => auth::mode(a).map(|_| ExitCode::SUCCESS),
         Cmd::Passive(a) => auth::passive(a).map(|_| ExitCode::SUCCESS),
         Cmd::Prompt(a) => prompt::prompt(a).map(|_| ExitCode::SUCCESS),

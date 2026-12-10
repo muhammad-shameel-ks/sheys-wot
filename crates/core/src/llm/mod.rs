@@ -148,24 +148,42 @@ impl ToolSpec {
     }
 }
 
-/// How hard the model should think. `None` (auto) means the parameter is not sent
-/// and the model uses its own default.
+/// How hard the model should think, in the full vocabulary the OpenCode Go
+/// `/v1/models` endpoint advertises per model (`capabilities.reasoning.effort`).
+/// `Effort::None` (wire `"none"`, explicitly off) is distinct from
+/// `Option::<Effort>::None` (Auto: don't send the parameter at all).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
+    None,
+    Minimal,
     Low,
     Medium,
     High,
+    XHigh,
+    Max,
 }
 
 impl Effort {
-    pub const ALL: [Effort; 3] = [Effort::Low, Effort::Medium, Effort::High];
+    pub const ALL: [Effort; 7] = [
+        Effort::None,
+        Effort::Minimal,
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::XHigh,
+        Effort::Max,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Effort::None => "none",
+            Effort::Minimal => "minimal",
             Effort::Low => "low",
             Effort::Medium => "medium",
             Effort::High => "high",
+            Effort::XHigh => "xhigh",
+            Effort::Max => "max",
         }
     }
 }
@@ -180,11 +198,15 @@ impl std::str::FromStr for Effort {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Effort::None),
+            "minimal" => Ok(Effort::Minimal),
             "low" => Ok(Effort::Low),
             "medium" | "med" => Ok(Effort::Medium),
             "high" => Ok(Effort::High),
+            "xhigh" => Ok(Effort::XHigh),
+            "max" => Ok(Effort::Max),
             other => Err(format!(
-                "unknown effort {other:?}; expected low, medium or high"
+                "unknown effort {other:?}; expected none, minimal, low, medium, high, xhigh or max"
             )),
         }
     }
@@ -357,6 +379,27 @@ mod tests {
             serde_json::to_string(&Effort::Medium).unwrap(),
             "\"medium\""
         );
+        // Full API vocabulary; stored low/medium/high keep parsing (above).
+        for (wire, want) in [
+            ("none", Effort::None),
+            ("minimal", Effort::Minimal),
+            ("low", Effort::Low),
+            ("medium", Effort::Medium),
+            ("high", Effort::High),
+            ("xhigh", Effort::XHigh),
+            ("max", Effort::Max),
+        ] {
+            assert_eq!(wire.parse::<Effort>().unwrap(), want);
+            assert_eq!(want.as_str(), wire);
+            assert_eq!(serde_json::to_string(&want).unwrap(), format!("\"{wire}\""));
+            assert_eq!(
+                serde_json::from_str::<Effort>(&format!("\"{wire}\"")).unwrap(),
+                want
+            );
+        }
+        // Effort::None (explicit off) is distinct from Option::None (Auto).
+        assert_ne!(Some(Effort::None), None::<Effort>);
+        assert_eq!(Effort::ALL.len(), 7);
     }
 
     #[test]
