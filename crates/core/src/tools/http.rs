@@ -29,7 +29,7 @@ fn substitute(s: &str, values: &[(String, String)]) -> String {
 }
 
 /// Loopback, private and link-local literals: a wot has no business calling the user's LAN.
-fn internal_host(host: &str) -> bool {
+pub(crate) fn internal_host(host: &str) -> bool {
     if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
         return true;
     }
