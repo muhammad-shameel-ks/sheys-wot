@@ -134,7 +134,7 @@ fn monologues(events: &[(u64, SessionEvent)]) -> (usize, Vec<String>) {
 
 /// Why the run looks stuck, if it does.
 pub fn detect(events: &[(u64, SessionEvent)]) -> Option<String> {
-    let active = crate::state::active_events(events);
+    let active = crate::state::active_view(events);
     let events = &active;
     let a = actions(events);
     let n = a.len();
@@ -179,7 +179,7 @@ pub fn detect(events: &[(u64, SessionEvent)]) -> Option<String> {
 
 /// Tokens (input + output) reported since the current run started.
 pub fn run_tokens(events: &[(u64, SessionEvent)]) -> u64 {
-    let active = crate::state::active_events(events);
+    let active = crate::state::active_view(events);
     let events = &active;
     let start = events
         .iter()

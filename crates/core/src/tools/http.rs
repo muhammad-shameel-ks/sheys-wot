@@ -71,8 +71,17 @@ impl Tool for HttpTool {
         }
     }
 
-    fn risk(&self, _: &Value, _: &Path) -> Risk {
-        Risk::Other
+    fn risk(&self, args: &Value, _: &Path) -> Risk {
+        // A plain GET/HEAD changes nothing on the server, so it is free like a
+        // file read — unless it carries a secret placeholder, which stays
+        // `Other` (the guardian/approval path for credentials is unchanged).
+        let method = args.get("method").and_then(Value::as_str).unwrap_or("GET");
+        let read_only_method = matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD");
+        if read_only_method && secrets_in_call("http", args).is_empty() {
+            Risk::ReadOnly
+        } else {
+            Risk::Other
+        }
     }
 
     fn approval_summary(&self, args: &Value) -> Option<String> {
@@ -250,6 +259,7 @@ mod tests {
             delegator: None,
             background: None,
             wots: None,
+            sessions: None,
         }
     }
 
@@ -294,6 +304,43 @@ mod tests {
             )
             .await;
         assert!(!r.ok && r.output.contains("no secret named NOPE"));
+    }
+
+    #[test]
+    fn risk_get_head_read_only_unless_secrets_or_writing() {
+        let risk = |args: Value| HttpTool.risk(&args, Path::new("/unused"));
+        assert_eq!(risk(json!({"url": "https://example.com"})), Risk::ReadOnly);
+        assert_eq!(
+            risk(json!({"method": "GET", "url": "https://example.com"})),
+            Risk::ReadOnly
+        );
+        assert_eq!(
+            risk(json!({"method": "HEAD", "url": "https://example.com"})),
+            Risk::ReadOnly
+        );
+        // A secret placeholder keeps the credentialed path (guardian/approval).
+        assert_eq!(
+            risk(
+                json!({"method": "GET", "url": "https://api.linkedin.com/me", "headers": {"Authorization": "Bearer {{secret:LI}}"}})
+            ),
+            Risk::Other
+        );
+        assert_eq!(
+            risk(json!({"method": "GET", "url": "https://example.com/?key={{secret:LI}}"})),
+            Risk::Other
+        );
+        assert_eq!(
+            risk(json!({"method": "POST", "url": "https://example.com"})),
+            Risk::Other
+        );
+        assert_eq!(
+            risk(json!({"method": "PUT", "url": "https://example.com", "body": "x"})),
+            Risk::Other
+        );
+        assert_eq!(
+            risk(json!({"method": "DELETE", "url": "https://example.com"})),
+            Risk::Other
+        );
     }
 
     #[test]
