@@ -127,16 +127,30 @@ fn wrap_text(key: String, source: &str, color: Color, style: rune::TextStyle) ->
     out
 }
 
-/// B2/OQ4 width-derived clamp budget (variant B only): a uniform 3-line
-/// budget for every row, never a fixed char count on the longest row only.
-/// budget = 3 * floor(content_width / (0.62 * font_px)), where
-/// content_width = 980 page cap - 2*24 page padding - 0 row padding = 932
-/// (mirrors `page-width` below; rows are py-only) and 0.62em/char is the
-/// ~0.5em average glyph plus word-wrap waste. At 14px: 107 chars/line,
-/// budget 321 chars, then `clamp_chars` cuts at a word boundary with "…".
+/// B2/OQ4 + B17 width-derived clamp budget (variant B only): a uniform
+/// 3-line budget for every row, never a fixed char count on the longest
+/// row only. budget = 3 * floor(content_width / (0.55 * font_px)), where
+/// 0.55em/char is the ~0.5em average glyph plus word-wrap waste, and
+/// `clamp_chars` cuts at a word boundary with "…".
+///
+/// B17 tiers: the page column below is `w_full().max_w(980).px(24)` and
+/// rows are py-only, so content width is min(window, 980) - 48. There is
+/// no measured-width signal to read at build time (grep of `main.rs`:
+/// `State` carries no width/viewport field — the same missing-query gap
+/// as OQ3's height query), so the budget uses the narrower of the two
+/// framed tiers instead of assuming the cap: wide 980-48 = 932 and
+/// narrow 800-48 = 752. At 14px the narrow tier gives 97 chars/line,
+/// budget 291. The old wide-only budget (321 at 0.62em/char) made #43
+/// wrap to 4 lines in the 800w frame; the narrower tier holds the
+/// clamp to exactly 3 measured lines at 800w (URL hard-breaks inside
+/// the row there) and still fills 3 lines at the wide cap, URL whole
+/// on line 1 (both snaps eyeballed). A truly measured clamp remains
+/// build debt.
 fn clamp_budget_chars(font_px: f32) -> usize {
-    let content_width = 980.0 - 48.0;
-    ((content_width / (0.62 * font_px)).floor() as usize) * 3
+    let wide: f32 = 980.0 - 48.0;
+    let narrow: f32 = 800.0 - 48.0;
+    let content_width = wide.min(narrow);
+    ((content_width / (0.55 * font_px)).floor() as usize) * 3
 }
 
 /// Manual stand-in for a 3-line clamp (Rune has no line-clamp here):

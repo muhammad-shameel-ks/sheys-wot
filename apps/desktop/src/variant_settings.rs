@@ -475,15 +475,23 @@ fn rail_item_a(key: &str, kind: &str, label: &str, selected: bool) -> El {
     )
 }
 
-/// A-only switch (S13/S21/S24, identity §3.8): thumb near-white (`TEXT` →
-/// `TEXT2` gradient, both states) with a 1px `BORDER2` rim; state reads by
-/// thumb position + track step. ON track = `BORDER3` with a 1px lighter
+/// A-only ON-track steps (S26, identity §3.8 neutral range): one clear
+/// lightness step above the old `BORDER3 #3d3d3d` ON fill (no `main.rs`
+/// token sits between `BORDER3` and `TEXT2 #a3a3a3`, and `TEXT2` as a
+/// track would drop thumb contrast below 5:1), still a dark neutral
+/// track under the white thumb. Hover steps one notch lighter again.
+const SWITCH_ON_TRACK_A: &str = "#5a5a5a";
+const SWITCH_ON_TRACK_HOVER_A: &str = "#616161";
+
+/// A-only switch (S13/S21/S24/S26, identity §3.8): thumb near-white (`TEXT` →
+/// `TEXT2` gradient, identical in both states) with a 1px `BORDER2` rim;
+/// state reads by thumb position + track step. ON track = `SWITCH_ON_TRACK_A`
+/// (#5a5a5a, S26-strengthened from `BORDER3 #3d3d3d`) with a 1px lighter
 /// top rim bar (`TEXT2` strip spanning the track inset, x=6 w=34 y=1 —
-/// S24 full-width rim, not the round-5 centre dash), OFF track stays
+/// S24 full-width rim, geometry unchanged by S26), OFF track stays
 /// `SURFACE2`/`BORDER2`. Measured thumb/track contrast (WCAG relative
-/// luminance, computed round 5): TEXT #f7f7f7 vs ON BORDER3 #3d3d3d =
-/// 10.1:1, vs OFF SURFACE2 #1e1e1e = 15.6:1 — both ≥5:1. Hover steps the
-/// track one step.
+/// luminance): TEXT #f7f7f7 vs ON #5a5a5a = 6.4:1, vs OFF SURFACE2
+/// #1e1e1e = 15.6:1 — both ≥5:1. Hover steps the track one step.
 /// Press toggles `{key}/toggled` in `expanded` (effective state =
 /// `default_on` flipped when the key is stored). The thumb is ONE keyed
 /// element whose absolute x changes (3px off / 23px on) on
@@ -499,9 +507,13 @@ fn switch_a(key: &str, label: &str, default_on: bool, s: &State) -> El {
         .w(46.0)
         .h(26.0)
         .radius(13.0)
-        .fill(c(if on { BORDER3 } else { SURFACE2 }))
-        .border(1.0, c(if on { BORDER3 } else { BORDER2 }))
-        .hover_fill(c(if on { BORDER3 } else { BUBBLE_BOT }))
+        .fill(c(if on { SWITCH_ON_TRACK_A } else { SURFACE2 }))
+        .border(1.0, c(if on { SWITCH_ON_TRACK_A } else { BORDER2 }))
+        .hover_fill(c(if on {
+            SWITCH_ON_TRACK_HOVER_A
+        } else {
+            BUBBLE_BOT
+        }))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::MORPH)
@@ -929,7 +941,8 @@ fn footer_frame_a(key: &str, name: &str, status: &str, state: &str) -> El {
 /// not shipped UI. Contents, all at production sizes:
 /// - model dropdown OPEN specimen — a wired replica pill (272px)
 ///   defaulting open via its own closed-key, menu in flow under it;
-/// - ON + OFF switches at 100% (46×26, S24 full-width rim on ON);
+/// - ON + OFF switches at 100% (46×26, S24 full-width rim on ON, S26
+///   strengthened ON track);
 /// - four footer frames: Clean / Dirty / Saving / Saved (S22).
 fn specimens_a(s: &State) -> El {
     let spec_val = pill_selected(s, "a-spec-model/sel", &["deepseek-v4.1-flash", "kimi-k3"]);
@@ -1036,7 +1049,7 @@ fn specimens_a(s: &State) -> El {
                 .w_full()
                 .gap(4.0)
                 .child(
-                    text("Switch rim \u{2014} ON / OFF at 100%".to_string())
+                    text("Switch track \u{2014} ON / OFF at 100%".to_string())
                         .key("a-spec-switches-caption")
                         .font(body(13.0, 600.0))
                         .color(c(TEXT2)),
