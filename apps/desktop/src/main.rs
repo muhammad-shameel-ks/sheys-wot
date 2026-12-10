@@ -952,6 +952,19 @@ fn expressions_scene(s: &mut State, chat: Option<&str>) {
     }
 }
 
+/// Demo scene helper for the Memory M3 master-detail variant: open the
+/// Memory page on the demo seed, mark demo fact #14 pending-forgotten
+/// (demo-only), select `selected` (None = the first filtered fact), and
+/// stamp the page-transition bookkeeping so `poll` does not re-seed.
+fn memory_v3_scene(s: &mut State, selected: Option<i64>) {
+    s.page = Page::Memory;
+    library::memory_on_open(s);
+    library::demo_mark_pending_forget(s, 14);
+    s.library.memory.selected_fact = selected;
+    s.last_page = Page::Memory;
+    s.last_page_bot = s.display_bot();
+}
+
 fn prop_loop(beats: &'static [Beat]) -> Sequence {
     Sequence::new(beats).fps(30.0).repeating()
 }
@@ -4568,6 +4581,15 @@ fn wrap_text(
     out
 }
 
+/// Hover fill for `pill_button`: primary pills hover to white (their
+/// label stays near-black, so contrast holds), but a non-primary dark
+/// pill must never hover to white — its label is near-white TEXT and
+/// would vanish on a white fill (the "Dream now" bug). Non-primary
+/// hover is one surface step up (`SURFACE2`), keeping the TEXT label.
+fn pill_hover_fill(primary: bool) -> &'static str {
+    if primary { "#ffffff" } else { SURFACE2 }
+}
+
 fn pill_button(
     key: String,
     label: String,
@@ -4588,7 +4610,7 @@ fn pill_button(
         .radius(18.0)
         .fill(fill)
         .border(1.0, border)
-        .hover_fill(c("#ffffff"))
+        .hover_fill(c(pill_hover_fill(primary)))
         .press_scale(0.96)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
@@ -9566,6 +9588,13 @@ fn main() {
             }),
             ("settings", |s: &mut State| s.page = Page::Settings),
             ("memory", |s: &mut State| s.page = Page::Memory),
+            // Memory variant M3 (master-detail) proof frames
+            // (docs/built-memory/m3-*.png): main = first fact selected,
+            // selected = Preference fact #11 selected with detail actions.
+            ("memory-v3-main", |s: &mut State| memory_v3_scene(s, None)),
+            ("memory-v3-selected", |s: &mut State| {
+                memory_v3_scene(s, Some(11))
+            }),
             ("skills", |s: &mut State| s.page = Page::Skills),
             ("mcp", |s: &mut State| s.page = Page::Mcp),
             ("jobs", |s: &mut State| s.page = Page::Jobs),
@@ -9647,6 +9676,17 @@ mod tests {
         let ses = r.state.cur().expect("session");
         assert!(matches!(ses.items.last(), Some(Item::Assistant { .. })));
         assert_eq!(ses.status, "idle");
+    }
+
+    #[test]
+    fn pill_non_primary_hover_is_not_white() {
+        // Regression ("Dream now" bug): a dark non-primary pill hovered
+        // to #ffffff while its near-white TEXT label stayed — invisible.
+        // Primary keeps the white hover (near-black label); non-primary
+        // hovers one surface step up on SURFACE2 with the TEXT label.
+        assert_eq!(pill_hover_fill(true), "#ffffff");
+        assert_eq!(pill_hover_fill(false), SURFACE2);
+        assert_ne!(pill_hover_fill(false), "#ffffff");
     }
 
     #[test]
