@@ -75,7 +75,54 @@ pub fn recent_instructions(events: &[(u64, SessionEvent)]) -> Vec<String> {
     v
 }
 
+/// How long the guardian may take before the call falls back to asking the
+/// owner: a hung cheap model must not hang the turn it was guarding.
+pub const REVIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub async fn review(
+    backend: &dyn LlmBackend,
+    model: &str,
+    wot: &str,
+    call: &str,
+    secrets: &[SecretUse],
+    instructions: &[String],
+) -> Review {
+    review_with_timeout(
+        backend,
+        model,
+        wot,
+        call,
+        secrets,
+        instructions,
+        REVIEW_TIMEOUT,
+    )
+    .await
+}
+
+async fn review_with_timeout(
+    backend: &dyn LlmBackend,
+    model: &str,
+    wot: &str,
+    call: &str,
+    secrets: &[SecretUse],
+    instructions: &[String],
+    timeout: std::time::Duration,
+) -> Review {
+    match tokio::time::timeout(
+        timeout,
+        review_inner(backend, model, wot, call, secrets, instructions),
+    )
+    .await
+    {
+        Ok(review) => review,
+        Err(_) => Review {
+            verdict: Verdict::Ask,
+            reason: "the guardian timed out; asking the owner".to_owned(),
+        },
+    }
+}
+
+async fn review_inner(
     backend: &dyn LlmBackend,
     model: &str,
     wot: &str,
@@ -172,5 +219,36 @@ mod tests {
         assert_eq!(parse(r#"{"verdict":"maybe"}"#).verdict, Verdict::Ask);
         assert_eq!(parse("sure, go ahead").verdict, Verdict::Ask);
         assert_eq!(parse("").verdict, Verdict::Ask);
+    }
+
+    #[tokio::test]
+    async fn a_hanging_guardian_times_out_to_ask() {
+        struct Hang;
+        impl LlmBackend for Hang {
+            fn stream<'a>(
+                &'a self,
+                _: &'a ChatRequest,
+                _: Option<&'a str>,
+            ) -> futures_util::future::BoxFuture<
+                'a,
+                Result<crate::llm::LlmStream, crate::llm::LlmError>,
+            > {
+                Box::pin(async { std::future::pending().await })
+            }
+        }
+        // A backend that never answers: the timeout (shortened here) must
+        // turn it into Ask, whatever the wall clock does.
+        let review = review_with_timeout(
+            &Hang,
+            "cheap",
+            "ada",
+            "call",
+            &[],
+            &["post daily".to_owned()],
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(review.verdict, Verdict::Ask);
+        assert!(review.reason.contains("timed out"), "{}", review.reason);
     }
 }

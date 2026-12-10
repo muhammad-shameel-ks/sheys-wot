@@ -116,6 +116,10 @@ pub struct AgentConfig {
     pub delegator: Option<crate::tools::delegate::DelegateCtx>,
     /// Lets the wot run commands in the background (adds the `task` tool, enables bash `background`).
     pub background: Option<crate::tools::background::BgCtx>,
+    /// Live state of the wots sharing this daemon (adds the read-only `wots` tool).
+    pub wots: Option<crate::tools::wots::WotsCtx>,
+    /// Lets the wot recall its own past sessions (adds the read-only `sessions` tool).
+    pub sessions: Option<crate::tools::sessions::SessionsCtx>,
     /// Nobody is watching (a sub-agent or job run): approvals are never requested. Safe calls run;
     /// risky or credentialed ones are judged by the guardian; if it is unsure the run stops with
     /// `PauseReason::NeedsApproval`.
@@ -159,6 +163,8 @@ impl AgentConfig {
             jobs: None,
             delegator: None,
             background: None,
+            wots: None,
+            sessions: None,
             unattended: false,
             allowed_tools: None,
             mcp: None,
@@ -217,6 +223,12 @@ enum CallFlow {
 /// Tools a user approved "for this session", keyed by session.
 pub type AllowList = Arc<Mutex<HashMap<SessionId, HashSet<String>>>>;
 
+/// A session log held in memory for one run: loaded once by `run_steps`, then
+/// kept current by recording every event this run appends (`append_logged`).
+/// Steps, compaction checks, the stuck guard and the guardian all read this
+/// instead of reloading the whole log from the store several times per step.
+type Log = Vec<(u64, SessionEvent)>;
+
 pub struct Agent {
     journal: Arc<Journal>,
     llm: Arc<dyn LlmBackend>,
@@ -257,6 +269,12 @@ impl Agent {
                 if cfg.delegator.is_some() {
                     t = t.with(Box::new(crate::tools::delegate::DelegateTool));
                 }
+                if cfg.wots.is_some() {
+                    t = t.with(Box::new(crate::tools::wots::WotsTool));
+                }
+                if cfg.sessions.is_some() {
+                    t = t.with(Box::new(crate::tools::sessions::SessionsTool));
+                }
                 if let Some(m) = &cfg.mcp
                     && !cfg.unattended
                 {
@@ -289,27 +307,43 @@ impl Agent {
     /// when something did, the change is logged (it costs one prompt-cache miss) and the next
     /// model request carries the new list. Called before every step, so a server a wot just added
     /// (or another session or the CLI added) is usable immediately, with no session restart.
-    async fn sync_mcp(&self, session: &SessionId) -> Result<(), AgentError> {
+    async fn sync_mcp(&self, session: &SessionId, log: &mut Log) -> Result<(), AgentError> {
         let Some(m) = &self.cfg.mcp else {
             return Ok(());
         };
         m.hub
             .ensure(&m.bot, &self.cfg.workspace, Duration::from_secs(8))
             .await;
-        let mut defs = m.hub.snapshot(&m.bot);
-        if let Some(allowed) = &self.cfg.allowed_tools {
-            defs.retain(|d| {
-                allowed
-                    .iter()
-                    .any(|a| a == "mcp_tools" || *a == d.name || *a == format!("mcp__{}", d.server))
-            });
-        }
-        let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
-        let hash = crate::mcp::hash_defs(&defs);
         let prev = self.mcp_hash.lock().expect("mcp hash poisoned").clone();
+        // Unfiltered (the common case) the hub caches the defs hash beside
+        // the defs: unchanged tools return here without cloning a schema or
+        // re-hashing. Already offered exactly these tools (the hash and the
+        // tool list are always updated together below): nothing to rebuild
+        // or log. A tool allowlist filters a copy and hashes that, as before.
+        let (defs, hash): (Vec<crate::mcp::hub::ToolDef>, String) =
+            if let Some(allowed) = &self.cfg.allowed_tools {
+                let mut defs = (*m.hub.snapshot_arc(&m.bot)).clone();
+                defs.retain(|d| {
+                    allowed.iter().any(|a| {
+                        a == "mcp_tools" || *a == d.name || *a == format!("mcp__{}", d.server)
+                    })
+                });
+                let hash = crate::mcp::hash_defs(&defs);
+                (defs, hash)
+            } else {
+                let hash = m.hub.snapshot_hash(&m.bot);
+                if prev.as_deref() == Some(hash.as_str()) {
+                    return Ok(());
+                }
+                ((*m.hub.snapshot_arc(&m.bot)).clone(), hash)
+            };
+        if prev.as_deref() == Some(hash.as_str()) {
+            return Ok(());
+        }
         // `None` = no baseline for this session yet (fresh session, nothing in
         // the journal): the first sync establishes it silently below instead
-        // of logging every configured tool as newly added.
+        // of logging every configured tool as newly added. The baseline is
+        // read from the in-memory log, not reloaded from the store.
         let baseline: Option<(String, Vec<String>)> = match prev {
             Some(h) => Some((
                 h,
@@ -320,22 +354,21 @@ impl Agent {
                     .map(|t| t.def.name.clone())
                     .collect(),
             )),
-            None => {
-                let events = self.journal.store().events_since(session, 0)?;
-                events.iter().rev().find_map(|(_, e)| match e {
-                    SessionEvent::McpToolsChanged { hash, tools, .. } => {
-                        Some((hash.clone(), tools.clone()))
-                    }
-                    _ => None,
-                })
-            }
+            None => log.iter().rev().find_map(|(_, e)| match e {
+                SessionEvent::McpToolsChanged { hash, tools, .. } => {
+                    Some((hash.clone(), tools.clone()))
+                }
+                _ => None,
+            }),
         };
         if let Some((prev_hash, prev_names)) = &baseline
             && *prev_hash != hash
             && !(prev_hash.is_empty() && defs.is_empty())
         {
-            self.append(
+            let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+            self.append_logged(
                 session,
+                log,
                 SessionEvent::McpToolsChanged {
                     hash: hash.clone(),
                     tools: names.clone(),
@@ -411,23 +444,36 @@ impl Agent {
     }
 
     /// Run compaction in `mode`; returns whether anything was appended to the log.
+    /// Loads the log itself: the manual (`compact_now`) path, which is rare.
     async fn compact(
         &self,
         session: &SessionId,
         mode: crate::compact::Mode,
         focus: Option<&str>,
     ) -> Result<bool, crate::compact::CompactError> {
+        let mut log = self
+            .journal
+            .store()
+            .events_since(session, 0)
+            .map_err(|e| crate::compact::CompactError::Render(e.to_string()))?;
+        self.compact_with_events(session, mode, focus, &mut log)
+            .await
+    }
+
+    /// `compact` against an already-loaded log: the threshold check inside
+    /// `compact::run` reads `log`, appended compaction events are recorded
+    /// back into it, and the store is never reloaded.
+    async fn compact_with_events(
+        &self,
+        session: &SessionId,
+        mode: crate::compact::Mode,
+        focus: Option<&str>,
+        log: &mut Log,
+    ) -> Result<bool, crate::compact::CompactError> {
         use crate::compact;
         let Some(cfg) = self.cfg.compaction.as_ref() else {
             return Ok(false);
         };
-        let events = crate::state::active_events(
-            &self
-                .journal
-                .store()
-                .events_since(session, 0)
-                .map_err(|e| compact::CompactError::Render(e.to_string()))?,
-        );
         let pre = match self.pre.lock().expect("pre-compact cache").get(session) {
             Some(compact::PreSlot::Ready(p)) => Some(p.clone()),
             _ => None,
@@ -440,12 +486,16 @@ impl Agent {
             memory: self.cfg.memory.as_ref(),
             pre,
         };
-        let out = compact::run(&cx, &events, mode, focus).await?;
+        let out = compact::run(&cx, log, mode, focus).await?;
         let any = !out.events.is_empty();
         for ev in out.events {
-            self.journal
+            let appended = self
+                .journal
                 .append(session, &ev, None)
                 .map_err(|e| compact::CompactError::Render(e.to_string()))?;
+            if !appended.duplicate {
+                log.push((appended.seq, ev));
+            }
         }
         if any {
             self.pre.lock().expect("pre-compact cache").remove(session);
@@ -455,7 +505,7 @@ impl Agent {
 
     /// If the context is close to the threshold, summarize the old part in the background so the
     /// compaction itself is instant when the threshold is reached.
-    fn kick_precompact(&self, session: &SessionId) {
+    fn kick_precompact(&self, session: &SessionId, raw_events: &Log) {
         use crate::compact;
         let Some(cfg) = self.compaction_on().cloned() else {
             return;
@@ -468,10 +518,8 @@ impl Agent {
         if !cfg.precompact || !summary_first {
             return;
         }
-        let Ok(raw_events) = self.journal.store().events_since(session, 0) else {
-            return;
-        };
-        let events = crate::state::active_events(&raw_events);
+        // Threshold check against the already-loaded log, before any reload.
+        let events = crate::state::active_view(raw_events);
         let tokens = compact::context_tokens(&self.cfg.system_prompt, &events);
         if tokens < cfg.precompact_from() || tokens >= cfg.threshold() {
             return;
@@ -486,6 +534,8 @@ impl Agent {
             }
             cache.insert(session.clone(), compact::PreSlot::Running { base });
         }
+        // Only now, when a background summary really starts, snapshot the log.
+        let events = events.into_owned();
         let llm = self.llm.clone();
         let cache = self.pre.clone();
         let system = self.cfg.system_prompt.clone();
@@ -522,6 +572,21 @@ impl Agent {
 
     fn append(&self, session: &SessionId, ev: SessionEvent) -> Result<(), AgentError> {
         self.journal.append(session, &ev, None)?;
+        Ok(())
+    }
+
+    /// `append` plus recording the committed event in the run's in-memory
+    /// log, so later steps read the updated history without a reload.
+    fn append_logged(
+        &self,
+        session: &SessionId,
+        log: &mut Log,
+        ev: SessionEvent,
+    ) -> Result<(), AgentError> {
+        let appended = self.journal.append(session, &ev, None)?;
+        if !appended.duplicate {
+            log.push((appended.seq, ev));
+        }
         Ok(())
     }
 
@@ -571,13 +636,13 @@ impl Agent {
         if let Some(mem) = &self.cfg.memory
             && let Some(known) = &mem.known_skills
         {
-            let hidden = crate::skills::stale_names(
+            // One listing pass serves both the stale set and the index.
+            let (_hidden, current) = crate::skills::index_with_stale(
                 &mem.store,
                 &mem.bot,
                 &mem.skills,
                 crate::memory::now_ms(),
             );
-            let current = mem.skills.index_entries(&hidden);
             let mut known = known.lock().expect("known skills poisoned");
             if let Some(note) = crate::skills::index_delta(&known, &current) {
                 self.append(
@@ -609,15 +674,20 @@ impl Agent {
         turn: &TurnId,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
+        // The one full load of the run: every step, compaction check,
+        // pre-compact kick and guard below reads (and appends to) this copy.
+        // Events committed by others mid-run (a queued message, a rewind)
+        // are picked up by the next run's load.
+        let mut log: Log = self.journal.store().events_since(session, 0)?;
         for _ in 0..self.cfg.max_steps {
-            self.sync_mcp(session).await?;
-            let result = self.step(session, turn, cancel).await?;
-            self.kick_precompact(session);
+            self.sync_mcp(session, &mut log).await?;
+            let result = self.step(session, turn, cancel, &mut log).await?;
+            self.kick_precompact(session, &log);
             match result {
                 StepResult::Done(outcome) => return Ok(outcome),
                 StepResult::Continue => {}
             }
-            if let Some(reason) = self.guard(session)? {
+            if let Some(reason) = self.guard(&log) {
                 self.append(session, SessionEvent::Paused { reason })?;
                 return Ok(TurnOutcome::Paused);
             }
@@ -636,30 +706,30 @@ impl Agent {
         Ok(TurnOutcome::Paused)
     }
 
-    /// Stuck detector and token cap, checked between steps. `resume` starts a fresh run.
-    fn guard(&self, session: &SessionId) -> Result<Option<PauseReason>, AgentError> {
+    /// Stuck detector and token cap, checked between steps over the run's
+    /// loaded log. `resume` starts a fresh run.
+    fn guard(&self, events: &Log) -> Option<PauseReason> {
         if !self.cfg.stuck_detection && self.cfg.max_run_tokens.is_none() {
-            return Ok(None);
+            return None;
         }
-        let events = self.journal.store().events_since(session, 0)?;
         if self.cfg.stuck_detection
-            && let Some(detail) = crate::stuck::detect(&events)
+            && let Some(detail) = crate::stuck::detect(events)
         {
-            return Ok(Some(PauseReason::Stuck {
+            return Some(PauseReason::Stuck {
                 detail: format!("{detail}; paused before spending more. Resume to continue."),
-            }));
+            });
         }
         if let Some(cap) = self.cfg.max_run_tokens {
-            let used = crate::stuck::run_tokens(&events);
+            let used = crate::stuck::run_tokens(events);
             if used >= cap {
-                return Ok(Some(PauseReason::SpendCap {
+                return Some(PauseReason::SpendCap {
                     detail: format!(
                         "this run used {used} tokens (cap {cap}); paused. Resume to continue."
                     ),
-                }));
+                });
             }
         }
-        Ok(None)
+        None
     }
 
     async fn open_stream(
@@ -690,10 +760,12 @@ impl Agent {
         session: &SessionId,
         turn: &TurnId,
         buf: &mut String,
+        log: &mut Log,
     ) -> Result<(), AgentError> {
         if !buf.is_empty() {
-            self.append(
+            self.append_logged(
                 session,
+                log,
                 SessionEvent::AssistantTextDelta {
                     turn: turn.clone(),
                     text: std::mem::take(buf),
@@ -708,9 +780,11 @@ impl Agent {
         session: &SessionId,
         turn: &TurnId,
         message: String,
+        log: &mut Log,
     ) -> Result<StepResult, AgentError> {
-        self.append(
+        self.append_logged(
             session,
+            log,
             SessionEvent::TurnFailed {
                 turn: turn.clone(),
                 message,
@@ -723,9 +797,11 @@ impl Agent {
         &self,
         session: &SessionId,
         turn: &TurnId,
+        log: &mut Log,
     ) -> Result<StepResult, AgentError> {
-        self.append(
+        self.append_logged(
             session,
+            log,
             SessionEvent::TurnFailed {
                 turn: turn.clone(),
                 message: "cancelled".into(),
@@ -739,18 +815,21 @@ impl Agent {
         session: &SessionId,
         turn: &TurnId,
         cancel: &CancellationToken,
+        log: &mut Log,
     ) -> Result<StepResult, AgentError> {
         if self.compaction_on().is_some() {
+            // The Auto threshold is checked against the loaded log inside
+            // `compact::run` (len-only estimate); a compaction's events are
+            // recorded back into `log`, so the build below sees them.
             match self
-                .compact(session, crate::compact::Mode::Auto, None)
+                .compact_with_events(session, crate::compact::Mode::Auto, None, log)
                 .await
             {
                 Ok(_) => {}
                 Err(e) => tracing::warn!(%session, error = %e, "automatic compaction failed"),
             }
         }
-        let events = self.journal.store().events_since(session, 0)?;
-        let messages = history::build_messages(&self.cfg.system_prompt, &events);
+        let messages = history::build_messages(&self.cfg.system_prompt, log);
 
         let mut opened = tokio::select! {
             biased;
@@ -765,12 +844,11 @@ impl Agent {
         {
             tracing::warn!(%session, error = %e, "context overflow; compacting and retrying");
             match self
-                .compact(session, crate::compact::Mode::Overflow, None)
+                .compact_with_events(session, crate::compact::Mode::Overflow, None, log)
                 .await
             {
                 Ok(true) => {
-                    let events = self.journal.store().events_since(session, 0)?;
-                    let messages = history::build_messages(&self.cfg.system_prompt, &events);
+                    let messages = history::build_messages(&self.cfg.system_prompt, log);
                     opened = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => None,
@@ -782,11 +860,11 @@ impl Agent {
             }
         }
         let Some(opened) = opened else {
-            return self.finish_cancelled(session, turn);
+            return self.finish_cancelled(session, turn, log);
         };
         let mut rx = match opened {
             Ok(rx) => rx,
-            Err(e) => return self.finish_failed(session, turn, e.to_string()),
+            Err(e) => return self.finish_failed(session, turn, e.to_string(), log),
         };
 
         let mut text = String::new();
@@ -800,21 +878,21 @@ impl Agent {
                 n = rx.recv() => Some(n),
             };
             let Some(next) = next else {
-                self.flush_text(session, turn, &mut text)?;
-                return self.finish_cancelled(session, turn);
+                self.flush_text(session, turn, &mut text, log)?;
+                return self.finish_cancelled(session, turn, log);
             };
             match next {
                 None => break,
                 Some(Err(e)) => {
-                    self.flush_text(session, turn, &mut text)?;
-                    return self.finish_failed(session, turn, e.to_string());
+                    self.flush_text(session, turn, &mut text, log)?;
+                    return self.finish_failed(session, turn, e.to_string(), log);
                 }
                 Some(Ok(ev)) => {
                     match &ev {
                         LlmEvent::TextDelta(t) => {
                             text.push_str(t);
                             if text.len() >= FLUSH_BYTES || last_flush.elapsed() >= FLUSH_EVERY {
-                                self.flush_text(session, turn, &mut text)?;
+                                self.flush_text(session, turn, &mut text, log)?;
                                 last_flush = Instant::now();
                             }
                         }
@@ -825,7 +903,7 @@ impl Agent {
                 }
             }
         }
-        self.flush_text(session, turn, &mut text)?;
+        self.flush_text(session, turn, &mut text, log)?;
 
         let mut calls = Vec::new();
         for c in asm.finish() {
@@ -841,8 +919,9 @@ impl Agent {
                 serde_json::from_str(&c.arguments)
                     .unwrap_or_else(|_| Value::String(c.arguments.clone()))
             };
-            self.append(
+            self.append_logged(
                 session,
+                log,
                 SessionEvent::ToolCallStarted {
                     turn: turn.clone(),
                     call: id.clone(),
@@ -853,8 +932,9 @@ impl Agent {
             calls.push((id, c.name, args));
         }
         if let Some(u) = usage {
-            self.append(
+            self.append_logged(
                 session,
+                log,
                 SessionEvent::Usage {
                     turn: turn.clone(),
                     spend: Spend {
@@ -866,21 +946,27 @@ impl Agent {
                 },
             )?;
         }
-        self.append(
+        self.append_logged(
             session,
+            log,
             SessionEvent::AssistantMessageDone { turn: turn.clone() },
         )?;
 
         if calls.is_empty() {
-            self.append(session, SessionEvent::TurnCompleted { turn: turn.clone() })?;
+            self.append_logged(
+                session,
+                log,
+                SessionEvent::TurnCompleted { turn: turn.clone() },
+            )?;
             return Ok(StepResult::Done(TurnOutcome::Completed));
         }
-        match self.exec_calls(session, turn, calls, cancel).await? {
+        match self.exec_calls(session, turn, calls, cancel, log).await? {
             CallFlow::Proceed => {}
-            CallFlow::Cancelled => return self.finish_cancelled(session, turn),
+            CallFlow::Cancelled => return self.finish_cancelled(session, turn, log),
             CallFlow::Blocked(detail) => {
-                self.append(
+                self.append_logged(
                     session,
+                    log,
                     SessionEvent::Paused {
                         reason: PauseReason::NeedsApproval { detail },
                     },
@@ -900,12 +986,19 @@ impl Agent {
             jobs: self.cfg.jobs.clone(),
             delegator: self.cfg.delegator.clone(),
             background: self.cfg.background.clone(),
+            wots: self.cfg.wots.clone(),
+            sessions: self.cfg.sessions.clone(),
         }
     }
 
     fn scrub_output(&self, output: String) -> String {
         match &self.cfg.vault {
-            Some(v) => v.vault.scrub(&v.bot, &output),
+            // Borrowed out means no secret occurred in it: hand the tool's
+            // own string back instead of cloning it a second time.
+            Some(v) => match v.vault.scrub_text(&v.bot, &output) {
+                std::borrow::Cow::Borrowed(_) => output,
+                std::borrow::Cow::Owned(s) => s,
+            },
             None => output,
         }
     }
@@ -926,6 +1019,7 @@ impl Agent {
         turn: &TurnId,
         calls: Vec<(ToolCallId, String, Value)>,
         cancel: &CancellationToken,
+        log: &mut Log,
     ) -> Result<CallFlow, AgentError> {
         let mut wave: Vec<(ToolCallId, String, Value)> = Vec::new();
         for (id, name, args) in calls {
@@ -935,21 +1029,23 @@ impl Agent {
             }
             if !wave.is_empty() {
                 let flow = self
-                    .exec_parallel_wave(session, turn, std::mem::take(&mut wave), cancel)
+                    .exec_parallel_wave(session, turn, std::mem::take(&mut wave), cancel, log)
                     .await?;
                 if flow != CallFlow::Proceed {
                     return Ok(flow);
                 }
             }
             let flow = self
-                .exec_call(session, turn, id, &name, args, cancel)
+                .exec_call(session, turn, id, &name, args, cancel, log)
                 .await?;
             if flow != CallFlow::Proceed {
                 return Ok(flow);
             }
         }
         if !wave.is_empty() {
-            return self.exec_parallel_wave(session, turn, wave, cancel).await;
+            return self
+                .exec_parallel_wave(session, turn, wave, cancel, log)
+                .await;
         }
         Ok(CallFlow::Proceed)
     }
@@ -960,10 +1056,13 @@ impl Agent {
         turn: &TurnId,
         mut wave: Vec<(ToolCallId, String, Value)>,
         cancel: &CancellationToken,
+        log: &mut Log,
     ) -> Result<CallFlow, AgentError> {
         if wave.len() == 1 {
             let (id, name, args) = wave.pop().expect("len == 1");
-            return self.exec_call(session, turn, id, &name, args, cancel).await;
+            return self
+                .exec_call(session, turn, id, &name, args, cancel, log)
+                .await;
         }
         let ctx = self.tool_ctx();
         let mut pending_ids: Vec<ToolCallId> = wave.iter().map(|(id, _, _)| id.clone()).collect();
@@ -984,8 +1083,9 @@ impl Agent {
                 _ = cancel.cancelled() => {
                     drop(futs);
                     for id in pending_ids {
-                        self.append(
+                        self.append_logged(
                             session,
+                            log,
                             SessionEvent::ToolCallFinished {
                                 turn: turn.clone(),
                                 call: id,
@@ -1003,8 +1103,9 @@ impl Agent {
             };
             pending_ids.retain(|p| p != &id);
             let output = self.scrub_output(result.output);
-            self.append(
+            self.append_logged(
                 session,
+                log,
                 SessionEvent::ToolCallFinished {
                     turn: turn.clone(),
                     call: id,
@@ -1033,6 +1134,7 @@ impl Agent {
             .insert(tool.to_owned());
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn exec_call(
         &self,
         session: &SessionId,
@@ -1041,6 +1143,7 @@ impl Agent {
         name: &str,
         args: Value,
         cancel: &CancellationToken,
+        log: &mut Log,
     ) -> Result<CallFlow, AgentError> {
         let finished = |ok: bool, output: String| SessionEvent::ToolCallFinished {
             turn: turn.clone(),
@@ -1054,28 +1157,38 @@ impl Agent {
             (Some(t), _) => t.as_ref(),
             (None, Some(t)) => t,
             (None, None) => {
-                self.append(session, finished(false, format!("unknown tool: {name}")))?;
+                self.append_logged(
+                    session,
+                    log,
+                    finished(false, format!("unknown tool: {name}")),
+                )?;
                 return Ok(CallFlow::Proceed);
             }
         };
         if !args.is_object() {
-            self.append(
+            self.append_logged(
                 session,
+                log,
                 finished(false, "invalid arguments: expected a JSON object".into()),
             )?;
             return Ok(CallFlow::Proceed);
         }
 
         if name == "secret" && args.get("action").and_then(Value::as_str) == Some("request") {
-            return self.secret_request(session, turn, &id, &args, cancel).await;
+            return self
+                .secret_request(session, turn, &id, &args, cancel, log)
+                .await;
         }
 
         if name == "react" {
-            return self.react_to_message(session, turn, &id, &args).await;
+            return self.react_to_message(session, turn, &id, &args, log).await;
         }
 
         let free = matches!(
-            (self.cfg.approval, tool.risk(&args, &self.cfg.workspace)),
+            (
+                self.cfg.approval,
+                tool.risk_for(&args, &self.cfg.workspace, self.cfg.global_access)
+            ),
             (ApprovalPolicy::Yolo, _)
                 | (_, Risk::ReadOnly)
                 | (ApprovalPolicy::Auto, Risk::WorkspaceWrite)
@@ -1088,14 +1201,15 @@ impl Agent {
         let mut guardian_concern = None;
         if holds_secrets && self.cfg.approval != ApprovalPolicy::Yolo {
             match self
-                .guardian_gate(session, name, &args, &used, &id, cancel)
+                .guardian_gate(session, name, &args, &used, &id, cancel, log)
                 .await?
             {
                 Gate::Skip => {}
                 Gate::Allow => guardian_ok = true,
                 Gate::Block(reason) => {
-                    self.append(
+                    self.append_logged(
                         session,
+                        log,
                         finished(false, format!("blocked by the guardian: {reason}")),
                     )?;
                     return Ok(CallFlow::Proceed);
@@ -1126,13 +1240,14 @@ impl Agent {
                 }))
             } else {
                 match self
-                    .guardian_check(session, name, &args, Vec::new(), &id, cancel)
+                    .guardian_check(session, name, &args, Vec::new(), &id, cancel, log)
                     .await?
                 {
                     Gate::Allow => None,
                     Gate::Block(reason) => {
-                        self.append(
+                        self.append_logged(
                             session,
+                            log,
                             finished(false, format!("blocked by the guardian: {reason}")),
                         )?;
                         return Ok(CallFlow::Proceed);
@@ -1143,8 +1258,9 @@ impl Agent {
                 }
             };
             if let Some(why) = stop {
-                self.append(
+                self.append_logged(
                     session,
+                    log,
                     finished(
                         false,
                         format!("not run: it needs the owner's approval ({why})"),
@@ -1168,9 +1284,13 @@ impl Agent {
                 call: id.clone(),
                 tool: name.to_owned(),
                 summary,
+                // Exactly what the server honors below: the tool allows it and
+                // the call carries no secret. Clients hide "For session" else.
+                session_approvable: tool.session_approvable(&args) && !holds_secrets,
             };
-            self.append(
+            self.append_logged(
                 session,
+                log,
                 SessionEvent::ApprovalRequested {
                     approval: pending.clone(),
                 },
@@ -1178,21 +1298,22 @@ impl Agent {
             let decision = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    self.append(session, finished(false, "cancelled".into()))?;
+                    self.append_logged(session, log, finished(false, "cancelled".into()))?;
                     return Ok(CallFlow::Cancelled);
                 }
                 d = self.approver.decide(&pending) => d,
             };
             let approved = decision != ApprovalDecision::Deny;
-            self.append(
+            self.append_logged(
                 session,
+                log,
                 SessionEvent::ApprovalResolved {
                     approval: pending.id.clone(),
                     approved,
                 },
             )?;
             if !approved {
-                self.append(session, finished(false, "denied by the user".into()))?;
+                self.append_logged(session, log, finished(false, "denied by the user".into()))?;
                 return Ok(CallFlow::Proceed);
             }
             if decision == ApprovalDecision::ApproveForSession
@@ -1207,19 +1328,20 @@ impl Agent {
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                self.append(session, finished(false, "cancelled".into()))?;
+                self.append_logged(session, log, finished(false, "cancelled".into()))?;
                 return Ok(CallFlow::Cancelled);
             }
             r = tool.call(&ctx, args) => r,
         };
         // Nothing a tool prints may carry a stored secret into the model or the log.
         let output = self.scrub_output(result.output);
-        self.append(session, finished(result.ok, output))?;
+        self.append_logged(session, log, finished(result.ok, output))?;
         Ok(CallFlow::Proceed)
     }
 
     /// Autonomous secrets skip the approval card if the guardian agrees the call fits what the
     /// owner asked for.
+    #[allow(clippy::too_many_arguments)]
     async fn guardian_gate(
         &self,
         session: &SessionId,
@@ -1228,6 +1350,7 @@ impl Agent {
         used: &[String],
         call: &ToolCallId,
         cancel: &CancellationToken,
+        log: &mut Log,
     ) -> Result<Gate, AgentError> {
         let Some(v) = &self.cfg.vault else {
             return Ok(Gate::Skip);
@@ -1244,11 +1367,12 @@ impl Agent {
                 _ => return Ok(Gate::Skip),
             }
         }
-        self.guardian_check(session, tool, args, uses, call, cancel)
+        self.guardian_check(session, tool, args, uses, call, cancel, log)
             .await
     }
 
     /// Ask the guardian about one call. `uses` are the credentials it involves (may be empty).
+    #[allow(clippy::too_many_arguments)]
     async fn guardian_check(
         &self,
         session: &SessionId,
@@ -1257,6 +1381,7 @@ impl Agent {
         uses: Vec<crate::guardian::SecretUse>,
         call: &ToolCallId,
         cancel: &CancellationToken,
+        log: &mut Log,
     ) -> Result<Gate, AgentError> {
         let bot = self
             .cfg
@@ -1265,8 +1390,9 @@ impl Agent {
             .map(|v| v.bot.clone())
             .or_else(|| self.cfg.memory.as_ref().map(|m| m.bot.clone()))
             .unwrap_or_default();
-        let events = crate::state::active_events(&self.journal.store().events_since(session, 0)?);
-        let instructions = crate::guardian::recent_instructions(&events);
+        // Recent instructions come from the run's loaded log (its last user
+        // messages); no reload here.
+        let instructions = crate::guardian::recent_instructions(log);
         let mcp = self.mcp_tool(tool);
         let summary = match (&mcp, self.tools.get(tool)) {
             (Some(t), _) => t.approval_summary(args),
@@ -1286,8 +1412,9 @@ impl Agent {
                 self.llm.as_ref(), &model, &bot, &summary, &uses, &instructions,
             ) => r,
         };
-        self.append(
+        self.append_logged(
             session,
+            log,
             SessionEvent::GuardianReview {
                 call: call.clone(),
                 verdict: review.verdict.as_str().to_owned(),
@@ -1310,6 +1437,7 @@ impl Agent {
         id: &ToolCallId,
         args: &Value,
         cancel: &CancellationToken,
+        log: &mut Log,
     ) -> Result<CallFlow, AgentError> {
         let finished = |ok: bool, output: String| SessionEvent::ToolCallFinished {
             turn: turn.clone(),
@@ -1318,16 +1446,18 @@ impl Agent {
             output,
         };
         let Some(v) = &self.cfg.vault else {
-            self.append(
+            self.append_logged(
                 session,
+                log,
                 finished(false, "the secret vault is not available".into()),
             )?;
             return Ok(CallFlow::Proceed);
         };
         let name = args.get("name").and_then(Value::as_str).unwrap_or("");
         if !crate::vault::valid_name(name) {
-            self.append(
+            self.append_logged(
                 session,
+                log,
                 finished(
                     false,
                     "`name` must be UPPER_SNAKE_CASE (letters, digits, `_`), e.g. GITHUB_TOKEN"
@@ -1338,8 +1468,9 @@ impl Agent {
         }
         let replace = args.get("replace").and_then(Value::as_bool) == Some(true);
         if v.vault.exists(&v.bot, name) && !replace {
-            self.append(
+            self.append_logged(
                 session,
+                log,
                 finished(
                     true,
                     format!("{name} is already stored. Use it with bash `secrets: [\"{name}\"]`."),
@@ -1379,11 +1510,27 @@ impl Agent {
             },
             None,
         )?;
+        if !asked.duplicate {
+            log.push((
+                asked.seq,
+                SessionEvent::SecretRequested {
+                    request: request.clone(),
+                },
+            ));
+        }
         let mut since = asked.seq;
         let stored = loop {
             let events = self.journal.store().events_since(session, since)?;
             if let Some((seq, _)) = events.last() {
                 since = *seq;
+            }
+            // Events committed by others while we wait (the `SecretResolved`
+            // the daemon appends) join the run's log, so it stays complete.
+            let log_last = log.last().map_or(0, |(s, _)| *s);
+            for (seq, ev) in &events {
+                if *seq > log_last {
+                    log.push((*seq, ev.clone()));
+                }
             }
             let answer = events.iter().find_map(|(_, e)| match e {
                 SessionEvent::SecretResolved { id, stored } if *id == request.id => Some(*stored),
@@ -1395,8 +1542,8 @@ impl Agent {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    self.append(session, SessionEvent::SecretResolved { id: request.id.clone(), stored: false })?;
-                    self.append(session, finished(false, "cancelled".into()))?;
+                    self.append_logged(session, log, SessionEvent::SecretResolved { id: request.id.clone(), stored: false })?;
+                    self.append_logged(session, log, finished(false, "cancelled".into()))?;
                     return Ok(CallFlow::Cancelled);
                 }
                 () = tokio::time::sleep(Duration::from_millis(150)) => {}
@@ -1412,7 +1559,7 @@ impl Agent {
         } else {
             (false, "the user declined to provide it".to_owned())
         };
-        self.append(session, finished(ok, text))?;
+        self.append_logged(session, log, finished(ok, text))?;
         Ok(CallFlow::Proceed)
     }
 
@@ -1427,6 +1574,7 @@ impl Agent {
         turn: &TurnId,
         id: &ToolCallId,
         args: &Value,
+        log: &mut Log,
     ) -> Result<CallFlow, AgentError> {
         let finished = |ok: bool, output: String| SessionEvent::ToolCallFinished {
             turn: turn.clone(),
@@ -1435,8 +1583,9 @@ impl Agent {
             output,
         };
         let Some(raw) = args.get("emoji").and_then(Value::as_str) else {
-            self.append(
+            self.append_logged(
                 session,
+                log,
                 finished(
                     false,
                     "`emoji` must be a string: pass exactly one emoji".into(),
@@ -1447,13 +1596,12 @@ impl Agent {
         let emoji = match crate::tools::react::validate_emoji(raw) {
             Ok(e) => e,
             Err(reason) => {
-                self.append(session, finished(false, reason))?;
+                self.append_logged(session, log, finished(false, reason))?;
                 return Ok(CallFlow::Proceed);
             }
         };
-        let events = crate::state::active_events(&self.journal.store().events_since(session, 0)?);
         let mut existing: Vec<String> = Vec::new();
-        for (_, ev) in &events {
+        for (_, ev) in log.iter() {
             if let SessionEvent::MessageReacted { turn: t, emoji: e } = ev
                 && t == turn
                 && !existing.contains(e)
@@ -1463,26 +1611,29 @@ impl Agent {
         }
         match crate::tools::react::decide(&existing, &emoji) {
             Ok(crate::tools::react::ReactionDecision::Already) => {
-                self.append(
+                self.append_logged(
                     session,
+                    log,
                     finished(true, format!("Already reacted with {emoji}")),
                 )?;
             }
             Ok(crate::tools::react::ReactionDecision::Append) => {
-                self.append(
+                self.append_logged(
                     session,
+                    log,
                     SessionEvent::MessageReacted {
                         turn: turn.clone(),
                         emoji: emoji.clone(),
                     },
                 )?;
-                self.append(
+                self.append_logged(
                     session,
+                    log,
                     finished(true, format!("Reacted {emoji} to the user's message")),
                 )?;
             }
             Err(reason) => {
-                self.append(session, finished(false, reason))?;
+                self.append_logged(session, log, finished(false, reason))?;
             }
         }
         Ok(CallFlow::Proceed)
@@ -1860,6 +2011,40 @@ mod tests {
                 reason: PauseReason::SpendCap { .. }
             }
         )));
+    }
+
+    #[tokio::test]
+    async fn a_run_loads_the_log_once_not_once_per_step() {
+        let h = harness(
+            vec![
+                call("c1", "read", json!({"path": "x"})),
+                say("one"),
+                say("two"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |c| {
+                let mut cfg = summary_cfg(4_000);
+                cfg.precompact = true; // exercise kick_precompact too
+                c.compaction = Some(cfg);
+            },
+        );
+        assert_eq!(
+            h.journal.store().events_since_calls_for_test(),
+            0,
+            "setup loads nothing"
+        );
+        // Two steps (tool call, then the answer): compaction check, guard
+        // and pre-compact kick all read the run's one loaded log.
+        assert_eq!(h.run("go", "k1").await, TurnOutcome::Completed);
+        assert_eq!(
+            h.journal.store().events_since_calls_for_test(),
+            1,
+            "one full load for a two-step turn"
+        );
+        // A second turn on the same agent loads once more (its own run),
+        // still not once per step.
+        assert_eq!(h.run("again", "k2").await, TurnOutcome::Completed);
+        assert_eq!(h.journal.store().events_since_calls_for_test(), 2);
     }
 
     #[tokio::test]

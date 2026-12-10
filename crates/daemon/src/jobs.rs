@@ -499,6 +499,8 @@ impl Daemon {
                 jobs: None,
                 delegator: None,
                 background: None,
+                wots: None,
+                sessions: None,
             };
             let result = tokio::select! {
                 () = me.shutdown.cancelled() => {

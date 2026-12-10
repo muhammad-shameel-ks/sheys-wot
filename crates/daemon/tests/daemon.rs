@@ -896,8 +896,11 @@ async fn ask_mode_runs_read_only_commands_without_asking() {
 async fn auto_mode_skips_edits_but_still_asks_for_other_commands() {
     let env = start(vec![
         call("c1", "write", json!({"path": "a", "content": "1"})),
+        // `touch` writes inside the workspace: free in auto (WorkspaceWrite tier).
         call("c2", "bash", json!({"command": "touch b"})),
-        call("c3", "bash", json!({"command": "ls"})),
+        // Deletion stays Other: still asks, even in auto.
+        call("c3", "bash", json!({"command": "rm a"})),
+        call("c4", "bash", json!({"command": "ls"})),
         say("done"),
     ])
     .await;
@@ -910,9 +913,9 @@ async fn auto_mode_skips_edits_but_still_asks_for_other_commands() {
     };
     send(&mut c, &s, "go", "k", opts).await.unwrap();
     let events = drain(&mut c, ApprovalDecision::Deny).await;
-    assert_eq!(approval_count(&events), 1, "only `touch b` should ask");
-    assert!(env.ws.join("a").exists(), "workspace edit ran unasked");
-    assert!(!env.ws.join("b").exists(), "denied command did not run");
+    assert_eq!(approval_count(&events), 1, "only `rm a` should ask");
+    assert!(env.ws.join("a").exists(), "denied `rm a` did not run");
+    assert!(env.ws.join("b").exists(), "workspace touch ran unasked");
 }
 
 #[tokio::test]
@@ -1122,6 +1125,83 @@ async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
     assert_eq!(env.llm.requests().len(), 3);
     let first_system = env.llm.requests()[0].messages[0].content.clone().unwrap();
     assert!(first_system.contains("like teammates"));
+    assert!(
+        first_system.contains(
+            "Memory and transcripts may be stale — check live state with the `wots` tool \
+             before answering about other wots or their sessions."
+        ),
+        "prompt tells wots to check live state: {first_system}"
+    );
+}
+
+#[tokio::test]
+async fn wots_tool_reports_live_status_of_a_created_bot() {
+    let env = start(vec![
+        call("c1", "wots", json!({"action": "status", "bot": "ada"})),
+        say("ada exists"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(
+        &mut c,
+        &s,
+        "is ada still there?",
+        "k1",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    let events = env.daemon.journal().store().events_since(&s, 0).unwrap();
+    let output = events.iter().find_map(|(_, e)| match e {
+        SessionEvent::ToolCallFinished { output, .. } => Some(output.clone()),
+        _ => None,
+    });
+    let output = output.expect("the wots tool ran");
+    assert!(output.contains("@ada — exists"), "{output}");
+    assert!(output.contains("0 running session(s)"), "{output}");
+    assert!(output.contains("0 session(s) total"), "{output}");
+}
+
+#[tokio::test]
+async fn a_reply_mentioning_a_missing_wot_leaves_a_visible_note() {
+    let env = start(vec![say("@zed are you there?")]).await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "ask zed please", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+
+    // route_reply runs after the turn completes.
+    let noted = || {
+        env.daemon
+            .journal()
+            .store()
+            .events_since(&s, 0)
+            .unwrap()
+            .iter()
+            .any(|(_, e)| {
+                matches!(e, SessionEvent::TurnFailed { message, .. }
+                    if message.contains("@zed") && message.contains("was not delivered"))
+            })
+    };
+    eventually("the sender is told the message was not delivered", noted).await;
+    // And no session was opened for the missing wot.
+    assert!(
+        env.daemon
+            .journal()
+            .store()
+            .list_sessions()
+            .unwrap()
+            .iter()
+            .all(|x| x.bot.0 != "zed")
+    );
 }
 
 #[tokio::test]
@@ -3131,8 +3211,14 @@ async fn script_jobs_run_without_ai_and_record_the_outcome() {
 }
 
 async fn risky_job(judge: &str, then: &str) -> (Env, wot_protocol::RunInfo) {
+    // `install` is not in the classifier's workspace-write tier, so the call is
+    // Other and the guardian decides (a plain `touch` would now run unasked).
     let env = start(vec![
-        call("c1", "bash", json!({"command": "touch made-by-job"})),
+        call(
+            "c1",
+            "bash",
+            json!({"command": "install /dev/null made-by-job"}),
+        ),
         say(judge),
         say(then),
     ])
@@ -3401,7 +3487,7 @@ async fn the_wot_chooses_the_sub_agents_model_effort_and_tools() {
     assert_eq!(sub.model, "cheap-model");
     let mut names: Vec<&str> = sub.tools.iter().map(|t| t.name.as_str()).collect();
     names.sort();
-    assert_eq!(names, ["memory", "read", "skill"]);
+    assert_eq!(names, ["memory", "read", "sessions", "skill"]);
     assert!(main_tools > names.len());
     assert_eq!(
         format!("{:?}", sub.reasoning_effort),
