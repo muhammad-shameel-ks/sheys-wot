@@ -127,6 +127,18 @@ fn wrap_text(key: String, source: &str, color: Color, style: rune::TextStyle) ->
     out
 }
 
+/// B2/OQ4 width-derived clamp budget (variant B only): a uniform 3-line
+/// budget for every row, never a fixed char count on the longest row only.
+/// budget = 3 * floor(content_width / (0.62 * font_px)), where
+/// content_width = 980 page cap - 2*24 page padding - 0 row padding = 932
+/// (mirrors `page-width` below; rows are py-only) and 0.62em/char is the
+/// ~0.5em average glyph plus word-wrap waste. At 13.5px: 111 chars/line,
+/// budget 333 chars, then `clamp_chars` cuts at a word boundary with "…".
+fn clamp_budget_chars(font_px: f32) -> usize {
+    let content_width = 980.0 - 48.0;
+    ((content_width / (0.62 * font_px)).floor() as usize) * 3
+}
+
 /// Manual stand-in for a 3-line clamp (Rune has no line-clamp here):
 /// character budget cut at a word boundary, ellipsis appended.
 fn clamp_chars(source: &str, max_chars: usize) -> String {
@@ -166,7 +178,7 @@ fn quiet_button(key: String, label: &str, fg: Color) -> El {
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .on_press(|_st: &mut State| {})
-        .child(text(label.to_string()).font(body(12.0, 500.0)).color(fg))
+        .child(text(label.to_string()).font(body(12.5, 500.0)).color(fg))
 }
 
 fn header(s: &State, which: u8) -> El {
@@ -324,17 +336,46 @@ fn card_a(f: &Fact, idx: usize) -> El {
         )
 }
 
+/// Variant B specimen states (round 2): `Collapsed` is clamped by the
+/// uniform width-derived budget, `Expanded` shows the full text with
+/// "Show less", `Forgotten` is the muted undo specimen (real undo wiring
+/// is build work). Both toggle specimens sit in the same snap as the
+/// clamped longest row.
+#[derive(Clone, Copy, PartialEq)]
+enum RowState {
+    Collapsed,
+    Expanded,
+    Forgotten,
+}
+
 /// Variant B: borderless row, hairline-separated. One muted meta line on
 /// top (kind / stars / #id / Shared / hashtags, wrapping via spans),
 /// fact text below at tighter leading, quiet text actions at the row end.
-fn row_b(f: &Fact, _idx: usize, longest: bool) -> El {
-    let (star_glyphs, star_color) = stars(f.importance);
+/// @mentions in fact text stay plain body colour (OQ5): the whole body
+/// goes through one-colour `wrap_text`, never `MENTION`.
+fn row_b(f: &Fact, _idx: usize, state: RowState) -> El {
+    let forgotten = state == RowState::Forgotten;
+    let (star_glyphs, mut star_color) = stars(f.importance);
+    if forgotten {
+        star_color = MUTED;
+    }
     let style = rune::TextStyle::new(13.5, 400.0).lh(13.5 * 1.38);
-    let shown = if longest {
-        clamp_chars(f.body, 330)
-    } else {
+    // B1/B2: every row passes through the same width-derived 3-line
+    // budget; the button appears only when the budget actually cuts.
+    let clamped = clamp_chars(f.body, clamp_budget_chars(13.5));
+    let is_clamped = clamped.chars().count() < f.body.chars().count();
+    let shown = if state == RowState::Expanded || !is_clamped {
         f.body.to_string()
+    } else {
+        clamped
     };
+    let meta_dim = if forgotten { c(MUTED) } else { c(TEXT3) };
+    let kind_color = if forgotten { c(MUTED) } else { c(TEXT2) };
+    // One naming style (B5 copy note): kinds are title case like headings.
+    let mut kind_label = f.kind.to_string();
+    if let Some(first) = kind_label.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
 
     let mut meta = row()
         .key(format!("fact-meta-b/{}", f.id))
@@ -342,97 +383,157 @@ fn row_b(f: &Fact, _idx: usize, longest: bool) -> El {
         .flex_wrap()
         .gap(0.0);
     let seg = |key: String, txt: String, fg: Color, wt: f32| {
-        text(txt).key(key).font(body(11.5, wt)).color(fg).shrink()
+        text(txt).key(key).font(body(13.0, wt)).color(fg).shrink()
     };
     meta = meta
         .child(seg(
             format!("fact-kind-b/{}", f.id),
-            f.kind.to_string(),
-            c(TEXT2),
+            kind_label,
+            kind_color,
             600.0,
         ))
         .child(seg(
             format!("fact-sep1/{}", f.id),
             " · ".to_string(),
-            c(MUTED),
+            meta_dim,
             400.0,
         ))
-        .child(seg(
-            format!("fact-stars-b/{}", f.id),
-            star_glyphs,
-            c(star_color),
-            400.0,
-        ))
+        .child(
+            seg(
+                format!("fact-stars-b/{}", f.id),
+                star_glyphs,
+                c(star_color),
+                400.0,
+            )
+            .label(format!("Importance {} of 5", f.importance)),
+        )
         .child(seg(
             format!("fact-sep2/{}", f.id),
             " · ".to_string(),
-            c(MUTED),
+            meta_dim,
             400.0,
         ))
         .child(seg(
             format!("fact-id-b/{}", f.id),
             format!("#{}", f.id),
-            c(MUTED),
+            meta_dim,
             400.0,
         ));
-    if f.shared {
+    // B5: "Shared" carries its meaning in the word alone — TEXT2
+    // semibold, no green. A forgotten specimen row says so instead.
+    let marker = if forgotten {
+        Some("Forgotten")
+    } else if f.shared {
+        Some("Shared")
+    } else {
+        None
+    };
+    if let Some(word) = marker {
         meta = meta
             .child(seg(
                 format!("fact-sep3/{}", f.id),
                 " · ".to_string(),
-                c(MUTED),
+                meta_dim,
                 400.0,
             ))
             .child(seg(
                 format!("fact-shared-b/{}", f.id),
-                "Shared".to_string(),
-                c(GREEN_OK),
+                word.to_string(),
+                if forgotten { meta_dim } else { c(TEXT2) },
                 600.0,
             ));
     }
-    meta = meta
-        .child(seg(
-            format!("fact-sep4/{}", f.id),
-            " · ".to_string(),
-            c(MUTED),
-            400.0,
-        ))
-        .child(seg(
-            format!("fact-tags-b/{}", f.id),
-            hashtags(f),
-            c(TEXT3),
+    meta = meta.child(seg(
+        format!("fact-sep4/{}", f.id),
+        " · ".to_string(),
+        meta_dim,
+        400.0,
+    ));
+    // One span per hashtag so the meta line wraps word by word inside
+    // the row instead of one tag string running past the right edge.
+    for (ti, tag) in f.tags.iter().enumerate() {
+        if ti > 0 {
+            meta = meta.child(seg(
+                format!("fact-tagsep-b/{}/{}", f.id, ti),
+                " ".to_string(),
+                meta_dim,
+                400.0,
+            ));
+        }
+        meta = meta.child(seg(
+            format!("fact-tag-b/{}/{}", f.id, ti),
+            format!("#{tag}"),
+            meta_dim,
             400.0,
         ));
+    }
 
     let mut bottom = row()
         .key(format!("fact-bottom-b/{}", f.id))
         .w_full()
         .flex_wrap()
         .gap(8.0)
-        .center_y()
-        .child(
-            text(format!("used \u{d7}{} · learned {}", f.used, f.learned))
-                .key(format!("fact-used-b/{}", f.id))
-                .font(body(11.5, 400.0))
+        .center_y();
+    if forgotten {
+        // B4 specimen: immediate forget already happened; the row stays
+        // muted and names the fact, with Undo as the one accent (teal
+        // ACCENTS[0]) action. Real undo wiring comes in build.
+        bottom = bottom
+            .child(
+                text(format!(
+                    "Forgotten: \u{201c}{}\u{201d}",
+                    clamp_chars(f.body, 64)
+                ))
+                .key(format!("fact-forgotten-b/{}", f.id))
+                .font(body(13.0, 400.0))
                 .color(c(MUTED))
                 .shrink(),
-        )
-        .child(quiet_button(
-            format!("fact-share-b/{}", f.id),
-            if f.shared { "Make private" } else { "Share" },
-            c(TEXT3),
-        ))
-        .child(quiet_button(
-            format!("fact-forget-b/{}", f.id),
-            "Forget",
-            c(TEXT3),
-        ));
-    if longest && shown.len() < f.body.len() {
-        bottom = bottom.child(quiet_button(
-            format!("fact-showall-b/{}", f.id),
-            "Show all",
-            c(TEXT3),
-        ));
+            )
+            .child(el().key(format!("fact-forget-gap-b/{}", f.id)).w(8.0))
+            .child(quiet_button(
+                format!("fact-undo-b/{}", f.id),
+                "Undo",
+                c(ACCENTS[0].0),
+            ));
+    } else {
+        bottom = bottom
+            .child(
+                text(format!("recalled \u{d7}{} · learned {}", f.used, f.learned))
+                    .key(format!("fact-used-b/{}", f.id))
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .shrink(),
+            )
+            .child(quiet_button(
+                format!("fact-share-b/{}", f.id),
+                if f.shared {
+                    "Make private"
+                } else {
+                    "Make shared"
+                },
+                c(TEXT3),
+            ))
+            // B6: Forget trails the pair with 16px total gap (row gap 8
+            // plus this spacer), away from the primary share action.
+            .child(el().key(format!("fact-share-gap-b/{}", f.id)).w(8.0))
+            .child(quiet_button(
+                format!("fact-forget-b/{}", f.id),
+                "Forget",
+                c(TEXT3),
+            ));
+        if state == RowState::Expanded {
+            bottom = bottom.child(quiet_button(
+                format!("fact-showless-b/{}", f.id),
+                "Show less",
+                c(TEXT3),
+            ));
+        } else if is_clamped {
+            bottom = bottom.child(quiet_button(
+                format!("fact-showall-b/{}", f.id),
+                "Show all",
+                c(TEXT3),
+            ));
+        }
     }
 
     col()
@@ -444,7 +545,7 @@ fn row_b(f: &Fact, _idx: usize, longest: bool) -> El {
         .child(wrap_text(
             format!("fact-text-b/{}", f.id),
             &shown,
-            c(TEXT),
+            if forgotten { c(MUTED) } else { c(TEXT) },
             style,
         ))
         .child(bottom)
@@ -452,12 +553,6 @@ fn row_b(f: &Fact, _idx: usize, longest: bool) -> El {
 
 pub fn variant_memory(s: &State, which: u8) -> El {
     let facts = demo_facts();
-    let longest_idx = facts
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, f)| f.body.chars().count())
-        .map(|(i, _)| i)
-        .unwrap_or(0);
 
     let mut list = col()
         .key(if which == 1 {
@@ -479,7 +574,16 @@ pub fn variant_memory(s: &State, which: u8) -> El {
                         .fill(c(BORDER)),
                 );
             }
-            list = list.child(row_b(f, i, i == longest_idx));
+            // Round-2 specimens in one snap: #43 (longest) stays
+            // collapsed under the uniform clamp with "Show all", #42 is
+            // the expanded full-text specimen with "Show less", and #7
+            // is the forgotten muted specimen with "Undo".
+            let state = match f.id {
+                42 => RowState::Expanded,
+                7 => RowState::Forgotten,
+                _ => RowState::Collapsed,
+            };
+            list = list.child(row_b(f, i, state));
         }
     }
 
