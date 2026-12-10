@@ -109,7 +109,28 @@ pub struct MemoryState {
     /// Parallel `(id, superseded, pending-forgotten)` for the filtered
     /// facts, for `mem_resolved_selection` without rescanning facts.
     pub filtered_state: Vec<(i64, bool, bool)>,
-    pub filtered_fp: u64,
+    /// Fold-site generation (F2): bumped wherever `facts` is replaced
+    /// or mutated in production (list replies, demo seed, forget
+    /// flush, offline share flip), so the poll-time ensure can skip
+    /// re-deriving the filter without hashing every fact per poll.
+    pub facts_gen: u64,
+    /// True once `ensure_memory_filtered` has validated the cache
+    /// this poll (hit or recompute); the view trusts it instead of
+    /// re-hashing the facts to check freshness.
+    pub filtered_fresh: bool,
+    /// Snapshot of the inputs the cached filter was computed from
+    /// (generation, length, first/last fact fields, trimmed query,
+    /// segment, loaded bot, pending-forget bot/id pairs). A steady
+    /// poll compares these O(1)-ish fields — no per-fact hashing.
+    pub filtered_key_gen: u64,
+    pub filtered_key_len: usize,
+    pub filtered_key_first: Option<(i64, String, bool, bool)>,
+    pub filtered_key_last: Option<(i64, String, bool, bool)>,
+    pub filtered_key_query: String,
+    pub filtered_key_seg: String,
+    pub filtered_key_bot: String,
+    pub filtered_key_pending: Vec<(String, i64)>,
+    pub filtered_key_valid: bool,
     /// Bumped on every filter recompute; doubles as the virtual
     /// list's `virtual_rows_version` input (with the selection).
     pub filtered_gen: u64,
@@ -138,7 +159,17 @@ impl Default for MemoryState {
             row_widths: HashMap::new(),
             filtered_idx: Vec::new(),
             filtered_state: Vec::new(),
-            filtered_fp: 0,
+            facts_gen: 0,
+            filtered_fresh: false,
+            filtered_key_gen: 0,
+            filtered_key_len: 0,
+            filtered_key_first: None,
+            filtered_key_last: None,
+            filtered_key_query: String::new(),
+            filtered_key_seg: String::new(),
+            filtered_key_bot: String::new(),
+            filtered_key_pending: Vec::new(),
+            filtered_key_valid: false,
             filtered_gen: 0,
         }
     }
@@ -248,6 +279,7 @@ fn flush_expired_pending_forgets(s: &mut State, now: Instant) -> bool {
             any_sent = true;
             if is_current_bot {
                 s.library.memory.facts.retain(|f| f.id != fid);
+                s.library.memory.facts_gen = s.library.memory.facts_gen.wrapping_add(1);
                 flushed_current = Some(fid);
             }
         } else {
@@ -341,6 +373,7 @@ fn mem_do_share(st: &mut State, fid: i64, was_shared: bool) {
         );
     } else if let Some(x) = st.library.memory.facts.iter_mut().find(|x| x.id == fid) {
         x.shared = !was_shared;
+        st.library.memory.facts_gen = st.library.memory.facts_gen.wrapping_add(1);
     }
     st.library.memory.status = if was_shared {
         format!("#{fid} is now private.")
@@ -417,12 +450,32 @@ pub struct SkillsState {
     /// recomputed in poll by `ensure_skills_visible` on fingerprint
     /// change; the virtual table reads it by index.
     pub visible_idx: Vec<usize>,
-    pub visible_fp: u64,
+    /// Fold-site generation (F2): bumped wherever `skills` is
+    /// replaced/mutated in production (list replies, demo seed,
+    /// offline pin/share/delete).
+    pub skills_gen: u64,
+    /// Fold-site generation for `changes` (F8): bumped on list
+    /// replies, the demo seed, and offline reverts.
+    pub changes_gen: u64,
+    /// True once `ensure_skills_visible` validated the cache this
+    /// poll; the view trusts it instead of re-hashing every skill.
+    pub visible_fresh: bool,
+    /// Cache-input snapshot (generation, length, first/last names,
+    /// query, loaded bot) — compared O(1)-ish per poll, no hashing.
+    pub visible_key_gen: u64,
+    pub visible_key_len: usize,
+    pub visible_key_first: Option<String>,
+    pub visible_key_last: Option<String>,
+    pub visible_key_query: String,
+    pub visible_key_bot: String,
+    pub visible_key_valid: bool,
     /// Bumped on recompute; part of the virtual rows version.
     pub visible_gen: u64,
     /// Order-independent fingerprint of the `skill/`+`delskill/`
     /// expanded keys (row content depends on them).
     pub expanded_fp: u64,
+    /// Same over `change/` keys (change-card expanded state, F8).
+    pub changes_expanded_fp: u64,
 }
 
 impl Default for SkillsState {
@@ -434,9 +487,19 @@ impl Default for SkillsState {
             changes: Vec::new(),
             query: TextEdit::new(""),
             visible_idx: Vec::new(),
-            visible_fp: 0,
+            skills_gen: 0,
+            changes_gen: 0,
+            visible_fresh: false,
+            visible_key_gen: 0,
+            visible_key_len: 0,
+            visible_key_first: None,
+            visible_key_last: None,
+            visible_key_query: String::new(),
+            visible_key_bot: String::new(),
+            visible_key_valid: false,
             visible_gen: 0,
             expanded_fp: 0,
+            changes_expanded_fp: 0,
         }
     }
 }
@@ -651,6 +714,7 @@ pub fn handle_memory(s: &mut State, msg: &Value) -> bool {
             }
             m.blocks = blocks;
             m.facts = facts;
+            m.facts_gen = m.facts_gen.wrapping_add(1);
             m.history = history;
             m.loading = false;
             m.load_failed = false;
@@ -728,7 +792,9 @@ pub fn handle_skills(s: &mut State, msg: &Value) -> bool {
                 })
                 .unwrap_or_default();
             s.library.skills.skills = skills;
+            s.library.skills.skills_gen = s.library.skills.skills_gen.wrapping_add(1);
             s.library.skills.changes = changes;
+            s.library.skills.changes_gen = s.library.skills.changes_gen.wrapping_add(1);
             true
         }
         "tidied" => {
@@ -835,6 +901,7 @@ fn seed_memory_demo(s: &mut State) {
             score: None,
         },
     ];
+    m.facts_gen = m.facts_gen.wrapping_add(1);
     m.history = vec![HistoryHit {
         session: "demo-launch".into(),
         role: "user".into(),
@@ -922,6 +989,8 @@ fn seed_skills_demo(s: &mut State) {
             source: Some("dream".into()),
         },
     ];
+    s.library.skills.skills_gen = s.library.skills.skills_gen.wrapping_add(1);
+    s.library.skills.changes_gen = s.library.skills.changes_gen.wrapping_add(1);
     s.library.skills.status = "Demo data — wotd not connected.".into();
 }
 
@@ -1511,38 +1580,68 @@ fn memory_segment_counts(facts: &[MemoryFact]) -> [usize; 4] {
     counts
 }
 
-/// Refresh the cached segment-filtered fact indices (MED 9) when the
-/// fingerprint — segment, trimmed query, loaded bot, and every fact's
-/// id/kind/shared/superseded plus every pending forget — changes.
-/// Called once per poll with `&mut State`; the view then reads
-/// `filtered_idx`/`filtered_state` instead of refiltering per frame.
-/// Raw field hashing (no allocation besides the result vecs) keeps the
-/// check cheap at thousands of facts.
-fn memory_filtered_fp(s: &State) -> u64 {
-    let seg = memory_segment(s);
-    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
-    h = fnv_str(h, seg);
-    h = fnv_str(h, s.library.memory.query.text.trim());
-    h = fnv_str(h, &s.library.memory.loaded_bot);
-    for f in &s.library.memory.facts {
-        h = fnv_mix(h, f.id as u64);
-        h = fnv_str(h, &f.kind);
-        h = fnv_mix(h, f.shared as u64);
-        h = fnv_mix(h, f.superseded_by.is_some() as u64);
-    }
-    for p in &s.library.memory.pending_forget {
-        h = fnv_str(h, &p.bot);
-        h = fnv_mix(h, p.fact.id as u64);
-    }
-    h
-}
+/// Refilter-work counters (F2, test-only): bumped only when a filter
+/// is actually recomputed, so tests can prove steady polls (and the
+/// whole Chat page) do no fingerprint/filter work at all.
+#[cfg(test)]
+pub(crate) static MEMORY_FILTER_RECOMPUTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static SKILLS_FILTER_RECOMPUTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
+/// Refresh the cached segment-filtered fact indices (MED 9) when the
+/// cache inputs change. Called once per poll *on the Memory page
+/// only* (F2 — the Chat page never fingerprints facts); the view then
+/// trusts `filtered_fresh` instead of re-checking per frame. Steady
+/// state compares the stored input snapshot (fold-site generation,
+/// length, first/last fact fields, trimmed query, segment, loaded
+/// bot, pending pairs) — O(1)-ish, no per-fact hashing. The
+/// first/last/length fields also catch direct wholesale assignments
+/// (demo/test seeds) that bypass the generation bumps.
 pub fn ensure_memory_filtered(s: &mut State) {
     let seg = memory_segment(s);
-    let h = memory_filtered_fp(s);
-    if h == s.library.memory.filtered_fp && h != 0 {
+    let m = &s.library.memory;
+    // First/last field compares without cloning (hit path is alloc-free).
+    let same_fact = |key: &Option<(i64, String, bool, bool)>, f: Option<&MemoryFact>| match (key, f)
+    {
+        (None, None) => true,
+        (Some((id, kind, shared, sup)), Some(f)) => {
+            *id == f.id
+                && *kind == f.kind
+                && *shared == f.shared
+                && *sup == f.superseded_by.is_some()
+        }
+        _ => false,
+    };
+    let pending_hit = m.filtered_key_pending.len() == m.pending_forget.len()
+        && m.filtered_key_pending
+            .iter()
+            .zip(&m.pending_forget)
+            .all(|((bot, id), p)| bot == &p.bot && *id == p.fact.id);
+    if m.filtered_key_valid
+        && m.filtered_key_gen == m.facts_gen
+        && m.filtered_key_len == m.facts.len()
+        && same_fact(&m.filtered_key_first, m.facts.first())
+        && same_fact(&m.filtered_key_last, m.facts.last())
+        && m.filtered_key_query == m.query.text.trim()
+        && m.filtered_key_seg == seg
+        && m.filtered_key_bot == m.loaded_bot
+        && pending_hit
+    {
+        s.library.memory.filtered_fresh = true;
         return;
     }
+    let first = m
+        .facts
+        .first()
+        .map(|f| (f.id, f.kind.clone(), f.shared, f.superseded_by.is_some()));
+    let last = m
+        .facts
+        .last()
+        .map(|f| (f.id, f.kind.clone(), f.shared, f.superseded_by.is_some()));
+    #[cfg(test)]
+    MEMORY_FILTER_RECOMPUTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let filtered_idx: Vec<usize> = s
         .library
         .memory
@@ -1559,51 +1658,84 @@ pub fn ensure_memory_filtered(s: &mut State) {
             (f.id, f.superseded_by.is_some(), is_pending_forget(s, f.id))
         })
         .collect();
-    s.library.memory.filtered_idx = filtered_idx;
-    s.library.memory.filtered_state = filtered_state;
-    s.library.memory.filtered_fp = h;
-    s.library.memory.filtered_gen = s.library.memory.filtered_gen.wrapping_add(1);
+    let m = &mut s.library.memory;
+    m.filtered_idx = filtered_idx;
+    m.filtered_state = filtered_state;
+    m.filtered_key_gen = m.facts_gen;
+    m.filtered_key_len = m.facts.len();
+    m.filtered_key_first = first;
+    m.filtered_key_last = last;
+    m.filtered_key_query = m.query.text.trim().to_string();
+    m.filtered_key_seg = seg.to_string();
+    m.filtered_key_bot = m.loaded_bot.clone();
+    m.filtered_key_pending = m
+        .pending_forget
+        .iter()
+        .map(|p| (p.bot.clone(), p.fact.id))
+        .collect();
+    m.filtered_key_valid = true;
+    m.filtered_fresh = true;
+    m.filtered_gen = m.filtered_gen.wrapping_add(1);
 }
 
 /// Refresh the cached skills table filter (`skill_visible_indices`)
-/// and the expanded-keys fingerprint when either changes. Called once
-/// per poll; the Skills table's virtual rows read `visible_idx`.
-fn skills_visible_fp(s: &State) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_str(h, &s.library.skills.query.text);
-    h = fnv_str(h, &s.library.skills.loaded_bot);
-    for sk in &s.library.skills.skills {
-        h = fnv_str(h, &sk.name);
-        h = fnv_str(h, &sk.description);
-        h = fnv_str(h, &sk.scope);
-        h = fnv_mix(h, sk.pinned as u64);
-        h = fnv_mix(h, sk.stale as u64);
-        h = fnv_mix(h, sk.loads as u64);
-        h = fnv_mix(h, sk.wins as u64);
-        h = fnv_mix(h, sk.fails as u64);
-    }
-    h
-}
-
+/// and the expanded-keys fingerprints when either changes. Called
+/// once per poll *on the Skills page only* (F2); the Skills table's
+/// virtual rows read `visible_idx` and trust `visible_fresh`. Steady
+/// state compares the stored input snapshot (fold-site generation,
+/// length, first/last names, query, loaded bot) — no per-skill
+/// hashing. The expanded-key sums are order-independent (HashSet
+/// iteration order is unspecified) and stay poll-priced by the
+/// expanded set size, which is user-paced, not data-paced.
 pub fn ensure_skills_visible(s: &mut State) {
-    let h = skills_visible_fp(s);
     // Order-independent: HashSet iteration order is unspecified.
     let mut efp: u64 = 0;
+    let mut cfp: u64 = 0;
     for k in &s.expanded {
         if k.starts_with("skill/") || k.starts_with("delskill/") {
             efp = efp.wrapping_add(fnv_str(0x8422_3235_cbf2_9ce4, k));
+        } else if k.starts_with("change/") {
+            cfp = cfp.wrapping_add(fnv_str(0x8422_3235_cbf2_9ce4, k));
         }
     }
     s.library.skills.expanded_fp = efp;
-    if h == s.library.skills.visible_fp && h != 0 {
+    s.library.skills.changes_expanded_fp = cfp;
+    let k = &s.library.skills;
+    let same_name = |key: &Option<String>, item: Option<&SkillInfo>| match (key, item) {
+        (None, None) => true,
+        (Some(name), Some(sk)) => *name == sk.name,
+        _ => false,
+    };
+    if k.visible_key_valid
+        && k.visible_key_gen == k.skills_gen
+        && k.visible_key_len == k.skills.len()
+        && same_name(&k.visible_key_first, k.skills.first())
+        && same_name(&k.visible_key_last, k.skills.last())
+        && k.visible_key_query == k.query.text
+        && k.visible_key_bot == k.loaded_bot
+    {
+        s.library.skills.visible_fresh = true;
         return;
     }
-    s.library.skills.visible_idx = skill_visible_indices(
-        &s.library.skills.skills,
-        &s.library.skills.query.text.clone(),
-    );
-    s.library.skills.visible_fp = h;
-    s.library.skills.visible_gen = s.library.skills.visible_gen.wrapping_add(1);
+    #[cfg(test)]
+    SKILLS_FILTER_RECOMPUTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let first = k.skills.first().map(|sk| sk.name.clone());
+    let last = k.skills.last().map(|sk| sk.name.clone());
+    let query = k.query.text.clone();
+    let bot = k.loaded_bot.clone();
+    let sgen = k.skills_gen;
+    let len = k.skills.len();
+    s.library.skills.visible_idx = skill_visible_indices(&s.library.skills.skills, &query);
+    let k = &mut s.library.skills;
+    k.visible_key_gen = sgen;
+    k.visible_key_len = len;
+    k.visible_key_first = first;
+    k.visible_key_last = last;
+    k.visible_key_query = query;
+    k.visible_key_bot = bot;
+    k.visible_key_valid = true;
+    k.visible_fresh = true;
+    k.visible_gen = k.visible_gen.wrapping_add(1);
 }
 
 /// Master-detail selection fallback (pure): the explicitly selected id
@@ -2680,11 +2812,12 @@ pub fn memory_view(s: &State) -> El {
     );
     let seg = memory_segment(s);
     let query_text = m.query.text.trim().to_string();
-    // Cached filter (poll-maintained, MED 9). `cache_fresh` guards the
-    // virtual list: a view rendered without a preceding poll (direct
-    // calls) falls back to the materialized list below instead of
-    // reading a stale cache through the row closures.
-    let cache_fresh = memory_filtered_fp(s) == m.filtered_fp && m.filtered_fp != 0;
+    // Cached filter (poll-maintained, MED 9/F2). `cache_fresh` is the
+    // flag poll's ensure set this cycle — the view trusts it instead
+    // of re-hashing every fact per frame. A view rendered without a
+    // preceding poll (`filtered_fresh` false) falls back to the
+    // materialized list below instead of reading a stale cache.
+    let cache_fresh = m.filtered_fresh;
     let filtered_empty = if cache_fresh {
         m.filtered_idx.is_empty()
     } else {
@@ -3362,14 +3495,21 @@ fn skill_row(s: &State, sk: &SkillInfo, idx: usize) -> El {
                             "pinned": !pinned,
                         }),
                     );
-                } else if let Some(x) = st
-                    .library
-                    .skills
-                    .skills
-                    .iter_mut()
-                    .find(|x| x.name == nm_pin)
-                {
-                    x.pinned = !pinned;
+                } else {
+                    let flipped = st
+                        .library
+                        .skills
+                        .skills
+                        .iter_mut()
+                        .find(|x| x.name == nm_pin)
+                        .map(|x| {
+                            x.pinned = !pinned;
+                            true
+                        })
+                        .unwrap_or(false);
+                    if flipped {
+                        st.library.skills.skills_gen = st.library.skills.skills_gen.wrapping_add(1);
+                    }
                 }
                 st.library.skills.status = if pinned {
                     format!("{} is unpinned.", nm_pin)
@@ -3398,14 +3538,21 @@ fn skill_row(s: &State, sk: &SkillInfo, idx: usize) -> El {
                             "shared": !is_shared,
                         }),
                     );
-                } else if let Some(x) = st
-                    .library
-                    .skills
-                    .skills
-                    .iter_mut()
-                    .find(|x| x.name == nm_share)
-                {
-                    x.scope = if is_shared { "wot" } else { "shared" }.into();
+                } else {
+                    let flipped = st
+                        .library
+                        .skills
+                        .skills
+                        .iter_mut()
+                        .find(|x| x.name == nm_share)
+                        .map(|x| {
+                            x.scope = if is_shared { "wot" } else { "shared" }.into();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if flipped {
+                        st.library.skills.skills_gen = st.library.skills.skills_gen.wrapping_add(1);
+                    }
                 }
                 st.library.skills.status = if is_shared {
                     format!("{nm_share} is now private.")
@@ -3448,6 +3595,7 @@ fn skill_row(s: &State, sk: &SkillInfo, idx: usize) -> El {
                             .skills
                             .skills
                             .retain(|x| x.name != nm_del.as_str());
+                        st.library.skills.skills_gen = st.library.skills.skills_gen.wrapping_add(1);
                     }
                     st.library.skills.status = format!("Deleted {nm_del}.");
                     refresh_skills(st);
@@ -3634,6 +3782,9 @@ fn change_card(s: &State, ch: &SkillChange, idx: usize) -> El {
                 } else if let Some(x) = st.library.skills.changes.iter_mut().find(|x| x.id == cid) {
                     x.reverted = true;
                 }
+                if !st.connected {
+                    st.library.skills.changes_gen = st.library.skills.changes_gen.wrapping_add(1);
+                }
                 st.library.skills.status = format!("Reverted #{cid} ({cname}).");
                 refresh_skills(st);
             },
@@ -3652,7 +3803,10 @@ fn change_card(s: &State, ch: &SkillChange, idx: usize) -> El {
         .motion(motion::SNAP)
         .transition(enter_snap())
         .enter_in_instant()
-        .enter_delay(idx as f32 * 0.03)
+        // Stagger only the first screenful (skill_row pattern): deep
+        // virtual rows mount on scroll, when a long delay would land
+        // long after the row is already on screen.
+        .enter_delay(idx.min(12) as f32 * 0.03)
         .child(head);
 
     if !ch.reason.is_empty() {
@@ -3789,13 +3943,19 @@ pub fn skills_view(s: &State) -> El {
 
     // One grouped table: header, hairline-separated rows, and the
     // empty / no-match states as rows inside the same card. The cached
-    // filter (poll-maintained) drives virtual rows when fresh; a view
-    // without a preceding poll falls back to materialized rows.
-    let skills_fresh = skills_visible_fp(s) == k.visible_fp && k.visible_fp != 0;
-    let visible: Vec<usize> = if skills_fresh {
-        k.visible_idx.clone()
+    // filter (poll-maintained, F2) drives virtual rows when fresh —
+    // `visible_fresh` is trusted, never a per-view re-hash — and a
+    // view without a preceding poll falls back to materialized rows.
+    let skills_fresh = k.visible_fresh;
+    let visible_fallback: Vec<usize> = if skills_fresh {
+        Vec::new()
     } else {
         skill_visible_indices(&k.skills, &k.query.text)
+    };
+    let visible_len = if skills_fresh {
+        k.visible_idx.len()
+    } else {
+        visible_fallback.len()
     };
     let mut table = col()
         .key("skills-table")
@@ -3818,7 +3978,7 @@ pub fn skills_view(s: &State) -> El {
                     .px(12.0)
                     .py(12.0),
             );
-    } else if visible.is_empty() {
+    } else if visible_len == 0 {
         table = table
             .child(hairline_el("skills-table-div-nomatch", BORDER))
             .child(
@@ -3841,7 +4001,7 @@ pub fn skills_view(s: &State) -> El {
             .w_full()
             .growth(GrowthSpec::default())
             .virtual_rows(
-                visible.len(),
+                visible_len,
                 53.0,
                 |s: &State, i| {
                     s.library
@@ -3866,7 +4026,7 @@ pub fn skills_view(s: &State) -> El {
             .virtual_rows_version(version);
         table = table.child(rows);
     } else {
-        for (pos, &si) in visible.iter().enumerate() {
+        for (pos, &si) in visible_fallback.iter().enumerate() {
             table = table.child(skill_row(s, &k.skills[si], pos));
         }
     }
@@ -3890,9 +4050,38 @@ pub fn skills_view(s: &State) -> El {
                 .color(c(TEXT3))
                 .w_full(),
         );
-    }
-    for (idx, ch) in k.changes.iter().enumerate() {
-        page = page.child(change_card(s, ch, idx));
+    } else {
+        // F8: virtualized change cards — only the mounted window is
+        // built (a long-lived wot accumulates hundreds of changes;
+        // the old all-materialized list built a card per change per
+        // view). Revert actions stay per-row inside `change_card`;
+        // expanded height is measured per key by Rune. The version
+        // carries the fold generation, the expanded-keys sum, and
+        // the length (direct assignments in tests/demo fixtures).
+        let version = (k.changes_gen, k.changes_expanded_fp, k.changes.len() as u64);
+        let cards = col()
+            .key("skills-changes")
+            .w_full()
+            .gap(8.0)
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                k.changes.len(),
+                68.0,
+                |s: &State, i| {
+                    s.library
+                        .skills
+                        .changes
+                        .get(i)
+                        .map(|ch| std::borrow::Cow::Owned(format!("change/{}", ch.id)))
+                        .unwrap_or_else(|| std::borrow::Cow::Borrowed("change-missing"))
+                },
+                |s: &State, i| match s.library.skills.changes.get(i) {
+                    Some(ch) => change_card(s, ch, i),
+                    None => el().key(format!("change-missing/{i}")).h(68.0),
+                },
+            )
+            .virtual_rows_version(version);
+        page = page.child(cards);
     }
 
     page
@@ -4562,6 +4751,56 @@ mod tests {
             r.find("skill-desc/skill-0").is_some(),
             "expanded detail mounted"
         );
+    }
+
+    #[test]
+    fn skills_changes_virtual_rows_mount_bounded_window_at_500() {
+        // F8: the Background-learning list is virtualized — 500
+        // changes mount a bounded window of cards, not 500 cards.
+        let mut s = skills_fixture_state();
+        let bot = s.library.skills.loaded_bot.clone();
+        s.library.skills.changes = (1..=500)
+            .map(|id| SkillChange {
+                id,
+                bot: bot.clone(),
+                name: format!("skill-{id}"),
+                scope: "wot".into(),
+                kind: "update".into(),
+                reverted: false,
+                description: format!("Change {id} description."),
+                body: format!("Change {id} body."),
+                reason: format!("Reason {id}."),
+                diff: String::new(),
+                created_at_ms: 1,
+                source: Some("review".into()),
+            })
+            .collect();
+        s.library.skills.changes_gen = s.library.skills.changes_gen.wrapping_add(1);
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.library.skills.changes.len(), 500);
+        let mounted = r
+            .elements()
+            .iter()
+            .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("change/")))
+            .count();
+        assert!(
+            (1..100).contains(&mounted),
+            "changes window is bounded, got {mounted} of 500"
+        );
+        assert!(r.find("change/1").is_some(), "first change card mounted");
     }
 
     #[test]
