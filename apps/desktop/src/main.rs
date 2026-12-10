@@ -74,6 +74,13 @@ const GREEN_OK: &str = "#3ddc84";
 pub const SWITCH_ON_TRACK: &str = "#5a5a5a";
 pub const SWITCH_ON_TRACK_HOVER: &str = "#616161";
 
+/// Standard pill-button metrics (`pill_button`): the one height / padding /
+/// corner radius every pill-shaped button reads, including full-width
+/// variants (e.g. the routines rail's "+ New routine" footer).
+const PILL_BUTTON_HEIGHT: f32 = 36.0;
+const PILL_BUTTON_PADDING_X: f32 = 18.0;
+const PILL_BUTTON_RADIUS: f32 = 18.0;
+
 /// Relay body measure (Messages A token): the one width both the relay
 /// body's `max_w` and the 3-line clamp budget read.
 const RELAY_BODY_W: f32 = 600.0;
@@ -2702,6 +2709,17 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         list_all(s);
         s.last_list_t = t;
     }
+    // Jobs freshness (~10s): there is no jobs/runs broadcast, so while the
+    // docked rail is open (Chat/Jobs) or the Jobs page is visible, re-list
+    // jobs/runs periodically — a run finishing behind the chat clears its
+    // pulse without a page revisit. Guarded offline: `refresh_now` no-ops
+    // when disconnected (demo seed stays local).
+    if s.connected
+        && t - s.jobs.last_refresh_t >= 10.0
+        && ((s.jobs.rail_open && matches!(s.page, Page::Chat | Page::Jobs)) || s.page == Page::Jobs)
+    {
+        jobs_page::refresh_now(s);
+    }
     let mut drained: Vec<serde_json::Value> = Vec::new();
     if let Ok(mut q) = s.inbox.lock() {
         while let Some(m) = q.pop_front() {
@@ -2789,6 +2807,13 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // seeds demo rows when offline).
     let bot_now = s.display_bot();
     if s.page != s.last_page || bot_now != s.last_page_bot {
+        // Display-bot change (sidebar/centre-pill/draft/session switches
+        // all funnel through `display_bot`): the rail drill belongs to the
+        // previous wot, so reset it before the refetch below. The empty
+        // initial `last_page_bot` is first-poll bookkeeping, not a switch.
+        if !s.last_page_bot.is_empty() && bot_now != s.last_page_bot {
+            jobs_page::reset_rail_selection(s);
+        }
         match s.page {
             Page::Memory => library::memory_on_open(s),
             Page::Skills => library::skills_on_open(s),
@@ -2796,7 +2821,14 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             Page::Jobs => jobs_page::on_open(s),
             Page::Secrets => secrets_page::on_open(s),
             Page::Settings => settings_page::on_open(s),
-            Page::Chat => {}
+            // Bot switch on Chat: the docked rail is scoped to the current
+            // wot, so refetch its jobs/runs for the new wot (Jobs page gets
+            // the same via `on_open` above).
+            Page::Chat => {
+                if s.jobs.rail_open {
+                    jobs_page::refresh_now(s);
+                }
+            }
         }
         s.last_page = s.page;
         s.last_page_bot = bot_now;
@@ -4711,10 +4743,10 @@ fn pill_button(
     el().key(key)
         .role("button")
         .label(label.clone())
-        .h(36.0)
-        .px(18.0)
+        .h(PILL_BUTTON_HEIGHT)
+        .px(PILL_BUTTON_PADDING_X)
         .center()
-        .radius(18.0)
+        .radius(PILL_BUTTON_RADIUS)
         .fill(fill)
         .border(1.0, border)
         .hover_fill(c("#ffffff"))
@@ -4739,6 +4771,8 @@ enum NavIcon {
     Plus,
     Overflow,
     Chevron,
+    /// Monitor/screen: the docked "{Bot}'s computer" rail toggle.
+    Monitor,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5080,6 +5114,71 @@ fn nav_icon(kind: NavIcon, key: &str, colour: &str) -> El {
                     7.0,
                     1.0,
                     std::f32::consts::FRAC_PI_4,
+                    colour,
+                ));
+        }
+        // Monitor: screen outline (top/left/right/bottom bars), stand neck
+        // and base — the reference's "{Bot}'s computer" affordance.
+        NavIcon::Monitor => {
+            s = s
+                .child(ni_bar(
+                    &format!("{key}-top"),
+                    1.0,
+                    1.5,
+                    14.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-left"),
+                    1.0,
+                    1.5,
+                    2.0,
+                    10.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-right"),
+                    13.0,
+                    1.5,
+                    2.0,
+                    10.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-bottom"),
+                    1.0,
+                    9.5,
+                    14.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-neck"),
+                    7.0,
+                    11.5,
+                    2.0,
+                    2.0,
+                    0.5,
+                    0.0,
+                    colour,
+                ))
+                .child(ni_bar(
+                    &format!("{key}-base"),
+                    4.0,
+                    13.5,
+                    8.0,
+                    2.0,
+                    1.0,
+                    0.0,
                     colour,
                 ));
         }
@@ -8892,6 +8991,38 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let mut right_head = row().key("head-right").gap(8.0).center_y();
     let menu_open = s.expanded.contains("header-menu-open");
     let mut menu_slot = el().key("header-menu-slot").w_full().h(0.0);
+    // Docked routines rail toggle: the monitor icon at the chat header's
+    // right (reference "{Bot}'s computer"), also present on the Jobs page.
+    // Same 32px slot/size in both states, left of the overflow button
+    // (which stays pinned at the right edge), so opening never shifts it.
+    if matches!(s.page, Page::Chat | Page::Jobs) {
+        let rail_open = s.jobs.rail_open;
+        right_head = right_head.child(
+            el().key("jobs-rail-toggle")
+                .role("button")
+                .label(if rail_open {
+                    "Close routines".to_string()
+                } else {
+                    "Routines".to_string()
+                })
+                .size(32.0, 32.0)
+                .center()
+                .radius(16.0)
+                .fill(if rail_open { c(SURFACE2) } else { c(SURFACE) })
+                .border(1.0, if rail_open { c(BORDER3) } else { c(BORDER2) })
+                .hover_fill(c(SURFACE2))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(|st: &mut State| jobs_page::toggle_rail(st))
+                .shrink()
+                .child(nav_icon(
+                    NavIcon::Monitor,
+                    "jobs-rail-toggle-icon",
+                    if rail_open { TEXT } else { TEXT2 },
+                )),
+        );
+    }
     if s.page == Page::Chat {
         if let Some(x) = ses {
             if x.status == "paused" {
@@ -9634,7 +9765,12 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         main = main.child(zone);
     }
 
-    // Root: sidebar | divider | main (+ wot-admin modal overlay when open).
+    // Root: sidebar | divider | main | divider | docked rail (when open).
+    // The rail is an in-flow third column (300px), never an overlay: Chat
+    // transcript/composer narrow into the middle column and stay usable,
+    // the centre pill re-centres within that column, and the Jobs table
+    // squeezes beside it — its Actions are narrowed to, never covered.
+    // Closed, the row is exactly sidebar | divider | main as before.
     let mut root = row()
         .key("root")
         .w_full()
@@ -9643,6 +9779,17 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .child(side)
         .child(el().key("divider").w(1.0).h_full().fill(c(BORDER)))
         .child(main);
+    if s.jobs.rail_open && matches!(s.page, Page::Chat | Page::Jobs) {
+        root = root
+            .child(
+                el().key("jobs-rail-divider")
+                    .w(1.0)
+                    .h_full()
+                    .fill(c(BORDER))
+                    .shrink(),
+            )
+            .child(jobs_page::rail_panel(s));
+    }
     if s.wot_admin.open {
         root = root.child(
             el().key("modal-overlay")
@@ -9729,6 +9876,28 @@ fn main() {
             ("skills", |s: &mut State| s.page = Page::Skills),
             ("mcp", |s: &mut State| s.page = Page::Mcp),
             ("jobs", |s: &mut State| s.page = Page::Jobs),
+            // Jobs winner (docked rail): rail preset open at each drill
+            // level over the demo Chat column / Jobs table.
+            ("jobs-win-chat", |s: &mut State| {
+                s.page = Page::Chat;
+                jobs_page::show_rail_scene(s, 1, None, None);
+            }),
+            ("jobs-win-runs", |s: &mut State| {
+                s.page = Page::Chat;
+                jobs_page::show_rail_scene(s, 2, Some("j1"), None);
+            }),
+            ("jobs-win-agent", |s: &mut State| {
+                s.page = Page::Chat;
+                jobs_page::show_rail_scene(s, 3, Some("j1"), Some("r3"));
+            }),
+            ("jobs-win-script", |s: &mut State| {
+                s.page = Page::Chat;
+                jobs_page::show_rail_scene(s, 3, Some("j2"), Some("r2"));
+            }),
+            ("jobs-win-jobs", |s: &mut State| {
+                s.page = Page::Jobs;
+                jobs_page::show_rail_scene(s, 1, None, None);
+            }),
             ("secrets", |s: &mut State| s.page = Page::Secrets),
             ("persona", |s: &mut State| {
                 wot_admin::open_edit(s, "launch-bot")
@@ -11614,6 +11783,343 @@ mod tests {
             menu[0] + menu[2] <= overflow[0] || menu[1] >= overflow[1] + overflow[3],
             "menu does not cover overflow button: menu {menu:?} overflow {overflow:?}"
         );
+    }
+
+    fn jobs_rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.rect)
+            .unwrap_or_else(|| panic!("element {key} present"))
+    }
+
+    fn jobs_centre_x(rect: [f32; 4]) -> f32 {
+        rect[0] + rect[2] / 2.0
+    }
+
+    fn jobs_click(r: &mut Runtime<State>, key: &str) {
+        let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        // Let the docked column's relayout settle (the flex allocation
+        // lands at once, content re-measures over the next frames).
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn docked_rail_narrows_chat_column_and_close_restores_layout() {
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("jobs-rail").is_none(), "rail closed at start");
+        assert!(!r.state.jobs.rail_open, "rail state closed by default");
+        let sidebar_closed = jobs_rect_of(&r, "sidebar");
+        // Main-pane column bounds are derived from the allocated row
+        // (sidebar + 1px divider .. window/rail edge): the kit reports a
+        // grow child's rect at its measured content width, not its flex
+        // allocation, so allocation is what the sibling rects prove.
+        let main_left = sidebar_closed[0] + sidebar_closed[2] + 1.0;
+        let main_closed_centre = (main_left + 1280.0) / 2.0;
+        let composer_closed = jobs_rect_of(&r, "composer-bar");
+        // Closed: the composer centres on the (full) main pane.
+        assert!(
+            (jobs_centre_x(composer_closed) - main_closed_centre).abs() < 2.0,
+            "closed composer centred in main: composer {composer_closed:?} centre {main_closed_centre}"
+        );
+        // Open via the real chat-header monitor toggle.
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert!(r.state.jobs.rail_open, "toggle opens the rail");
+        let rail = jobs_rect_of(&r, "jobs-rail");
+        // Allocated main column: sidebar+divider .. rail-divider.
+        let main_open_right = rail[0] - 1.0;
+        let main_open_centre = (main_left + main_open_right) / 2.0;
+        let sidebar_open = jobs_rect_of(&r, "sidebar");
+        let composer_open = jobs_rect_of(&r, "composer-bar");
+        let pill_open = jobs_rect_of(&r, "centre-bot-pill");
+        let stream_open = jobs_rect_of(&r, "stream-wrap");
+        // Docked third column: 300px, right edge on the window edge, a 1px
+        // divider between main and rail; sidebar untouched.
+        assert!((rail[2] - 300.0).abs() < 1.0, "rail width 300: {rail:?}");
+        assert!(
+            (rail[0] + rail[2] - 1280.0).abs() < 1.0,
+            "rail right edge on window edge: {rail:?}"
+        );
+        assert!(
+            (rail[0] - main_open_right - 1.0).abs() < 1.5,
+            "divider between main and rail: main right {main_open_right} rail {rail:?}"
+        );
+        assert_eq!(sidebar_open, sidebar_closed, "sidebar unmoved");
+        // Chat column narrowed into the middle: composer and transcript
+        // sit wholly inside the (smaller) main pane and re-centre on it.
+        assert!(
+            composer_open[0] >= main_left - 0.5
+                && composer_open[0] + composer_open[2] <= main_open_right + 0.5,
+            "composer inside chat column: composer {composer_open:?} column {main_left}..{main_open_right}"
+        );
+        assert!(
+            (jobs_centre_x(composer_open) - main_open_centre).abs() < 2.0,
+            "open composer centred in narrowed main: composer {composer_open:?} centre {main_open_centre}"
+        );
+        assert!(
+            (jobs_centre_x(pill_open) - main_open_centre).abs() < 2.0,
+            "centre pill centred in narrowed main: pill {pill_open:?} centre {main_open_centre}"
+        );
+        assert!(
+            stream_open[0] >= main_left - 0.5
+                && stream_open[0] + stream_open[2] <= main_open_right + 0.5,
+            "transcript inside chat column: stream {stream_open:?} column {main_left}..{main_open_right}"
+        );
+        // The column really narrowed (composer centre moved left ~150px).
+        assert!(
+            jobs_centre_x(composer_closed) - jobs_centre_x(composer_open) > 100.0,
+            "composer shifted left into middle column"
+        );
+        // L1 reference anatomy is mounted.
+        assert!(r.find("jobs-rail-preview").is_some(), "preview card");
+        assert!(r.find("jobs-rail-job/j1").is_some(), "routines rows");
+        assert!(r.find("jobs-rail-new").is_some(), "+ New routine footer");
+        // Footer pill carries the standard pill-button height token (the
+        // same metrics `pill_button` reads), not a one-off size.
+        let new_btn = jobs_rect_of(&r, "jobs-rail-new");
+        assert!(
+            (new_btn[3] - PILL_BUTTON_HEIGHT).abs() < 1.0,
+            "+ New routine height is the standard pill height: {new_btn:?}"
+        );
+        // X in the rail header closes it and layout returns to today's main.
+        jobs_click(&mut r, "jobs-rail-close");
+        assert!(!r.state.jobs.rail_open, "X closes the rail");
+        r.frame(1.0 / 60.0);
+        assert!(r.find("jobs-rail").is_none(), "rail unmounted when closed");
+        let composer_back = jobs_rect_of(&r, "composer-bar");
+        assert!(
+            (composer_back[0] - composer_closed[0]).abs() < 2.0
+                && (composer_back[2] - composer_closed[2]).abs() < 2.0,
+            "composer restored to closed layout: {composer_back:?} vs {composer_closed:?}"
+        );
+        assert!(
+            (jobs_centre_x(composer_back) - main_closed_centre).abs() < 2.0,
+            "composer centre = main-pane centre when closed"
+        );
+    }
+
+    #[test]
+    fn docked_rail_on_jobs_page_keeps_table_actions_visible() {
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        r.state.page = Page::Jobs;
+        jobs_page::show_rail_scene(&mut r.state, 1, None, None);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.state.jobs.rail_open && r.state.page == Page::Jobs);
+        let rail = jobs_rect_of(&r, "jobs-rail");
+        let sidebar = jobs_rect_of(&r, "sidebar");
+        // Allocated main column (see the Chat docked test): sidebar+divider
+        // .. rail-divider. The table squeezes inside it; Actions are
+        // narrowed to, never covered by the rail.
+        let main_left = sidebar[0] + sidebar[2] + 1.0;
+        let main_right = rail[0] - 1.0;
+        let table = jobs_rect_of(&r, "jobs-table");
+        let actions = jobs_rect_of(&r, "jobs-row-actions/j1");
+        let actions2 = jobs_rect_of(&r, "jobs-row-actions/j2");
+        assert!((rail[2] - 300.0).abs() < 1.0, "rail width 300: {rail:?}");
+        assert!(
+            (rail[0] - main_right - 1.0).abs() < 1.5,
+            "rail docked after main, not over it: main right {main_right} rail {rail:?}"
+        );
+        for (label, a) in [("j1", actions), ("j2", actions2)] {
+            assert!(
+                a[0] + a[2] <= main_right + 0.5,
+                "{label} Actions inside main pane: {a:?} main right {main_right}"
+            );
+            assert!(
+                a[0] + a[2] < rail[0] - 0.5,
+                "{label} Actions not covered by rail: {a:?} rail {rail:?}"
+            );
+            assert!(
+                a[0] >= main_left - 0.5,
+                "{label} Actions start inside main pane: {a:?}"
+            );
+        }
+        assert!(
+            table[0] + table[2] <= main_right + 0.5,
+            "table inside main pane: {table:?} main right {main_right}"
+        );
+    }
+
+    #[test]
+    fn rail_row_clicks_drill_l1_l2_l3_and_back() {
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert_eq!(r.state.jobs.rail_level, 1);
+        assert!(r.find("jobs-rail-preview").is_some(), "preview card at L1");
+        assert!(r.find("jobs-rail-running/r1").is_some(), "running pinned");
+        // L1 -> L2 (agent job) -> L3 (agent run: report + Open transcript).
+        jobs_click(&mut r, "jobs-rail-job/j1");
+        assert_eq!(r.state.jobs.rail_level, 2, "job row drills to runs");
+        assert!(r.find("jobs-rail-run/r3").is_some(), "runs listed");
+        jobs_click(&mut r, "jobs-rail-run/r3");
+        assert_eq!(r.state.jobs.rail_level, 3, "run row drills to detail");
+        assert!(
+            r.find("jobs-rail-open-transcript").is_some(),
+            "agent L3 has Open transcript"
+        );
+        assert!(r.find("jobs-rail-report").is_some(), "agent report shown");
+        // Back out to L1, then the script path L1 -> L2 -> L3.
+        jobs_click(&mut r, "jobs-rail-back-runs");
+        assert_eq!(r.state.jobs.rail_level, 2);
+        jobs_click(&mut r, "jobs-rail-back-routines");
+        assert_eq!(r.state.jobs.rail_level, 1);
+        jobs_click(&mut r, "jobs-rail-job/j2");
+        assert_eq!(r.state.jobs.rail_level, 2);
+        jobs_click(&mut r, "jobs-rail-run/r2");
+        assert_eq!(r.state.jobs.rail_level, 3);
+        assert!(r.find("jobs-rail-script-block").is_some(), "script shown");
+        assert!(r.find("jobs-rail-output").is_some(), "output shown");
+        assert!(r.find("jobs-rail-copy/r2").is_some(), "real Copy present");
+    }
+
+    #[test]
+    fn rail_l3_cancel_only_for_runs_with_a_session() {
+        // Preset before the first frame (like the demo scenes): external
+        // state mutation alone does not force a Runtime rebuild.
+        // Agent run r1 is running and has a transcript session: Cancel and
+        // Open transcript both offered.
+        let mut r = rt();
+        jobs_page::show_rail_scene(&mut r.state, 3, Some("j1"), Some("r1"));
+        r.frame(0.0);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("jobs-rail-cancel/r1").is_some(),
+            "running agent run offers Cancel"
+        );
+        assert!(r.find("jobs-rail-open-transcript").is_some());
+        // Script run r2 (no session), forced running: backend CancelRun
+        // always fails for script runs, so no Cancel anywhere — not in
+        // L3, and the L1 preview action is View run only.
+        let mut r = rt();
+        jobs_page::show_rail_scene(&mut r.state, 3, Some("j2"), Some("r2"));
+        if let Some(run) = r.state.jobs.runs.iter_mut().find(|x| x.id == "r2") {
+            run.status = "running".to_string();
+            run.finished_ms = None;
+        }
+        r.frame(0.0);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("jobs-rail-cancel/r2").is_none(),
+            "no Cancel for a running script run at L3"
+        );
+        assert!(r.find("jobs-rail-script-block").is_some(), "script shown");
+        assert!(r.find("jobs-rail-output").is_some(), "output shown");
+        // Same script run at L1: preview offers View run, never Cancel.
+        let mut r = rt();
+        jobs_page::show_rail_scene(&mut r.state, 1, None, None);
+        if let Some(run) = r.state.jobs.runs.iter_mut().find(|x| x.id == "r2") {
+            run.status = "running".to_string();
+            run.finished_ms = None;
+        }
+        if let Some(run) = r.state.jobs.runs.iter_mut().find(|x| x.id == "r1") {
+            run.status = "succeeded".to_string();
+        }
+        r.frame(0.0);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("jobs-rail-preview").is_some(), "preview card");
+        assert!(
+            r.find("jobs-rail-cancel/r2").is_none(),
+            "no Cancel for a script run at L1/preview"
+        );
+    }
+
+    #[test]
+    fn bot_switch_resets_rail_selection() {
+        let mut r = rt();
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        jobs_page::show_rail_scene(&mut r.state, 3, Some("j1"), Some("r3"));
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.jobs.rail_level, 3);
+        assert_eq!(r.state.jobs.selected_job.as_deref(), Some("j1"));
+        // Real sidebar bot switch: poll sees the display-bot change and
+        // resets the drill before refetching for the new wot.
+        jobs_click(&mut r, "botrow/data-bot");
+        assert_eq!(r.state.draft_bot, "data-bot");
+        assert_eq!(r.state.jobs.selected_job, None, "job selection cleared");
+        assert_eq!(r.state.jobs.selected_run, None, "run selection cleared");
+        assert_eq!(r.state.jobs.rail_level, 1, "drill back at routines");
+        assert!(r.state.jobs.rail_open, "rail itself stays open");
+        assert!(
+            r.find("jobs-rail-l1").is_some(),
+            "rail renders the new wot's routines level"
+        );
+    }
+
+    #[test]
+    fn jobs_table_actions_stay_in_main_at_900px_with_rail_open() {
+        // Minimum window (900x600) with the docked rail open: sidebar 260 +
+        // main + divider + rail 300 leaves a ~338px main column. Every
+        // row's Actions (Run/Pause/Delete pills) must stay inside it —
+        // columns squeeze/truncate, Actions are never covered or hidden.
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut r = Runtime::new(demo_state(), view, (900.0, 600.0), env);
+        r.poll = Some(poll);
+        r.state.page = Page::Jobs;
+        jobs_page::show_rail_scene(&mut r.state, 1, None, None);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        let rail = jobs_rect_of(&r, "jobs-rail");
+        let sidebar = jobs_rect_of(&r, "sidebar");
+        let main_left = sidebar[0] + sidebar[2] + 1.0;
+        let main_right = rail[0] - 1.0;
+        assert!((rail[2] - 300.0).abs() < 1.0, "rail stays 300px: {rail:?}");
+        assert!(
+            (rail[0] + rail[2] - 900.0).abs() < 1.0,
+            "rail right edge on 900px window edge: {rail:?}"
+        );
+        for jid in ["j1", "j2", "j3", "j4"] {
+            for key in [
+                format!("jobs-row-actions/{jid}"),
+                format!("jobs-row-run/{jid}"),
+                format!("jobs-row-toggle/{jid}"),
+                format!("jobs-row-delete/{jid}"),
+            ] {
+                let a = jobs_rect_of(&r, &key);
+                assert!(
+                    a[0] >= main_left - 0.5 && a[0] + a[2] <= main_right + 0.5,
+                    "{key} inside main column {main_left}..{main_right}: {a:?}"
+                );
+            }
+            let table = jobs_rect_of(&r, "jobs-table");
+            assert!(
+                table[0] + table[2] <= main_right + 0.5,
+                "table inside main column {main_left}..{main_right}: {table:?}"
+            );
+        }
     }
 
     #[test]
