@@ -426,6 +426,15 @@ pub struct PendingApproval {
     /// Defaults false so approvals logged by older daemons parse uninferred.
     #[serde(default)]
     pub session_approvable: bool,
+    /// Display-only label for what "For session" would cover, derived
+    /// server-side from (tool, args) at decision time (e.g. `cargo test`,
+    /// a write's parent directory, `POST api.example.com`, an exact
+    /// interpreter command). Clients must never send it back or trust it
+    /// for matching — the daemon recomputes the pattern key itself.
+    /// `None` when the call is not session-approvable or no pattern can be
+    /// derived; older daemons' approvals parse as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_pattern: Option<String>,
 }
 
 /// One OpenCode Go rate-limit window (`GET /v1/usage`): `key` is
@@ -532,6 +541,11 @@ pub enum PauseReason {
     NeedsApproval {
         detail: String,
     },
+    /// The guardian blocked three calls in a row within one run; the run
+    /// stops instead of letting the model keep probing for a way through.
+    GuardianDenied {
+        detail: String,
+    },
     User,
 }
 
@@ -605,8 +619,11 @@ pub enum SessionEvent {
         id: String,
         stored: bool,
     },
-    /// The guardian reviewed a call that uses an autonomous secret. Kept for audit and shown in
-    /// the chat: `allowed` (it ran), `blocked` (it did not), or `asked` (the user was consulted).
+    /// The guardian reviewed a call (an autonomous-secret use, an unattended
+    /// risky call, or an `Other` call in attended auto mode). Kept for audit
+    /// and shown in the chat: `allowed` (it ran), `blocked` (it did not),
+    /// `asked` (the user was consulted), or `timed_out` (the guardian did not
+    /// answer in time; gated exactly like `asked`).
     GuardianReview {
         call: ToolCallId,
         verdict: String,
@@ -760,15 +777,44 @@ mod tests {
         )
         .unwrap();
         assert!(!old.session_approvable);
+        assert_eq!(old.session_pattern, None);
         let mut stamped = old.clone();
         stamped.session_approvable = true;
+        stamped.session_pattern = Some("cargo test".into());
         let json = serde_json::to_string(&stamped).unwrap();
         assert!(
             json.contains(r#""session_approvable":true"#),
             "json: {json}"
         );
+        assert!(
+            json.contains(r#""session_pattern":"cargo test"#),
+            "json: {json}"
+        );
         let back: PendingApproval = serde_json::from_str(&json).unwrap();
         assert_eq!(back, stamped);
+        // `None` stays off the wire so older clients see exactly what they did.
+        let mut bare = stamped.clone();
+        bare.session_pattern = None;
+        let json = serde_json::to_string(&bare).unwrap();
+        assert!(!json.contains("session_pattern"), "json: {json}");
+        assert_eq!(
+            serde_json::from_str::<PendingApproval>(&json).unwrap(),
+            bare
+        );
+    }
+
+    #[test]
+    fn guardian_denied_pause_reason_roundtrips() {
+        let ev = SessionEvent::Paused {
+            reason: PauseReason::GuardianDenied {
+                detail: "the guardian blocked 3 calls in a row".into(),
+            },
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains(r#""kind":"guardian_denied""#), "json: {json}");
+        assert!(json.contains("blocked 3 calls"), "json: {json}");
+        let back: SessionEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ev);
     }
 
     #[test]
