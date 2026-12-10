@@ -388,7 +388,25 @@ impl Store {
             .map(SessionId))
     }
 
+    /// The wot's main (user-visible) session: the newest ordinary session —
+    /// no kind (not a quick chat or a sub/job run) and no origin (not a
+    /// legacy peer session another wot opened). Bot-to-bot deliveries land
+    /// here so the user can open the chat they already see (and approve).
+    pub fn find_main_session(&self, bot: &BotId) -> Result<Option<SessionId>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id FROM sessions WHERE bot = ?1 AND kind IS NULL AND origin IS NULL ORDER BY updated_ms DESC, id DESC LIMIT 1",
+                params![bot.0],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(SessionId))
+    }
+
     /// The session `bot` already has with `origin` as its sender, if any.
+    /// Legacy peer sessions from before bot-to-bot deliveries moved to the
+    /// target's main session; routing no longer creates or reuses these.
     pub fn find_peer_session(&self, bot: &BotId, origin: &SessionId) -> Result<Option<SessionId>> {
         Ok(self
             .conn()
@@ -625,6 +643,56 @@ mod tests {
         assert!(s.delete_session(&empty).unwrap());
         assert!(!s.delete_session(&empty).unwrap());
         assert!(s.snapshot(&empty).is_err());
+    }
+
+    #[test]
+    fn find_main_session_ignores_chats_runs_and_peer_origins_and_picks_newest() {
+        let s = Store::open_in_memory().unwrap();
+        let other = BotId("other".into());
+
+        // None -> the caller creates a main, which then is found.
+        assert_eq!(s.find_main_session(&bot()).unwrap(), None);
+
+        // Everything that is not a main: a quick chat, sub/job runs, and a
+        // peer session another wot opened (origin set).
+        let chat = s
+            .create_chat_session(&bot(), Path::new("/data/chats"))
+            .unwrap();
+        let sub = s.create_session(&bot(), None).unwrap();
+        s.set_session_kind(&sub, "sub").unwrap();
+        let job = s.create_session(&bot(), None).unwrap();
+        s.set_session_kind(&job, "job").unwrap();
+        let sender = s.create_session(&other, None).unwrap();
+        let peer = s.create_session_from(&bot(), None, Some(&sender)).unwrap();
+        let _ = (chat, sub, job, peer);
+        assert_eq!(
+            s.find_main_session(&bot()).unwrap(),
+            None,
+            "chats, runs and peer-origin sessions are not mains"
+        );
+
+        let main = s.create_session(&bot(), None).unwrap();
+        assert_eq!(s.find_main_session(&bot()).unwrap(), Some(main.clone()));
+
+        // Newest updated wins (stamps set directly: creation order can land
+        // in the same millisecond).
+        let newer = s.create_session(&bot(), None).unwrap();
+        {
+            let conn = s.conn();
+            conn.execute(
+                "UPDATE sessions SET updated_ms = 100 WHERE id = ?1",
+                params![main.0],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sessions SET updated_ms = 200 WHERE id = ?1",
+                params![newer.0],
+            )
+            .unwrap();
+        }
+        assert_eq!(s.find_main_session(&bot()).unwrap(), Some(newer));
+        // Another wot's main is its own.
+        assert_eq!(s.find_main_session(&other).unwrap(), Some(sender));
     }
 
     #[test]

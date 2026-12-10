@@ -205,6 +205,10 @@ pub struct Daemon {
     pub(crate) running: Mutex<HashMap<SessionId, CancellationToken>>,
     /// Per-turn options of queued messages (in memory; a restart falls back to the defaults).
     queue_options: Mutex<HashMap<(SessionId, String), TurnOptions>>,
+    /// Hop count of queued bot-to-bot messages, beside `queue_options`:
+    /// restored as the session's hop when the message drains, so a queued
+    /// hop still counts toward `MAX_HOPS`. Human messages have no entry.
+    queue_hops: Mutex<HashMap<(SessionId, String), u32>>,
     /// Queued message that must run next, set by "send immediately" while the turn is stopping.
     urgent: Mutex<HashMap<SessionId, String>>,
     /// Last OpenCode Go usage fetch and when it landed (`Op::GetGoUsage`
@@ -339,6 +343,7 @@ impl Daemon {
             precompact: wot_core::compact::PreCache::default(),
             running: Mutex::new(HashMap::new()),
             queue_options: Mutex::new(HashMap::new()),
+            queue_hops: Mutex::new(HashMap::new()),
             urgent: Mutex::new(HashMap::new()),
             go_usage_cache: Mutex::new(None),
             shutdown: CancellationToken::new(),
@@ -653,6 +658,10 @@ impl Daemon {
                 self.queue_options
                     .lock()
                     .expect("queue options poisoned")
+                    .remove(&(session.clone(), id.clone()));
+                self.queue_hops
+                    .lock()
+                    .expect("queue hops poisoned")
                     .remove(&(session.clone(), id.clone()));
                 if self.queued(&session)?.iter().any(|q| q.id == id) {
                     self.journal
@@ -1782,12 +1791,18 @@ impl Daemon {
         let Some(next) = next else {
             return;
         };
+        let queued_key = (session.clone(), next.id.clone());
         let options = self
             .queue_options
             .lock()
             .expect("queue options poisoned")
-            .remove(&(session.clone(), next.id.clone()))
+            .remove(&queued_key)
             .unwrap_or_default();
+        let queued_hop = self
+            .queue_hops
+            .lock()
+            .expect("queue hops poisoned")
+            .remove(&queued_key);
         let prepared = self
             .llm
             .backend()
@@ -1796,6 +1811,17 @@ impl Daemon {
         let (backend, cfg) = match prepared {
             Ok(p) => p,
             Err(e) => {
+                // Nothing was dequeued: put the per-message state back.
+                self.queue_options
+                    .lock()
+                    .expect("queue options poisoned")
+                    .insert(queued_key.clone(), options);
+                if let Some(hop) = queued_hop {
+                    self.queue_hops
+                        .lock()
+                        .expect("queue hops poisoned")
+                        .insert(queued_key, hop);
+                }
                 tracing::warn!(%session, error = %e.message, "queued message stays queued");
                 return;
             }
@@ -1808,7 +1834,18 @@ impl Daemon {
             },
             None,
         );
-        self.hops.lock().expect("hops poisoned").remove(session);
+        // A queued bot message keeps its hop count; a human message resets it.
+        match queued_hop {
+            Some(hop) => {
+                self.hops
+                    .lock()
+                    .expect("hops poisoned")
+                    .insert(session.clone(), hop);
+            }
+            None => {
+                self.hops.lock().expect("hops poisoned").remove(session);
+            }
+        }
         let work = Work::Send {
             text: next.text.clone(),
             key: next.id.clone(),
@@ -1817,7 +1854,17 @@ impl Daemon {
             .spawn_turn(session.clone(), work, backend, cfg)
             .is_err()
         {
-            // Another turn took the slot first: put the message back.
+            // Another turn took the slot first: put the message back, hop included.
+            self.queue_options
+                .lock()
+                .expect("queue options poisoned")
+                .insert(queued_key.clone(), options);
+            if let Some(hop) = queued_hop {
+                self.queue_hops
+                    .lock()
+                    .expect("queue hops poisoned")
+                    .insert(queued_key, hop);
+            }
             let _ = self.journal.append(
                 session,
                 &SessionEvent::MessageQueued {
@@ -1950,7 +1997,48 @@ impl Daemon {
         self.compose_prompt(bot, session, &format!("# You are @{bot}"), &body)
     }
 
-    /// Hand `body` from session `from` to wot `to`, starting a turn there.
+    /// Queue a bot-to-bot delivery behind the target's current turn, keeping its hop
+    /// count beside `queue_options` so `drain_queue` restores it instead of resetting
+    /// the chain like a human message. The queue starts only once nothing is running
+    /// and the session is neither paused nor awaiting approval — those stay queued
+    /// until the user resumes or answers.
+    fn enqueue_bot_message(
+        self: &Arc<Self>,
+        target: &SessionId,
+        text: String,
+        key: String,
+        hop: u32,
+    ) -> Result<(), OpError> {
+        self.queue_hops
+            .lock()
+            .expect("queue hops poisoned")
+            .insert((target.clone(), key.clone()), hop);
+        self.journal
+            .append(target, &SessionEvent::MessageQueued { id: key, text }, None)
+            .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
+        // The turn may have ended while we were queueing; then nothing else would start it.
+        let running = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .contains_key(target);
+        let waiting_on_user = self
+            .journal
+            .store()
+            .snapshot(target)
+            .is_ok_and(|(snap, _)| {
+                !snap.pending_approvals.is_empty()
+                    || snap.status == SessionStatus::AwaitingApproval
+                    || snap.status == SessionStatus::Paused
+            });
+        if !running && !waiting_on_user {
+            self.drain_queue(target, false);
+        }
+        Ok(())
+    }
+
+    /// Hand `body` from session `from` to wot `to`, starting a turn there (or queueing
+    /// behind its current turn — see `enqueue_bot_message`).
     fn deliver(
         self: &Arc<Self>,
         from: &SessionId,
@@ -1984,8 +2072,13 @@ impl Daemon {
             ));
         }
 
-        // Replying to whoever opened our session goes back to that session; otherwise reuse the
-        // session this sender already has with the target, or open a new one.
+        // Replying to whoever opened our session goes back to that session. Otherwise deliver
+        // into the target's main (user-visible) session — creating one (origin-less, so it
+        // *is* the main) when the target has none — so a turn that needs approval waits where
+        // the user can see and answer it, not in a hidden per-sender peer session.
+        // Trade-off: replies from that main then go to the sender bot's main, not back into a
+        // quick chat the exchange started in; reply-to-origin applies only when the origin
+        // session's bot is the target (e.g. a legacy peer session replying to its opener).
         let store = self.journal.store();
         let origin = store.session_origin(from)?;
         let reply_target = match origin {
@@ -1994,25 +2087,53 @@ impl Daemon {
         };
         let target = match reply_target {
             Some(t) => t,
-            None => match store.find_peer_session(to, from)? {
+            None => match store.find_main_session(to)? {
                 Some(t) => t,
                 None => {
                     let dir = self.bots.dir(&to.0);
-                    store.create_session_from(to, Some(&dir.to_string_lossy()), Some(from))?
+                    store.create_session_from(to, Some(&dir.to_string_lossy()), None)?
                 }
             },
         };
 
         let cfg = self.turn_config(&target, &TurnOptions::default())?;
+        let text = format!("From @{from_bot}: {body}");
+        let key = TurnId::new().to_string();
+        // Never interrupt and never drop: while the target is running, has messages
+        // queued, is paused, or is awaiting approval, the delivery waits in its queue.
+        let (snapshot, _) = store.snapshot(&target)?;
+        let blocked = self
+            .running
+            .lock()
+            .expect("running map poisoned")
+            .contains_key(&target)
+            || !snapshot.queue.is_empty()
+            || !snapshot.pending_approvals.is_empty()
+            || snapshot.status == SessionStatus::AwaitingApproval
+            || snapshot.status == SessionStatus::Paused;
+        if blocked {
+            self.enqueue_bot_message(&target, text, key, hop)?;
+            return Ok(target);
+        }
         self.hops
             .lock()
             .expect("hops poisoned")
             .insert(target.clone(), hop);
-        let text = format!("From @{from_bot}: {body}");
-        let key = TurnId::new().to_string();
-        if let Err(e) = self.spawn_turn(target.clone(), Work::Send { text, key }, backend, cfg) {
+        if self
+            .spawn_turn(
+                target.clone(),
+                Work::Send {
+                    text: text.clone(),
+                    key: key.clone(),
+                },
+                backend,
+                cfg,
+            )
+            .is_err()
+        {
+            // Another turn took the slot first: queue the delivery instead of dropping it.
             self.hops.lock().expect("hops poisoned").remove(&target);
-            return Err(e);
+            self.enqueue_bot_message(&target, text, key, hop)?;
         }
         Ok(target)
     }
