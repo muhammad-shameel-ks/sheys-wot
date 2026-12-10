@@ -100,8 +100,29 @@ pub fn classify_usage(status: u16, body: &str) -> Result<UsageReport, KeyCheckEr
     }
 }
 
+/// One model as advertised by `GET /v1/models`: id plus the per-model
+/// reasoning-effort ladder (`capabilities.reasoning.effort`, wire strings
+/// verbatim), whether reasoning is supported at all, and the context window
+/// (`limit.context`) when the provider reports one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModelInfo {
+    pub id: String,
+    pub efforts: Vec<String>,
+    pub reasoning: bool,
+    pub context: Option<u64>,
+}
+
 /// `GET /v1/models`, tolerant of the common response shapes.
 pub async fn list_models(root: &str, key: &str) -> Result<Vec<String>, LlmError> {
+    Ok(list_models_detailed(root, key)
+        .await?
+        .into_iter()
+        .map(|m| m.id)
+        .collect())
+}
+
+/// `GET /v1/models` with each model's advertised capabilities.
+pub async fn list_models_detailed(root: &str, key: &str) -> Result<Vec<ModelInfo>, LlmError> {
     let resp = client()
         .get(format!("{root}/v1/models"))
         .header(AUTHORIZATION, format!("Bearer {key}"))
@@ -116,10 +137,17 @@ pub async fn list_models(root: &str, key: &str) -> Result<Vec<String>, LlmError>
             body: body.chars().take(300).collect(),
         });
     }
-    Ok(parse_models(&body))
+    Ok(parse_models_detailed(&body))
 }
 
 pub fn parse_models(body: &str) -> Vec<String> {
+    parse_models_detailed(body)
+        .into_iter()
+        .map(|m| m.id)
+        .collect()
+}
+
+pub fn parse_models_detailed(body: &str) -> Vec<ModelInfo> {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let list = v
         .get("data")
@@ -128,16 +156,45 @@ pub fn parse_models(body: &str) -> Vec<String> {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let mut ids: Vec<String> = list
+    let mut out: Vec<ModelInfo> = list
         .iter()
         .filter_map(|m| match m {
-            Value::String(s) => Some(s.clone()),
-            other => other.get("id").and_then(Value::as_str).map(str::to_owned),
+            Value::String(s) => Some(ModelInfo {
+                id: s.clone(),
+                ..Default::default()
+            }),
+            other => {
+                let id = other.get("id").and_then(Value::as_str)?;
+                let reasoning_obj = other.get("capabilities").and_then(|c| c.get("reasoning"));
+                let reasoning = reasoning_obj
+                    .and_then(|r| r.get("supported"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let efforts: Vec<String> = reasoning_obj
+                    .and_then(|r| r.get("effort"))
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|e| e.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let context = other
+                    .get("limit")
+                    .and_then(|l| l.get("context"))
+                    .and_then(Value::as_u64);
+                Some(ModelInfo {
+                    id: id.to_owned(),
+                    efforts,
+                    reasoning,
+                    context,
+                })
+            }
         })
         .collect();
-    ids.sort();
-    ids.dedup();
-    ids
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out.dedup_by(|a, b| a.id == b.id);
+    out
 }
 
 #[cfg(test)]
@@ -185,5 +242,56 @@ mod tests {
         assert_eq!(parse_models(r#"["x","y"]"#), ["x", "y"]);
         assert_eq!(parse_models(r#"{"models":[{"id":"m"}]}"#), ["m"]);
         assert!(parse_models("garbage").is_empty());
+    }
+
+    #[test]
+    fn parses_detailed_model_capabilities() {
+        // Shapes verified live against https://opencode.ai/inference/go/v1/models.
+        let body = r#"{"object":"list","data":[
+            {"id":"deepseek-v4.1-flash","capabilities":{"reasoning":{"supported":true,"effort":["low","high","max"]}},"limit":{"context":1000000,"output":384000}},
+            {"id":"deepseek-v4-pro","capabilities":{"reasoning":{"supported":true,"effort":["high","max"]}},"limit":{"context":1000000}},
+            {"id":"kimi-k3","capabilities":{"reasoning":{"supported":true,"effort":["max"]}},"limit":{"context":1048576}},
+            {"id":"toggle-model","capabilities":{"reasoning":{"supported":true}},"limit":{"context":200000}},
+            {"id":"text-embedding-3-small","capabilities":{"reasoning":{"supported":false}},"limit":{"context":8192}},
+            "plain-string-id"
+        ]}"#;
+        let models = parse_models_detailed(body);
+        let by_id = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+
+        let flash = by_id("deepseek-v4.1-flash");
+        assert_eq!(flash.efforts, ["low", "high", "max"]);
+        assert!(flash.reasoning);
+        assert_eq!(flash.context, Some(1_000_000));
+
+        let pro = by_id("deepseek-v4-pro");
+        assert_eq!(pro.efforts, ["high", "max"]);
+        assert!(pro.reasoning);
+
+        let kimi = by_id("kimi-k3");
+        assert_eq!(kimi.efforts, ["max"]);
+        assert!(kimi.reasoning);
+
+        // Toggle-only reasoning: supported, no effort list.
+        let toggle = by_id("toggle-model");
+        assert!(toggle.reasoning);
+        assert!(toggle.efforts.is_empty());
+
+        // Embedding: reasoning unsupported.
+        let emb = by_id("text-embedding-3-small");
+        assert!(!emb.reasoning);
+        assert!(emb.efforts.is_empty());
+
+        // String-id entries still tolerated, with defaults.
+        let plain = by_id("plain-string-id");
+        assert!(!plain.reasoning);
+        assert!(plain.efforts.is_empty());
+        assert_eq!(plain.context, None);
+
+        // Sorted ids, and list_models (ids only) still works on top.
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, parse_models(body));
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(ids, sorted);
     }
 }
