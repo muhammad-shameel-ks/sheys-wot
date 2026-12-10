@@ -289,6 +289,13 @@ struct State {
     /// Chat-row delete confirm arm (SB-B2): the session id whose delete
     /// slot is armed to "Sure?" after a first press; `None` = no arm.
     confirm_delete: Option<String>,
+    /// Deferred chat deletes (SB-C2): session id → poll-clock deadline.
+    /// A confirmed delete hides the row locally at once and parks the id
+    /// here; the real `delete_chat` op goes out only when `poll` flushes
+    /// the entry at its deadline. Undo removes the entry and no op is
+    /// ever sent. The session stays in `sessions` while pending so Undo
+    /// restores the exact row.
+    pending_delete_chats: HashMap<String, f64>,
     connected: bool,
     demo: bool,
     error_note: String,
@@ -629,10 +636,33 @@ fn demo_state() -> State {
         primary: Some("Schedule it".into()),
         secondary: Some("Edit first".into()),
     }];
+    // One real chat row (SB-C3): the shipped demo seed carries a chat so
+    // the row anatomy, delete arm "Sure?" and the deferred-delete Undo
+    // strip are reachable states in the binary, not specimen scaffolding.
+    let mut demo_chat = Session::default();
+    demo_chat.id = "demo-chat-1".into();
+    demo_chat.bot = "launch-bot".into();
+    demo_chat.kind = Some("chat".into());
+    demo_chat.title = Some("Launch email threads".into());
+    demo_chat.status = "idle".into();
+    demo_chat.items = vec![
+        Item::User {
+            key: "msg/c1".into(),
+            turn: "c1".into(),
+            text: "draft the follow-up thread".into(),
+            reacted: false,
+        },
+        Item::Assistant {
+            key: "msg/c2".into(),
+            turn: "c2".into(),
+            text: "Two follow-ups drafted — a short bump and a longer value recap.".into(),
+            worked_s: Some(6),
+        },
+    ];
     State {
         bots,
         models: Vec::new(),
-        sessions: vec![launch],
+        sessions: vec![launch, demo_chat],
         selected_bot: "launch-bot".into(),
         draft_bot: "launch-bot".into(),
         sel: Sel::Session("demo-launch".into()),
@@ -643,6 +673,7 @@ fn demo_state() -> State {
         daemon_version: String::new(),
         reconnect: Arc::new(AtomicBool::new(false)),
         confirm_delete: None,
+        pending_delete_chats: HashMap::new(),
         connected: false,
         demo: true,
         error_note: String::new(),
@@ -1675,6 +1706,15 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    // Idle ticks with &mut State, every cycle (cheap expiry checks
+    // inside): Memory pending-forget flush (B-C1/OQ1 — library owns the
+    // logic, this is only the call) and deferred chat-delete flush
+    // (SB-C2). Both run before the view, so an expired Undo window
+    // resolves at its deadline even with no further interaction.
+    library::tick_memory(s);
+    if flush_expired_chat_deletes(s, t) {
+        changed = true;
+    }
     // Stamp run starts on the running transition (M-B3): whatever fold
     // set a session running (delta, snapshot, demo send) starts its
     // elapsed clock here, on the poll clock; an already-stamped run
@@ -1873,21 +1913,22 @@ fn stop_turn(s: &mut State, sid: &str) {
 }
 
 /// The composer's one trailing slot, derived from real draft/running
-/// state (build debt M13): running → Stop, typed draft → Send, else Mic.
+/// state (build debt M13): running → Stop, otherwise Send. There is no
+/// Mic state (M-C1): the app has no voice-input path, so the old labelled
+/// no-op mic button is gone — an empty draft shows the same Send arrow
+/// dimmed and truly disabled (no role, no press), never a fake control.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SlotKind {
-    Mic,
     Send,
     Stop,
 }
 
 fn slot_state(has_draft: bool, running: bool) -> SlotKind {
+    let _ = has_draft; // Send either way when idle; armed-ness is has_draft.
     if running {
         SlotKind::Stop
-    } else if has_draft {
-        SlotKind::Send
     } else {
-        SlotKind::Mic
+        SlotKind::Send
     }
 }
 
@@ -2045,34 +2086,96 @@ fn chat_delete_action(armed: Option<&str>, sid: &str) -> DeleteAction {
     }
 }
 
-/// Chat-row delete press (SB-B2): arm on first press, delete on the
-/// second press while armed. Selecting another row clears the arm (the
-/// sidebar row press handler), as does a completed delete.
+/// Deferred-delete Undo window (SB-C2), on the poll clock — the same
+/// 5s window shape as Memory's pending forget, so both destructive
+/// undos read the same way.
+const CHAT_DELETE_UNDO_WINDOW_SECS: f64 = 5.0;
+
+/// Deadline for a chat deleted (confirmed) at poll time `now`. Pure so
+/// the window arithmetic is unit-testable without a frame.
+fn chat_delete_deadline(now: f64) -> f64 {
+    now + CHAT_DELETE_UNDO_WINDOW_SECS
+}
+
+/// Ids whose deferred-delete deadline has passed at `now`, sorted so
+/// the flush order is deterministic. Pure over the pending map.
+fn expired_chat_deletes(pending: &HashMap<String, f64>, now: f64) -> Vec<String> {
+    let mut ids: Vec<String> = pending
+        .iter()
+        .filter(|(_, deadline)| now >= **deadline)
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Chat-row delete press (SB-B2 + SB-C2): arm on first press; a second
+/// press while armed hides the row locally as a pending delete with a
+/// 5s Undo window — no daemon op yet. Selecting another row clears the
+/// arm (the sidebar row press handler), as does the confirm itself.
 fn press_chat_delete(s: &mut State, sid: &str) {
     match chat_delete_action(s.confirm_delete.as_deref(), sid) {
         DeleteAction::Arm => s.confirm_delete = Some(sid.to_string()),
         DeleteAction::Confirm => {
             s.confirm_delete = None;
-            delete_chat(s, sid);
+            defer_chat_delete(s, sid, s.clock_t);
         }
     }
 }
 
+/// Park a confirmed chat delete (SB-C2): record the deadline, move the
+/// selection off the row being hidden, and send nothing. The session
+/// row stays in `sessions` (the view renders an Undo strip in its
+/// place) until the poll tick flushes it or Undo cancels the entry.
+fn defer_chat_delete(s: &mut State, sid: &str, now: f64) {
+    if s.session(sid).is_none() || s.pending_delete_chats.contains_key(sid) {
+        return;
+    }
+    s.pending_delete_chats
+        .insert(sid.to_string(), chat_delete_deadline(now));
+    if s.sel == Sel::Session(sid.to_string()) {
+        s.sel = Sel::Draft;
+    }
+}
+
+/// Undo a pending chat delete (SB-C2): drop the pending entry so the
+/// row reappears exactly as it was. No daemon op has been sent for a
+/// pending delete and none is sent here. Returns true when an entry
+/// was cancelled (false once the window has flushed).
+fn undo_chat_delete(s: &mut State, sid: &str) -> bool {
+    s.pending_delete_chats.remove(sid).is_some()
+}
+
+/// Poll-tick flush for deferred chat deletes (SB-C2): every entry past
+/// its deadline becomes the real delete (daemon op + local removal);
+/// entries whose session vanished some other way are pruned silently.
+/// Returns true when any row was actually deleted, so `poll` can mark
+/// the frame changed / animated like any other fold.
+fn flush_expired_chat_deletes(s: &mut State, now: f64) -> bool {
+    s.pending_delete_chats
+        .retain(|id, _| s.sessions.iter().any(|x| &x.id == id));
+    let expired = expired_chat_deletes(&s.pending_delete_chats, now);
+    let mut flushed = false;
+    for sid in expired {
+        s.pending_delete_chats.remove(&sid);
+        delete_chat(s, &sid);
+        flushed = true;
+    }
+    flushed
+}
+
+/// The real chat delete, reached only from the SB-C2 flush: send the
+/// daemon op (unless demo) and drop the session locally.
 fn delete_chat(s: &mut State, sid: &str) {
     if s.confirm_delete.as_deref() == Some(sid) {
         s.confirm_delete = None;
     }
-    if s.demo {
-        s.sessions.retain(|x| x.id != sid);
-        if s.sel == Sel::Session(sid.to_string()) {
-            s.sel = Sel::Draft;
-        }
-        return;
+    if !s.demo {
+        let _ = send_op(
+            s,
+            serde_json::json!({ "type": "delete_chat", "session": sid }),
+        );
     }
-    let _ = send_op(
-        s,
-        serde_json::json!({ "type": "delete_chat", "session": sid }),
-    );
     s.sessions.retain(|x| x.id != sid);
     if s.sel == Sel::Session(sid.to_string()) {
         s.sel = Sel::Draft;
@@ -2728,33 +2831,11 @@ fn delete_icon(key: &str, colour: &str) -> El {
         ))
 }
 
-/// Drawn composer-slot glyphs (Messages A): mic capsule+stem+base,
-/// arrow-up bars, stop square — all `el()` shapes, never text.
+/// Drawn composer-slot glyphs (Messages A): arrow-up bars and the stop
+/// square — all `el()` shapes, never text. No mic glyph (M-C1): there
+/// is no voice-input path to draw a control for.
 fn slot_glyph(key: &str, kind: &str, color: Color) -> El {
     match kind {
-        "mic" => col()
-            .key(format!("{key}-mic"))
-            .gap(1.0)
-            .center()
-            .motion(motion::MORPH)
-            .child(
-                el().key(format!("{key}-mic-cap"))
-                    .size(8.0, 13.0)
-                    .radius(4.0)
-                    .fill(color),
-            )
-            .child(
-                el().key(format!("{key}-mic-stem"))
-                    .size(2.0, 3.0)
-                    .radius(1.0)
-                    .fill(color),
-            )
-            .child(
-                el().key(format!("{key}-mic-base"))
-                    .size(12.0, 2.0)
-                    .radius(1.0)
-                    .fill(color),
-            ),
         "stop" => el()
             .key(format!("{key}-stop"))
             .size(11.0, 11.0)
@@ -4010,12 +4091,15 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .h_full()
         .shrink()
         .fill(c(SIDEBAR_BG))
-        .pt(12.0)
-        .px(14.0)
+        .pt(8.0)
+        .px(16.0)
         .pb(0.0)
         .gap(0.0);
-    // Space for the native macOS traffic lights (full-size content chrome).
-    side = side.child(el().key("traffic-space").h(20.0).w_full());
+    // Draggable traffic strip (SB-C1): 32px tall from y=8, empty except
+    // for the native macOS traffic lights parked at (18,16) over it, so
+    // the sidebar's top-left quadrant drags the window like the header
+    // row does. Controls sit below the zone, aligned to the 16px edge.
+    side = side.child(el().key("traffic-space").h(32.0).w_full().window_drag());
     // Fixed top: the shell's one `+`, drawn inside the neutral
     // raised-inverse "New chat" pill (TEXT fill, dark label), beside the
     // search circle with its drawn magnifier.
@@ -4023,6 +4107,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         row()
             .key("sidebar-top")
             .w_full()
+            .mt(8.0)
             .gap(8.0)
             .center_y()
             .child(
@@ -4150,6 +4235,60 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         );
     } else {
         for chat in &chats {
+            // Pending deferred delete (SB-C2): the row is hidden and an
+            // Undo strip stands in its place until the poll tick flushes
+            // the real delete. Undo drops the pending entry locally —
+            // no daemon op was sent, so the row simply comes back.
+            if s.pending_delete_chats.contains_key(&chat.id) {
+                let sid_undo = chat.id.clone();
+                middle = middle.child(
+                    row()
+                        .key(format!("chat-undo/{}", chat.id))
+                        .w_full()
+                        .h(34.0)
+                        .px(10.0)
+                        .radius(10.0)
+                        .center_y()
+                        .fill(c(SURFACE))
+                        .transition(enter_snap())
+                        .motion(motion::SNAP)
+                        .child(
+                            text("Chat deleted".to_string())
+                                .ml(8.0)
+                                .font(body(13.0, 400.0))
+                                .color(c(TEXT2))
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            el().key(format!("chat-undo-btn/{}", chat.id))
+                                .role("button")
+                                .label("Undo chat delete".to_string())
+                                .h(24.0)
+                                .px(10.0)
+                                .center()
+                                .radius(12.0)
+                                .fill(c(SURFACE2))
+                                .border(1.0, c(BORDER2))
+                                .hover_fill(c(BUBBLE_BOT))
+                                .press_scale(0.97)
+                                .token_press_motion(motion::INSTANT, motion::SNAP)
+                                .motion(motion::SNAP)
+                                .on_press(move |st: &mut State| {
+                                    undo_chat_delete(st, &sid_undo);
+                                })
+                                .shrink()
+                                .child(
+                                    text("Undo".to_string())
+                                        .font(body(13.0, 500.0))
+                                        .color(c(TEXT)),
+                                ),
+                        ),
+                );
+                continue;
+            }
             let cid = chat.id.clone();
             let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
             let tag = format!("@{}", chat.bot);
@@ -4223,9 +4362,10 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                         .shrink(),
                 );
             if selected {
-                // Two-step delete (SB-B2): first press arms this slot
-                // ("Sure?" pill, destructive red); only a second press
-                // while armed runs the existing delete op.
+                // Two-step delete (SB-B2), deferred (SB-C2): first press
+                // arms this slot ("Sure?" pill, destructive red); only a
+                // second press while armed hides the row as a pending
+                // delete with Undo — the daemon op waits for the window.
                 let sid_del = chat.id.clone();
                 let mut del = el()
                     .key(format!("chat-del/{}", chat.id))
@@ -4614,12 +4754,16 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .fill(c(APP_BG));
 
     // Draft bot switcher (UI contract: the wot is chosen for the *next* chat only).
+    // Built here but appended below the header (SB-C1): the h56 header
+    // row is always the topmost main element with its window drag, and
+    // the chips sit under it (mt 8, px 24 aligned with the header).
+    let mut draft_chips: Option<El> = None;
     if s.page == Page::Chat && matches!(s.sel, Sel::Draft) {
         let mut chips = row()
             .key("draft-chips")
             .w_full()
             .px(24.0)
-            .pt(2.0)
+            .mt(8.0)
             .pb(4.0)
             .gap(8.0)
             .center_y();
@@ -4698,7 +4842,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     ),
             );
         }
-        main = main.child(chips);
+        draft_chips = Some(chips);
     }
 
     // ---- stream
@@ -4829,7 +4973,13 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .child(stream_inner)
     };
     if s.page == Page::Chat {
-        main = main.child(header).child(menu_slot).child(stream);
+        // Header first (SB-C1): the draggable h56 header tops the main
+        // column in every mode; draft chips (below) never render above it.
+        main = main.child(header).child(menu_slot);
+        if let Some(chips) = draft_chips {
+            main = main.child(chips);
+        }
+        main = main.child(stream);
     } else if s.page == Page::Settings {
         // Settings owns its shell (200px rail + internally scrolling pane +
         // pinned footer save bar), so it gets the full remaining height
@@ -4912,50 +5062,55 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     }
 
     // ---- composer: one pill, one trailing slot. The slot state is
-    // derived from the real draft/running state (Mic empty → Send typed
-    // → Stop running) and keyed by state so the swap morphs (M13). Send
-    // takes the chat wot's light colour with a near-black glyph inside
-    // that wot's chat (neutral outside, when no wot is known); Mic keeps
-    // its existing no-op stub behaviour. Focus rings (M-B4): a neutral
-    // TEXT ring offset 2px on the composer pill while focus is inside
-    // it, and the same ring on the 36px slot itself.
+    // derived from the real draft/running state (M13): Stop while
+    // running, else Send — armed (the chat wot's light colour with a
+    // near-black glyph) only when the draft is non-empty. An empty
+    // draft shows the same arrow dimmed and truly disabled: no role,
+    // no press scale/motion, no hover, no handler (M-C1 — the old Mic
+    // no-op button is gone; there is no voice path to wire). Focus
+    // rings (M-B4/M-C2): a neutral TEXT ring offset 2px on the composer
+    // pill while focus is inside it (`focus_within_ring` below), and
+    // the same `focus_ring` on the 36px slot itself when it is armed.
     let has_text = !s.draft.text.trim().is_empty();
     let running_now = ses.is_some_and(|x| x.status == "running");
     let slot_kind = slot_state(has_text, running_now);
+    let slot_armed = running_now || has_text;
     let (slot_key, slot_label, slot_glyph_kind) = match slot_kind {
-        SlotKind::Mic => ("composer-slot-mic", "Voice input (soon)", "mic"),
         SlotKind::Send => ("composer-slot-send", "Send", "send"),
         SlotKind::Stop => ("composer-slot-stop", "Stop", "stop"),
     };
     let slot_glyph_color = match slot_kind {
-        SlotKind::Send => c(APP_BG),
+        SlotKind::Send if has_text => c(APP_BG),
         SlotKind::Stop => c(TEXT),
-        SlotKind::Mic => c(TEXT3),
+        SlotKind::Send => c(TEXT3), // dimmed arrow on the disabled Send
     };
     let mut slot = el()
         .key(slot_key.to_string())
-        .role("button")
-        .label(slot_label.to_string())
         .size(36.0, 36.0)
         .center()
         .radius(18.0)
         .shrink()
-        .press_scale(0.97)
         .motion(motion::MORPH)
-        .focus_ring(1.5, 2.0, c(TEXT))
         .transition(
             Transition::scale(0.92)
                 .combined(Transition::opacity())
                 .springs(motion::pair::MORPH),
-        )
-        .token_press_motion(motion::INSTANT, motion::MORPH);
+        );
+    if slot_armed {
+        slot = slot
+            .role("button")
+            .label(slot_label.to_string())
+            .press_scale(0.97)
+            .focus_ring(1.5, 2.0, c(TEXT))
+            .token_press_motion(motion::INSTANT, motion::MORPH);
+    }
     // Send colour (M-B4): the display wot's light accent inside its own
     // chat/draft; neutral TEXT when no wot is in context.
     let send_fill = bot
         .map(|b| c(ACCENTS[b.accent % ACCENTS.len()].0))
         .unwrap_or(c(TEXT));
     slot = match slot_kind {
-        SlotKind::Send => slot
+        SlotKind::Send if has_text => slot
             .fill(send_fill)
             .hover_fill(send_fill)
             .on_press(|st: &mut State, tx: &mut Tx| send_current(st, tx)),
@@ -4966,10 +5121,10 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .hover_fill(c(BUBBLE_BOT))
                 .on_press(move |st: &mut State| stop_turn(st, &sid))
         }
-        SlotKind::Mic => slot
-            .fill(c(SURFACE2))
-            .border(1.0, c(BORDER2))
-            .hover_fill(c(BUBBLE_BOT)),
+        // Disabled Send (empty draft, M-C1): raised fill + hairline with
+        // the dimmed arrow from `slot_glyph_color` — visibly present,
+        // responding to nothing.
+        SlotKind::Send => slot.fill(c(SURFACE2)).border(1.0, c(BORDER2)),
     };
     let slot = slot.child(slot_glyph(
         &format!("{slot_key}-glyph"),
@@ -5278,7 +5433,9 @@ mod tests {
 
     #[test]
     fn composer_slot_derives_from_draft_and_running() {
-        assert_eq!(slot_state(false, false), SlotKind::Mic);
+        // M-C1: no Mic state — empty draft is Send (rendered disabled),
+        // typed draft is Send (armed), running is Stop either way.
+        assert_eq!(slot_state(false, false), SlotKind::Send);
         assert_eq!(slot_state(true, false), SlotKind::Send);
         assert_eq!(slot_state(false, true), SlotKind::Stop);
         assert_eq!(slot_state(true, true), SlotKind::Stop);
@@ -5364,6 +5521,7 @@ mod tests {
         assert_eq!(chat_delete_action(Some("s1"), "s1"), DeleteAction::Confirm);
         assert_eq!(chat_delete_action(Some("s2"), "s1"), DeleteAction::Arm);
         let mut s = demo_state();
+        s.clock_t = 10.0;
         press_chat_delete(&mut s, "demo-launch");
         assert_eq!(s.confirm_delete.as_deref(), Some("demo-launch"));
         assert!(
@@ -5372,9 +5530,65 @@ mod tests {
         );
         press_chat_delete(&mut s, "demo-launch");
         assert!(s.confirm_delete.is_none());
+        // SB-C2: the confirm defers — the row survives locally as a
+        // pending delete with a 5s deadline, and no flush happens early.
+        assert!(
+            s.session("demo-launch").is_some(),
+            "second press parks a pending delete — session still here"
+        );
+        assert_eq!(
+            s.pending_delete_chats.get("demo-launch"),
+            Some(&chat_delete_deadline(10.0))
+        );
+        assert!(!flush_expired_chat_deletes(
+            &mut s,
+            chat_delete_deadline(10.0) - 0.1
+        ));
+        assert!(s.session("demo-launch").is_some(), "window still open");
+        // Undo inside the window cancels locally and resurrects the row.
+        assert!(undo_chat_delete(&mut s, "demo-launch"));
+        assert!(s.pending_delete_chats.is_empty());
+        assert!(!undo_chat_delete(&mut s, "demo-launch"), "nothing to undo");
+        assert!(s.session("demo-launch").is_some(), "undo restored the row");
+        assert!(
+            !flush_expired_chat_deletes(&mut s, 999.0),
+            "cancelled stays kept"
+        );
+        // Re-confirm and let the window expire: the poll flush deletes.
+        press_chat_delete(&mut s, "demo-launch");
+        press_chat_delete(&mut s, "demo-launch");
+        assert!(flush_expired_chat_deletes(
+            &mut s,
+            chat_delete_deadline(10.0)
+        ));
+        assert!(s.pending_delete_chats.is_empty());
         assert!(
             s.session("demo-launch").is_none(),
-            "second press while armed deletes"
+            "flush at deadline deletes"
+        );
+    }
+
+    #[test]
+    fn expired_chat_deletes_are_sorted_and_window_is_pure() {
+        assert_eq!(
+            chat_delete_deadline(2.5),
+            2.5 + CHAT_DELETE_UNDO_WINDOW_SECS
+        );
+        let pending: HashMap<String, f64> = [
+            ("b".to_string(), 3.0),
+            ("a".to_string(), 9.0),
+            ("c".to_string(), 1.0),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(expired_chat_deletes(&pending, 0.5), Vec::<String>::new());
+        assert_eq!(
+            expired_chat_deletes(&pending, 3.0),
+            vec!["b".to_string(), "c".to_string()]
+        );
+        assert_eq!(
+            expired_chat_deletes(&pending, 9.0),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
         );
     }
 

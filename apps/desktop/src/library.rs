@@ -182,14 +182,11 @@ fn is_pending_forget(s: &State, id: i64) -> bool {
 /// `&mut State` — `handle_memory` (every memory/dreamed reply),
 /// `refresh_memory` (search submit/clear, Retry, share, core-note save,
 /// bot-chip switch), `memory_on_open` (navigating back to the page), the
-/// segmented filter and Dream now presses. There is no idle tick into
-/// library code: main.rs `poll` reaches here only via message replies
-/// (its 3s `list_all` sends `list_bots`/`list_sessions`, never
-/// `list_memory`) and `memory_view` takes `&State`, so a pending forget
-/// that expires while the user sits idle on this page flushes at the
-/// next interaction or daemon memory reply, not on a timer. That is the
-/// honest limit of the current shell wiring; the window only decides
-/// "no longer undoable at the next entry point", never a false Undo.
+/// segmented filter and Dream now presses — and on the poll-time idle
+/// tick `tick_memory` (B-C1), which main.rs calls every poll drain cycle
+/// with a `&mut State`. So a pending forget resolves at its 5s deadline
+/// even while the user sits idle on this page, with no interaction
+/// needed; the entry-point ticks above remain as backstops.
 fn flush_expired_pending_forgets(s: &mut State, now: Instant) -> bool {
     if expired_flush_ids(&s.library.memory.pending_forget, now).is_empty() {
         return false;
@@ -233,6 +230,22 @@ fn flush_expired_pending_forgets(s: &mut State, now: Instant) -> bool {
         }
         None => any_sent,
     }
+}
+
+/// Poll-time idle tick (B-C1, built2 OQ1): main.rs calls this every poll
+/// drain cycle, so an expired pending forget flushes at its 5s deadline
+/// while the user sits idle on the Memory page instead of lingering as
+/// "Forgotten + Undo" until the next interaction. Cheap when idle has
+/// nothing pending: an empty `pending_forget` returns before any clock
+/// read, allocation or send. When entries exist it delegates to
+/// `flush_expired_pending_forgets`, which sends one `forget_memory` op
+/// per expired entry (requeueing on send failure) and clears the flushed
+/// rows; unexpired entries stay pending and undoable.
+pub fn tick_memory(s: &mut State) {
+    if s.library.memory.pending_forget.is_empty() {
+        return;
+    }
+    flush_expired_pending_forgets(s, Instant::now());
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1091,8 +1104,10 @@ const MEM_REVEAL_PREFIX: &str = "memreveal:";
 /// has per-button `hover_fill` but no group-hover/focus-within callback
 /// (main.rs patterns carry no hover-state signal into `view`), so true
 /// group hover cannot be wired here and is not faked — pressing the meta
-/// line or body reveals the row instead. Show all/less and Undo stay
-/// pinned in both states.
+/// line (`fact-meta/{id}`) or body (`fact-text/{id}`) reveals the row
+/// instead, rendering its share/Forget actions and raised fill in the
+/// real page (B-C4: the revealed state is capturable by tapping a row,
+/// no specimen). Show all/less and Undo stay pinned in both states.
 fn mem_revealed(s: &State, id: i64, is_first: bool) -> bool {
     let any = s.expanded.iter().any(|k| k.starts_with(MEM_REVEAL_PREFIX));
     if any {
@@ -1698,6 +1713,15 @@ fn memory_empty_state(s: &State, bot_name: &str) -> El {
         )
 }
 
+/// Search-pill border from the field's real focus state (B-B5, proof
+/// frame B-C4): tapping the `memory-search` field sets
+/// `TextEdit.focused`, and the pill then renders the 1.5px neutral
+/// brightest-text ring in the shipped page — no specimen or faked state.
+/// Unfocused keeps the 1px hairline-strong border.
+fn memory_search_border(focused: bool) -> (f32, &'static str) {
+    if focused { (1.5, TEXT) } else { (1.0, BORDER2) }
+}
+
 pub fn memory_view(s: &State) -> El {
     let m = &s.library.memory;
     let bot = effective_bot(&m.loaded_bot, s);
@@ -1725,11 +1749,7 @@ pub fn memory_view(s: &State) -> El {
     // pattern, `field_border`: focused -> 1.5px TEXT border), so the
     // pill border switches to the neutral brightest outline while the
     // query field is focused — a real ring, not a faked specimen.
-    let (search_border_w, search_border_c) = if m.query.focused {
-        (1.5, TEXT)
-    } else {
-        (1.0, BORDER2)
-    };
+    let (search_border_w, search_border_c) = memory_search_border(m.query.focused);
     let field = text_input(&m.query, body(13.0, 400.0))
         .key("memory-search")
         .label("Search facts")
@@ -3014,5 +3034,56 @@ mod tests {
         assert_eq!(s.library.memory.status, "Forgot #7.");
         // Second flush is a no-op (op already sent exactly once offline).
         assert!(!flush_expired_pending_forgets(&mut s, later));
+    }
+
+    #[test]
+    fn tick_memory_flushes_expired_pending_forget_without_interaction() {
+        // B-C1: the poll-time tick is the idle-page expiry path. Empty
+        // pending is a cheap no-op; unexpired stays undoable; expired
+        // flushes (row removed, cleared, status claims "Forgot") exactly
+        // like the interaction entry points.
+        let mut s = crate::demo_state();
+        tick_memory(&mut s);
+        assert!(s.library.memory.pending_forget.is_empty());
+        assert!(s.library.memory.status.is_empty());
+
+        s.library.memory.loaded_bot = "launch-bot".to_string();
+        s.library.memory.facts = vec![MemoryFact {
+            id: 7,
+            text: "A fact.".to_string(),
+            ..Default::default()
+        }];
+        mark_forget(
+            &mut s.library.memory.pending_forget,
+            s.library.memory.facts[0].clone(),
+            "launch-bot".to_string(),
+            Instant::now(),
+        );
+        // Inside the 5s window the tick leaves the entry pending.
+        tick_memory(&mut s);
+        assert_eq!(s.library.memory.facts.len(), 1);
+        assert!(is_pending_forget(&s, 7));
+
+        // Deadline at/before the tick's instant counts as expired
+        // (monotonic trend; set without subtracting from a boot-relative
+        // clock). No interaction, no reply: the tick alone flushes.
+        s.library.memory.pending_forget[0].deadline = Instant::now();
+        tick_memory(&mut s);
+        assert!(s.library.memory.pending_forget.is_empty());
+        assert!(s.library.memory.facts.is_empty());
+        assert_eq!(s.library.memory.status, "Forgot #7.");
+
+        // Idle again: a second tick changes nothing.
+        tick_memory(&mut s);
+        assert_eq!(s.library.memory.status, "Forgot #7.");
+    }
+
+    #[test]
+    fn memory_search_border_follows_textedit_focused() {
+        // B-C4 proof readiness: the shipped pill's ring is driven by the
+        // real `TextEdit.focused` state — focused is the 1.5px brightest
+        // outline, unfocused the 1px hairline-strong border.
+        assert_eq!(memory_search_border(true), (1.5, TEXT));
+        assert_eq!(memory_search_border(false), (1.0, BORDER2));
     }
 }
