@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use rune::tok::motion;
 use rune::{
     Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, GrowthSpec, Key, KeyEvent, LoopSpec, Mark,
-    MarkRange, PillStyle, Pixels, PointerEvent, ScrollFade, ScrollSpec, Sequence, Span, TextEdit, TextStyle,
-    Transition, Tx, Waker, auto_grow, col, color, el, row, text, text_input,
+    MarkRange, PillStyle, Pixels, PointerEvent, ScrollFade, ScrollSpec, Sequence, Span, TextEdit,
+    TextStyle, Transition, Tx, Waker, auto_grow, col, color, el, memo, row, text, text_input,
 };
 
 mod jobs_page;
@@ -234,6 +234,13 @@ enum Item {
         key: String,
         call: String,
         label: String,
+        /// Step/intent phrases cached at fold time (F5): computed once
+        /// from `label`'s args when the call starts, so the view never
+        /// re-parses the args JSON per step per rebuild. Empty in
+        /// directly-built fixtures — the view then falls back to the
+        /// derivation (identical strings).
+        phrase: String,
+        intent: String,
         ok: Option<bool>,
         output: String,
         guardian: Option<String>,
@@ -408,6 +415,27 @@ struct Session {
     /// which rebuild/clear the maps).
     turn_index: HashMap<String, usize>,
     tool_index: HashMap<String, usize>,
+    /// Per-item revision counters, parallel to `items` (F1): bumped at
+    /// the fold sites that mutate an item in place (reaction, text
+    /// delta, tool finish/guardian, worked stamp, local edit), so a
+    /// transcript row's memo version moves exactly when its inputs do.
+    /// Reads past its end are 0; wholesale rebuilds clear it and bump
+    /// `items_gen` instead. Maintained at fold sites only — direct
+    /// `items.push` sites need no entry.
+    revs: Vec<u64>,
+    /// Wholesale item-rebuild generation (snapshot replace, rewind,
+    /// retained-cap eviction): mixed into every row memo version so a
+    /// rebuilt item with the same key/rev can never reuse a stale
+    /// memoized subtree.
+    items_gen: u64,
+    /// Poll-precomputed transcript tool derivations (F5): window tool
+    /// ranges, executing index, latest-run start and face expr —
+    /// rebuilt in `ensure_transcript_tool_cache` when its fingerprint
+    /// over the window moves, read read-only by the view.
+    tool_cache: Option<ToolCache>,
+    /// Bumped on every tool-cache recompute (session-local; tests prove
+    /// repeated views/polls without a fingerprint change are free).
+    tool_cache_gen: u64,
     /// Client transcript window: index into `items` of the first row
     /// the view builds. `apply_snapshot` snaps it to the last user
     /// boundary at/before `len − TRANSCRIPT_WINDOW_ITEMS` (0 = full),
@@ -483,9 +511,10 @@ impl Session {
                 return Some(i);
             }
         }
-        let found = self.items.iter().position(|it| {
-            matches!(it, Item::User { turn: t, .. } if t == turn)
-        });
+        let found = self
+            .items
+            .iter()
+            .position(|it| matches!(it, Item::User { turn: t, .. } if t == turn));
         if let Some(i) = found {
             self.turn_index.insert(turn.to_string(), i);
         }
@@ -500,13 +529,28 @@ impl Session {
                 return Some(i);
             }
         }
-        let found = self.items.iter().position(|it| {
-            matches!(it, Item::Tool { call: c, .. } if c == call)
-        });
+        let found = self
+            .items
+            .iter()
+            .position(|it| matches!(it, Item::Tool { call: c, .. } if c == call));
         if let Some(i) = found {
             self.tool_index.insert(call.to_string(), i);
         }
         found
+    }
+
+    /// Memo revision of item `idx` (0 when never bumped / out of range).
+    fn rev_at(&self, idx: usize) -> u64 {
+        self.revs.get(idx).copied().unwrap_or(0)
+    }
+
+    /// Bump item `idx`'s revision, extending the parallel vec with
+    /// zeros when a fold site first touches a directly-built item.
+    fn bump_rev(&mut self, idx: usize) {
+        if idx >= self.revs.len() {
+            self.revs.resize(idx + 1, 0);
+        }
+        self.revs[idx] = self.revs[idx].wrapping_add(1);
     }
 }
 
@@ -563,11 +607,37 @@ struct BotPrecomp {
     settle_gen: u32,
 }
 
+/// Precomputed transcript tool derivations for one session (F5):
+/// built in `ensure_transcript_tool_cache` (poll time) from the
+/// rendered window, so the view's tool rows are read-only lookups
+/// instead of per-group/per-step rescans and range rebuilds.
+/// Absolute indices (window-relative where the name says so).
+#[derive(Clone, Debug)]
+struct ToolCache {
+    /// Fingerprint of everything the derivations read (window items'
+    /// kind/rev/ok/call, approvals, status, paused, streaming).
+    fp: u64,
+    /// Call ids with a pending approval card (excluded from groups).
+    approval_calls: HashSet<String>,
+    /// Absolute range start → `(start, end)` for each tool group.
+    ranges_by_start: HashMap<usize, (usize, usize)>,
+    /// Oldest unfinished tool of the latest run while running.
+    executing: Option<usize>,
+    /// First assistant/tool item of the latest run.
+    latest_run_abs: Option<usize>,
+    /// `session_expr` for the session (face expression).
+    expr: Expr,
+}
+
 struct State {
     bots: Vec<Bot>,
     /// Roster index by bot id (rebuilt in `apply_bots`): replaces the
     /// per-chat `bots.iter().position(...)` scan in the sidebar.
     bot_index: HashMap<String, usize>,
+    /// Bumped in `apply_bots` whenever the roster actually changes
+    /// (F1): mixed into transcript-row memo versions, since mention
+    /// chips / relay faces read bot identity, accent and shape.
+    roster_gen: u64,
     /// Per-wot sidebar activity, precomputed in poll (see `BotPrecomp`).
     bot_activity_map: HashMap<String, BotPrecomp>,
     /// Bumped on every `ensure_bot_activity` recompute (fingerprint change
@@ -954,7 +1024,14 @@ fn cached_user_identity() -> (String, String) {
             .take(2)
             .collect::<String>()
             .to_uppercase();
-        (name, if initials.is_empty() { "W".into() } else { initials })
+        (
+            name,
+            if initials.is_empty() {
+                "W".into()
+            } else {
+                initials
+            },
+        )
     });
     (name.clone(), IDENTITY.get().expect("init above").1.clone())
 }
@@ -1287,6 +1364,17 @@ fn tool_expr(label: &str) -> Expr {
 /// pending row is usually still queued; and a row left unfinished by an
 /// older stopped/failed run must never drive a later run's face or verb.
 fn running_tool_label(ses: &Session) -> Option<&str> {
+    // F5: the poll-precomputed latest-run start answers when the
+    // cache is built; the window scan is the identical fallback.
+    if let Some(c) = &ses.tool_cache {
+        let start = c.latest_run_abs?;
+        return ses.items[start..].iter().find_map(|it| match it {
+            Item::Tool {
+                ok: None, label, ..
+            } => Some(label.as_str()),
+            _ => None,
+        });
+    }
     let window = window_items(ses);
     let start = latest_run_start(window)?;
     window[start..].iter().find_map(|it| match it {
@@ -1315,9 +1403,18 @@ fn executing_tool_index(ses: &Session) -> Option<usize> {
 /// queued behind the executing call). Unfinished rows of an idle session
 /// or an older run are not pending: they render completed-style.
 fn tool_pending_live(ses: &Session, idx: usize) -> bool {
-    ses.status == "running"
-        && matches!(ses.items.get(idx), Some(Item::Tool { ok: None, .. }))
-        && latest_run_start(window_items(ses)).is_some_and(|r| idx >= window_from(ses) + r)
+    if ses.status != "running" {
+        return false;
+    }
+    if !matches!(ses.items.get(idx), Some(Item::Tool { ok: None, .. })) {
+        return false;
+    }
+    // F5: precomputed latest-run start when present (identical scan
+    // otherwise).
+    match &ses.tool_cache {
+        Some(c) => c.latest_run_abs.is_some_and(|r| idx >= r),
+        None => latest_run_start(window_items(ses)).is_some_and(|r| idx >= window_from(ses) + r),
+    }
 }
 
 /// What a running session is doing: its running tool, else streaming
@@ -1468,6 +1565,137 @@ fn ensure_bot_activity(s: &mut State) {
     s.bot_activity_gen = s.bot_activity_gen.wrapping_add(1);
 }
 
+// --- Transcript tool derivations precompute (F5) -------------------------
+//
+// The view used to rebuild the approval-call set, tool ranges and the
+// start map, rescan for the executing tool and the latest run, and
+// re-derive the face expr on every rebuild. `ensure_transcript_tool_cache`
+// (poll time, after the retained-cap eviction and before the bot
+// activity ensure) recomputes those once per fingerprint change over
+// the rendered window; the view then reads them read-only. Sessions
+// whose cache was never built (direct builder calls in tests) fall
+// back to the same derivations inline, so output is identical.
+
+/// Cheap fingerprint of everything the transcript tool derivations
+/// read for one session: window position, status/paused/streaming
+/// (face expr), the approval set (group exclusion), and per window
+/// item its kind, revision, call id and ok flag (ranges, executing,
+/// latest run). Integer/string mixes only — no arg parses.
+fn transcript_tool_fp(ses: &Session) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = fnv_mix(h, ses.visible_from as u64);
+    h = fnv_mix(h, ses.items.len() as u64);
+    h = fnv_str(h, &ses.status);
+    match &ses.paused_reason {
+        Some(r) => h = fnv_str(h, r),
+        None => h = fnv_mix(h, 0),
+    }
+    match &ses.streaming_turn {
+        Some(t) => h = fnv_str(h, t),
+        None => h = fnv_mix(h, 1),
+    }
+    h = fnv_mix(h, ses.approvals.len() as u64);
+    for a in &ses.approvals {
+        h = fnv_str(h, &a.id);
+        h = fnv_str(h, &a.call);
+    }
+    let vis = window_from(ses);
+    for (i, it) in ses.items[vis..].iter().enumerate() {
+        let disc = match it {
+            Item::Date(_) => 0,
+            Item::User { .. } => 1,
+            Item::Assistant { .. } => 2,
+            Item::Relay { .. } => 3,
+            Item::Tool { .. } => 4,
+            Item::Notice { .. } => 5,
+        };
+        h = fnv_mix(h, disc);
+        h = fnv_mix(h, ses.rev_at(vis + i));
+        if let Item::Tool { call, ok, .. } = it {
+            h = fnv_str(h, call);
+            h = fnv_mix(
+                h,
+                match ok {
+                    None => 0,
+                    Some(true) => 1,
+                    Some(false) => 2,
+                },
+            );
+        }
+    }
+    h
+}
+
+/// Rebuild each session's `ToolCache` iff its fingerprint moved since
+/// the last pass (same generation-gated pattern as the bot activity
+/// precompute). Runs before `ensure_bot_activity` in poll so the
+/// activity derivation reads this pass's cache, never a stale one.
+fn ensure_transcript_tool_cache(s: &mut State) {
+    for ses in s.sessions.iter_mut() {
+        let fp = transcript_tool_fp(ses);
+        if ses.tool_cache.as_ref().is_some_and(|c| c.fp == fp) {
+            continue;
+        }
+        let vis = window_from(ses);
+        let approval_calls: HashSet<String> = ses
+            .approvals
+            .iter()
+            .map(|a| a.call.clone())
+            .filter(|c| !c.is_empty())
+            .collect();
+        let ranges_by_start: HashMap<usize, (usize, usize)> =
+            tool_activity_ranges(&ses.items[vis..], &approval_calls)
+                .into_iter()
+                .map(|(a, b)| (vis + a, (vis + a, vis + b)))
+                .collect();
+        let latest_run_abs = latest_run_start(&ses.items[vis..]).map(|r| vis + r);
+        let executing = executing_tool_index(ses);
+        ses.tool_cache = Some(ToolCache {
+            fp,
+            approval_calls,
+            ranges_by_start,
+            executing,
+            latest_run_abs,
+            expr: Expr::Idle,
+        });
+        // Face expr last: `session_expr` reads the cache-aware
+        // running-tool lookup, consistent with this pass now.
+        let expr = session_expr(ses);
+        if let Some(c) = ses.tool_cache.as_mut() {
+            c.expr = expr;
+        }
+        ses.tool_cache_gen = ses.tool_cache_gen.wrapping_add(1);
+    }
+}
+
+/// Executing-tool index: the poll-precomputed value when present,
+/// else the derivation (identical result).
+fn cached_executing_tool_index(ses: &Session) -> Option<usize> {
+    match &ses.tool_cache {
+        Some(c) => c.executing,
+        None => executing_tool_index(ses),
+    }
+}
+
+/// Cached step phrase for a tool item; empty cache fields (directly
+/// built fixtures) fall back to the label derivation — same string.
+fn tool_item_phrase<'a>(phrase: &'a str, label: &'a str) -> Cow<'a, str> {
+    if phrase.is_empty() {
+        Cow::Owned(tool_step_phrase(label))
+    } else {
+        Cow::Borrowed(phrase)
+    }
+}
+
+/// Cached group intent phrase; same fallback rule as `tool_item_phrase`.
+fn tool_item_intent<'a>(intent: &'a str, label: &'a str) -> Cow<'a, str> {
+    if intent.is_empty() {
+        Cow::Owned(tool_intent_phrase(label))
+    } else {
+        Cow::Borrowed(intent)
+    }
+}
+
 /// Retained items per non-current idle session (MED 8): older history
 /// is dropped locally; approvals/secrets/queue/status stay, so sidebar
 /// badges (derived from pending fields + live deltas, and from the
@@ -1502,6 +1730,10 @@ fn enforce_retained_item_caps(s: &mut State) {
         if evictable(ses, &current_id) && ses.items.len() > MAX_ITEMS_PER_IDLE_SESSION {
             let drop = ses.items.len() - MAX_ITEMS_PER_IDLE_SESSION;
             ses.items.drain(..drop);
+            let rd = drop.min(ses.revs.len());
+            ses.revs.drain(..rd);
+            ses.items_gen = ses.items_gen.wrapping_add(1);
+            ses.tool_cache = None;
             if !ses.msg_ts.is_empty() {
                 let kept: HashSet<&str> = ses
                     .items
@@ -1533,6 +1765,9 @@ fn enforce_retained_item_caps(s: &mut State) {
         let Some(v) = victim else { break };
         let ses = &mut s.sessions[v];
         ses.items.clear();
+        ses.revs.clear();
+        ses.items_gen = ses.items_gen.wrapping_add(1);
+        ses.tool_cache = None;
         ses.msg_ts.clear();
         ses.items_evicted = true;
     }
@@ -1804,12 +2039,15 @@ fn expressions_scene_set(s: &mut State, chat: Option<&str>, set: usize) {
         ses.id = format!("demo-expr-{i}");
         ses.bot = (*bot).into();
         ses.status = "running".into();
+        let (phrase, intent) = tool_phrases(label);
         ses.items.push(Item::Tool {
             key: format!("tool/expr-{i}"),
             call: format!("expr-{i}"),
             label: (*label).into(),
             ok: None,
             output: String::new(),
+            phrase,
+            intent,
             guardian: None,
         });
         s.sessions.push(ses);
@@ -1821,14 +2059,19 @@ fn expressions_scene_set(s: &mut State, chat: Option<&str>, set: usize) {
         x.approvals.clear();
         x.status = "running".into();
         match chat {
-            Some(label) => x.items.push(Item::Tool {
-                key: "tool/expr-chat".into(),
-                call: "expr-chat".into(),
-                label: label.into(),
-                ok: None,
-                output: String::new(),
-                guardian: None,
-            }),
+            Some(label) => {
+                let (phrase, intent) = tool_phrases(label);
+                x.items.push(Item::Tool {
+                    key: "tool/expr-chat".into(),
+                    call: "expr-chat".into(),
+                    label: label.into(),
+                    ok: None,
+                    output: String::new(),
+                    phrase,
+                    intent,
+                    guardian: None,
+                })
+            }
             None => x.streaming_turn = None,
         }
     }
@@ -2551,6 +2794,7 @@ fn demo_state() -> State {
     let mut state = State {
         bots,
         bot_index,
+        roster_gen: 0,
         bot_activity_map: HashMap::new(),
         bot_activity_gen: 0,
         bot_activity_fp: 0,
@@ -3017,6 +3261,7 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
         .collect();
     if new_bots != s.bots {
         changed = true;
+        s.roster_gen = s.roster_gen.wrapping_add(1);
     }
     s.bots = new_bots;
     s.bot_index = s
@@ -3168,6 +3413,11 @@ fn apply_snapshot_inner(
                 title: x.title.clone(),
                 status: x.status.clone(),
                 updated_at_ms: x.updated_at_ms,
+                // F1: a snapshot rebuild is a wholesale item replace —
+                // bump the generation so no stale row memo is reused
+                // for a same-key item with new content.
+                items_gen: x.items_gen.wrapping_add(1),
+                tool_cache_gen: x.tool_cache_gen,
                 ..Default::default()
             }
         }
@@ -3377,8 +3627,8 @@ fn apply_snapshot_owned(s: &mut State, mut snap: serde_json::Value) {
 fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
     let sid = get_str(msg, "session");
     let seq = get(msg, "seq").as_u64().unwrap_or(0);
-    let ev = get(msg, "event").clone();
-    let etype = get_str(&ev, "type");
+    let ev = get(msg, "event");
+    let etype = get_str(ev, "type");
     let suppress_snapshot = s.suppress_edit.clone();
     let mut suppressed_hit = false;
     let now = s.clock_t;
@@ -3393,15 +3643,15 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
     // Recency mirrors the daemon, which stamps `updated_ms` on every
     // appended event: the event's own `ts_ms` when it carries one, else
     // this delta's arrival time on the same wall-ms base.
-    let ev_ts = get_i64(&ev, "ts_ms");
+    let ev_ts = get_i64(ev, "ts_ms");
     let at_ms = if ev_ts > 0 { ev_ts } else { now_ms() };
     let activity_bumped = at_ms > ses.updated_at_ms;
     bump_session_activity(ses, at_ms);
     let mut changed = false;
     match etype.as_str() {
         "user_message" => {
-            let turn = id_str(get(&ev, "turn"));
-            let text = get_str(&ev, "text");
+            let turn = id_str(get(ev, "turn"));
+            let text = get_str(ev, "text");
             if let Some(u) = ses.usage.as_mut() {
                 u.run_tokens = 0; // a new run starts (stuck::run_tokens boundary)
             }
@@ -3423,7 +3673,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                     format!("msg/{turn}"),
                     turn,
                     text,
-                    get_i64(&ev, "ts_ms"),
+                    get_i64(ev, "ts_ms"),
                     Vec::new(),
                 ));
                 if matches!(&ses.items[idx], Item::User { turn: t, .. } if *t == turn_key) {
@@ -3434,22 +3684,27 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             }
         }
         "message_reacted" => {
-            let turn = id_str(get(&ev, "turn"));
-            let emoji = get_str(&ev, "emoji");
+            let turn = id_str(get(ev, "turn"));
+            let emoji = get_str(ev, "emoji");
             if !emoji.is_empty() {
                 if let Some(i) = ses.user_item_idx(&turn) {
+                    let mut bump = false;
                     if let Item::User { reactions, .. } = &mut ses.items[i]
                         && !reactions.contains(&emoji)
                     {
                         reactions.push(emoji.clone());
+                        bump = true;
                         changed = true;
+                    }
+                    if bump {
+                        ses.bump_rev(i);
                     }
                 }
             }
         }
         "assistant_text_delta" => {
-            let turn = id_str(get(&ev, "turn"));
-            let text = get_str(&ev, "text");
+            let turn = id_str(get(ev, "turn"));
+            let text = get_str(ev, "text");
             // No-op delta: empty text for the already-streaming turn
             // whose item already exists — nothing on screen can move.
             let already = text.is_empty()
@@ -3476,6 +3731,11 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                         worked_s: None,
                     }),
                 }
+                // F1: the streaming row is excluded from memoization,
+                // but its revision still tracks every append so the
+                // finished row's first memo build is versioned.
+                let last = ses.items.len() - 1;
+                ses.bump_rev(last);
                 ses.status = "running".into();
                 changed = true;
             }
@@ -3487,9 +3747,9 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             ses.streaming_turn = None;
         }
         "tool_call_started" => {
-            let call = id_str(get(&ev, "call"));
-            let tool = get_str(&ev, "tool");
-            let args = get(&ev, "args");
+            let call = id_str(get(ev, "call"));
+            let tool = get_str(ev, "tool");
+            let args = get(ev, "args");
             let detail = match args {
                 serde_json::Value::String(x) => x.clone(),
                 serde_json::Value::Null => String::new(),
@@ -3502,12 +3762,16 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             };
             let idx = ses.items.len();
             ses.tool_index.entry(call.clone()).or_insert(idx);
+            // F5: phrases parsed once here, never per view.
+            let (phrase, intent) = tool_phrases(&label);
             ses.items.push(Item::Tool {
                 key: format!("tool/{call}"),
                 call,
                 label,
                 ok: None,
                 output: String::new(),
+                phrase,
+                intent,
                 guardian: None,
             });
             changed = true;
@@ -3526,9 +3790,9 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             ses.status = "running".into();
         }
         "tool_call_finished" => {
-            let call = id_str(get(&ev, "call"));
-            let ok = get(&ev, "ok").as_bool().unwrap_or(false);
-            let out = get_str(&ev, "output");
+            let call = id_str(get(ev, "call"));
+            let ok = get(ev, "ok").as_bool().unwrap_or(false);
+            let out = get_str(ev, "output");
             // First 1200 chars by byte slice (no per-char collect);
             // short outputs move as-is without a copy.
             let truncated = match out.char_indices().nth(1200) {
@@ -3536,18 +3800,20 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                 None => out,
             };
             if let Some(i) = ses.tool_item_idx(&call) {
-                if let Item::Tool {
-                    ok: o, output, ..
-                } = &mut ses.items[i]
-                {
+                let mut bump = false;
+                if let Item::Tool { ok: o, output, .. } = &mut ses.items[i] {
                     *o = Some(ok);
                     *output = truncated;
+                    bump = true;
                     changed = true;
+                }
+                if bump {
+                    ses.bump_rev(i);
                 }
             }
         }
         "approval_requested" => {
-            let a = get(&ev, "approval");
+            let a = get(ev, "approval");
             ses.approvals.push(Approval {
                 id: get_str(a, "id"),
                 call: id_str(get(a, "call")),
@@ -3561,7 +3827,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             changed = true;
         }
         "approval_resolved" => {
-            let aid = id_str(get(&ev, "approval"));
+            let aid = id_str(get(ev, "approval"));
             let before = ses.approvals.len();
             ses.approvals.retain(|a| a.id != aid);
             if ses.approvals.len() != before {
@@ -3573,7 +3839,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             }
         }
         "secret_requested" => {
-            let r = get(&ev, "request");
+            let r = get(ev, "request");
             ses.secrets.push(SecretReq {
                 id: get_str(r, "id"),
                 name: get_str(r, "name"),
@@ -3591,8 +3857,8 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             changed = true;
         }
         "secret_resolved" => {
-            let rid = id_str(get(&ev, "id"));
-            let stored = get(&ev, "stored").as_bool().unwrap_or(false);
+            let rid = id_str(get(ev, "id"));
+            let stored = get(ev, "stored").as_bool().unwrap_or(false);
             ses.secrets.retain(|x| x.id != rid);
             // Drafts are pruned in poll after the fold (needs &mut State).
             ses.items.push(Item::Notice {
@@ -3611,16 +3877,21 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             changed = true;
         }
         "guardian_review" => {
-            let call = id_str(get(&ev, "call"));
-            let verdict = get_str(&ev, "verdict");
-            let reason = get_str(&ev, "reason");
+            let call = id_str(get(ev, "call"));
+            let verdict = get_str(ev, "verdict");
+            let reason = get_str(ev, "reason");
             let label = format!("Guardian {verdict} — {reason}");
             let mut placed = false;
+            let mut bump_idx: Option<usize> = None;
             if let Some(i) = ses.tool_item_idx(&call) {
                 if let Item::Tool { guardian, .. } = &mut ses.items[i] {
                     *guardian = Some(label.clone());
                     placed = true;
+                    bump_idx = Some(i);
                 }
+            }
+            if let Some(i) = bump_idx {
+                ses.bump_rev(i);
             }
             if !placed {
                 ses.items.push(Item::Notice {
@@ -3634,33 +3905,33 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
         }
         "message_queued" => {
             ses.queue.push(QueuedMsg {
-                id: get_str(&ev, "id"),
-                text: get_str(&ev, "text"),
+                id: get_str(ev, "id"),
+                text: get_str(ev, "text"),
             });
             changed = true;
         }
         "message_dequeued" => {
-            let qid = get_str(&ev, "id");
+            let qid = get_str(ev, "id");
             let before = ses.queue.len();
             ses.queue.retain(|q| q.id != qid);
             changed = ses.queue.len() != before;
         }
         "memory_recalled" => {
-            let n = get(&ev, "count").as_u64().unwrap_or(0);
+            let n = get(ev, "count").as_u64().unwrap_or(0);
             ses.items.push(Item::Notice {
-                key: format!("notice/mem-{}", id_str(get(&ev, "turn"))),
+                key: format!("notice/mem-{}", id_str(get(ev, "turn"))),
                 kind: "memory".into(),
                 title: format!("Recalled {n} memories"),
-                detail: get_str(&ev, "text"),
+                detail: get_str(ev, "text"),
             });
             changed = true;
         }
         "skills_changed" => {
             ses.items.push(Item::Notice {
-                key: format!("notice/skills-{}", id_str(get(&ev, "turn"))),
+                key: format!("notice/skills-{}", id_str(get(ev, "turn"))),
                 kind: "skills".into(),
                 title: "Skills updated for this turn".into(),
-                detail: get_str(&ev, "text"),
+                detail: get_str(ev, "text"),
             });
             changed = true;
         }
@@ -3674,8 +3945,8 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                 )
             });
             if has_activity {
-                let added = get(&ev, "added").as_array().map(|a| a.len()).unwrap_or(0);
-                let removed = get(&ev, "removed").as_array().map(|a| a.len()).unwrap_or(0);
+                let added = get(ev, "added").as_array().map(|a| a.len()).unwrap_or(0);
+                let removed = get(ev, "removed").as_array().map(|a| a.len()).unwrap_or(0);
                 ses.items.push(Item::Notice {
                     key: format!("notice/mcp-{seq}"),
                     kind: "mcp".into(),
@@ -3686,8 +3957,8 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             }
         }
         "skill_learned" => {
-            let name = get_str(&ev, "name");
-            let kind = get_str(&ev, "kind");
+            let name = get_str(ev, "name");
+            let kind = get_str(ev, "kind");
             ses.items.push(Item::Notice {
                 key: format!("notice/learned-{seq}"),
                 kind: "skill_learned".into(),
@@ -3699,13 +3970,13 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                         "Improved"
                     }
                 ),
-                detail: get_str(&ev, "reason"),
+                detail: get_str(ev, "reason"),
             });
             changed = true;
         }
         "compacted" => {
-            let before = get(&ev, "tokens_before").as_u64().unwrap_or(0);
-            let after = get(&ev, "tokens_after").as_u64().unwrap_or(0);
+            let before = get(ev, "tokens_before").as_u64().unwrap_or(0);
+            let after = get(ev, "tokens_after").as_u64().unwrap_or(0);
             if let Some(u) = ses.usage.as_mut() {
                 let saved = before.saturating_sub(after);
                 u.compaction_saved_total =
@@ -3713,17 +3984,17 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                 u.compaction_last_before = Some(before);
                 u.compaction_last_after = Some(after);
             }
-            let frames = get(&ev, "frames").as_array().map(|a| a.len()).unwrap_or(0);
+            let frames = get(ev, "frames").as_array().map(|a| a.len()).unwrap_or(0);
             ses.items.push(Item::Notice {
                 key: format!("notice/compact-{seq}"),
                 kind: "compacted".into(),
                 title: format!("Context compacted · {before} → {after} tokens"),
                 detail: {
-                    let mut d = get_str(&ev, "summary");
+                    let mut d = get_str(ev, "summary");
                     if frames > 0 {
                         d.push_str(&format!("\n({frames} snap frames — not rendered as chat)"));
                     }
-                    if let Some(mem) = get(&ev, "saved_memories").as_u64() {
+                    if let Some(mem) = get(ev, "saved_memories").as_u64() {
                         if mem > 0 {
                             d.push_str(&format!("\nSaved {mem} memories before compacting."));
                         }
@@ -3734,8 +4005,8 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             changed = true;
         }
         "shaken" => {
-            let before = get(&ev, "tokens_before").as_u64().unwrap_or(0);
-            let after = get(&ev, "tokens_after").as_u64().unwrap_or(0);
+            let before = get(ev, "tokens_before").as_u64().unwrap_or(0);
+            let after = get(ev, "tokens_after").as_u64().unwrap_or(0);
             ses.items.push(Item::Notice {
                 key: format!("notice/shaken-{seq}"),
                 kind: "shaken".into(),
@@ -3745,7 +4016,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             changed = true;
         }
         "paused" => {
-            let reason = get(&ev, "reason");
+            let reason = get(ev, "reason");
             let kind = get_str(reason, "kind");
             let detail = get_str(reason, "detail");
             ses.paused_reason = Some(if detail.is_empty() {
@@ -3765,7 +4036,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             changed = true;
         }
         "usage" => {
-            let sp = get(&ev, "spend");
+            let sp = get(ev, "spend");
             let (inp, out, cached) = (
                 get(sp, "input_tokens").as_u64().unwrap_or(0),
                 get(sp, "output_tokens").as_u64().unwrap_or(0),
@@ -3791,7 +4062,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             ses.streaming_turn = None;
             // Action-row time: the event's own ts when it carries one,
             // else the real arrival time of this completion.
-            let done_ms = match get_i64(&ev, "ts_ms") {
+            let done_ms = match get_i64(ev, "ts_ms") {
                 t if t > 0 => t,
                 _ => now_ms(),
             };
@@ -3805,11 +4076,16 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             // with the real elapsed from the run-start stamp (M-B3).
             if let Some(started) = ses.run_started_t.take() {
                 let worked = elapsed_secs(started, now).max(1);
-                for it in ses.items.iter_mut().rev() {
+                let mut stamp: Option<usize> = None;
+                for (idx, it) in ses.items.iter_mut().enumerate().rev() {
                     if let Item::Assistant { worked_s, .. } = it {
                         *worked_s = Some(worked);
+                        stamp = Some(idx);
                         break;
                     }
+                }
+                if let Some(idx) = stamp {
+                    ses.bump_rev(idx);
                 }
             }
             changed = true;
@@ -3825,12 +4101,15 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                 key: format!("notice/failed-{seq}"),
                 kind: "error".into(),
                 title: "Turn failed".into(),
-                detail: get_str(&ev, "message"),
+                detail: get_str(ev, "message"),
             });
             changed = true;
         }
         "rewound" => {
             ses.items.clear();
+            ses.revs.clear();
+            ses.items_gen = ses.items_gen.wrapping_add(1);
+            ses.tool_cache = None;
             ses.turn_index.clear();
             ses.tool_index.clear();
             ses.run_started_t = None;
@@ -4292,6 +4571,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // filtered-index lists behind their virtual rows. Each is a no-op
     // when its fingerprint is unchanged.
     enforce_retained_item_caps(s);
+    // F5: tool derivations before bot activity (which reads the
+    // cache-aware running-tool lookup) — both fingerprint-gated.
+    ensure_transcript_tool_cache(s);
     ensure_bot_activity(s);
     ensure_popup_cache(s);
     library::ensure_memory_filtered(s);
@@ -4985,6 +5267,14 @@ fn item_row_key(item: &Item) -> String {
     }
 }
 
+/// Whether `stream-inner` carries REFLOW this frame (F4): while a
+/// turn streams, animating the whole window's re-layout on every
+/// token is pure cost; settled rows keep their own entrance
+/// transitions, and the container reflows only when nothing streams.
+fn stream_reflow_on(ses: Option<&Session>) -> bool {
+    ses.is_none_or(|x| x.streaming_turn.is_none())
+}
+
 /// Whether the reported scroll offset sits at the bottom landing: the
 /// padded guard position `max − spacer − 16` (the stream column's bottom
 /// padding), with the jump-button's 1.5 pt epsilon. A deflated spacer
@@ -5242,13 +5532,18 @@ fn save_edit(s: &mut State, session_id: &str, item_key: &str) {
             None => return,
         };
         let mut found: Option<(String, bool)> = None;
-        for it in ses.items.iter_mut() {
+        let mut edited_idx: Option<usize> = None;
+        for (idx, it) in ses.items.iter_mut().enumerate() {
             if it.key() == item_key {
                 if let Item::User { turn, text: t, .. } = it {
                     found = Some((turn.clone(), true));
                     *t = text.clone();
+                    edited_idx = Some(idx);
                 }
             }
+        }
+        if let Some(idx) = edited_idx {
+            ses.bump_rev(idx);
         }
         match found {
             Some((turn, ok)) => (turn, ok),
@@ -5667,10 +5962,11 @@ fn latest_avatar_view(
             .fill(c(accent_hex)),
     };
     let slot = el().key("latest-avatar-slot").size(36.0, 36.0).shrink();
-    let mut face_wrap = el().key("latest-face").absolute(4.0, 4.0).size(28.0, 28.0);
-    if working {
-        face_wrap = face_wrap.looping(LoopSpec::scale(1.6, 0.0, 0.95, 1.06).fps(30.0));
-    }
+    // F4: no wrapper scale loop — `avatar_with` already breathes this
+    // face whenever it is animated (28px + working/non-idle), and two
+    // 30fps loops on the same face only added wakeups. The static
+    // wrapper keeps one node path either way.
+    let face_wrap = el().key("latest-face").absolute(4.0, 4.0).size(28.0, 28.0);
     let slot = slot.child(face_wrap.child(face));
     row()
         .key("latest-avatar-row")
@@ -6387,6 +6683,13 @@ fn tool_intent_phrase(label: &str) -> String {
         }
         _ => tool_step_phrase(label),
     }
+}
+
+/// Both phrases for a tool label, computed once at fold time (F5) and
+/// cached on the `Item::Tool`: the per-step phrase and the collapsed
+/// group intent phrase. Identical strings to the derivations.
+fn tool_phrases(label: &str) -> (String, String) {
+    (tool_step_phrase(label), tool_intent_phrase(label))
 }
 
 /// Expanded-detail args text: trimmed, capped so a huge write payload
@@ -7352,20 +7655,23 @@ fn tool_cross_icon(key: &str, colour: &str) -> El {
 /// the kit for labels (only avatar shape gradients), so the running
 /// label shimmers with an opacity pulse .55-1 at fps30 instead.
 fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex: &str) -> El {
-    let (key, call, label, ok, output, guardian) = match item {
+    let (key, call, label, phrase, ok, output, guardian) = match item {
         Item::Tool {
             key,
             call,
             label,
+            phrase,
             ok,
             output,
             guardian,
-        } => (key, call, label, ok, output, guardian),
+            ..
+        } => (key, call, label, phrase, ok, output, guardian),
         _ => {
             return el().key("tool-step-empty").size(16.0, 16.0).shrink();
         }
     };
-    let phrase = tool_step_phrase(label);
+    // F5: fold-time cached phrase (fallback derivation when empty).
+    let phrase: String = tool_item_phrase(phrase, label).into_owned();
     let expanded = s.expanded.contains(key);
     // A stale unfinished row (idle session, older run) is not running:
     // it takes the completed-style glyph and says "Stopped".
@@ -7526,24 +7832,29 @@ fn tool_group_view(s: &State, ses: &Session, start: usize, end: usize, accent_he
         .enter_in_instant();
     let mut show_steps = true;
     if n >= 2 {
-        let mut latest_running: Option<&str> = None;
-        let mut last_label: Option<&str> = None;
+        let mut latest_running: Option<&Item> = None;
+        let mut last_item: Option<&Item> = None;
         let mut last_ok: Option<Option<bool>> = None;
         // Running (accent asterisk + shimmer) only while the session is
         // executing a tool of THIS group; a stale unfinished row (idle
         // session after a stop, or an older run) renders completed-style.
-        let executing = executing_tool_index(ses).filter(|i| (start..end).contains(i));
+        // F5: executing index + intent phrase come from the poll cache
+        // / fold-time item fields, never a rescan or args re-parse.
+        let executing = cached_executing_tool_index(ses).filter(|i| (start..end).contains(i));
         let any_running = executing.is_some();
-        if let Some(Item::Tool { label, .. }) = executing.map(|i| &ses.items[i]) {
-            latest_running = Some(label.as_str());
+        if let Some(it) = executing.map(|i| &ses.items[i]) {
+            latest_running = Some(it);
         }
         for item in &ses.items[start..end] {
-            if let Item::Tool { label, ok, .. } = item {
-                last_label = Some(label.as_str());
+            if let Item::Tool { ok, .. } = item {
+                last_item = Some(item);
                 last_ok = Some(*ok);
             }
         }
-        let intent = tool_intent_phrase(latest_running.or(last_label).unwrap_or(""));
+        let intent = match latest_running.or(last_item) {
+            Some(Item::Tool { intent, label, .. }) => tool_item_intent(intent, label).into_owned(),
+            _ => tool_intent_phrase(""),
+        };
         // Glyph + intent style follow the step label styles: running is
         // the accent asterisk in TEXT 600, a latest-step failure the red
         // cross in TEXT2 400, all-done the muted check in TEXT3 400.
@@ -7618,6 +7929,267 @@ fn tool_group_view(s: &State, ses: &Session, start: usize, end: usize, accent_he
         .w_full()
         .justify_start()
         .child(group)
+}
+
+// --- Transcript row memoization (F1) -----------------------------------
+//
+// Every settled transcript row is built inside `memo(id, version)`:
+// later commits reuse the subtree (same elements/hooks) until any
+// input the builder reads moves. The id is the row's existing root
+// key, so element keys are unchanged; the session id rides in the
+// version, so switching sessions rebuilds instead of cross-reusing.
+// The version mixes, per row: the session's `items_gen` (wholesale
+// rebuilds), the item's fold-maintained revision (`revs`), its
+// window-relative index (enter stagger + run scans), the roster
+// generation and size (mention chips, relay faces), and the row's
+// own expanded/editing/paused/width state — everything `message_view`
+// / `tool_group_view` reads. The actively-streaming assistant row is
+// excluded (caret loop, per-token text): it rebuilds every token and
+// memoizes only once the turn finishes.
+
+/// Whether `item` is the actively-streaming assistant row.
+fn item_is_streaming(ses: &Session, item: &Item) -> bool {
+    matches!(item, Item::Assistant { key, .. }
+        if ses.streaming_turn.as_deref()
+            == Some(key.strip_prefix("msg/").unwrap_or("")))
+}
+
+/// Memo version for one transcript row: every input `message_view`
+/// reads for the item at `idx` (window-relative `rel`).
+fn transcript_row_version(s: &State, ses: &Session, idx: usize, rel: usize) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = fnv_str(h, &ses.id);
+    h = fnv_mix(h, ses.items_gen);
+    h = fnv_mix(h, ses.rev_at(idx));
+    h = fnv_mix(h, rel as u64);
+    h = fnv_mix(h, s.roster_gen);
+    h = fnv_mix(h, s.bots.len() as u64);
+    match &ses.items[idx] {
+        Item::Date(d) => {
+            h = fnv_str(h, d);
+        }
+        Item::User {
+            key,
+            text,
+            reactions,
+            ..
+        } => {
+            h = fnv_mix(h, 1);
+            h = fnv_mix(h, text.len() as u64);
+            h = fnv_mix(h, reactions.len() as u64);
+            for r in reactions {
+                h = fnv_str(h, r);
+            }
+            let editing = s.editing.as_deref() == Some(key.as_str());
+            h = fnv_mix(h, editing as u64);
+            if editing {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                s.edit_draft.hash(&mut hasher);
+                h = fnv_mix(h, hasher.finish());
+            }
+        }
+        Item::Assistant {
+            text,
+            worked_s,
+            scan,
+            ..
+        } => {
+            h = fnv_mix(h, 2);
+            h = fnv_mix(h, text.len() as u64);
+            h = fnv_mix(h, scan.len as u64);
+            h = fnv_mix(h, worked_s.map(|w| w.wrapping_add(1)).unwrap_or(0));
+            h = fnv_mix(h, (ses.status == "paused") as u64);
+        }
+        Item::Relay {
+            key,
+            sender,
+            text,
+            ts_ms,
+            ..
+        } => {
+            h = fnv_mix(h, 3);
+            h = fnv_str(h, sender);
+            h = fnv_mix(h, text.len() as u64);
+            h = fnv_mix(h, *ts_ms as u64);
+            h = fnv_mix(h, s.expanded.contains(&format!("relay/{key}")) as u64);
+            let body_w = s
+                .relay_widths
+                .get(key)
+                .copied()
+                .filter(|w| *w > 0.0)
+                .unwrap_or(RELAY_BODY_W);
+            h = fnv_mix(h, body_w.to_bits() as u64);
+        }
+        Item::Tool {
+            key,
+            label,
+            phrase,
+            ok,
+            output,
+            guardian,
+            ..
+        } => {
+            h = fnv_mix(h, 4);
+            h = fnv_mix(h, label.len() as u64);
+            h = fnv_mix(h, phrase.len() as u64);
+            h = fnv_mix(
+                h,
+                match ok {
+                    None => 0,
+                    Some(true) => 1,
+                    Some(false) => 2,
+                },
+            );
+            h = fnv_mix(h, output.len() as u64);
+            h = fnv_mix(h, guardian.is_some() as u64);
+            h = fnv_mix(h, s.expanded.contains(key) as u64);
+            h = fnv_str(h, &ses.status);
+            h = fnv_mix(
+                h,
+                ses.tool_cache
+                    .as_ref()
+                    .and_then(|c| c.latest_run_abs)
+                    .map(|r| r as u64)
+                    .unwrap_or(u64::MAX),
+            );
+        }
+        Item::Notice {
+            key,
+            kind,
+            title,
+            detail,
+        } => {
+            h = fnv_mix(h, 5);
+            h = fnv_str(h, kind);
+            h = fnv_mix(h, title.len() as u64);
+            h = fnv_mix(h, detail.len() as u64);
+            h = fnv_mix(h, s.expanded.contains(key) as u64);
+        }
+    }
+    h
+}
+
+/// Memo version for one tool activity group: every input
+/// `tool_group_view`/`tool_step_view` reads over `[start, end)`.
+fn tool_group_memo_version(
+    s: &State,
+    ses: &Session,
+    start: usize,
+    end: usize,
+    accent_hex: &str,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = fnv_str(h, &ses.id);
+    h = fnv_mix(h, ses.items_gen);
+    h = fnv_mix(h, start as u64);
+    h = fnv_mix(h, (end - start) as u64);
+    h = fnv_mix(h, window_rel_idx(ses, start) as u64);
+    h = fnv_str(h, accent_hex);
+    h = fnv_str(h, &ses.status);
+    h = fnv_mix(
+        h,
+        cached_executing_tool_index(ses)
+            .map(|i| i as u64)
+            .unwrap_or(u64::MAX),
+    );
+    h = fnv_mix(
+        h,
+        s.expanded
+            .contains(&format!("tool-group/{}", ses.items[start].key())) as u64,
+    );
+    for idx in start..end {
+        h = fnv_mix(h, ses.rev_at(idx));
+        if let Item::Tool {
+            key,
+            ok,
+            output,
+            guardian,
+            ..
+        } = &ses.items[idx]
+        {
+            h = fnv_mix(
+                h,
+                match ok {
+                    None => 0,
+                    Some(true) => 1,
+                    Some(false) => 2,
+                },
+            );
+            h = fnv_mix(h, output.len() as u64);
+            h = fnv_mix(h, guardian.is_some() as u64);
+            h = fnv_mix(h, s.expanded.contains(key) as u64);
+        }
+    }
+    h
+}
+
+/// Memo version for the latest-run avatar row: bot identity/accent/
+/// shape, expression, working flag and settle generation.
+fn latest_avatar_memo_version(
+    s: &State,
+    ses: &Session,
+    bot: Option<&Bot>,
+    working: bool,
+    expr: Expr,
+    settle: u32,
+    accent_hex: &str,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = fnv_str(h, &ses.id);
+    h = fnv_mix(h, s.roster_gen);
+    h = fnv_mix(h, s.bots.len() as u64);
+    h = fnv_mix(h, working as u64);
+    h = fnv_str(h, expr.slug());
+    h = fnv_mix(h, settle as u64);
+    h = fnv_str(h, accent_hex);
+    match bot {
+        Some(b) => {
+            h = fnv_str(h, &b.id);
+            h = fnv_mix(h, b.accent as u64);
+            h = fnv_mix(h, b.shape as u64);
+        }
+        None => h = fnv_mix(h, u64::MAX),
+    }
+    h
+}
+
+/// One settled transcript row, memoized (streaming rows excluded).
+fn memo_transcript_row(s: &State, ses: &Session, idx: usize, rel: usize) -> El {
+    let item = &ses.items[idx];
+    if item_is_streaming(ses, item) {
+        return message_view(s, ses, item, idx);
+    }
+    let version = transcript_row_version(s, ses, idx, rel);
+    let id = item_row_key(item);
+    memo(id, version, || message_view(s, ses, item, idx))
+}
+
+/// One tool activity group, memoized as a unit.
+fn memo_tool_group(s: &State, ses: &Session, start: usize, end: usize, accent_hex: &str) -> El {
+    let version = tool_group_memo_version(s, ses, start, end, accent_hex);
+    let id = format!("tool-group-row/{}", ses.items[start].key());
+    memo(id, version, || {
+        tool_group_view(s, ses, start, end, accent_hex)
+    })
+}
+
+/// The latest-run avatar row, memoized. Its two call sites (before
+/// the run, before the thinking row) are mutually exclusive per
+/// build, so one memo id serves both.
+fn memo_latest_avatar(
+    s: &State,
+    ses: &Session,
+    bot: Option<&Bot>,
+    working: bool,
+    expr: Expr,
+    settle: u32,
+    accent_hex: &str,
+) -> El {
+    let version = latest_avatar_memo_version(s, ses, bot, working, expr, settle, accent_hex);
+    memo("latest-avatar-row", version, || {
+        latest_avatar_view(bot, working, expr, settle, accent_hex)
+    })
 }
 
 /// Quiet context note for the two collapsed notes attached to a user
@@ -12453,33 +13025,54 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .px(24.0)
         .pt(4.0)
         .pb(16.0)
-        .gap(10.0)
-        .motion(motion::REFLOW);
+        .gap(10.0);
+    // F4: no REFLOW container animation while a turn streams (it
+    // re-lays-out the whole window per token); settled frames keep it.
+    if stream_reflow_on(ses) {
+        stream_inner = stream_inner.motion(motion::REFLOW);
+    }
     if let Some(x) = ses {
         // Consecutive tool calls render as one activity group; an
         // approval-pending tool is excluded here and shows only as its
         // approval card below (existing order), never duplicated.
-        let approval_calls: HashSet<String> = x
-            .approvals
-            .iter()
-            .map(|approval| approval.call.clone())
-            .filter(|call| !call.is_empty())
-            .collect();
+        // F5: ranges / approval set / latest run / face expr come from
+        // the poll-precomputed cache when built; the derivations are
+        // the identical fallback for direct builder calls.
         // Transcript window: only `items[visible_from..]` builds rows.
-        // Ranges/avatar scans run over that slice (window-relative);
-        // group/step views still receive absolute indices into `x.items`.
         let vis = window_from(x);
         let window = &x.items[vis..];
-        let ranges = tool_activity_ranges(window, &approval_calls);
-        let range_by_start: HashMap<usize, (usize, usize)> =
-            ranges.iter().map(|range| (range.0, *range)).collect();
+        let fallback_by_start: HashMap<usize, (usize, usize)>;
+        let fallback_approvals: HashSet<String>;
+        let (range_by_start, approval_calls): (&HashMap<usize, (usize, usize)>, &HashSet<String>) =
+            match &x.tool_cache {
+                Some(c) => (&c.ranges_by_start, &c.approval_calls),
+                None => {
+                    fallback_approvals = x
+                        .approvals
+                        .iter()
+                        .map(|approval| approval.call.clone())
+                        .filter(|call| !call.is_empty())
+                        .collect();
+                    fallback_by_start = tool_activity_ranges(window, &fallback_approvals)
+                        .into_iter()
+                        .map(|(a, b)| (vis + a, (vis + a, vis + b)))
+                        .collect();
+                    (&fallback_by_start, &fallback_approvals)
+                }
+            };
         // Latest working avatar (design §3): the wot's face once, before
         // the latest run (or before the thinking row while nothing has
         // answered yet). Older runs carry no face.
-        let run_start = latest_run_start(window);
+        let run_start = match &x.tool_cache {
+            Some(c) => c.latest_run_abs.map(|a| a - vis),
+            None => latest_run_start(window),
+        };
         let working = x.status == "running";
         // The face acts out the session's real activity (Expr).
-        let face_expr = session_expr(x);
+        let face_expr = match &x.tool_cache {
+            Some(c) => c.expr,
+            None => session_expr(x),
+        };
         let chat_bot = s.bot(&x.bot);
         if vis > 0 {
             stream_inner = stream_inner.child(load_earlier_view(&x.id));
@@ -12488,7 +13081,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         while rel < window.len() {
             let idx = vis + rel;
             if Some(rel) == run_start {
-                stream_inner = stream_inner.child(latest_avatar_view(
+                stream_inner = stream_inner.child(memo_latest_avatar(
+                    s,
+                    x,
                     chat_bot,
                     working,
                     face_expr,
@@ -12496,10 +13091,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     accent_hex,
                 ));
             }
-            if let Some(&(start, end)) = range_by_start.get(&rel) {
-                stream_inner =
-                    stream_inner.child(tool_group_view(s, x, vis + start, vis + end, accent_hex));
-                rel = end;
+            if let Some(&(start, end)) = range_by_start.get(&idx) {
+                stream_inner = stream_inner.child(memo_tool_group(s, x, start, end, accent_hex));
+                rel = end - vis;
                 continue;
             }
             let pending_approval = matches!(
@@ -12507,7 +13101,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 Item::Tool { call, .. } if approval_calls.contains(call)
             );
             if !pending_approval {
-                stream_inner = stream_inner.child(message_view(s, x, &x.items[idx], idx));
+                // F1: settled rows are memoized; the streaming row
+                // rebuilds per token inside `memo_transcript_row`.
+                stream_inner = stream_inner.child(memo_transcript_row(s, x, idx, rel));
             }
             rel += 1;
         }
@@ -12547,7 +13143,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             };
             let verb = thinking_label(&verb, x.run_started_t, s.clock_t);
             if run_start.is_none() {
-                stream_inner = stream_inner.child(latest_avatar_view(
+                stream_inner = stream_inner.child(memo_latest_avatar(
+                    s,
+                    x,
                     chat_bot,
                     working,
                     face_expr,
@@ -14171,13 +14769,395 @@ mod tests {
         );
     }
 
+    /// Memo identity/version of the element with `key` (F1 harness
+    /// proof: same version across frames = subtree reused untouched).
+    fn memo_of(r: &Runtime<State>, key: &str) -> Option<(String, u64)> {
+        r.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .and_then(|e| e.memo)
+    }
+
+    #[test]
+    fn transcript_rows_memoized_reuse_across_frames_and_invalidate() {
+        use serde_json::json;
+        let mut r = rt();
+        r.frame(0.0);
+        r.frame(1.0 / 60.0);
+        let user_key = "urow/msg/t2";
+        let v0 = memo_of(&r, user_key).expect("settled user row is memoized");
+        assert_eq!(v0.0, user_key, "memo id is the row's root key");
+        let arow = memo_of(&r, "arow/msg/t3").expect("settled assistant row is memoized");
+        let n0 = r.elements().len();
+        // Unchanged state: same versions, same element count.
+        r.frame(1.0 / 60.0);
+        assert_eq!(memo_of(&r, user_key), Some(v0.clone()), "user row reused");
+        assert_eq!(
+            memo_of(&r, "arow/msg/t3"),
+            Some(arow),
+            "assistant row reused"
+        );
+        assert_eq!(r.elements().len(), n0, "no element churn on a quiet frame");
+
+        // Reaction delta: rev bump invalidates exactly that row.
+        r.update(|s, _| {
+            assert!(apply_delta(
+                s,
+                &json!({"type": "delta", "seq": 9101, "session": "demo-launch",
+                    "event": {"type": "message_reacted", "turn": "t2", "emoji": "🔥"}})
+            ));
+        });
+        r.frame(1.0 / 60.0);
+        let v1 = memo_of(&r, user_key).expect("user row still memoized");
+        assert_ne!(v1, v0.clone(), "reaction rebuilds the row");
+        assert!(
+            has_key(&r, "reaction/msg/t2/1"),
+            "new reaction badge mounted"
+        );
+
+        // Local text edit: save_edit bumps the row revision.
+        let before_edit = memo_of(&r, user_key).expect("user row memoized");
+        r.update(|s, _| {
+            s.edit_draft = TextEdit::new("edited words here");
+            s.editing = Some("msg/t2".into());
+            save_edit(s, "demo-launch", "msg/t2");
+        });
+        r.frame(1.0 / 60.0);
+        let after_edit = memo_of(&r, user_key).expect("user row memoized");
+        assert_ne!(before_edit, after_edit, "text edit rebuilds the row");
+        assert!(
+            r.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("edited ")),
+            "edited text rendered"
+        );
+
+        // Expand toggle: a notice row rebuilds when its detail opens.
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.items.push(Item::Notice {
+                    key: "notice/test-expand".into(),
+                    kind: "compacted".into(),
+                    title: "Context compacted".into(),
+                    detail: "hidden detail body".into(),
+                });
+            }
+        });
+        r.frame(1.0 / 60.0);
+        let nkey = "nrow/notice/test-expand";
+        let nv0 = memo_of(&r, nkey).expect("notice row memoized");
+        r.update(|s, _| {
+            s.expanded.insert("notice/test-expand".into());
+        });
+        r.frame(1.0 / 60.0);
+        let nv1 = memo_of(&r, nkey).expect("notice row memoized");
+        assert_ne!(nv0, nv1, "expand toggle rebuilds the row");
+        assert!(
+            r.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains("hidden"))),
+            "expanded detail rendered"
+        );
+    }
+
+    #[test]
+    fn streaming_row_excluded_from_memo_and_updates_per_token() {
+        use serde_json::json;
+        let mut r = rt();
+        start_running(&mut r);
+        r.frame(0.0);
+        let delta = |seq: u64, text: &str| {
+            json!({"type": "delta", "seq": seq, "session": "demo-launch",
+                "event": {"type": "assistant_text_delta", "turn": "live", "text": text}})
+        };
+        r.update(|s, _| assert!(apply_delta(s, &delta(9201, "hel"))));
+        r.frame(1.0 / 60.0);
+        assert_eq!(
+            memo_of(&r, "arow/msg/live"),
+            None,
+            "streaming row is not memoized"
+        );
+        assert!(
+            r.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("hel")),
+            "first token rendered"
+        );
+        r.update(|s, _| assert!(apply_delta(s, &delta(9202, "lo"))));
+        r.frame(1.0 / 60.0);
+        assert_eq!(
+            memo_of(&r, "arow/msg/live"),
+            None,
+            "still streaming, still unmemoized"
+        );
+        assert!(
+            r.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("hello")),
+            "second token appended in place"
+        );
+        r.update(|s, _| {
+            assert!(apply_delta(
+                s,
+                &json!({"type": "delta", "seq": 9203, "session": "demo-launch",
+                    "event": {"type": "assistant_message_done", "turn": "live"}})
+            ));
+        });
+        r.frame(1.0 / 60.0);
+        assert!(
+            memo_of(&r, "arow/msg/live").is_some(),
+            "finished row memoizes"
+        );
+    }
+
+    #[test]
+    fn latest_face_wrapper_has_no_loop_avatar_breathes() {
+        let r = chat_running(Some("bash {\"command\":\"ls\"}"), false);
+        let wrap = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("latest-face"))
+            .expect("latest-face wrapper mounted");
+        assert_eq!(wrap.loop_phase, None, "no duplicate wrapper scale loop");
+        assert!(
+            r.elements().iter().any(|e| {
+                !e.exiting && e.path.contains("latest-face") && e.loop_phase.is_some()
+            }),
+            "avatar breathe loop covers the face"
+        );
+        // F4 gate: REFLOW only when nothing is streaming.
+        let mut ses = Session::default();
+        assert!(stream_reflow_on(Some(&ses)));
+        assert!(stream_reflow_on(None));
+        ses.streaming_turn = Some("t".into());
+        assert!(!stream_reflow_on(Some(&ses)));
+    }
+
+    #[test]
+    fn tool_phrases_cached_at_fold_equal_derivation() {
+        use serde_json::json;
+        let mut s = demo_state();
+        let cases: Vec<(serde_json::Value, &str, &str)> = vec![
+            (
+                json!({"path": "/repo/src/main.rs"}),
+                "Reading main.rs",
+                "Reading main.rs",
+            ),
+            (json!({"path": "a/b.rs"}), "Updating b.rs", "Editing b.rs"),
+        ];
+        let mut seq = 9300u64;
+        for (i, (args, want_phrase, want_intent)) in cases.iter().enumerate() {
+            seq += 1;
+            let tool = if i == 0 { "read" } else { "edit" };
+            assert!(apply_delta(
+                &mut s,
+                &json!({"type": "delta", "seq": seq, "session": "demo-launch",
+                    "event": {"type": "tool_call_started", "call": format!("cx{i}"),
+                        "tool": tool, "args": args}})
+            ));
+            let ses = s.session("demo-launch").unwrap();
+            let item = ses
+                .items
+                .iter()
+                .rev()
+                .find_map(|it| match it {
+                    Item::Tool {
+                        phrase,
+                        intent,
+                        label,
+                        ..
+                    } => Some((phrase.clone(), intent.clone(), label.clone())),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                item.0,
+                tool_step_phrase(&item.2),
+                "phrase equals derivation"
+            );
+            assert_eq!(
+                item.1,
+                tool_intent_phrase(&item.2),
+                "intent equals derivation"
+            );
+            assert_eq!(item.0, *want_phrase);
+            assert_eq!(item.1, *want_intent);
+        }
+        // Bare-string args, command, name and namespaced variants.
+        let fold = |s: &mut State, seq: u64, call: &str, tool: &str, args: serde_json::Value| {
+            assert!(apply_delta(
+                s,
+                &json!({"type": "delta", "seq": seq, "session": "demo-launch",
+                    "event": {"type": "tool_call_started", "call": call,
+                        "tool": tool, "args": args}})
+            ));
+            let ses = s.session("demo-launch").unwrap();
+            ses.items
+                .iter()
+                .rev()
+                .find_map(|it| match it {
+                    Item::Tool {
+                        phrase,
+                        intent,
+                        label,
+                        ..
+                    } if it.key() == format!("tool/{call}") => {
+                        Some((phrase.clone(), intent.clone(), label.clone()))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let bare = fold(&mut s, 9310, "cb1", "bash", json!("ls -la"));
+        assert_eq!(bare.2, "bash ls -la");
+        assert_eq!(bare.0, "Running ls -la");
+        let cmd = fold(
+            &mut s,
+            9311,
+            "cb2",
+            "bash",
+            json!({"command": "git status --porcelain=v2 --branch extra-long-suffix-here"}),
+        );
+        assert_eq!(cmd.0, tool_step_phrase(&cmd.2));
+        assert_eq!(cmd.1, "Checking Git status");
+        let named = fold(
+            &mut s,
+            9312,
+            "cb3",
+            "delegate",
+            json!({"bot": "launch-bot"}),
+        );
+        assert_eq!(named.0, "Handing off to Launch Bot");
+        assert_eq!(named.1, "Handing work to a sub-agent");
+        let host = fold(
+            &mut s,
+            9313,
+            "cb4",
+            "http",
+            json!({"url": "https://example.com/some/path"}),
+        );
+        assert_eq!(host.0, "Using example.com");
+        let mem = fold(
+            &mut s,
+            9314,
+            "cb5",
+            "memory",
+            json!({"action": "remember", "text": "x"}),
+        );
+        assert_eq!(mem.0, "Checking memory");
+        assert_eq!(mem.1, "Saving to memory");
+        let mcp = fold(&mut s, 9315, "cb6", "mcp__github__search_code", json!({}));
+        assert_eq!(mcp.0, "Using Github search code");
+        let long = fold(
+            &mut s,
+            9316,
+            "cb7",
+            "read",
+            json!({"path": "/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.rs"}),
+        );
+        assert_eq!(
+            long.0,
+            tool_step_phrase(&long.2),
+            "truncated filename matches"
+        );
+        assert!(
+            long.0.contains('…'),
+            "long filename middle-truncated: {}",
+            long.0
+        );
+    }
+
+    #[test]
+    fn tool_cache_precompute_matches_legacy_scans() {
+        use serde_json::json;
+        let mut s = demo_state();
+        {
+            let ses = s.session_mut("demo-launch").unwrap();
+            ses.items = vec![
+                t_user("msg/u1"),
+                t_tool("tool/c1", "read {}", Some(true)),
+                t_tool("tool/c2", "bash {}", None),
+                t_asst("msg/a1", "working"),
+                t_tool("tool/c3", "edit {}", None),
+                t_tool("tool/c4", "grep {}", Some(false)),
+                t_user("msg/u2"),
+                t_tool("tool/c5", "websearch {}", None),
+            ];
+            ses.approvals = vec![Approval {
+                id: "ap1".into(),
+                call: "tool/c3".into(),
+                tool: "edit".into(),
+                summary: "Edit a file".into(),
+                session_approvable: true,
+                primary: None,
+                secondary: None,
+            }];
+            ses.status = "running".into();
+            ses.streaming_turn = None;
+        }
+        let (want_ranges, want_exec, want_run, want_expr) = {
+            let ses = s.session("demo-launch").unwrap();
+            let set: HashSet<String> = ses
+                .approvals
+                .iter()
+                .map(|a| a.call.clone())
+                .filter(|c| !c.is_empty())
+                .collect();
+            (
+                tool_activity_ranges(window_items(ses), &set),
+                executing_tool_index(ses),
+                latest_run_start(window_items(ses)).map(|r| window_from(ses) + r),
+                session_expr(ses),
+            )
+        };
+        assert_eq!(want_ranges, vec![(1, 3), (5, 6), (7, 8)]);
+        assert_eq!(want_exec, Some(7), "oldest unfinished of the latest run");
+        ensure_transcript_tool_cache(&mut s);
+        let ses = s.session("demo-launch").unwrap();
+        let cache = ses.tool_cache.as_ref().expect("cache built");
+        let mut got_ranges: Vec<(usize, usize)> = cache.ranges_by_start.values().copied().collect();
+        got_ranges.sort();
+        assert_eq!(got_ranges, want_ranges, "ranges match legacy derivation");
+        assert!(cache.approval_calls.contains("tool/c3"));
+        assert_eq!(cache.executing, want_exec);
+        assert_eq!(cache.latest_run_abs, want_run);
+        assert_eq!(cache.expr, want_expr);
+        assert_eq!(
+            running_tool_label(ses),
+            Some("websearch {}"),
+            "cache-aware running label matches scan"
+        );
+        let gen0 = ses.tool_cache_gen;
+        assert!(gen0 > 0, "first build bumps the generation");
+        // Fingerprint-gated: an unchanged session is free.
+        ensure_transcript_tool_cache(&mut s);
+        assert_eq!(
+            s.session("demo-launch").unwrap().tool_cache_gen,
+            gen0,
+            "unchanged fingerprint does not recompute"
+        );
+        // Finishing the executing tool moves the fingerprint (rev+ok).
+        assert!(apply_delta(
+            &mut s,
+            &json!({"type": "delta", "seq": 9401, "session": "demo-launch",
+                "event": {"type": "tool_call_finished", "call": "tool/c5", "ok": true, "output": "done"}})
+        ));
+        ensure_transcript_tool_cache(&mut s);
+        let ses = s.session("demo-launch").unwrap();
+        assert_eq!(ses.tool_cache_gen, gen0 + 1, "finish recomputes once");
+        assert_eq!(
+            ses.tool_cache.as_ref().unwrap().executing,
+            executing_tool_index(ses),
+            "recomputed executing matches legacy scan"
+        );
+        assert_eq!(ses.tool_cache.as_ref().unwrap().executing, None);
+    }
+
     #[test]
     fn deduped_and_noop_deltas_report_unchanged() {
         use serde_json::json;
         let mut s = demo_state();
-        let d = |seq: u64, ev: serde_json::Value| {
-            json!({ "type": "delta", "seq": seq, "session": "demo-launch", "event": ev })
-        };
+        let d = |seq: u64, ev: serde_json::Value| json!({ "type": "delta", "seq": seq, "session": "demo-launch", "event": ev });
         assert!(apply_delta(
             &mut s,
             &d(
@@ -14210,10 +15190,15 @@ mod tests {
         ));
         // The appended item's incremental scan stayed in step.
         let ses = s.session("demo-launch").unwrap();
-        let (txt, scan) = ses.items.iter().rev().find_map(|it| match it {
-            Item::Assistant { text, scan, .. } => Some((text.clone(), scan.clone())),
-            _ => None,
-        }).unwrap();
+        let (txt, scan) = ses
+            .items
+            .iter()
+            .rev()
+            .find_map(|it| match it {
+                Item::Assistant { text, scan, .. } => Some((text.clone(), scan.clone())),
+                _ => None,
+            })
+            .unwrap();
         assert_eq!(txt, "hi there");
         assert_eq!(assistant_flags(&txt, &scan), (false, false));
         // `assistant_message_done` flips plain -> markdown exactly once.
@@ -14228,19 +15213,31 @@ mod tests {
         // Unmatched reaction / tool finish / duplicate reaction: no-ops.
         assert!(!apply_delta(
             &mut s,
-            &d(10, json!({"type": "message_reacted", "turn": "nope", "emoji": "x"}))
+            &d(
+                10,
+                json!({"type": "message_reacted", "turn": "nope", "emoji": "x"})
+            )
         ));
         assert!(!apply_delta(
             &mut s,
-            &d(11, json!({"type": "tool_call_finished", "call": "nope", "ok": true, "output": "o"}))
+            &d(
+                11,
+                json!({"type": "tool_call_finished", "call": "nope", "ok": true, "output": "o"})
+            )
         ));
         assert!(!apply_delta(
             &mut s,
-            &d(12, json!({"type": "message_reacted", "turn": "t2", "emoji": "❤️"}))
+            &d(
+                12,
+                json!({"type": "message_reacted", "turn": "t2", "emoji": "❤️"})
+            )
         ));
         assert!(apply_delta(
             &mut s,
-            &d(13, json!({"type": "message_reacted", "turn": "t2", "emoji": "👍"}))
+            &d(
+                13,
+                json!({"type": "message_reacted", "turn": "t2", "emoji": "👍"})
+            )
         ));
         // Unknown session: no-op.
         let ghost = json!({ "type": "delta", "seq": 1, "session": "ghost",
@@ -14270,8 +15267,14 @@ mod tests {
             { "id": "s1", "bot": "launch-bot", "kind": "chat",
               "title": "T", "status": "idle", "updated_at_ms": 5 }
         ] });
-        assert!(apply_message(&mut s, &smsg), "first fold lands title/status");
-        assert!(!apply_message(&mut s, &smsg), "identical relist: no rebuild");
+        assert!(
+            apply_message(&mut s, &smsg),
+            "first fold lands title/status"
+        );
+        assert!(
+            !apply_message(&mut s, &smsg),
+            "identical relist: no rebuild"
+        );
     }
 
     #[test]
@@ -14632,6 +15635,8 @@ mod tests {
             label: "bash".into(),
             ok: Some(true),
             output: String::new(),
+            phrase: String::new(),
+            intent: String::new(),
             guardian: None,
         };
         // user, a1, tool, a2, a3, user, a4 — one run spans a1..a3
@@ -14657,6 +15662,8 @@ mod tests {
             label: "bash ls".into(),
             ok: Some(true),
             output: String::new(),
+            phrase: String::new(),
+            intent: String::new(),
             guardian: None,
         };
         let items = vec![
@@ -15054,6 +16061,8 @@ mod tests {
                     label: "bash {\"command\":\"ls -la\"}".into(),
                     ok: Some(true),
                     output: "file-a\nfile-b".into(),
+                    phrase: String::new(),
+                    intent: String::new(),
                     guardian: Some("Guardian allowed — checked".into()),
                 },
                 Item::Tool {
@@ -15062,6 +16071,8 @@ mod tests {
                     label: format!("read {}", serde_json::json!({"path": "/repo/src/main.rs"})),
                     ok: None,
                     output: String::new(),
+                    phrase: String::new(),
+                    intent: String::new(),
                     guardian: None,
                 },
                 Item::Assistant {
@@ -15184,6 +16195,8 @@ mod tests {
             label: label.to_string(),
             ok,
             output: "out".into(),
+            phrase: String::new(),
+            intent: String::new(),
             guardian: None,
         };
         let by_key = |r: &Runtime<State>, key: &str| {
@@ -16407,10 +17420,7 @@ mod tests {
                 present(&r, "centre-bot-pill"),
                 "{label}: static pill present"
             );
-            assert!(
-                !present(&r, "centre-bot-chevron"),
-                "{label}: no chevron"
-            );
+            assert!(!present(&r, "centre-bot-chevron"), "{label}: no chevron");
             assert!(!present(&r, "centre-bot-menu"), "{label}: no menu");
             assert!(!any_item(&r), "{label}: no menu items");
             let pill = r
@@ -16439,10 +17449,7 @@ mod tests {
                 !present(&r, "centre-bot-menu"),
                 "{label}: still no menu after press"
             );
-            assert!(
-                !any_item(&r),
-                "{label}: still no menu items after press"
-            );
+            assert!(!any_item(&r), "{label}: still no menu items after press");
         }
     }
 
@@ -18103,6 +19110,8 @@ mod tests {
             label: label.to_string(),
             ok: None,
             output: String::new(),
+            phrase: String::new(),
+            intent: String::new(),
             guardian: None,
         };
         let items = vec![
@@ -19593,6 +20602,8 @@ mod tests {
             label: label.into(),
             ok,
             output: String::new(),
+            phrase: String::new(),
+            intent: String::new(),
             guardian: None,
         }
     }
@@ -21826,7 +22837,9 @@ mod tests {
         r.frame(0.0);
         let sid = r.state.cur().unwrap().id.clone();
         let inbox = r.state.inbox.clone();
-        let face = "latest-avatar-slot/latest-face";
+        // F4: the latest face breathes on the avatar element itself
+        // (the duplicate wrapper loop is gone).
+        let face = "latest-face/#!avatar%2Flaunch-bot%2F28";
         let row_face = "botrow%2Flaunch-bot/botrow-face-breathe";
         let mut seq = 1000u64;
         let mut stream = |r: &mut Runtime<State>, frames: usize| {
@@ -21847,15 +22860,17 @@ mod tests {
         stream(&mut r, 12); // 0.4 s of rebuilds
         let f1 = loop_phase_of(&r, face).unwrap();
         let s1 = loop_phase_of(&r, row_face).unwrap();
-        // 1.6 s period: 0.4 s is a quarter turn. A loop restarted by a
-        // rebuild would sit near 0 every frame instead.
-        for (what, step) in [
-            ("latest face", phase_step(f0, f1)),
-            ("row face", phase_step(s0, s1)),
+        // Row wrapper: 1.6 s period, 0.4 s is a quarter turn. Latest
+        // face: the avatar breathe at idx 0 is 3.2 s, so 0.4 s is an
+        // eighth. A loop restarted by a rebuild would sit near 0
+        // every frame instead.
+        for (what, step, want) in [
+            ("latest face", phase_step(f0, f1), 0.125),
+            ("row face", phase_step(s0, s1), 0.25),
         ] {
             assert!(
-                (step - 0.25).abs() < 0.03,
-                "{what} phase stepped {step}, want ~0.25"
+                (step - want).abs() < 0.03,
+                "{what} phase stepped {step}, want ~{want}"
             );
         }
         let wake = r.next_wake().expect("loops mounted keep a wake scheduled");
@@ -21867,7 +22882,10 @@ mod tests {
         // has played out, an idle app must not keep waking at 30fps —
         // no wake at all, or one far slower than the 33ms loop pace.
         seq += 1;
-        inbox.lock().unwrap().push_back(json!({"type": "delta", "seq": seq,
+        inbox
+            .lock()
+            .unwrap()
+            .push_back(json!({"type": "delta", "seq": seq,
             "session": sid, "event": {"type": "turn_completed", "turn": "live"}}));
         for _ in 0..45 {
             r.frame(1.0 / 30.0);
