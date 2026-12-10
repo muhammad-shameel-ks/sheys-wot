@@ -1178,7 +1178,10 @@ impl Agent {
         }
 
         let free = matches!(
-            (self.cfg.approval, tool.risk(&args, &self.cfg.workspace)),
+            (
+                self.cfg.approval,
+                tool.risk_for(&args, &self.cfg.workspace, self.cfg.global_access)
+            ),
             (ApprovalPolicy::Yolo, _)
                 | (_, Risk::ReadOnly)
                 | (ApprovalPolicy::Auto, Risk::WorkspaceWrite)
@@ -1274,6 +1277,9 @@ impl Agent {
                 call: id.clone(),
                 tool: name.to_owned(),
                 summary,
+                // Exactly what the server honors below: the tool allows it and
+                // the call carries no secret. Clients hide "For session" else.
+                session_approvable: tool.session_approvable(&args) && !holds_secrets,
             };
             self.append_logged(
                 session,

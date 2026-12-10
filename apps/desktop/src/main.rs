@@ -246,6 +246,11 @@ struct Approval {
     call: String,
     tool: String,
     summary: String,
+    /// Whether the daemon honors "For session" for this call (MCP management
+    /// and secret-carrying calls: never). Absent on the wire (older daemon)
+    /// reads as false — don't offer session trust we cannot verify. The demo
+    /// card sets it true; its secondary label hides the button anyway.
+    session_approvable: bool,
     /// Screenshot-style labels for the seeded demo card; real approvals use the
     /// protocol's approve_once / approve_for_session / deny.
     primary: Option<String>,
@@ -1912,6 +1917,7 @@ fn demo_state() -> State {
         tool: "Schedule launch email".into(),
         summary: "Launch email · \u{201c}Meet Pendel Arc\u{201d}\nWaitlist · Thursday 9:00 AM PT"
             .into(),
+        session_approvable: true,
         primary: Some("Schedule it".into()),
         secondary: Some("Edit first".into()),
     }];
@@ -2589,6 +2595,7 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
                     call: id_str(get(x, "call")),
                     tool: get_str(x, "tool"),
                     summary: get_str(x, "summary"),
+                    session_approvable: get(x, "session_approvable").as_bool().unwrap_or(false),
                     primary: None,
                     secondary: None,
                 })
@@ -2792,6 +2799,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 call: id_str(get(a, "call")),
                 tool: get_str(a, "tool"),
                 summary: get_str(a, "summary"),
+                session_approvable: get(a, "session_approvable").as_bool().unwrap_or(false),
                 primary: None,
                 secondary: None,
             });
@@ -7040,15 +7048,19 @@ fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
             },
         ));
     } else {
-        let (sid2, aid2) = (sid.clone(), aid.clone());
-        buttons = buttons.child(pill_button(
-            "approval-session".into(),
-            "For session".into(),
-            false,
-            move |st: &mut State| {
-                approve(st, &aid2, "approve_for_session", &sid2);
-            },
-        ));
+        // Only offer "For session" when the daemon will honor it; for
+        // non-session-approvable calls (MCP management, secrets) it is ignored.
+        if a.session_approvable {
+            let (sid2, aid2) = (sid.clone(), aid.clone());
+            buttons = buttons.child(pill_button(
+                "approval-session".into(),
+                "For session".into(),
+                false,
+                move |st: &mut State| {
+                    approve(st, &aid2, "approve_for_session", &sid2);
+                },
+            ));
+        }
         let (sid3, aid3) = (sid.clone(), aid.clone());
         buttons = buttons.child(pill_button(
             "approval-deny".into(),
@@ -13725,6 +13737,43 @@ mod tests {
         r.state = st;
         r.frame(1.0 / 60.0);
         assert!(r.state.cur().unwrap().approvals.is_empty());
+    }
+
+    #[test]
+    fn for_session_button_only_when_session_approvable() {
+        fn set_approvable(s: &mut State, approvable: bool) {
+            if let Some(ses) = s.session_mut("demo-launch")
+                && let Some(a) = ses.approvals.first_mut()
+            {
+                // Real (non-demo) card: protocol decisions, no demo labels.
+                a.primary = None;
+                a.secondary = None;
+                a.session_approvable = approvable;
+            }
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        assert!(r.find("approval/demo-approval").is_some(), "approval card");
+        // Not session-approvable (MCP management, secret-carrying calls): the
+        // daemon would ignore "For session", so the card must not offer it.
+        r.update(|s, _| set_approvable(s, false));
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.find("approval-primary").is_some(),
+            "approve once still offered"
+        );
+        assert!(r.find("approval-deny").is_some(), "deny still offered");
+        assert!(
+            r.find("approval-session").is_none(),
+            "For session must be absent for non-approvable calls"
+        );
+        // Session-approvable: the button is there.
+        r.update(|s, _| set_approvable(s, true));
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.find("approval-session").is_some(),
+            "For session offered for approvable calls"
+        );
     }
 
     #[test]
