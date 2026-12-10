@@ -1,8 +1,9 @@
 //! Variant-sidebar designer file: scenes `variant-sidebar-a|b`
 //! (`which` = 1|2). Owns the whole root element for those scenes.
 //!
-//! Round 6, `which == 1` "Current sidebar, fixed": round-5 look with
-//! SB24–SB27 fixed (SB15–SB23 kept as-is). Layout is three zones: fixed
+//! Round 7, `which == 1` "Current sidebar, fixed": round-6 look with
+//! SB26–SB28 fixed (SB24 always-compact icon row per OQ3, SB15–SB25
+//! kept as-is). Layout is three zones: fixed
 //! top (New chat pill + search), the sole scrolling middle (Wots rows +
 //! Chats, `grow` + `shrink` + `min_h(0)`, `ScrollSpec`, stick_bottom
 //! false, no edge fade, 32 generated chat rows, hard clip at its own
@@ -24,9 +25,10 @@
 //! Every nav/menu icon is a drawn-shape construction in a fixed 16x16
 //! slot (`fixed_icon`, SB14) — no text glyphs, no dot bullets. A
 //! compact bordered specimen box (menu closed/open bars + a search-open
-//! row, SB26; overflow buttons de-roled, SB25) sits at the bottom of
-//! the chat pane below the composer, shrink-hugging its content, so it
-//! no longer steals sidebar height or clips roster rows (SB15).
+//! row + a connected-banner line, SB26; overflow buttons de-roled,
+//! SB25) sits at the bottom of the chat pane below the composer,
+//! hugging its content at 360px wide (SB28), so it no longer steals
+//! sidebar height or clips roster rows (SB15) and has no void.
 //!
 //! B "Grok Bot roster" (docs/research/grok-chat.md Bot section): one
 //! circle plus button + search icon on top, then pinned bots, all bots,
@@ -646,39 +648,98 @@ fn fi_ring(key: &str, x: f32, y: f32, size: f32, colour: &str) -> El {
 fn fixed_icon(kind: FixedIcon, key: &str, colour: &str) -> El {
     let mut s = el().key(key.to_string()).size(16.0, 16.0).shrink();
     match kind {
-        // Memory (SB23/SB27): three stacked layers — the middle bar pulled
-        // to x=6/w=8 (widened from x=5/w=10 in round 6; at 100% the old
-        // offset still read as a hamburger) reads as offset sheets.
+        // Memory (SB23/SB27): layered sheets, NOT menu lines — a top
+        // diamond sheet (4 diagonal edges) over two wider nested V
+        // sheets below, so the silhouette is stacked diamonds, never
+        // three horizontal bars. Edge slope ±26.6° (dx6/dy3), stroke 2.0,
+        // edges run 0.4 long so the corners close at 100% (the v1 crop
+        // showed notched corners at stroke 1.9 / exact edge length).
         FixedIcon::Memory => {
+            let a = 0.46365_f32; // atan(3/6)
+            // Top diamond sheet: T(8,1.2) R(14,4.2) B(8,7.2) L(2,4.2).
             s = s
                 .child(fi_bar(
-                    &format!("{key}-l1"),
-                    2.0,
-                    3.0,
-                    12.0,
+                    &format!("{key}-t1"),
+                    7.45,
+                    1.7,
+                    7.1,
                     2.0,
                     1.0,
-                    0.0,
+                    a,
                     colour,
                 ))
                 .child(fi_bar(
-                    &format!("{key}-l2"),
-                    6.0,
-                    7.0,
-                    8.0,
+                    &format!("{key}-t2"),
+                    7.45,
+                    4.7,
+                    7.1,
                     2.0,
                     1.0,
-                    0.0,
+                    -a,
                     colour,
                 ))
                 .child(fi_bar(
-                    &format!("{key}-l3"),
-                    2.0,
-                    11.0,
-                    12.0,
+                    &format!("{key}-t3"),
+                    1.45,
+                    4.7,
+                    7.1,
                     2.0,
                     1.0,
-                    0.0,
+                    a,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-t4"),
+                    1.45,
+                    1.7,
+                    7.1,
+                    2.0,
+                    1.0,
+                    -a,
+                    colour,
+                ));
+            // Middle sheet: wider V, L(1.6,8.2) C(8,11.2) R(14.4,8.2).
+            s = s
+                .child(fi_bar(
+                    &format!("{key}-m1"),
+                    1.15,
+                    8.7,
+                    7.3,
+                    2.0,
+                    1.0,
+                    a,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-m2"),
+                    7.55,
+                    8.7,
+                    7.3,
+                    2.0,
+                    1.0,
+                    -a,
+                    colour,
+                ));
+            // Bottom sheet: widest V, L(1.6,11.6) C(8,14.6) R(14.4,11.6).
+            s = s
+                .child(fi_bar(
+                    &format!("{key}-b1"),
+                    1.15,
+                    12.1,
+                    7.3,
+                    2.0,
+                    1.0,
+                    a,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-b2"),
+                    7.55,
+                    12.1,
+                    7.3,
+                    2.0,
+                    1.0,
+                    -a,
                     colour,
                 ));
         }
@@ -2188,18 +2249,21 @@ fn fixed_specimen_bar(s: &State, prefix: &str, open: bool) -> El {
         )
 }
 
-/// Specimen box (SB15/SB26): ONE bordered, rounded box that
-/// shrink-hugs its content with no grow — a tiny muted label
-/// (specimen furniture, not app chrome), then two compact header bars
-/// stacked (closed, then open with the menu card 8px under its `…`
-/// button, right-aligned), plus one search-open field row (SB26) so the
-/// open search state ships in a frame; box `pb8` below the card. No
-/// full second window, no name repeated as a fake window header,
-/// nothing bleeding at the bottom edge, no empty middle. Menu items
-/// reuse the SB14 drawn icons (Memory layers, Skills star badge, MCP
-/// plug, Persona) at the same 16px slot via the shared menu builder.
-/// Docked at the bottom of the chat pane (below the composer), never
-/// in the sidebar column, so it cannot starve or clip the roster.
+/// Specimen box (SB15/SB26/SB28): ONE bordered, rounded box hugging
+/// its content at a fixed 360px (SB28: ≈ menu 220 + bar/search content,
+/// no full-width void beside the right-aligned menu) — a tiny muted
+/// label (specimen furniture, not app chrome), then two compact header
+/// bars stacked (closed, then open with the menu card 8px under its
+/// `…` button, right-aligned), one search-open field row (SB26) so the
+/// open search state ships in a frame, and one de-roled connected-
+/// banner line (SB26, §5.4 success state, mirroring the footer banner
+/// anatomy); box `pb8` below it. No full second window, no name
+/// repeated as a fake window header, nothing bleeding at the bottom
+/// edge, no empty middle. Menu items reuse the SB14 drawn icons
+/// (Memory layers, Skills star badge, MCP plug, Persona) at the same
+/// 16px slot via the shared menu builder. Docked at the bottom of the
+/// chat pane (below the composer), never in the sidebar column, so it
+/// cannot starve or clip the roster.
 fn fixed_specimen_box(s: &State) -> El {
     let menu = fixed_overflow_menu("fixed-specimen", s);
     row()
@@ -2212,15 +2276,17 @@ fn fixed_specimen_box(s: &State) -> El {
         .child(
             col()
                 .key("fixed-specimen-box")
-                .grow(1.0)
+                // SB28: hug to content (menu 220 + padding/bars) — the
+                // old grow-to-pane-width box left a large empty
+                // centre-left field beside the right-aligned menu.
+                .w(360.0)
                 .shrink()
-                .min_w(0.0)
                 .pb(8.0)
                 .radius(16.0)
                 .fill(c(SURFACE))
                 .border(1.0, c(BORDER2))
                 .child(
-                    text("Menu and search-open states".to_string())
+                    text("Menu, search-open and connected states".to_string())
                         .key("fixed-specimen-label")
                         .ml(16.0)
                         .mt(8.0)
@@ -2282,6 +2348,45 @@ fn fixed_specimen_box(s: &State) -> El {
                                 .pt(8.0)
                                 .justify_end()
                                 .child(menu),
+                        ),
+                )
+                // SB26: connected-banner specimen — one de-roled line
+                // mirroring the footer banner anatomy (green dot +
+                // "Daemon connected", SURFACE2/BORDER2 box), the §5.4
+                // success state beside the offline banner in the footer.
+                .child(
+                    row()
+                        .key("fixed-specimen-banner-row")
+                        .w_full()
+                        .px(16.0)
+                        .mt(8.0)
+                        .child(
+                            row()
+                                .key("fixed-specimen-connected-banner")
+                                .grow(1.0)
+                                .px(10.0)
+                                .py(8.0)
+                                .radius(10.0)
+                                .fill(c(SURFACE2))
+                                .border(1.0, c(BORDER2))
+                                .center_y()
+                                .child(
+                                    el().key("fixed-specimen-connected-dot")
+                                        .size(7.0, 7.0)
+                                        .radius(3.5)
+                                        .fill(c(GREEN_OK))
+                                        .shrink(),
+                                )
+                                .child(
+                                    text("Daemon connected".to_string())
+                                        .ml(6.0)
+                                        .font(body(13.0, 400.0))
+                                        .color(c(TEXT2))
+                                        .grow(1.0)
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .truncate(),
+                                ),
                         ),
                 ),
         )
