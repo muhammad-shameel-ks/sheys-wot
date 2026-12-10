@@ -65,7 +65,6 @@ const MUTED: &str = "#6f6f74";
 /// `@wot` tag inherit TEXT instead of the old blue accent. There is no
 /// blue mention colour anywhere (design §1).
 const MENTION: &str = TEXT;
-const HEART: &str = "#ff4d6d";
 const AMBER: &str = "#f5a623";
 const RED: &str = "#ff5f57";
 const GREEN_OK: &str = "#3ddc84";
@@ -143,7 +142,8 @@ enum Item {
         key: String,
         turn: String,
         text: String,
-        reacted: bool,
+        /// Emoji the wot reacted with, in arrival order (no duplicates).
+        reactions: Vec<String>,
     },
     Assistant {
         key: String,
@@ -1366,7 +1366,7 @@ fn demo_state() -> State {
             text: "Proofs look right, so the cards ship tomorrow. Reviewers have their units, and social posts are queued. Last thing is the launch email. The copy is ready, and I set it for 9 AM since that's when your last launch email got the most opens.".into(),
             worked_s: Some(14),
         },
-        Item::User { key: "msg/t2".into(), turn: "t2".into(), text: "love the subject line. schedule it".into(), reacted: true },
+        Item::User { key: "msg/t2".into(), turn: "t2".into(), text: "love the subject line. schedule it".into(), reactions: vec!["❤️".to_string()] },
         Item::Date("Thursday 10:12 AM".into()),
         Item::Assistant {
             key: "msg/t3".into(),
@@ -1374,7 +1374,7 @@ fn demo_state() -> State {
             text: "Pendel Arc is live! I pinged @Social Bot to keep an eye on the conversation on X.".into(),
             worked_s: Some(9),
         },
-        Item::User { key: "msg/t4".into(), turn: "t4".into(), text: "amazing, what are people saying so far?".into(), reacted: false },
+        Item::User { key: "msg/t4".into(), turn: "t4".into(), text: "amazing, what are people saying so far?".into(), reactions: Vec::new() },
     ];
     launch.approvals = vec![Approval {
         id: "demo-approval".into(),
@@ -1399,7 +1399,7 @@ fn demo_state() -> State {
             key: "msg/c1".into(),
             turn: "c1".into(),
             text: "draft the follow-up thread".into(),
-            reacted: false,
+            reactions: Vec::new(),
         },
         Item::Assistant {
             key: "msg/c2".into(),
@@ -1944,8 +1944,27 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
             if ts_ms > 0 {
                 turn_starts.entry(turn.clone()).or_insert(ts_ms);
             }
-            ses.items
-                .push(user_item(&ses.bot.clone(), key, turn, text, ts_ms));
+            // `reactions` (absent on older daemons): strings only,
+            // deduped in arrival order.
+            let mut reactions: Vec<String> = Vec::new();
+            if let Some(list) = get(m, "reactions").as_array() {
+                for r in list {
+                    if let Some(e) = r.as_str()
+                        && !e.is_empty()
+                        && !reactions.iter().any(|x| x == e)
+                    {
+                        reactions.push(e.to_string());
+                    }
+                }
+            }
+            ses.items.push(user_item(
+                &ses.bot.clone(),
+                key,
+                turn,
+                text,
+                ts_ms,
+                reactions,
+            ));
         } else {
             let worked_s = turn_starts
                 .get(&turn)
@@ -2059,8 +2078,25 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                     turn,
                     text,
                     get_i64(&ev, "ts_ms"),
+                    Vec::new(),
                 ));
                 ses.status = "running".into();
+            }
+        }
+        "message_reacted" => {
+            let turn = id_str(get(&ev, "turn"));
+            let emoji = get_str(&ev, "emoji");
+            if !emoji.is_empty() {
+                for it in ses.items.iter_mut() {
+                    if let Item::User {
+                        turn: t, reactions, ..
+                    } = it
+                        && *t == turn
+                        && !reactions.contains(&emoji)
+                    {
+                        reactions.push(emoji.clone());
+                    }
+                }
             }
         }
         "assistant_text_delta" => {
@@ -2764,8 +2800,48 @@ fn parse_compact_command(text: &str) -> Option<Option<String>> {
     })
 }
 
+/// Wire serialization for a composer draft: each mention pill's
+/// display label (the prettified name, e.g. `Data Bot`) is replaced
+/// by `@<id>`; every non-pill byte passes through unchanged. Ranges
+/// are applied in ascending order; overlapping or out-of-bounds
+/// ranges (not producible by the kit's marks) are skipped, leaving
+/// their text as plain. With no pills this is a byte-identical
+/// passthrough of `text`.
+fn serialize_draft_pills(text: &str, pills: &[(std::ops::Range<usize>, String)]) -> String {
+    if pills.is_empty() {
+        return text.to_string();
+    }
+    let mut sorted: Vec<&(std::ops::Range<usize>, String)> = pills.iter().collect();
+    sorted.sort_by_key(|(r, _)| (r.start, r.end));
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (range, id) in sorted {
+        if range.start < cursor || range.end > text.len() || text.get(range.clone()).is_none() {
+            continue;
+        }
+        out.push_str(&text[cursor..range.start]);
+        out.push('@');
+        out.push_str(id);
+        cursor = range.end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 fn send_current(s: &mut State, tx: &mut Tx) {
-    let text = s.draft.text.trim().to_string();
+    // The one point where draft display text becomes the outgoing
+    // message: pill labels serialize to `@<id>` here, and every
+    // downstream consumer below (exact-text commands, slash parse,
+    // `/compact`, start_chat/send_message, demo rows) uses this wire
+    // text. `s.draft` itself is never mutated — its display text and
+    // marks stay until `draft.clear()` on send wipes both. Recall
+    // paths read the transcript directly, so they keep display-domain
+    // offsets and are unaffected.
+    let pills: Vec<(std::ops::Range<usize>, String)> =
+        s.draft.pills().map(|(r, id)| (r, id.to_string())).collect();
+    let text = serialize_draft_pills(&s.draft.text, &pills)
+        .trim()
+        .to_string();
     if text.is_empty() {
         return;
     }
@@ -2834,7 +2910,7 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                     key: format!("msg/{turn}"),
                     turn,
                     text,
-                    reacted: false,
+                    reactions: Vec::new(),
                 });
                 s.sessions.push(ses);
                 s.sel = Sel::Session(sid);
@@ -2862,7 +2938,7 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                         key: format!("msg/{turn}"),
                         turn,
                         text,
-                        reacted: false,
+                        reactions: Vec::new(),
                     });
                     ses.status = "running".into();
                 }
@@ -3444,7 +3520,14 @@ fn parse_relay(text: &str) -> Option<(String, String)> {
 
 /// Fold a user-role message into the right item shape: a relay from
 /// another wot becomes `Item::Relay`, anything else a plain user item.
-fn user_item(session_bot: &str, key: String, turn: String, text: String, ts_ms: i64) -> Item {
+fn user_item(
+    session_bot: &str,
+    key: String,
+    turn: String,
+    text: String,
+    ts_ms: i64,
+    reactions: Vec<String>,
+) -> Item {
     if let Some((sender, body)) = parse_relay(&text) {
         if sender != session_bot {
             return Item::Relay {
@@ -3459,7 +3542,7 @@ fn user_item(session_bot: &str, key: String, turn: String, text: String, ts_ms: 
         key,
         turn,
         text,
-        reacted: false,
+        reactions,
     }
 }
 
@@ -5010,36 +5093,6 @@ fn status_dot(status: &str) -> El {
     }
 }
 
-/// Drawn heart reaction icon (M-B5): two lobe circles over a rotated
-/// square point, in a 14×12 slot — shapes only, never a text glyph.
-fn heart_icon(key: &str) -> El {
-    el().key(key.to_string())
-        .size(14.0, 12.0)
-        .shrink()
-        .child(
-            el().key(format!("{key}-lobe-l"))
-                .absolute(0.5, 0.5)
-                .size(7.0, 7.0)
-                .radius(3.5)
-                .fill(c(HEART)),
-        )
-        .child(
-            el().key(format!("{key}-lobe-r"))
-                .absolute(6.5, 0.5)
-                .size(7.0, 7.0)
-                .radius(3.5)
-                .fill(c(HEART)),
-        )
-        .child(
-            el().key(format!("{key}-point"))
-                .absolute(3.5, 3.5)
-                .size(7.0, 7.0)
-                .radius(1.0)
-                .fill(c(HEART))
-                .rotate(std::f32::consts::FRAC_PI_4),
-        )
-}
-
 /// Current bot's light accent end for a session's tool steps (falls
 /// back to neutral muted when the bot is unknown — never ACCENTS[0]).
 fn session_accent_hex(s: &State, ses: &Session) -> &'static str {
@@ -5510,7 +5563,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
         Item::User {
             key,
             text: txt,
-            reacted,
+            reactions,
             ..
         } => {
             let editing = s.editing.as_deref() == Some(item.key());
@@ -5589,26 +5642,40 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 bubble = bubble.on_press(move |st: &mut State| begin_edit(st, &k2));
             }
             wrap = wrap.child(bubble);
-            if *reacted && !editing {
-                wrap = wrap.child(
-                    el().key(format!("heart/{key}"))
-                        .pin(None, None, Some(12.0), Some(-9.0))
-                        .h(20.0)
-                        .px(5.0)
-                        .center()
-                        .radius(10.0)
-                        .fill(c(SURFACE2))
-                        .border(1.0, c("#3a3a3a"))
-                        .shadow(2.0, 8.0, c("#00000066"))
-                        .transition(
-                            Transition::scale(0.7)
-                                .combined(Transition::opacity())
-                                .springs(motion::pair::POP),
-                        )
-                        .enter_in_instant()
-                        .enter_delay(0.25)
-                        .child(heart_icon(&format!("heart-icon/{key}"))),
-                );
+            if !reactions.is_empty() && !editing {
+                // Emoji reactions (from the wot's `react` tool): a row of
+                // small pills pinned over the bubble's bottom-right
+                // corner, each popping in with a slight stagger.
+                let mut badges = row()
+                    .key(format!("reactions/{key}"))
+                    .pin(None, None, Some(12.0), Some(-9.0))
+                    .gap(4.0);
+                for (i, emoji) in reactions.iter().enumerate() {
+                    badges = badges.child(
+                        el().key(format!("reaction/{key}/{i}"))
+                            .h(20.0)
+                            .px(6.0)
+                            .center()
+                            .radius(10.0)
+                            .fill(c(SURFACE2))
+                            .border(1.0, c("#3a3a3a"))
+                            .shadow(2.0, 8.0, c("#00000066"))
+                            .transition(
+                                Transition::scale(0.7)
+                                    .combined(Transition::opacity())
+                                    .springs(motion::pair::POP),
+                            )
+                            .enter_in_instant()
+                            .enter_delay(i as f32 * 0.05)
+                            .child(
+                                text(emoji.clone())
+                                    .key(format!("reaction/{key}/{i}/text"))
+                                    .font(body(13.0, 400.0))
+                                    .color(c(TEXT)),
+                            ),
+                    );
+                }
+                wrap = wrap.child(badges);
             }
             row()
                 .key(format!("urow/{key}"))
@@ -7186,11 +7253,12 @@ fn accept_popup_item(s: &mut State, item: PopupItem) {
         return;
     };
     if let PopupItem::Bot(bi) = item {
-        // A mention becomes an atomic pill chip (avatar + bold `@id`)
-        // plus a plain trailing space, one undo step; the pill's text
-        // stays `@id`, so sending serializes byte-identically.
+        // A mention becomes an atomic pill chip (avatar + bold
+        // prettified name, no `@` — like chat `mention_chip`) plus a
+        // plain trailing space, one undo step. The `@<id>` wire form
+        // is restored at send by `serialize_draft_pills`.
         let id = s.bots[bi].id.clone();
-        let label = format!("@{id}");
+        let label = prettify(&id);
         let range = at..s.draft.text.len();
         let focused = s.draft.focused;
         s.draft.undo_group(|e| {
@@ -7315,7 +7383,7 @@ fn composer_on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 typed_mention_at_caret(&s.bots, &s.draft.text, caret, &ranges)
             {
                 let id = s.bots[bi].id.clone();
-                let label = format!("@{id}");
+                let label = prettify(&id);
                 let focused = s.draft.focused;
                 s.draft.undo_group(|e| {
                     e.replace_with_pill(range, id.clone(), &label);
@@ -9204,10 +9272,10 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     ));
     let placeholder = format!("Message {bot_name}");
     // Mention pills in the draft: SURFACE2 capsule + BORDER3 ring +
-    // the bot's raster face + a bold `@id` label (weight via a
-    // per-frame span over each pill range; the marks themselves live
-    // in `draft`, so caret/editing stay kit-native). Same treatment
-    // as chat `mention_chip`, sized by the kit's pill metrics.
+    // the bot's raster face + a bold prettified-name label (no `@`;
+    // weight via a per-frame span over each pill range; the marks
+    // themselves live in `draft`, so caret/editing stay kit-native).
+    // Same treatment as chat `mention_chip`, sized by kit pill metrics.
     let pill_bold: Vec<Span> = s
         .draft
         .pills()
@@ -9433,7 +9501,7 @@ fn main() {
             ("composer-chip", |s: &mut State| {
                 s.draft.replace_text("");
                 s.draft.undo_group(|e| {
-                    e.replace_with_pill(0..0, "data-bot", "@data-bot");
+                    e.replace_with_pill(0..0, "data-bot", &prettify("data-bot"));
                     e.insert(" hello");
                 });
                 s.draft.focused = true;
@@ -9631,11 +9699,25 @@ mod tests {
         assert_eq!(parse_relay(&format!("From @{}: hi", "a".repeat(33))), None);
         // A relay from the session's own bot stays a plain user item.
         assert!(matches!(
-            user_item("bob", "k".into(), "t".into(), "From @bob: hi".into(), 0),
+            user_item(
+                "bob",
+                "k".into(),
+                "t".into(),
+                "From @bob: hi".into(),
+                0,
+                Vec::new()
+            ),
             Item::User { .. }
         ));
         assert!(matches!(
-            user_item("default", "k".into(), "t".into(), "From @bob: hi".into(), 42),
+            user_item(
+                "default",
+                "k".into(),
+                "t".into(),
+                "From @bob: hi".into(),
+                42,
+                Vec::new(),
+            ),
             Item::Relay { sender, text, ts_ms, .. }
                 if sender == "bob" && text == "hi" && ts_ms == 42
         ));
@@ -9659,6 +9741,70 @@ mod tests {
             ses.items.last(),
             Some(Item::Relay { sender, text, .. }) if sender == "data-bot" && text == "numbers are in"
         ));
+    }
+
+    #[test]
+    fn message_reacted_delta_badges_the_user_bubble() {
+        use serde_json::json;
+        let mut r = rt();
+        r.frame(0.0);
+        // The demo seed's t2 user message carries its ❤️ reaction badge.
+        assert!(has_key(&r, "reactions/msg/t2"), "reactions row mounted");
+        assert!(has_key(&r, "reaction/msg/t2/0"), "demo ❤️ badge mounted");
+        let heart_text = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("reaction/msg/t2/0/text"))
+            .and_then(|e| e.text);
+        assert_eq!(heart_text.as_deref(), Some("❤️"));
+        // A live `message_reacted` delta appends a second badge; a repeat
+        // of the same emoji does not.
+        let delta = |seq: u64, emoji: &str| {
+            json!({ "type": "delta", "seq": seq, "session": "demo-launch",
+                     "event": { "type": "message_reacted", "turn": "t2", "emoji": emoji } })
+        };
+        r.update(|s, _| apply_delta(s, &delta(41, "👍")));
+        r.frame(1.0 / 60.0);
+        assert!(has_key(&r, "reaction/msg/t2/1"), "👍 badge mounted");
+        r.update(|s, _| apply_delta(s, &delta(42, "👍")));
+        r.frame(1.0 / 60.0);
+        assert!(
+            !has_key(&r, "reaction/msg/t2/2"),
+            "duplicate 👍 adds no badge"
+        );
+        r.update(|s, _| apply_delta(s, &delta(43, "🔥")));
+        r.frame(1.0 / 60.0);
+        assert!(
+            has_key(&r, "reaction/msg/t2/2"),
+            "distinct 🔥 badge mounted"
+        );
+    }
+
+    #[test]
+    fn snapshot_reactions_render_badges_deduped() {
+        use serde_json::json;
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            apply_snapshot(
+                s,
+                &json!({ "id": "demo-launch", "bot": "launch-bot", "status": "idle",
+                    "messages": [
+                        { "turn": "t9", "role": "user", "text": "ship it",
+                          "reactions": ["👍", "❤️", "👍"] },
+                        { "turn": "t9", "role": "assistant", "text": "shipped" }
+                    ],
+                    "pending_approvals": [], "notices": [], "pending_secrets": [], "queue": [] }),
+            );
+        });
+        r.frame(1.0 / 60.0);
+        let ses = r.state.session("demo-launch").expect("session");
+        assert!(
+            matches!(&ses.items[0], Item::User { reactions, .. } if reactions == &["👍".to_string(), "❤️".to_string()])
+        );
+        assert!(has_key(&r, "reaction/msg/t9/0"), "👍 badge from snapshot");
+        assert!(has_key(&r, "reaction/msg/t9/1"), "❤️ badge from snapshot");
+        assert!(!has_key(&r, "reaction/msg/t9/2"), "snapshot dupe deduped");
     }
 
     #[test]
@@ -9882,7 +10028,7 @@ mod tests {
             key: k.into(),
             turn: k.into(),
             text: "y".into(),
-            reacted: false,
+            reactions: Vec::new(),
         };
         let t = Item::Tool {
             key: "tool/c1".into(),
@@ -9922,7 +10068,7 @@ mod tests {
                 key: "msg/u1".into(),
                 turn: "u1".into(),
                 text: "go".into(),
-                reacted: false,
+                reactions: Vec::new(),
             },
             tool("c1"),
             tool("c2"),
@@ -10285,7 +10431,7 @@ mod tests {
                     key: "msg/u1".into(),
                     turn: "u1".into(),
                     text: "go".into(),
-                    reacted: false,
+                    reactions: Vec::new(),
                 },
                 Item::Tool {
                     key: "tool/c1".into(),
@@ -10412,7 +10558,7 @@ mod tests {
             key: "msg/u1".into(),
             turn: "u1".into(),
             text: "go".into(),
-            reacted: false,
+            reactions: Vec::new(),
         };
         let tool = |call: &str, label: &str, ok: Option<bool>| Item::Tool {
             key: format!("tool/{call}"),
@@ -10556,7 +10702,7 @@ mod tests {
             key: "msg/u1".into(),
             turn: "u1".into(),
             text: "go".into(),
-            reacted: false,
+            reactions: Vec::new(),
         };
         // Memory + skills: the quiet meta line, no pill/dot structure.
         let mut r = note_runtime(vec![
@@ -11610,10 +11756,14 @@ mod tests {
             .expect("data bot");
         s.draft.replace_text("hi @da");
         accept_popup_item(&mut s, PopupItem::Bot(bi));
-        assert_eq!(s.draft.text, "hi @data-bot ");
+        assert_eq!(s.draft.text, "hi Data Bot ");
+        assert!(
+            !s.draft.text.contains("@data-bot"),
+            "pill display drops the `@`"
+        );
         let pills: Vec<(std::ops::Range<usize>, String)> =
             s.draft.pills().map(|(r, id)| (r, id.to_string())).collect();
-        assert_eq!(pills, vec![(3..12, "data-bot".to_string())]);
+        assert_eq!(pills, vec![(3..11, "data-bot".to_string())]);
         assert_eq!(s.draft.focus, s.draft.text.len(), "caret after the space");
     }
 
@@ -11633,10 +11783,14 @@ mod tests {
             &mut tx,
         );
         assert!(consumed, "space completing a mention is consumed");
-        assert_eq!(s.draft.text, "@data-bot ");
+        assert_eq!(s.draft.text, "Data Bot ");
+        assert!(
+            !s.draft.text.contains("@data-bot"),
+            "pill display drops the `@`"
+        );
         let pills: Vec<(std::ops::Range<usize>, String)> =
             s.draft.pills().map(|(r, id)| (r, id.to_string())).collect();
-        assert_eq!(pills, vec![(0..9, "data-bot".to_string())]);
+        assert_eq!(pills, vec![(0..8, "data-bot".to_string())]);
         assert!(s.draft.focused, "composer focus survives conversion");
         assert_eq!(s.draft.focus, s.draft.text.len());
     }
@@ -11646,9 +11800,13 @@ mod tests {
         let mut s = demo_state();
         s.draft.replace_text("");
         s.draft.undo_group(|e| {
-            e.replace_with_pill(0..0, "data-bot", "@data-bot");
+            e.replace_with_pill(0..0, "data-bot", &prettify("data-bot"));
             e.insert(" hello");
         });
+        assert_eq!(
+            s.draft.text, "Data Bot hello",
+            "display text carries no `@` before the send"
+        );
         let mut tx = Tx::default();
         send_current(&mut s, &mut tx);
         assert!(s.draft.text.is_empty(), "draft cleared on send");
@@ -11658,6 +11816,52 @@ mod tests {
             Some(Item::User { text, .. }) => assert_eq!(text, "@data-bot hello"),
             other => panic!("expected user item, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn serialize_draft_pills_cases() {
+        let pill = |start: usize, end: usize, id: &str| (start..end, id.to_string());
+        // No pills: byte-identical passthrough (typed `@data-bot`
+        // that never pill-ified stays exactly as typed).
+        assert_eq!(
+            serialize_draft_pills("plain @data-bot text", &[]),
+            "plain @data-bot text"
+        );
+        assert_eq!(serialize_draft_pills("", &[]), "");
+        // Single pill at start / middle / end.
+        assert_eq!(
+            serialize_draft_pills("Data Bot hello", &[pill(0, 8, "data-bot")]),
+            "@data-bot hello"
+        );
+        assert_eq!(
+            serialize_draft_pills("hi Data Bot please", &[pill(3, 11, "data-bot")]),
+            "hi @data-bot please"
+        );
+        assert_eq!(
+            serialize_draft_pills("ping Data Bot", &[pill(5, 13, "data-bot")]),
+            "ping @data-bot"
+        );
+        // Punctuation suffix stays display text after the pill range.
+        assert_eq!(
+            serialize_draft_pills("Data Bot, please", &[pill(0, 8, "data-bot")]),
+            "@data-bot, please"
+        );
+        // Multiple pills, wire form exactly once each; input order
+        // does not matter (ranges apply ascending).
+        let multi = "Data Bot and Launch Bot!";
+        let wire =
+            serialize_draft_pills(multi, &[pill(13, 23, "launch-bot"), pill(0, 8, "data-bot")]);
+        assert_eq!(wire, "@data-bot and @launch-bot!");
+        assert_eq!(wire.matches("@data-bot").count(), 1);
+        assert_eq!(wire.matches("@launch-bot").count(), 1);
+        // Adjacent pills with only the separator between them.
+        assert_eq!(
+            serialize_draft_pills(
+                "Data Bot Launch Bot",
+                &[pill(0, 8, "data-bot"), pill(9, 19, "launch-bot")]
+            ),
+            "@data-bot @launch-bot"
+        );
     }
 
     #[test]
@@ -11676,14 +11880,18 @@ mod tests {
             });
             r.frame(1.0 / 60.0);
         }
-        assert_eq!(r.state.draft.text, "@data-bot ");
+        assert_eq!(r.state.draft.text, "Data Bot ");
+        assert!(
+            !r.state.draft.text.contains("@data-bot"),
+            "pill display drops the `@`"
+        );
         let pills: Vec<(std::ops::Range<usize>, String)> = r
             .state
             .draft
             .pills()
             .map(|(rg, id)| (rg, id.to_string()))
             .collect();
-        assert_eq!(pills, vec![(0..9, "data-bot".to_string())]);
+        assert_eq!(pills, vec![(0..8, "data-bot".to_string())]);
         assert!(r.state.draft.focused, "focus survives typed conversion");
         for ch in "hi".chars() {
             r.key(rune::KeyEvent {
@@ -11692,7 +11900,7 @@ mod tests {
             });
             r.frame(1.0 / 60.0);
         }
-        assert_eq!(r.state.draft.text, "@data-bot hi");
+        assert_eq!(r.state.draft.text, "Data Bot hi");
         assert_eq!(r.state.draft.pills().count(), 1, "pill survives typing on");
     }
 
@@ -11706,7 +11914,7 @@ mod tests {
                     key: "msg/m1".into(),
                     turn: "m1".into(),
                     text: "@data-bot hi".into(),
-                    reacted: false,
+                    reactions: Vec::new(),
                 });
                 ses.items.push(Item::Assistant {
                     key: "msg/m2".into(),
@@ -11991,7 +12199,7 @@ mod tests {
                 key: "u1".into(),
                 turn: "t1".into(),
                 text: "hi".into(),
-                reacted: false,
+                reactions: Vec::new(),
             },
             Item::Assistant {
                 key: "a1".into(),
@@ -12361,7 +12569,7 @@ mod tests {
             key: k.into(),
             turn: k.into(),
             text: "hi".into(),
-            reacted: false,
+            reactions: Vec::new(),
         }
     }
     fn t_asst(k: &str, text: &str) -> Item {
@@ -12481,7 +12689,7 @@ mod tests {
                 key: format!("msg/{prefix}-u{i}"),
                 turn: format!("{prefix}-u{i}"),
                 text: format!("question {i} from {prefix}"),
-                reacted: false,
+                reactions: Vec::new(),
             });
             items.push(Item::Assistant {
                 key: format!("msg/{prefix}-a{i}"),

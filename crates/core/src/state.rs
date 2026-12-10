@@ -114,7 +114,18 @@ pub fn fold_numbered_timed<'a>(
                 role: Role::User,
                 text: text.clone(),
                 ts_ms,
+                reactions: Vec::new(),
             }),
+            SessionEvent::MessageReacted { turn, emoji } => {
+                if let Some(m) = snap
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.role == Role::User && &m.turn == turn)
+                    && !m.reactions.contains(emoji)
+                {
+                    m.reactions.push(emoji.clone());
+                }
+            }
             SessionEvent::AssistantTextDelta { turn, text } => {
                 match snap
                     .messages
@@ -132,6 +143,7 @@ pub fn fold_numbered_timed<'a>(
                         role: Role::Assistant,
                         text: text.clone(),
                         ts_ms,
+                        reactions: Vec::new(),
                     }),
                 }
             }
@@ -278,6 +290,36 @@ mod tests {
         assert!(snap.pending_approvals.is_empty());
         assert_eq!(snap.status, SessionStatus::Idle);
         assert_eq!(snap.spend.input_tokens, 10);
+    }
+
+    #[test]
+    fn folds_reactions_deduped_in_order_on_the_user_message() {
+        let t = TurnId::new();
+        let other = TurnId::new();
+        let events = vec![
+            SessionEvent::UserMessage {
+                turn: t.clone(),
+                text: "hi".into(),
+            },
+            SessionEvent::MessageReacted {
+                turn: t.clone(),
+                emoji: "👍".into(),
+            },
+            SessionEvent::MessageReacted {
+                turn: t.clone(),
+                emoji: "👍".into(),
+            },
+            SessionEvent::MessageReacted {
+                turn: t.clone(),
+                emoji: "❤️".into(),
+            },
+            SessionEvent::MessageReacted {
+                turn: other,
+                emoji: "🔥".into(),
+            },
+        ];
+        let snap = fold(SessionId::new(), BotId("b".into()), &events);
+        assert_eq!(snap.messages[0].reactions, ["👍", "❤️"]);
     }
 
     #[test]
