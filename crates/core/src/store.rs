@@ -1663,6 +1663,7 @@ mod tests {
                 tool: "bash".into(),
                 summary: "rm -rf".into(),
                 session_approvable: true,
+                session_pattern: None,
             },
         };
         // Every append: the status-only read, both pending lists and
