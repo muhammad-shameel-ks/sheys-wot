@@ -29,8 +29,9 @@ use std::time::{Duration, Instant};
 
 use rune::tok::motion;
 use rune::{
-    Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, Key, KeyEvent, LoopSpec, ScrollSpec,
-    Sequence, TextEdit, TextStyle, Transition, Tx, Waker, col, color, el, row, text, text_input,
+    Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, Key, KeyEvent, LoopSpec, Mark, MarkRange,
+    PillStyle, Pixels, ScrollFade, ScrollSpec, Sequence, Span, TextEdit, TextStyle, Transition, Tx,
+    Waker, col, color, el, row, text, text_input,
 };
 
 mod jobs_page;
@@ -301,6 +302,12 @@ struct State {
     /// Dismiss key (`"m:<query>"` / `"c:<query>"`) for the Esc-closed
     /// composer popup; a changed query reopens it.
     popup_dismissed: Option<String>,
+    /// Centre-bot menu search: the query edit (focused while the menu
+    /// is open so typing searches at once) and the keyboard selection
+    /// (index into the filtered bot list; `None` until arrows move).
+    /// Both reset on every menu close (`close_centre_menu`).
+    centre_query: TextEdit,
+    centre_sel: Option<usize>,
     /// One-shot model chosen in the `/models` picker; attached as
     /// `TurnOptions.models` to the next send only, then cleared.
     draft_model: Option<String>,
@@ -501,6 +508,9 @@ fn blob_corners(seed: &str, size: f32) -> [f32; 4] {
     out
 }
 
+/// Transcript top fade width in points (scroll edge mask under the header).
+const TRANSCRIPT_TOP_FADE: f32 = 72.0;
+
 static BLINK_BEATS: [Beat; 5] = [
     Beat::new(0.0).scale(1.0),
     Beat::new(3.55).scale(1.0),
@@ -521,7 +531,16 @@ fn blink_anim(delay: f64) -> Sequence {
 
 /// A bot face: one filled shape + two pill eyes (the identity constant).
 /// Breathing (`looping` scale) + blinking eyes make the roster feel alive.
+/// The plain face: every chip, header and empty state uses this; only
+/// the sidebar row and the chat's latest face act out an `Expr`.
 fn avatar(bot: &Bot, size: f32, idx: usize, running: bool) -> El {
+    avatar_with(bot, size, idx, running, Expr::Idle)
+}
+
+/// `avatar` plus an expression: the eyes take the expression's pose
+/// (riding `.motion(SNAP)`, so a change of activity morphs) and a small
+/// drawn prop sits on the face's top-right corner (`avatar_prop`).
+fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr) -> El {
     let (light, base) = ACCENTS[bot.accent % ACCENTS.len()];
     let breathe =
         LoopSpec::scale(3.2 + (idx % 3) as f64 * 0.4, idx as f64 * 0.37, 0.99, 1.015).fps(30.0);
@@ -599,25 +618,666 @@ fn avatar(bot: &Bot, size: f32, idx: usize, running: bool) -> El {
     let spread = size * if narrow { 0.075 } else { 0.10 };
     let cx = size * 0.5;
     let eye = |i: usize, ex: f32| {
+        let (sx, sy, ox, oy) = eye_pose(expr, running, i, size / 28.0);
         el().key(format!("eye/{}/{i}", bot.id))
             .absolute(ex - eye_w / 2.0, cy - eye_h / 2.0)
             .size(eye_w, eye_h)
             .radius(eye_w / 2.0)
-            .fill(c("#101014"))
-            .scale_xy(
-                if running { 1.15 } else { 1.0 },
-                if running { 1.15 } else { 1.0 },
-            )
-            .offset(if running { 1.5 } else { 0.0 }, 0.0)
+            .fill(c(FACE_INK))
+            .scale_xy(sx, sy)
+            .offset(ox, oy)
             .motion(motion::SNAP)
             .sequence(blink)
     };
-    el().key(format!("avatar/{}/{}", bot.id, size as i32))
+    // The eyes share one always-mounted group so a scanning glance
+    // (reading / recalling) can move both without touching the blink.
+    let mut eyes = el()
+        .key(format!("eyes/{}", bot.id))
+        .absolute(0.0, 0.0)
+        .size(size, size);
+    if matches!(expr, Expr::Reading | Expr::MemoryRecall) {
+        eyes = eyes.sequence(Sequence::new(&EYE_SCAN_BEATS).fps(30.0).repeating());
+    }
+    let eyes = eyes.child(eye(0, cx - spread)).child(eye(1, cx + spread));
+    let mut face = el()
+        .key(format!("avatar/{}/{}", bot.id, size as i32))
         .size(size, size)
         .looping(breathe)
         .child(shape_el)
-        .child(eye(0, cx - spread))
-        .child(eye(1, cx + spread))
+        .child(eyes);
+    if let Some(prop) = avatar_prop(&bot.id, expr, size, light) {
+        face = face.child(prop);
+    }
+    face
+}
+
+// --- Expressive blob: the face acts out what the wot is doing ----------
+
+/// Eye ink (the same near-black the face has always used).
+const FACE_INK: &str = "#101014";
+
+/// What the face is acting out, derived ONLY from real state
+/// (`activity_expr` for the sidebar, `session_expr` for the chat).
+/// `Idle` is the plain face with no prop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Expr {
+    Idle,
+    /// Running, nothing streamed and no tool running yet.
+    Thinking,
+    /// Assistant text is streaming (no tool running).
+    Writing,
+    /// read / glob / grep / search-like tools.
+    Reading,
+    /// write / edit / patch.
+    Editing,
+    /// bash, http, delegate, job, task, secret, `mcp__*` and unknown tools.
+    Command,
+    /// `memory` with action recall (or no readable action).
+    MemoryRecall,
+    /// `memory` with action remember / forget / share / block.
+    MemorySave,
+    Skill,
+    NeedsApproval,
+    /// Paused for any reason other than approval (stuck, spend cap…).
+    Error,
+}
+
+impl Expr {
+    fn slug(self) -> &'static str {
+        match self {
+            Expr::Idle => "idle",
+            Expr::Thinking => "thinking",
+            Expr::Writing => "writing",
+            Expr::Reading => "reading",
+            Expr::Editing => "editing",
+            Expr::Command => "command",
+            Expr::MemoryRecall => "memory-recall",
+            Expr::MemorySave => "memory-save",
+            Expr::Skill => "skill",
+            Expr::NeedsApproval => "needs-approval",
+            Expr::Error => "error",
+        }
+    }
+}
+
+/// Whether a `memory` tool label writes (remember/forget/share/block)
+/// rather than recalls. Unknown or unreadable actions count as recall,
+/// matching the sidebar's existing "Recalling memory…" wording.
+fn memory_label_saves(label: &str) -> bool {
+    matches!(
+        arg_string_field(tool_args_of(label), &["action"]).as_deref(),
+        Some("remember" | "forget" | "share" | "block")
+    )
+}
+
+/// Face expression for a running tool label (`"{tool} {args}"`).
+fn tool_expr(label: &str) -> Expr {
+    match tool_name_of(label) {
+        "read" | "glob" | "grep" | "search" | "find" | "search_files" | "find_files" | "list"
+        | "ls" => Expr::Reading,
+        "write" | "edit" | "patch" => Expr::Editing,
+        "memory" if memory_label_saves(label) => Expr::MemorySave,
+        "memory" => Expr::MemoryRecall,
+        "skill" => Expr::Skill,
+        _ => Expr::Command,
+    }
+}
+
+/// The latest still-running tool row of a session, if any.
+fn running_tool_label(ses: &Session) -> Option<&str> {
+    ses.items.iter().rev().find_map(|it| match it {
+        Item::Tool {
+            ok: None, label, ..
+        } => Some(label.as_str()),
+        _ => None,
+    })
+}
+
+/// What a running session is doing: its running tool, else streaming
+/// text (Writing), else Thinking.
+fn running_session_expr(ses: &Session) -> Expr {
+    match running_tool_label(ses) {
+        Some(label) => tool_expr(label),
+        None if ses.streaming_turn.is_some() => Expr::Writing,
+        None => Expr::Thinking,
+    }
+}
+
+/// One session's face (the chat's latest face): approvals first, then
+/// paused, then the running work; otherwise idle.
+fn session_expr(ses: &Session) -> Expr {
+    if !ses.approvals.is_empty() || ses.status == "awaiting_approval" {
+        return Expr::NeedsApproval;
+    }
+    match ses.status.as_str() {
+        "paused" => {
+            if ses
+                .paused_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("needs_approval"))
+            {
+                Expr::NeedsApproval
+            } else {
+                Expr::Error
+            }
+        }
+        "running" => running_session_expr(ses),
+        _ => Expr::Idle,
+    }
+}
+
+/// A wot's face in the sidebar: `bot_activity`'s class (same priority,
+/// same status-only fallback) refined by the running session's work. A
+/// wot whose sessions are not loaded but whose status says running
+/// shows Thinking ("Working…"), the only honest guess.
+fn activity_expr(bot_status: &str, sessions: &[&Session]) -> Expr {
+    match bot_activity(bot_status, sessions) {
+        None => Expr::Idle,
+        Some((BotActivity::NeedsApproval, _)) => Expr::NeedsApproval,
+        Some((BotActivity::Error, _)) => Expr::Error,
+        Some(_) => sessions
+            .iter()
+            .find(|ses| ses.status == "running")
+            .map(|ses| running_session_expr(ses))
+            .unwrap_or(Expr::Thinking),
+    }
+}
+
+/// Eye pose `(scale_x, scale_y, offset_x, offset_y)` for eye `i` (0 =
+/// left) at face scale `k` (size / 28). `Idle` keeps the legacy
+/// running/idle pose so plain faces are unchanged.
+fn eye_pose(expr: Expr, running: bool, i: usize, k: f32) -> (f32, f32, f32, f32) {
+    match expr {
+        Expr::Idle if running => (1.15, 1.15, 1.5 * k, 0.0),
+        Expr::Idle => (1.0, 1.0, 0.0, 0.0),
+        // Glance up-right, toward the thought cloud.
+        Expr::Thinking => (1.0, 1.0, 1.6 * k, -2.2 * k),
+        // Eyes down on the page.
+        Expr::Writing => (1.05, 0.8, 0.0, 2.0 * k),
+        Expr::Editing => (1.05, 0.8, 1.0 * k, 2.0 * k),
+        // Up-right at the book / lens; the eye group scans side to side.
+        Expr::Reading | Expr::MemoryRecall => (1.05, 1.05, 1.4 * k, -1.4 * k),
+        // Focused squint.
+        Expr::Command => (1.15, 0.55, 0.8 * k, 0.0),
+        // Watching the memory drop into the tray.
+        Expr::MemorySave => (1.0, 1.0, 1.2 * k, -1.6 * k),
+        // Wide, delighted.
+        Expr::Skill => (1.25, 1.25, 0.0, 0.0),
+        // Quizzical: looking up, one eye taller than the other.
+        Expr::NeedsApproval if i == 0 => (1.0, 1.15, 0.0, -1.8 * k),
+        Expr::NeedsApproval => (1.0, 0.85, 0.0, -1.4 * k),
+        // Squeezed.
+        Expr::Error => (0.6, 0.6, 0.0, 0.0),
+    }
+}
+
+// Prop loops. Every repeating sequence's FIRST beat is the calm pose:
+// Reduce Motion holds a repeating sequence at its first beat.
+static EYE_SCAN_BEATS: [Beat; 4] = [
+    Beat::new(0.0),
+    Beat::new(0.8).translate(-1.2, 0.0),
+    Beat::new(1.6).translate(1.2, 0.0),
+    Beat::new(2.4),
+];
+static PROP_BOB_BEATS: [Beat; 3] = [
+    Beat::new(0.0),
+    Beat::new(1.2).translate(0.0, -1.2),
+    Beat::new(2.4),
+];
+static PROP_TRAIL_BEATS: [Beat; 3] = [Beat::new(0.0), Beat::new(0.8).opacity(0.3), Beat::new(1.6)];
+static PROP_SCRIBBLE_BEATS: [Beat; 5] = [
+    Beat::new(0.0),
+    Beat::new(0.2).translate(-1.4, 0.8),
+    Beat::new(0.4).translate(0.4, 0.4),
+    Beat::new(0.6).translate(-1.0, 1.2),
+    Beat::new(0.8),
+];
+static PROP_SWEEP_BEATS: [Beat; 4] = [
+    Beat::new(0.0),
+    Beat::new(0.7).translate(-1.5, 1.0),
+    Beat::new(1.4).translate(1.0, -0.6),
+    Beat::new(2.2),
+];
+static PROP_CURSOR_BEATS: [Beat; 4] = [
+    Beat::new(0.0),
+    Beat::new(0.5),
+    Beat::new(0.55).opacity(0.0),
+    Beat::new(1.0).opacity(0.0),
+];
+static PROP_DROP_BEATS: [Beat; 4] = [
+    Beat::new(0.0),
+    Beat::new(0.9),
+    Beat::new(1.05).translate(0.0, -6.0).opacity(0.0),
+    Beat::new(1.6).easing(Easing::EASE_OUT),
+];
+static PROP_TWINKLE_BEATS: [Beat; 4] = [
+    Beat::new(0.0),
+    Beat::new(0.5).scale(0.7),
+    Beat::new(0.9).scale(1.1),
+    Beat::new(1.4),
+];
+static PROP_PULSE_BEATS: [Beat; 3] = [Beat::new(0.0), Beat::new(0.6).scale(1.12), Beat::new(1.2)];
+
+/// Demo scene `expressions` (proof frames): every sidebar wot runs a
+/// session doing one real kind of work, and the open Launch session
+/// runs too: `chat` is its running tool label, or `None` = Thinking
+/// (the `-writing` scene then sets a streaming turn).
+fn expressions_scene(s: &mut State, chat: Option<&str>) {
+    let work: [(&str, &str); 5] = [
+        ("data-bot", "grep {\"pattern\":\"churn\"}"),
+        ("media-bot", "edit {\"path\":\"clips.md\"}"),
+        (
+            "design-bot",
+            "memory {\"action\":\"remember\",\"text\":\"hero\"}",
+        ),
+        ("copy-bot", "bash {\"command\":\"make emails\"}"),
+        (
+            "expense-bot",
+            "skill {\"action\":\"load\",\"name\":\"receipts\"}",
+        ),
+    ];
+    for (i, (bot, label)) in work.iter().enumerate() {
+        let mut ses = Session::default();
+        ses.id = format!("demo-expr-{i}");
+        ses.bot = (*bot).into();
+        ses.status = "running".into();
+        ses.items.push(Item::Tool {
+            key: format!("tool/expr-{i}"),
+            call: format!("expr-{i}"),
+            label: (*label).into(),
+            ok: None,
+            output: String::new(),
+            guardian: None,
+        });
+        s.sessions.push(ses);
+        if let Some(b) = s.bots.iter_mut().find(|b| b.id == *bot) {
+            b.status = "running".into();
+        }
+    }
+    if let Some(x) = s.cur_mut() {
+        x.approvals.clear();
+        x.status = "running".into();
+        match chat {
+            Some(label) => x.items.push(Item::Tool {
+                key: "tool/expr-chat".into(),
+                call: "expr-chat".into(),
+                label: label.into(),
+                ok: None,
+                output: String::new(),
+                guardian: None,
+            }),
+            None => x.streaming_turn = None,
+        }
+    }
+}
+
+fn prop_loop(beats: &'static [Beat]) -> Sequence {
+    Sequence::new(beats).fps(30.0).repeating()
+}
+
+/// The acting prop on the face's top-right corner, drawn from plain
+/// shapes in a 16-unit box (`p = 0.62 × size`, ~17 pt on a 28 pt face;
+/// it overhangs the face a little by design). Keyed per kind, so a
+/// change of activity pops the old prop out and the new one in. Loops
+/// are paint-safe (scale / opacity / translate), fps 30. `None` for Idle.
+fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
+    if expr == Expr::Idle {
+        return None;
+    }
+    let p = size * 0.62;
+    let u = p / 16.0;
+    let key = format!("avatar-prop/{bot_id}/{}", expr.slug());
+    let part = |name: &str, x: f32, y: f32, w: f32, h: f32| {
+        el().key(format!("{key}/{name}"))
+            .absolute(x * u, y * u)
+            .size(w * u, h * u)
+    };
+    let group = |name: &str| part(name, 0.0, 0.0, 16.0, 16.0);
+    let accent = c(light);
+    let paper = c(TEXT);
+    let ink = c(FACE_INK);
+    let pen = |g: El| {
+        // Shaft slanted toward the face, nib at its lower-left end.
+        g.child(
+            part("pen-shaft", 6.0, 1.5, 4.0, 11.0)
+                .radius(1.5 * u)
+                .fill(accent)
+                .rotate(0.75),
+        )
+        .child(
+            part("pen-nib", 1.7, 11.1, 3.0, 3.0)
+                .radius(0.6 * u)
+                .fill(paper)
+                .rotate(std::f32::consts::FRAC_PI_4),
+        )
+    };
+    let body = match expr {
+        Expr::Idle => return None,
+        Expr::Thinking => group("cloud-wrap")
+            .child(
+                group("cloud")
+                    .sequence(prop_loop(&PROP_BOB_BEATS))
+                    .child(
+                        part("puff-a", 3.0, 3.0, 6.0, 6.0)
+                            .radius(3.0 * u)
+                            .fill(paper),
+                    )
+                    .child(
+                        part("puff-b", 6.0, 0.5, 7.0, 7.0)
+                            .radius(3.5 * u)
+                            .fill(paper),
+                    )
+                    .child(
+                        part("puff-c", 9.5, 3.0, 6.0, 6.0)
+                            .radius(3.0 * u)
+                            .fill(paper),
+                    )
+                    .child(
+                        part("puff-base", 3.5, 5.0, 11.5, 4.5)
+                            .radius(2.25 * u)
+                            .fill(paper),
+                    ),
+            )
+            .child(
+                part("trail-a", 2.0, 10.5, 3.0, 3.0)
+                    .radius(1.5 * u)
+                    .fill(paper)
+                    .sequence(prop_loop(&PROP_TRAIL_BEATS)),
+            )
+            .child(
+                part("trail-b", 0.0, 13.5, 2.0, 2.0)
+                    .radius(1.0 * u)
+                    .fill(paper)
+                    .sequence(prop_loop(&PROP_TRAIL_BEATS).delay(0.4)),
+            ),
+        Expr::Writing => group("write-wrap")
+            .child(
+                part("line", 0.0, 15.0, 8.0, 1.2)
+                    .radius(0.6 * u)
+                    .fill(paper)
+                    .opacity(0.7),
+            )
+            .child(pen(group("pen").sequence(prop_loop(&PROP_SCRIBBLE_BEATS)))),
+        Expr::Editing => group("edit-wrap")
+            .child(
+                part("page", 1.0, 2.0, 9.0, 12.0)
+                    .radius(1.5 * u)
+                    .fill(paper)
+                    .child(part("page-l1", 1.5, 3.0, 6.0, 1.0).fill(c(MUTED)))
+                    .child(part("page-l2", 1.5, 5.5, 4.5, 1.0).fill(c(MUTED))),
+            )
+            .child(pen(group("pen").sequence(prop_loop(&PROP_SCRIBBLE_BEATS)))),
+        Expr::Reading => group("book")
+            .sequence(prop_loop(&PROP_BOB_BEATS))
+            .child(
+                part("page-l", 1.0, 4.5, 7.0, 9.0)
+                    .radius(1.0 * u)
+                    .fill(paper)
+                    .rotate(0.12),
+            )
+            .child(
+                part("page-r", 8.0, 4.5, 7.0, 9.0)
+                    .radius(1.0 * u)
+                    .fill(paper)
+                    .rotate(-0.12),
+            )
+            .child(
+                part("spine", 7.3, 4.5, 1.4, 10.0)
+                    .radius(0.7 * u)
+                    .fill(accent),
+            ),
+        Expr::Command => group("terminal")
+            .child(
+                part("screen", 0.0, 2.0, 16.0, 12.0)
+                    .radius(3.0 * u)
+                    .fill(ink)
+                    .border(1.0, c(BORDER3)),
+            )
+            .child(
+                part("chev-a", 2.6, 5.4, 4.6, 1.5)
+                    .radius(0.75 * u)
+                    .fill(accent)
+                    .rotate(0.6),
+            )
+            .child(
+                part("chev-b", 2.6, 8.0, 4.6, 1.5)
+                    .radius(0.75 * u)
+                    .fill(accent)
+                    .rotate(-0.6),
+            )
+            .child(
+                part("cursor", 8.5, 9.5, 4.0, 1.5)
+                    .radius(0.75 * u)
+                    .fill(paper)
+                    .sequence(prop_loop(&PROP_CURSOR_BEATS)),
+            ),
+        Expr::MemoryRecall => group("lens")
+            .sequence(prop_loop(&PROP_SWEEP_BEATS))
+            .child(
+                part("glass", 3.0, 2.0, 8.0, 8.0)
+                    .radius(4.0 * u)
+                    .fill(accent)
+                    .opacity(0.35),
+            )
+            .child(
+                part("ring", 2.0, 1.0, 10.0, 10.0)
+                    .radius(5.0 * u)
+                    .border(2.0 * u, paper),
+            )
+            .child(
+                part("handle", 9.0, 10.5, 6.5, 2.4)
+                    .radius(1.2 * u)
+                    .fill(paper)
+                    .rotate(0.8),
+            ),
+        Expr::MemorySave => group("tray-wrap")
+            .child(
+                part("gem", 5.5, 4.5, 5.0, 5.0)
+                    .radius(1.0 * u)
+                    .fill(accent)
+                    .rotate(std::f32::consts::FRAC_PI_4)
+                    .sequence(prop_loop(&PROP_DROP_BEATS)),
+            )
+            .child(
+                part("tray-b", 1.0, 13.0, 14.0, 2.0)
+                    .radius(1.0 * u)
+                    .fill(paper),
+            )
+            .child(
+                part("tray-l", 1.0, 9.0, 2.0, 6.0)
+                    .radius(1.0 * u)
+                    .fill(paper),
+            )
+            .child(
+                part("tray-r", 13.0, 9.0, 2.0, 6.0)
+                    .radius(1.0 * u)
+                    .fill(paper),
+            ),
+        Expr::Skill => group("sparkle")
+            .sequence(prop_loop(&PROP_TWINKLE_BEATS))
+            .child(
+                part("ray-v", 6.75, 0.0, 2.5, 16.0)
+                    .radius(1.25 * u)
+                    .fill(accent),
+            )
+            .child(
+                part("ray-h", 1.0, 6.75, 14.0, 2.5)
+                    .radius(1.25 * u)
+                    .fill(accent),
+            )
+            .child(
+                part("core", 5.0, 5.0, 6.0, 6.0)
+                    .radius(1.0 * u)
+                    .fill(accent)
+                    .rotate(std::f32::consts::FRAC_PI_4),
+            ),
+        Expr::NeedsApproval => group("ask").sequence(prop_loop(&PROP_PULSE_BEATS)).child(
+            row()
+                .key(format!("{key}/ask-badge"))
+                .absolute(1.0 * u, 1.0 * u)
+                .size(14.0 * u, 14.0 * u)
+                .radius(7.0 * u)
+                .fill(c(AMBER))
+                .center_y()
+                .justify_center()
+                .child(
+                    text("?")
+                        .key(format!("{key}/ask-mark"))
+                        .font(TextStyle::new(10.0 * u, 800.0).lh(10.0 * u))
+                        .color(ink),
+                ),
+        ),
+        Expr::Error => group("err")
+            .child(
+                part("badge", 2.0, 2.0, 12.0, 12.0)
+                    .radius(6.0 * u)
+                    .fill(c(RED)),
+            )
+            .child(
+                part("x-a", 4.5, 7.1, 7.0, 1.8)
+                    .radius(0.9 * u)
+                    .fill(ink)
+                    .rotate(std::f32::consts::FRAC_PI_4),
+            )
+            .child(
+                part("x-b", 4.5, 7.1, 7.0, 1.8)
+                    .radius(0.9 * u)
+                    .fill(ink)
+                    .rotate(-std::f32::consts::FRAC_PI_4),
+            ),
+    };
+    Some(
+        el().key(key)
+            .absolute(size - p * 0.62, -p * 0.38)
+            .size(p, p)
+            .transition(
+                Transition::scale(0.6)
+                    .combined(Transition::opacity())
+                    .springs(motion::pair::POP),
+            )
+            .child(body),
+    )
+}
+
+/// Rounded-rect containment in unit space (centre 0.5,0.5), point at
+/// `(u, v)` rotated by `-rot` so callers pass the shape's own rotation.
+fn unit_rrect_contains(u: f32, v: f32, w: f32, h: f32, r: f32, rot: f32) -> bool {
+    let (dx, dy) = (u - 0.5, v - 0.5);
+    let (s, c) = rot.sin_cos();
+    let x = dx * c + dy * s;
+    let y = -dx * s + dy * c;
+    let (hw, hh) = (w / 2.0, h / 2.0);
+    let r = r.min(hw).min(hh);
+    let (qx, qy) = (x.abs() - (hw - r), y.abs() - (hh - r));
+    if qx > 0.0 && qy > 0.0 {
+        qx * qx + qy * qy <= r * r
+    } else {
+        x.abs() <= hw && y.abs() <= hh
+    }
+}
+
+/// Whether unit-space point `(u, v)` is inside this bot's blob shape —
+/// the raster mirror of `avatar`'s shape match (blob corners averaged).
+fn avatar_shape_contains(shape: u8, seed: &str, u: f32, v: f32) -> bool {
+    match shape {
+        0 => unit_rrect_contains(u, v, 1.0, 1.0, 0.5, 0.0),
+        1 => unit_rrect_contains(u, v, 1.0, 1.0, 0.26, -0.21),
+        3 => {
+            unit_rrect_contains(u, v, 0.68, 0.68, 0.12, std::f32::consts::FRAC_PI_4)
+                || unit_rrect_contains(u, v, 0.52, 0.52, 0.14, 0.0)
+        }
+        4 => unit_rrect_contains(u, v, 0.38, 0.78, 0.19, -0.10),
+        5 => unit_rrect_contains(u, v, 0.62, 0.62, 0.08, std::f32::consts::FRAC_PI_4),
+        _ => {
+            let corners = blob_corners(seed, 1.0);
+            let r = corners.iter().sum::<f32>() / 4.0;
+            unit_rrect_contains(u, v, 1.0, 1.0, r, 0.05)
+        }
+    }
+}
+
+/// Rasterized bot face for a composer mention pill's leading image
+/// (`pill_image`): the drawn `avatar` shape has no raster form, so the
+/// same silhouette/gradient/eyes are painted into RGBA once per bot
+/// and cached (the handle is an Arc, cloning it per frame is free).
+type AvatarPixelCache = HashMap<(String, usize, u8), Pixels>;
+
+fn bot_avatar_pixels(bot: &Bot) -> Pixels {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<AvatarPixelCache>> = OnceLock::new();
+    let key = (bot.id.clone(), bot.accent, bot.shape);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = guard.get(&key) {
+        return p.clone();
+    }
+    let p = raster_bot_avatar(bot);
+    guard.insert(key, p.clone());
+    p
+}
+
+fn raster_bot_avatar(bot: &Bot) -> Pixels {
+    const N: u32 = 48;
+    // `#rrggbb` → sRGB 0..1 fractions (`Pixels` bytes are sRGB; `c()`'s
+    // `Color` would be linear and render dark).
+    let rgb = |hex: &str| {
+        let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0);
+        (
+            ((v >> 16) & 0xff) as f32 / 255.0,
+            ((v >> 8) & 0xff) as f32 / 255.0,
+            (v & 0xff) as f32 / 255.0,
+        )
+    };
+    let (light, base) = ACCENTS[bot.accent % ACCENTS.len()];
+    let (lr, lg, lb) = rgb(light);
+    let (br, bgc, bb) = rgb(base);
+    let (er, eg, eb) = rgb("#101014");
+    let narrow = matches!(bot.shape, 3 | 4);
+    let eye_w = if narrow { 0.075 } else { 0.092 };
+    let eye_h = if narrow { 0.20 } else { 0.23 };
+    let spread = if narrow { 0.075 } else { 0.10 };
+    let in_eye = |u: f32, v: f32| {
+        [0.5 - spread, 0.5 + spread]
+            .iter()
+            .any(|&ex| (u - ex).abs() <= eye_w / 2.0 && (v - 0.49).abs() <= eye_h / 2.0)
+    };
+    let mut rgba = vec![0u8; (N * N * 4) as usize];
+    for y in 0..N {
+        for x in 0..N {
+            let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for sy in 0..2 {
+                for sx in 0..2 {
+                    let u = (x as f32 + 0.25 + sx as f32 * 0.5) / N as f32;
+                    let v = (y as f32 + 0.25 + sy as f32 * 0.5) / N as f32;
+                    let (r, g, b, a) =
+                        if in_eye(u, v) && avatar_shape_contains(bot.shape, &bot.id, u, v) {
+                            (er, eg, eb, 1.0)
+                        } else if avatar_shape_contains(bot.shape, &bot.id, u, v) {
+                            (
+                                lr + (br - lr) * v,
+                                lg + (bgc - lg) * v,
+                                lb + (bb - lb) * v,
+                                1.0,
+                            )
+                        } else {
+                            (0.0, 0.0, 0.0, 0.0)
+                        };
+                    sr += r * a;
+                    sg += g * a;
+                    sb += b * a;
+                    sa += a;
+                }
+            }
+            let i = ((y * N + x) * 4) as usize;
+            if sa > 0.0 {
+                rgba[i] = ((sr / sa) * 255.0).round() as u8;
+                rgba[i + 1] = ((sg / sa) * 255.0).round() as u8;
+                rgba[i + 2] = ((sb / sa) * 255.0).round() as u8;
+                rgba[i + 3] = (sa / 4.0 * 255.0).round() as u8;
+            }
+        }
+    }
+    Pixels::from_rgba(N, N, rgba)
 }
 
 // ---------------------------------------------------------------- demo seed
@@ -717,6 +1377,8 @@ fn demo_state() -> State {
         draft: TextEdit::new(""),
         popup_sel: None,
         popup_dismissed: None,
+        centre_query: TextEdit::new(""),
+        centre_sel: None,
         draft_model: None,
         recall_back: None,
         edit_draft: TextEdit::new(""),
@@ -1903,7 +2565,7 @@ fn open_bot(s: &mut State, bot_id: &str) {
     s.draft_bot = bot_id.to_string();
     s.editing = None;
     s.page = Page::Chat;
-    s.expanded.remove(CENTRE_BOT_MENU_KEY);
+    close_centre_menu(s);
     close_panels(s);
     s.popup_sel = None;
     s.popup_dismissed = None;
@@ -1946,7 +2608,7 @@ fn new_chat(s: &mut State) {
     s.send_anchor = None;
     s.editing = None;
     s.page = Page::Chat;
-    s.expanded.remove(CENTRE_BOT_MENU_KEY);
+    close_centre_menu(s);
     close_panels(s);
     s.popup_sel = None;
     s.popup_dismissed = None;
@@ -1973,7 +2635,7 @@ fn open_session_by_id(s: &mut State, id: &str) {
     s.send_anchor = None;
     s.page = Page::Chat;
     s.editing = None;
-    s.expanded.remove(CENTRE_BOT_MENU_KEY);
+    close_centre_menu(s);
     close_panels(s);
     s.popup_sel = None;
     s.popup_dismissed = None;
@@ -2739,40 +3401,24 @@ fn toggle_reaction(set: &mut HashSet<String>, key: &str, like: bool) {
 }
 
 /// The bot's own face once, leading the latest run (or the pending
-/// thinking row). Working: a breathing scale loop plus a tiny accent
-/// orbit; finished: the plain face. All loops fps 30.
-fn latest_avatar_view(bot: Option<&Bot>, working: bool, accent_hex: &str) -> El {
+/// thinking row). Working: the blob itself breathes (scale loop, fps 30)
+/// with widened eyes; finished: the plain face. The blob is the only
+/// living signal — no ornament orbit around it.
+fn latest_avatar_view(bot: Option<&Bot>, working: bool, expr: Expr, accent_hex: &str) -> El {
     let face = match bot {
-        Some(b) => avatar(b, 28.0, 0, working),
+        Some(b) => avatar_with(b, 28.0, 0, working, expr),
         None => el()
             .key("latest-face-fallback")
             .size(28.0, 28.0)
             .radius(14.0)
             .fill(c(accent_hex)),
     };
-    let mut slot = el().key("latest-avatar-slot").size(36.0, 36.0).shrink();
+    let slot = el().key("latest-avatar-slot").size(36.0, 36.0).shrink();
     let mut face_wrap = el().key("latest-face").absolute(4.0, 4.0).size(28.0, 28.0);
     if working {
         face_wrap = face_wrap.looping(LoopSpec::scale(1.6, 0.0, 0.95, 1.06).fps(30.0));
-        let mut orbit = el()
-            .key("latest-orbit")
-            .absolute(0.0, 0.0)
-            .size(36.0, 36.0)
-            .looping(LoopSpec::rotation(2.4).fps(30.0));
-        for i in 0..3 {
-            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * 0.55;
-            orbit = orbit.child(
-                el().key(format!("latest-orbit-dot-{i}"))
-                    .absolute(18.0 + 17.0 * a.cos() - 1.5, 18.0 + 17.0 * a.sin() - 1.5)
-                    .size(3.0, 3.0)
-                    .radius(1.5)
-                    .fill(c(accent_hex))
-                    .opacity(1.0 - i as f32 * 0.3),
-            );
-        }
-        slot = slot.child(orbit);
     }
-    slot = slot.child(face_wrap.child(face));
+    let slot = slot.child(face_wrap.child(face));
     row()
         .key("latest-avatar-row")
         .w_full()
@@ -3005,7 +3651,11 @@ fn bot_activity(bot_status: &str, sessions: &[&Session]) -> Option<(BotActivity,
             let verb = match kind {
                 BotActivity::Editing => "Editing file…".to_string(),
                 BotActivity::Memory if tool_name_of(&label) == "memory" => {
-                    "Recalling memory…".into()
+                    if memory_label_saves(&label) {
+                        "Saving memory…".into()
+                    } else {
+                        "Recalling memory…".into()
+                    }
                 }
                 BotActivity::Memory => "Using a skill…".into(),
                 _ => match tool_name_of(&label) {
@@ -3030,88 +3680,16 @@ fn bot_activity(bot_status: &str, sessions: &[&Session]) -> Option<(BotActivity,
     }
 }
 
-/// Animated sidebar indicator for a known activity (replaces the static
-/// dot): accent orbit (thinking), spinning asterisk (tool), wiggling
-/// pencil bar (editing), star pulse (memory/skill), amber pulse (needs
-/// approval), static red (error). 12 px slot, loops fps 30.
-fn activity_indicator(kind: BotActivity, accent_hex: &str) -> El {
-    let accent = c(accent_hex);
-    let slot = el()
-        .key("botrow-activity")
-        .size(12.0, 12.0)
-        .ml(8.0)
-        .shrink();
+/// Sidebar row dot colour for a known activity: static, never animated
+/// (the breathing blob face is the row's only living signal). Working
+/// kinds use this wot's own accent; needs-approval amber; error red.
+fn activity_dot_fill(kind: BotActivity, accent_hex: &str) -> Color {
     match kind {
-        BotActivity::Thinking => {
-            let mut orbit = el()
-                .key("act-orbit")
-                .absolute(0.0, 0.0)
-                .size(12.0, 12.0)
-                .looping(LoopSpec::rotation(1.4).fps(30.0));
-            for i in 0..3 {
-                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 3.0;
-                orbit = orbit.child(
-                    el().key(format!("act-orbit-{i}"))
-                        .absolute(6.0 + 4.0 * a.cos() - 1.5, 6.0 + 4.0 * a.sin() - 1.5)
-                        .size(3.0, 3.0)
-                        .radius(1.5)
-                        .fill(accent),
-                );
-            }
-            slot.looping(LoopSpec::scale(1.4, 0.0, 0.85, 1.1).fps(30.0))
-                .child(orbit)
+        BotActivity::Thinking | BotActivity::Tool | BotActivity::Editing | BotActivity::Memory => {
+            c(accent_hex)
         }
-        BotActivity::Tool => {
-            let mut star = el()
-                .key("act-asterisk")
-                .absolute(0.0, 0.0)
-                .size(12.0, 12.0)
-                .looping(LoopSpec::rotation(1.6).fps(30.0));
-            for i in 0..3 {
-                star = star.child(
-                    el().key(format!("act-asterisk-{i}"))
-                        .absolute(5.0, 0.5)
-                        .size(2.0, 11.0)
-                        .radius(1.0)
-                        .fill(accent)
-                        .rotate(i as f32 * std::f32::consts::PI / 3.0),
-                );
-            }
-            slot.child(star)
-        }
-        BotActivity::Editing => slot.child(
-            el().key("act-pencil")
-                .absolute(1.0, 4.5)
-                .size(10.0, 3.0)
-                .radius(1.5)
-                .fill(accent)
-                .rotate(-0.6)
-                .looping(LoopSpec::slide(0.9, [-1.5, 0.0], [1.5, 0.0]).fps(30.0)),
-        ),
-        BotActivity::Memory => slot.child(
-            el().key("act-star")
-                .absolute(2.0, 2.0)
-                .size(8.0, 8.0)
-                .radius(1.5)
-                .fill(accent)
-                .rotate(std::f32::consts::FRAC_PI_4)
-                .looping(LoopSpec::scale(1.2, 0.0, 0.7, 1.15).fps(30.0)),
-        ),
-        BotActivity::NeedsApproval => slot.child(
-            el().key("act-amber")
-                .absolute(2.0, 2.0)
-                .size(8.0, 8.0)
-                .radius(4.0)
-                .fill(c(AMBER))
-                .looping(LoopSpec::opacity(1.1, 0.0, 0.3, 1.0).fps(30.0)),
-        ),
-        BotActivity::Error => slot.child(
-            el().key("act-red")
-                .absolute(2.0, 2.0)
-                .size(8.0, 8.0)
-                .radius(4.0)
-                .fill(c(RED)),
-        ),
+        BotActivity::NeedsApproval => c(AMBER),
+        BotActivity::Error => c(RED),
     }
 }
 
@@ -3438,21 +4016,25 @@ fn has_long_token(text: &str) -> bool {
     text.split_whitespace().any(|w| w.chars().count() > 28)
 }
 
-/// Inline @mention chip for chat bodies: SURFACE2 pill, bold TEXT
-/// `@name`, mini own-accent avatar when the bot is known (unknown
-/// @words get the same pill without an avatar). One flex item.
+/// Inline @mention chip for chat bodies: SURFACE2 pill with a BORDER3
+/// ring, bold TEXT `@name`, 18px own-accent avatar when the bot is
+/// known (unknown @words get the same pill without an avatar). The
+/// darker-than-bubble fill plus the lighter ring reads on BOTH the
+/// APP_BG assistant surface and the BUBBLE_BOT user bubble. One flex
+/// item.
 fn mention_chip(key: String, bots: &[Bot], mention: &str) -> El {
     let mut chip = el()
         .key(key)
-        .h(20.0)
-        .px(6.0)
-        .gap(4.0)
+        .h(24.0)
+        .px(8.0)
+        .gap(6.0)
         .center_y()
-        .radius(10.0)
+        .radius(12.0)
         .fill(c(SURFACE2))
+        .border(1.0, c(BORDER3))
         .shrink();
     if let Some(bi) = mention_token_bot(bots, &mention[1..]) {
-        chip = chip.child(avatar(&bots[bi], 14.0, bi, false));
+        chip = chip.child(avatar(&bots[bi], 18.0, bi, false));
     }
     chip.child(
         text(mention.to_string())
@@ -4007,43 +4589,9 @@ fn hairline_el(key: &str, colour: &str) -> El {
     el().key(key.to_string()).w_full().h(1.0).fill(c(colour))
 }
 
-fn thinking_row(verb: &str, accent_hex: &str) -> El {
-    let accent = c(accent_hex);
-    let dots: [f32; 3] = [
-        -std::f32::consts::FRAC_PI_2,
-        std::f32::consts::FRAC_PI_6,
-        std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_6,
-    ];
-    let mut orbit = el()
-        .key("orbit-rot")
-        .size(22.0, 22.0)
-        .absolute(0.0, 0.0)
-        // Paced at fps 30 (audit §6 P0-3) so the orbit self-wakes on its
-        // own timer instead of depending on the display link.
-        .looping(LoopSpec::rotation(1.4).fps(30.0));
-    for (i, a) in dots.iter().enumerate() {
-        let x = 11.0 + 7.5 * a.cos() - 2.0;
-        let y = 11.0 + 7.5 * a.sin() - 2.0;
-        orbit = orbit.child(
-            el().key(format!("orbit-dot-{i}"))
-                .absolute(x, y)
-                .size(4.0, 4.0)
-                .radius(2.0)
-                .fill(accent),
-        );
-    }
-    let box_el = el()
-        .key("thinking-orbit")
-        .size(22.0, 22.0)
-        .child(orbit)
-        .child(
-            el().key("orbit-core")
-                .absolute(8.5, 8.5)
-                .size(5.0, 5.0)
-                .radius(2.5)
-                .fill(accent)
-                .looping(LoopSpec::scale(1.4, 0.0, 0.85, 1.12).fps(30.0)),
-        );
+/// Thinking row: the live verb and elapsed seconds, as data text. The
+/// latest avatar's breathing blob just above is the motion; no orbit.
+fn thinking_row(verb: &str) -> El {
     row()
         .key("thinking")
         .gap(10.0)
@@ -4055,7 +4603,7 @@ fn thinking_row(verb: &str, accent_hex: &str) -> El {
         )
         .enter_in_instant()
         .enter_delay(0.12)
-        .child(box_el)
+        .min_h(22.0)
         .child(
             text(verb.to_string())
                 // Key on the verb stem only: the elapsed suffix ticks
@@ -4126,14 +4674,13 @@ fn session_accent_hex(s: &State, ses: &Session) -> &'static str {
 }
 
 /// Drawn running asterisk: four 14x2 bars through the centre of a 16px
-/// slot (8 spokes), in the chat wot's accent, rotating as a loop paced
-/// at fps30 like the thinking orbit (same 1.4s period).
+/// slot (8 spokes), in the chat wot's accent. Static: the running step
+/// is marked by its accent glyph and bold label, not by motion.
 fn tool_asterisk(key: &str, accent_hex: &str) -> El {
     let mut rot = el()
         .key(format!("{key}-spin"))
         .absolute(0.0, 0.0)
-        .size(16.0, 16.0)
-        .looping(LoopSpec::rotation(1.4).fps(30.0));
+        .size(16.0, 16.0);
     for i in 0..4 {
         rot = rot.child(ni_bar(
             &format!("{key}-spoke{i}"),
@@ -4231,27 +4778,24 @@ fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex:
     let _ = ses;
     let phrase = tool_step_phrase(label);
     let expanded = s.expanded.contains(key);
-    let (glyph, fg, weight, active) = match *ok {
+    let (glyph, fg, weight) = match *ok {
         None => (
             tool_asterisk(&format!("tool-glyph/{call}"), accent_hex),
             TEXT,
             600.0,
-            true,
         ),
         Some(true) => (
             tool_check_icon(&format!("tool-glyph/{call}"), TEXT3),
             TEXT3,
             400.0,
-            false,
         ),
         Some(false) => (
             tool_cross_icon(&format!("tool-glyph/{call}"), RED),
             TEXT2,
             400.0,
-            false,
         ),
     };
-    let mut label_el = text(phrase.clone())
+    let label_el = text(phrase.clone())
         .key(format!("tool-label/{call}"))
         .font(body(13.5, weight))
         .color(c(fg))
@@ -4259,9 +4803,6 @@ fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex:
         .shrink()
         .min_w(0.0)
         .truncate();
-    if active {
-        label_el = label_el.looping(LoopSpec::opacity(1.4, 0.0, 0.55, 1.0).fps(30.0));
-    }
     let toggle = key.clone();
     let header = row()
         .key(format!("tool-step/{call}"))
@@ -5067,7 +5608,10 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
     let bot_sessions: Vec<&Session> = s.sessions.iter().filter(|x| x.bot == bot.id).collect();
     let activity = bot_activity(&bot.status, &bot_sessions);
     let accent_hex = ACCENTS[bot.accent % ACCENTS.len()].0;
-    let mut face = avatar(bot, 28.0, idx, bot.status == "running");
+    // The wrapper always mounts so the face keeps one node path (and its
+    // blink/breathe loop phase) when the row turns active or idle; only
+    // the active breathe loop toggles on it.
+    let mut face = el().key("botrow-face-breathe").size(28.0, 28.0).shrink();
     if matches!(
         activity,
         Some((
@@ -5075,36 +5619,38 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
             _
         ))
     ) {
-        face = el()
-            .key("botrow-face-breathe")
-            .size(28.0, 28.0)
-            .shrink()
-            .looping(LoopSpec::scale(1.6, idx as f64 * 0.2, 0.95, 1.06).fps(30.0))
-            .child(face);
+        face = face.looping(LoopSpec::scale(1.6, idx as f64 * 0.2, 0.95, 1.06).fps(30.0));
     }
+    let face = face.child(avatar_with(
+        bot,
+        28.0,
+        idx,
+        bot.status == "running",
+        activity_expr(&bot.status, &bot_sessions),
+    ));
     let preview = match &activity {
         Some((_, Some(verb))) => text(verb.clone())
             .key(format!("bot-activity/{verb}"))
             .font(body(13.0, 400.0))
             .color(c(TEXT3))
-            .truncate()
-            .looping(LoopSpec::opacity(1.6, 0.0, 0.5, 1.0).fps(30.0)),
+            .truncate(),
         _ => text(bot.preview.clone())
             .key("bot-preview")
             .font(body(13.0, 400.0))
             .color(c(TEXT3))
             .truncate(),
     };
-    let trailing = match activity {
-        Some((kind, _)) => activity_indicator(kind, accent_hex),
-        None => el()
-            .key("botrow-dot")
-            .size(8.0, 8.0)
-            .radius(4.0)
-            .fill(dot_fill)
-            .ml(8.0)
-            .shrink(),
+    let dot_fill = match activity {
+        Some((kind, _)) => activity_dot_fill(kind, accent_hex),
+        None => dot_fill,
     };
+    let trailing = el()
+        .key("botrow-dot")
+        .size(8.0, 8.0)
+        .radius(4.0)
+        .fill(dot_fill)
+        .ml(8.0)
+        .shrink();
     row_el
         .child(face)
         .child(
@@ -5364,13 +5910,107 @@ fn overflow_menu(persona_bot: &str) -> El {
 /// `new_chat`, `open_session_by_id`).
 const CENTRE_BOT_MENU_KEY: &str = "centre-bot-menu-open";
 
+/// Close the centre-bot menu and reset its search state (query,
+/// keyboard selection, field focus). Every close point goes through
+/// here: pill toggle, `select_centre_bot`, Esc, and the draft/session
+/// switches (`open_bot`, `new_chat`, `open_session_by_id`).
+fn close_centre_menu(s: &mut State) {
+    s.expanded.remove(CENTRE_BOT_MENU_KEY);
+    s.centre_query.clear();
+    s.centre_query.focused = false;
+    s.centre_sel = None;
+}
+
+/// Pill press: open with the search field focused (model-driven
+/// `TextEdit.focused`, the kit's proven focus path — the field mounts
+/// already focused so typing searches at once) or close and hand
+/// typing back to the composer.
+fn toggle_centre_menu(s: &mut State) {
+    if s.expanded.contains(CENTRE_BOT_MENU_KEY) {
+        close_centre_menu(s);
+        s.draft.focused = true;
+    } else {
+        s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
+        s.centre_query.clear();
+        s.centre_sel = None;
+        s.centre_query.focused = true;
+    }
+}
+
+/// Bots matching the centre-menu query, in `bots` order: the exact
+/// @mention-popup semantics (`filter_by_query` — prefix match on id
+/// or prettified name, case-insensitive, substring fallback; empty
+/// query = all).
+fn centre_bot_matches(bots: &[Bot], query: &str) -> Vec<usize> {
+    let forms: Vec<Vec<String>> = bots
+        .iter()
+        .map(|b| vec![b.id.clone(), prettify(&b.id)])
+        .collect();
+    filter_by_query(&forms, query)
+}
+
+/// Centre-menu search-field keys (`text_input.on_input_key`): Enter
+/// opens the keyboard-selected (else first filtered) bot's chat and
+/// returns focus to the composer; Esc closes likewise; Up/Down move
+/// the selection (clamped, no wrap); edit keys reset the selection
+/// and type through. Returns true = consumed.
+fn centre_menu_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let filtered = centre_bot_matches(&s.bots, &s.centre_query.text);
+    let n = filtered.len();
+    match &ev.key {
+        Key::Enter => {
+            if n == 0 {
+                return true;
+            }
+            let i = s.centre_sel.filter(|&i| i < n).unwrap_or(0);
+            let bid = s.bots[filtered[i]].id.clone();
+            select_centre_bot(s, &bid);
+            tx.focus("composer", false);
+            true
+        }
+        Key::Escape => {
+            close_centre_menu(s);
+            tx.focus("composer", false);
+            true
+        }
+        Key::Down => {
+            if n > 0 {
+                let next = match s.centre_sel.filter(|&i| i < n) {
+                    None => 0,
+                    Some(i) => (i + 1).min(n - 1),
+                };
+                s.centre_sel = Some(next);
+            }
+            true
+        }
+        Key::Up => {
+            if n > 0 {
+                let next = match s.centre_sel.filter(|&i| i < n) {
+                    None => n - 1,
+                    Some(i) => i.saturating_sub(1),
+                };
+                s.centre_sel = Some(next);
+            }
+            true
+        }
+        Key::Text(_) | Key::Backspace | Key::Delete => {
+            s.centre_sel = None;
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Centre-pill menu selection. In draft it sets the bot the next chat
 /// starts with. In a started session the session's bot is fixed, so
 /// picking the current bot only closes the menu, while picking another
 /// bot starts a NEW draft chat preselected with it (the `new_chat`
 /// transition, never a mutation of the current session).
 fn select_centre_bot(s: &mut State, bot_id: &str) {
-    s.expanded.remove(CENTRE_BOT_MENU_KEY);
+    close_centre_menu(s);
+    // The search field held focus while the menu was open; typing
+    // belongs to the composer again (mouse picks land here too).
+    s.draft.focused = true;
     if matches!(s.sel, Sel::Draft) {
         s.draft_bot = bot_id.to_string();
         s.selected_bot = bot_id.to_string();
@@ -5524,6 +6164,49 @@ fn split_mention_word(word: &str) -> Option<(String, String)> {
 fn has_mention_token(text: &str) -> bool {
     text.split_whitespace()
         .any(|w| split_mention_word(w).is_some())
+}
+
+/// A completed typed mention ending exactly at `caret`: the final
+/// token of `text[..caret]` is `@<known bot>` (exact id or display
+/// form, via `mention_token_bot`) and is not already a pill. Returns
+/// the byte range to pill-ify and the bot index. Partial (`@def`),
+/// unknown (`@jarvis`), and punctuation-suffixed (`@data-bot,`)
+/// tokens never convert — only a space-terminated exact token does.
+fn typed_mention_at_caret(
+    bots: &[Bot],
+    text: &str,
+    caret: usize,
+    pill_ranges: &[std::ops::Range<usize>],
+) -> Option<(std::ops::Range<usize>, usize)> {
+    let caret = caret.min(text.len());
+    let (at, query, TriggerKind::Mention) = composer_trigger(&text[..caret])? else {
+        return None;
+    };
+    if query.is_empty() || pill_ranges.iter().any(|r| r.start < caret && at < r.end) {
+        return None;
+    }
+    let bi = mention_token_bot(bots, &query)?;
+    Some((at..caret, bi))
+}
+
+/// Snapshot the draft's mention pills fully inside `..upto`, for
+/// re-installing after a `replace_text` (which wipes marks) whose
+/// prefix text is unchanged — slash/popup completions at the tail.
+fn draft_pills_before(draft: &TextEdit, upto: usize) -> Vec<MarkRange> {
+    draft
+        .pills()
+        .filter(|(r, _)| r.end <= upto)
+        .map(|(r, id)| MarkRange::new(r, Mark::Pill(id.to_string())))
+        .collect()
+}
+
+/// Replace the draft text, restoring pills from `keep` (captured by
+/// `draft_pills_before` on the prefix this replacement preserves).
+fn replace_draft_text_keep_pills(s: &mut State, new: String, keep: Vec<MarkRange>) {
+    s.draft.replace_text(new);
+    if !keep.is_empty() {
+        s.draft.set_marks(keep);
+    }
 }
 
 /// Replace from byte `at` (the trigger char) to end-of-text with
@@ -5862,8 +6545,9 @@ fn popup_open(s: &State) -> Option<PopupOpen> {
 /// caret to the new end; popup state reset.
 fn clear_trigger_text(s: &mut State) {
     if let Some((at, _, _)) = composer_trigger(&s.draft.text) {
+        let keep = draft_pills_before(&s.draft, at);
         let new = apply_trigger_insert(&s.draft.text, at, "");
-        s.draft.replace_text(new);
+        replace_draft_text_keep_pills(s, new, keep);
         let len = s.draft.text.len();
         s.draft.set_caret(len);
     }
@@ -5880,9 +6564,10 @@ fn activate_slash_command(s: &mut State, ci: usize) {
             let Some((at, _, _)) = composer_trigger(&s.draft.text) else {
                 return;
             };
+            let keep = draft_pills_before(&s.draft, at);
             let new =
                 apply_trigger_insert(&s.draft.text, at, &format!("/{} ", SLASH_COMMANDS[ci].name));
-            s.draft.replace_text(new);
+            replace_draft_text_keep_pills(s, new, keep);
             let len = s.draft.text.len();
             s.draft.set_caret(len);
             s.popup_sel = None;
@@ -5910,15 +6595,32 @@ fn accept_popup_item(s: &mut State, item: PopupItem) {
     let Some((at, _, _)) = composer_trigger(&s.draft.text) else {
         return;
     };
-    let replacement = match item {
-        PopupItem::Bot(bi) => format!("@{} ", s.bots[bi].id),
-        PopupItem::Command(_) => unreachable!("handled above"),
-        // No pre-existing in-chat skill syntax in desktop/web/AGENTS —
-        // slash-command convention (`/name `) is the new lock (design §3).
-        PopupItem::Skill(si) => format!("/{} ", s.library.skills.skills[si].name),
+    if let PopupItem::Bot(bi) = item {
+        // A mention becomes an atomic pill chip (avatar + bold `@id`)
+        // plus a plain trailing space, one undo step; the pill's text
+        // stays `@id`, so sending serializes byte-identically.
+        let id = s.bots[bi].id.clone();
+        let label = format!("@{id}");
+        let range = at..s.draft.text.len();
+        let focused = s.draft.focused;
+        s.draft.undo_group(|e| {
+            e.replace_with_pill(range, id.clone(), &label);
+            e.insert(" ");
+        });
+        s.draft.focused = focused;
+        s.popup_sel = None;
+        s.popup_dismissed = None;
+        return;
+    }
+    // No pre-existing in-chat skill syntax in desktop/web/AGENTS —
+    // slash-command convention (`/name `) is the new lock (design §3).
+    let PopupItem::Skill(si) = item else {
+        unreachable!("command handled above, bot handled above")
     };
+    let keep = draft_pills_before(&s.draft, at);
+    let replacement = format!("/{} ", s.library.skills.skills[si].name);
     let new = apply_trigger_insert(&s.draft.text, at, &replacement);
-    s.draft.replace_text(new);
+    replace_draft_text_keep_pills(s, new, keep);
     let len = s.draft.text.len();
     s.draft.set_caret(len);
     s.popup_sel = None;
@@ -6010,7 +6712,49 @@ fn composer_on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             }
         }
     }
+    // A space completing a typed `@known-bot` token pill-ifies it in
+    // place (atomic chip, caret preserved after the space) instead of
+    // leaving plain text. Partial/unknown/punctuated tokens type
+    // through untouched; the space is consumed into the same undo
+    // step as the pill (kit `replace_with_pill` + `insert`).
+    if let Key::Text(t) = &ev.key {
+        if t == " " && s.draft.anchor == s.draft.focus {
+            let caret = s.draft.focus;
+            let ranges: Vec<std::ops::Range<usize>> = s.draft.pills().map(|(r, _)| r).collect();
+            if let Some((range, bi)) =
+                typed_mention_at_caret(&s.bots, &s.draft.text, caret, &ranges)
+            {
+                let id = s.bots[bi].id.clone();
+                let label = format!("@{id}");
+                let focused = s.draft.focused;
+                s.draft.undo_group(|e| {
+                    e.replace_with_pill(range, id.clone(), &label);
+                    e.insert(" ");
+                });
+                s.draft.focused = focused;
+                s.popup_sel = None;
+                return true;
+            }
+        }
+    }
     let Some(open) = popup_open(s) else {
+        // Just-sent Escape: no panel (handled above) and no popup, an
+        // empty draft, a running turn (the Stop-slot predicate,
+        // `status == "running"`), and a last user message to recall.
+        // Stop first so the cancel goes out before the recalled text
+        // can be re-sent; recall is the local `/undo` semantics, so
+        // any partial output already streamed stays in the transcript.
+        if matches!(ev.key, Key::Escape) && s.draft.text.is_empty() {
+            let sid = s.cur().and_then(|ses| {
+                (ses.status == "running" && recall_target(&ses.items, 0).is_some())
+                    .then(|| ses.id.clone())
+            });
+            if let Some(sid) = sid {
+                stop_turn(s, &sid);
+                recall_last_user(s, false);
+                return true;
+            }
+        }
         return false;
     };
     let n = open.items.len();
@@ -6119,7 +6863,8 @@ fn composer_popup(s: &State) -> Option<El> {
         .fill(c(SURFACE))
         .border(1.0, c(BORDER2))
         .transition(enter_snap())
-        .motion(motion::POP);
+        .motion(motion::POP)
+        .enter_in_instant();
     let mut flat = 0usize;
     match open.kind {
         TriggerKind::Mention => {
@@ -6599,10 +7344,13 @@ fn usage_panel(s: &State) -> Option<El> {
 /// Floating centre pill (the only bot identity in active chat): the
 /// display bot's own 20px face, name 13/600 and a drawn chevron in a
 /// SURFACE2 hairline pill (radius full, px10, subtle shadow). Press
-/// toggles a 240px menu under the pill listing every bot (24px
-/// own-accent face, name, muted status; selected row raised SURFACE2).
-/// Selection goes through `select_centre_bot`: draft sets the next
-/// chat's bot; in a session another bot starts a new draft chat.
+/// toggles a 240px menu under the pill: a focused search field on top
+/// (typing filters at once; Enter opens the selection, arrows move
+/// it — `centre_menu_on_key`), then the matching bots (24px
+/// own-accent face, name, muted status; current row raised SURFACE2,
+/// keyboard-selected row ringed). Selection goes through
+/// `select_centre_bot`: draft sets the next chat's bot; in a session
+/// another bot starts a new draft chat.
 /// Returns None when there are no bots to pick.
 fn centre_bot_pill(s: &State) -> Option<El> {
     let cur_id = s.display_bot();
@@ -6613,7 +7361,6 @@ fn centre_bot_pill(s: &State) -> Option<El> {
         .find(|(_, b)| b.id == cur_id)
         .or_else(|| s.bots.iter().enumerate().next())?;
     let open = s.expanded.contains(CENTRE_BOT_MENU_KEY);
-    let toggle_key = CENTRE_BOT_MENU_KEY.to_string();
     let pill = el()
         .key("centre-bot-pill")
         .role("button")
@@ -6631,9 +7378,7 @@ fn centre_bot_pill(s: &State) -> Option<El> {
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .preserve_focus_on_press(true)
-        .on_press(move |st: &mut State| {
-            toggle_expanded_key(st, &toggle_key);
-        })
+        .on_press(move |st: &mut State| toggle_centre_menu(st))
         .child(avatar(cur, 20.0, cur_idx, cur.status == "running"))
         .child(
             text(prettify(&cur.id))
@@ -6645,6 +7390,15 @@ fn centre_bot_pill(s: &State) -> Option<El> {
     // The pill hugs its content and the menu card sits under it in-flow.
     let mut wrap = col().key("centre-bot-switcher").center().child(pill);
     if open {
+        let filtered = centre_bot_matches(&s.bots, &s.centre_query.text);
+        let kb_sel = s.centre_sel.filter(|i| *i < filtered.len());
+        // Search field focus ring mirrors the library memory-search
+        // pill: 1.5px brightest while focused, 1px hairline otherwise.
+        let (search_bw, search_bc) = if s.centre_query.focused {
+            (1.5, TEXT)
+        } else {
+            (1.0, BORDER2)
+        };
         let mut menu = col()
             .key("centre-bot-menu")
             .w(240.0)
@@ -6656,10 +7410,47 @@ fn centre_bot_pill(s: &State) -> Option<El> {
             .border(1.0, c(BORDER2))
             .shadow(2.0, 8.0, c("#00000055"))
             .transition(enter_snap())
-            .motion(motion::POP);
-        for (idx, b) in s.bots.iter().enumerate() {
+            .motion(motion::POP)
+            .enter_in_instant();
+        // Quick search, already focused on open: type a name, Enter
+        // jumps straight into that bot's chat. Radius 8 matches rows.
+        menu = menu.child(
+            text_input(&s.centre_query, body(13.0, 400.0))
+                .key("centre-bot-search")
+                .label("Search bots")
+                .placeholder("Search bots\u{2026}", c(TEXT3))
+                .color(c(TEXT))
+                .align_y(Align::Center)
+                .w_full()
+                .h(36.0)
+                .px(10.0)
+                .mb(6.0)
+                .radius(8.0)
+                .fill(c(SURFACE2))
+                .border(search_bw, c(search_bc))
+                .motion(motion::SNAP)
+                .autofocus()
+                .on_edit(|st: &mut State| &mut st.centre_query)
+                .on_input_key(centre_menu_on_key),
+        );
+        if filtered.is_empty() {
+            menu = menu.child(
+                text(format!("No bots match \"{}\"", s.centre_query.text))
+                    .key("centre-bot-empty")
+                    .h(40.0)
+                    .px(8.0)
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        }
+        for (pos, &idx) in filtered.iter().enumerate() {
+            let b = &s.bots[idx];
             let bid = b.id.clone();
             let selected = cur_id == b.id;
+            let kb_selected = kb_sel == Some(pos);
             let mut row_el = el()
                 .key(format!("centre-bot-item/{}", b.id))
                 .role("button")
@@ -6695,8 +7486,16 @@ fn centre_bot_pill(s: &State) -> Option<El> {
                         .shrink(),
                 );
             }
+            // Current bot stays raised SURFACE2; the keyboard-selected
+            // row gets a BORDER3 ring (and the hover-step fill when it
+            // is not also the current bot) so the two never fight.
             if selected {
                 row_el = row_el.fill(c(SURFACE2));
+            } else if kb_selected {
+                row_el = row_el.fill(c(BUBBLE_BOT));
+            }
+            if kb_selected {
+                row_el = row_el.border(1.0, c(BORDER3));
             }
             menu = menu.child(row_el);
         }
@@ -7212,51 +8011,19 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let ses = s.cur();
 
     // Chat header (Sidebar/Messages winners, centre-only identity):
-    // NO avatar blob here in any chat view — bot identity lives only
-    // in the floating centre pill over the transcript.
-    // Name + status at the left content edge; the single trailing `…`
-    // button at right opens the overflow menu (Memory / Skills / MCP /
-    // Persona). The old permanent header pills are gone. On other
-    // pages the header just carries the page title.
-    let header_left: El = if s.page == Page::Chat {
-        let status = ses
-            .map(|x| x.status.clone())
-            .filter(|x| !x.is_empty())
-            .unwrap_or_else(|| "idle".into());
-        let status_word = match status.chars().next() {
-            Some(f) => f.to_uppercase().collect::<String>() + status.get(1..).unwrap_or(""),
-            None => status.clone(),
-        };
-        row()
-            .key("header-left")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .center_y()
-            .child(
-                col()
-                    .key("header-text")
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .child(
-                        text(bot_name.clone())
-                            .font(body(14.0, 600.0))
-                            .color(c(TEXT))
-                            .truncate(),
-                    )
-                    .child(
-                        text(format!("{status_word} · @{bot_id}"))
-                            .font(body(13.0, 400.0))
-                            .color(c(TEXT3))
-                            .truncate(),
-                    ),
-            )
-    } else if matches!(s.page, Page::Settings | Page::Memory) {
+    // NO avatar blob and NO bot name/status at the left edge in any
+    // chat view — header-left is intentionally empty on Chat; bot
+    // identity lives only in the floating centre pill over the
+    // transcript. The single trailing `…` button at right opens the
+    // overflow menu (Memory / Skills / MCP / Persona). The old
+    // permanent header pills are gone. On other pages the header
+    // just carries the page title.
+    let header_left: El = if matches!(s.page, Page::Chat | Page::Settings | Page::Memory) {
         // One title per page (S-B1/B-B7): Settings and Memory render
         // their own 24px pane titles, so the shell header carries no
-        // second title. The 56px header bar (and its window drag)
-        // stays; no back/breadcrumb lived here to preserve.
+        // second title; on Chat the floating centre pill is the only
+        // identity. The 56px header bar (and its window drag) stays;
+        // no back/breadcrumb lived here to preserve.
         row()
             .key("header-left")
             .grow(1.0)
@@ -7387,12 +8154,14 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         // answered yet). Older runs carry no face.
         let run_start = latest_run_start(&x.items);
         let working = x.status == "running";
+        // The face acts out the session's real activity (Expr).
+        let face_expr = session_expr(x);
         let chat_bot = s.bot(&x.bot);
         let mut idx = 0usize;
         while idx < x.items.len() {
             if Some(idx) == run_start {
-                stream_inner =
-                    stream_inner.child(latest_avatar_view(chat_bot, working, accent_hex));
+                stream_inner = stream_inner
+                    .child(latest_avatar_view(chat_bot, working, face_expr, accent_hex));
             }
             if let Some(&(start, end)) = range_by_start.get(&idx) {
                 stream_inner = stream_inner.child(tool_group_view(s, x, start, end, accent_hex));
@@ -7449,10 +8218,10 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             };
             let verb = thinking_label(&verb, x.run_started_t, s.clock_t);
             if run_start.is_none() {
-                stream_inner =
-                    stream_inner.child(latest_avatar_view(chat_bot, working, accent_hex));
+                stream_inner = stream_inner
+                    .child(latest_avatar_view(chat_bot, working, face_expr, accent_hex));
             }
-            stream_inner = stream_inner.child(thinking_row(&verb, accent_hex));
+            stream_inner = stream_inner.child(thinking_row(&verb));
         }
         if x.status == "paused" {
             let reason = x.paused_reason.clone().unwrap_or_else(|| "paused".into());
@@ -7543,7 +8312,17 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .grow(1.0)
             .shrink()
             .scroll(ScrollSpec { stick_bottom: true })
-            .scroll_edge_fade(16.0)
+            // Top fade (a real alpha mask, no overlay, never blocks the
+            // pointer): rows sliding up under the header and floating pill
+            // dissolve over 72 pt instead of hard-clipping, so the previous
+            // reply barely shows during the send scroll. Strength follows
+            // the hidden extent, so a transcript at its top stays hard.
+            // The bottom edge keeps its 16 pt fade above the composer.
+            .scroll_fade(
+                ScrollFade::strength(TRANSCRIPT_TOP_FADE)
+                    .full_at(32.0)
+                    .with_end(ScrollFade::strength(16.0)),
+            )
             .on_layout_tx(messages_viewport_layout)
             .child(stream_inner);
         // M-E1 stop guard: pinned, the viewport would end at the bottom
@@ -7741,6 +8520,21 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         slot_glyph_color,
     ));
     let placeholder = format!("Message {bot_name}");
+    // Mention pills in the draft: SURFACE2 capsule + BORDER3 ring +
+    // the bot's raster face + a bold `@id` label (weight via a
+    // per-frame span over each pill range; the marks themselves live
+    // in `draft`, so caret/editing stay kit-native). Same treatment
+    // as chat `mention_chip`, sized by the kit's pill metrics.
+    let pill_bold: Vec<Span> = s
+        .draft
+        .pills()
+        .map(|(r, _)| Span::new(r.start, r.end).weight(700.0))
+        .collect();
+    let pill_faces: HashMap<String, Pixels> = s
+        .bots
+        .iter()
+        .map(|b| (b.id.clone(), bot_avatar_pixels(b)))
+        .collect();
     let field = text_input(&s.draft, body(15.0, 400.0))
         .key("composer")
         .label(placeholder.clone())
@@ -7752,8 +8546,23 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .min_w(0.0)
         .h(44.0)
         .px(8.0)
+        .pill_style(|_id| {
+            PillStyle::new()
+                .bg(c(SURFACE2))
+                .fg(c(TEXT))
+                .ring(c(BORDER3), 1.0)
+                .radius(999.0)
+                .pad_x(8.0)
+                .margin_x(4.0)
+        })
+        .pill_image(move |id| pill_faces.get(id).cloned())
+        .decorations(pill_bold)
         .on_edit(|st: &mut State| &mut st.draft)
-        .on_key(composer_on_key)
+        // `on_input_key`, not `on_key`: generic `on_key` is skipped
+        // while a text field has focus (kit `element_key` bails when a
+        // field is focused), so the popup/typed-mention interception
+        // in `composer_on_key` must hang off the input itself.
+        .on_input_key(composer_on_key)
         .on_submit(send_current);
     let mut composer = row()
         .key("composer-bar")
@@ -7857,9 +8666,50 @@ fn main() {
                 begin_edit(s, "msg/t2");
             }),
             ("approval", |_s: &mut State| {}),
+            // Expressive blob proofs (docs/built8/expr-*.png): one wot per
+            // activity in the sidebar; the chat's latest face acts too.
+            ("expressions", |s: &mut State| expressions_scene(s, None)),
+            ("expressions-writing", |s: &mut State| {
+                expressions_scene(s, None);
+                if let Some(x) = s.cur_mut() {
+                    x.streaming_turn = Some("t5".into());
+                }
+            }),
+            ("expressions-memory", |s: &mut State| {
+                expressions_scene(
+                    s,
+                    Some("memory {\"action\":\"recall\",\"query\":\"launch\"}"),
+                )
+            }),
+            // Long transcript stuck to the bottom: proves the top fade
+            // under the header/pill (docs/built8/top-fade.png).
+            ("long", |s: &mut State| {
+                s.sel = Sel::Session("demo-chat-1".into());
+                if let Some(x) = s.cur_mut() {
+                    for i in 0..20 {
+                        x.items.push(Item::Assistant {
+                            key: format!("msg/long-{i}"),
+                            turn: format!("long-{i}"),
+                            text: "Here is a longer update so the transcript runs past the \
+                                   viewport and older replies scroll up under the header."
+                                .into(),
+                            worked_s: None,
+                        });
+                    }
+                }
+            }),
             // Finished latest run: latest face + quiet action row.
             ("actions", |s: &mut State| {
                 s.sel = Sel::Session("demo-chat-1".into());
+            }),
+            // Composer with a mention pill prefilled (avatar chip proof).
+            ("composer-chip", |s: &mut State| {
+                s.draft.replace_text("");
+                s.draft.undo_group(|e| {
+                    e.replace_with_pill(0..0, "data-bot", "@data-bot");
+                    e.insert(" hello");
+                });
+                s.draft.focused = true;
             }),
             ("paused", |s: &mut State| {
                 if let Some(x) = s.cur_mut() {
@@ -8093,29 +8943,47 @@ mod tests {
         fn delta(seq: u64, event: serde_json::Value) -> serde_json::Value {
             json!({ "type": "delta", "seq": seq, "session": "s1", "event": event })
         }
-        let mcp = || {
-            json!({ "type": "mcp_tools_changed", "added": ["a", "b"], "removed": [] })
-        };
+        let mcp = || json!({ "type": "mcp_tools_changed", "added": ["a", "b"], "removed": [] });
         // Legacy baseline shape: user, mcp(+2), assistant -> no mcp notice.
         let mut s = fresh();
-        apply_delta(&mut s, &delta(1, json!({ "type": "user_message", "turn": "t1", "text": "hi" })));
+        apply_delta(
+            &mut s,
+            &delta(
+                1,
+                json!({ "type": "user_message", "turn": "t1", "text": "hi" }),
+            ),
+        );
         apply_delta(&mut s, &delta(2, mcp()));
         apply_delta(
             &mut s,
-            &delta(3, json!({ "type": "assistant_text_delta", "turn": "t1", "text": "hello" })),
+            &delta(
+                3,
+                json!({ "type": "assistant_text_delta", "turn": "t1", "text": "hello" }),
+            ),
         );
         let ses = s.session("s1").expect("session");
         assert!(
-            !ses.items.iter().any(|it| matches!(it, Item::Notice { kind, .. } if kind == "mcp")),
+            !ses.items
+                .iter()
+                .any(|it| matches!(it, Item::Notice { kind, .. } if kind == "mcp")),
             "{:?}",
             ses.items
         );
         // Genuine mid-session change: user, assistant, mcp -> notice shows.
         let mut s = fresh();
-        apply_delta(&mut s, &delta(1, json!({ "type": "user_message", "turn": "t1", "text": "hi" })));
         apply_delta(
             &mut s,
-            &delta(2, json!({ "type": "assistant_text_delta", "turn": "t1", "text": "hello" })),
+            &delta(
+                1,
+                json!({ "type": "user_message", "turn": "t1", "text": "hi" }),
+            ),
+        );
+        apply_delta(
+            &mut s,
+            &delta(
+                2,
+                json!({ "type": "assistant_text_delta", "turn": "t1", "text": "hello" }),
+            ),
         );
         apply_delta(&mut s, &delta(3, mcp()));
         let ses = s.session("s1").expect("session");
@@ -8887,6 +9755,225 @@ mod tests {
         assert_eq!(s.draft_bot, "media-bot");
     }
 
+    /// Open the centre-bot menu in draft state via a real pill press.
+    fn centre_menu_open_draft(r: &mut Runtime<State>) {
+        r.update(|s, _| s.sel = Sel::Draft);
+        r.frame(1.0 / 60.0);
+        let (x, y) = r.find("centre-bot-pill").expect("pill pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "pill press opens the menu"
+        );
+    }
+
+    fn centre_key(r: &mut Runtime<State>, key: Key) {
+        r.key(rune::KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+    }
+
+    fn centre_type(r: &mut Runtime<State>, text: &str) {
+        for ch in text.chars() {
+            centre_key(r, Key::Text(ch.to_string()));
+        }
+    }
+
+    #[test]
+    fn centre_menu_opens_focused_search_and_typing_filters() {
+        let mut r = rt();
+        r.frame(0.0);
+        centre_menu_open_draft(&mut r);
+        assert!(
+            r.find("centre-bot-search").is_some(),
+            "search field mounted at the top of the menu"
+        );
+        assert!(
+            r.state.centre_query.focused,
+            "search field is focused the moment the menu opens"
+        );
+        centre_type(&mut r, "dat");
+        assert_eq!(r.state.centre_query.text, "dat");
+        assert!(
+            r.find("centre-bot-item/data-bot").is_some(),
+            "matching row stays"
+        );
+        assert!(
+            r.find("centre-bot-item/launch-bot").is_none(),
+            "non-matching rows are filtered out"
+        );
+        assert!(
+            r.find("centre-bot-item/media-bot").is_none(),
+            "non-matching rows are filtered out"
+        );
+        assert_eq!(r.state.centre_sel, None, "typing resets the selection");
+    }
+
+    #[test]
+    fn centre_menu_arrows_then_enter_opens_bot_and_refocuses_composer() {
+        let mut r = rt();
+        r.frame(0.0);
+        centre_menu_open_draft(&mut r);
+        centre_key(&mut r, Key::Down);
+        centre_key(&mut r, Key::Down);
+        centre_key(&mut r, Key::Down);
+        assert_eq!(r.state.centre_sel, Some(2), "third row (media-bot)");
+        centre_key(&mut r, Key::Enter);
+        assert_eq!(r.state.draft_bot, "media-bot");
+        assert_eq!(r.state.selected_bot, "media-bot");
+        assert!(
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "Enter closes the menu"
+        );
+        assert!(r.state.centre_query.text.is_empty(), "query cleared");
+        assert_eq!(r.state.centre_sel, None, "selection cleared");
+        assert!(r.state.draft.focused, "composer regains focus");
+    }
+
+    #[test]
+    fn centre_menu_enter_without_arrows_picks_first_match() {
+        let mut r = rt();
+        r.frame(0.0);
+        centre_menu_open_draft(&mut r);
+        centre_type(&mut r, "dat");
+        centre_key(&mut r, Key::Enter);
+        assert_eq!(r.state.draft_bot, "data-bot");
+        assert!(
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "Enter closes the menu"
+        );
+        assert!(r.state.centre_query.text.is_empty(), "query cleared");
+        assert!(r.state.draft.focused, "composer regains focus");
+    }
+
+    #[test]
+    fn centre_menu_arrows_clamp_at_ends() {
+        let mut r = rt();
+        r.frame(0.0);
+        centre_menu_open_draft(&mut r);
+        centre_key(&mut r, Key::Up);
+        assert_eq!(
+            r.state.centre_sel,
+            Some(5),
+            "Up with no selection lands on the last bot"
+        );
+        centre_key(&mut r, Key::Down);
+        assert_eq!(r.state.centre_sel, Some(5), "Down clamps at the last row");
+        centre_key(&mut r, Key::Enter);
+        assert_eq!(r.state.draft_bot, "expense-bot");
+    }
+
+    #[test]
+    fn centre_menu_escape_closes_clears_and_refocuses() {
+        let mut r = rt();
+        r.frame(0.0);
+        centre_menu_open_draft(&mut r);
+        centre_type(&mut r, "dat");
+        centre_key(&mut r, Key::Escape);
+        assert!(
+            !r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "Escape closes the menu"
+        );
+        assert!(r.state.centre_query.text.is_empty(), "query cleared");
+        assert_eq!(r.state.centre_sel, None, "selection cleared");
+        assert_eq!(r.state.draft_bot, "launch-bot", "Escape changes no bot");
+        assert!(r.state.draft.focused, "composer regains focus");
+    }
+
+    #[test]
+    fn centre_menu_no_match_row_and_enter_is_noop() {
+        let mut r = rt();
+        r.frame(0.0);
+        centre_menu_open_draft(&mut r);
+        centre_type(&mut r, "zzz");
+        assert!(r.find("centre-bot-empty").is_some(), "no-match row shown");
+        assert!(
+            r.find("centre-bot-item/launch-bot").is_none(),
+            "no bot rows remain"
+        );
+        centre_key(&mut r, Key::Down);
+        assert_eq!(r.state.centre_sel, None, "arrows select nothing");
+        centre_key(&mut r, Key::Enter);
+        assert_eq!(
+            r.state.draft_bot, "launch-bot",
+            "Enter with no matches opens nothing"
+        );
+        assert!(
+            r.state.expanded.contains(CENTRE_BOT_MENU_KEY),
+            "menu stays open"
+        );
+    }
+
+    #[test]
+    fn centre_bot_matches_mirrors_mention_filter() {
+        let bots = demo_state().bots;
+        let all = vec![0, 1, 2, 3, 4, 5];
+        assert_eq!(centre_bot_matches(&bots, ""), all, "empty query = all");
+        assert_eq!(
+            centre_bot_matches(&bots, "  "),
+            all,
+            "whitespace-only query = all"
+        );
+        assert_eq!(centre_bot_matches(&bots, "dat"), vec![1], "prefix");
+        assert_eq!(
+            centre_bot_matches(&bots, "LAU"),
+            vec![0],
+            "prefix is case-insensitive"
+        );
+        assert_eq!(
+            centre_bot_matches(&bots, "Media Bot"),
+            vec![2],
+            "spaceless display-name form matches"
+        );
+        assert_eq!(
+            centre_bot_matches(&bots, "aunchb"),
+            vec![0],
+            "substring fallback when no prefix hits"
+        );
+        assert_eq!(
+            centre_bot_matches(&bots, "a"),
+            vec![0, 1, 2],
+            "substring hits keep bots order"
+        );
+        assert_eq!(centre_bot_matches(&bots, "bot"), all, "shared substring");
+        assert_eq!(
+            centre_bot_matches(&bots, "zzz"),
+            Vec::<usize>::new(),
+            "no match"
+        );
+    }
+
+    #[test]
+    fn centre_menu_switches_clear_query_and_selection() {
+        fn dirty(s: &mut State) {
+            s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
+            s.centre_query.replace_text("dat");
+            s.centre_sel = Some(1);
+        }
+        fn assert_cleared(s: &State, what: &str) {
+            assert!(
+                !s.expanded.contains(CENTRE_BOT_MENU_KEY),
+                "{what}: menu closed"
+            );
+            assert!(s.centre_query.text.is_empty(), "{what}: query cleared");
+            assert_eq!(s.centre_sel, None, "{what}: selection cleared");
+        }
+        let mut s = demo_state();
+        dirty(&mut s);
+        new_chat(&mut s);
+        assert_cleared(&s, "new_chat");
+        dirty(&mut s);
+        open_bot(&mut s, "data-bot");
+        assert_cleared(&s, "open_bot");
+        dirty(&mut s);
+        open_session_by_id(&mut s, "demo-launch");
+        assert_cleared(&s, "open_session_by_id");
+    }
+
     #[test]
     fn composer_trigger_parses_mention_and_slash_distinctly() {
         assert_eq!(
@@ -8926,7 +10013,10 @@ mod tests {
         assert_eq!(filter_by_query(&forms, "aunchb"), vec![0]);
         assert_eq!(filter_by_query(&forms, "bot"), vec![0, 1, 2]);
         assert_eq!(filter_by_query(&forms, "zzz"), Vec::<usize>::new());
-        // Insertion formats: mention, command, and the new skill convention.
+        // Insertion formats: command, and the new skill convention.
+        // (Bot mentions no longer insert "@id " text — popup accept
+        // pill-ifies via `replace_with_pill`; see the pill tests below.
+        // `apply_trigger_insert` remains the tail-replace primitive.)
         assert_eq!(
             apply_trigger_insert("hi @ja", 3, "@data-bot "),
             "hi @data-bot "
@@ -8962,6 +10052,201 @@ mod tests {
     }
 
     #[test]
+    fn typed_mention_conversion_cases() {
+        let s = demo_state();
+        let data = s
+            .bots
+            .iter()
+            .position(|b| b.id == "data-bot")
+            .expect("data bot");
+        let launch = s
+            .bots
+            .iter()
+            .position(|b| b.id == "launch-bot")
+            .expect("launch bot");
+        let conv = |text: &str, caret: usize, pills: &[std::ops::Range<usize>]| {
+            typed_mention_at_caret(&s.bots, text, caret, pills)
+        };
+        // Complete known tokens at the caret convert.
+        assert_eq!(conv("@data-bot", 9, &[]), Some((0..9, data)));
+        assert_eq!(conv("hi @data-bot", 12, &[]), Some((3..12, data)));
+        assert_eq!(conv("@Data-Bot", 9, &[]), Some((0..9, data)));
+        assert_eq!(conv("@LAUNCHBOT", 10, &[]), Some((0..10, launch)));
+        // Partial, unknown, punctuated, mid-word, and already-pill stay text.
+        assert_eq!(conv("@def", 4, &[]), None);
+        assert_eq!(conv("@jarvis", 7, &[]), None);
+        assert_eq!(conv("@data-bot,", 10, &[]), None);
+        assert_eq!(conv("mail@data-bot", 13, &[]), None);
+        let already: Vec<std::ops::Range<usize>> = std::iter::once(0..9).collect();
+        assert_eq!(conv("@data-bot", 9, &already), None);
+        assert_eq!(conv("@data-bot hi", 4, &[]), None);
+        assert_eq!(conv("@data-bot ", 10, &[]), None, "space already typed");
+        assert_eq!(conv("@", 1, &[]), None);
+    }
+
+    #[test]
+    fn composer_popup_bot_accept_inserts_pill_not_text() {
+        let mut s = demo_state();
+        let bi = s
+            .bots
+            .iter()
+            .position(|b| b.id == "data-bot")
+            .expect("data bot");
+        s.draft.replace_text("hi @da");
+        accept_popup_item(&mut s, PopupItem::Bot(bi));
+        assert_eq!(s.draft.text, "hi @data-bot ");
+        let pills: Vec<(std::ops::Range<usize>, String)> =
+            s.draft.pills().map(|(r, id)| (r, id.to_string())).collect();
+        assert_eq!(pills, vec![(3..12, "data-bot".to_string())]);
+        assert_eq!(s.draft.focus, s.draft.text.len(), "caret after the space");
+    }
+
+    #[test]
+    fn typed_space_converts_mention_to_pill() {
+        let mut s = demo_state();
+        s.draft.replace_text("@data-bot");
+        s.draft.set_caret(s.draft.text.len());
+        s.draft.focused = true;
+        let mut tx = Tx::default();
+        let consumed = composer_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Text(" ".into()),
+                mods: rune::Mods::default(),
+            },
+            &mut tx,
+        );
+        assert!(consumed, "space completing a mention is consumed");
+        assert_eq!(s.draft.text, "@data-bot ");
+        let pills: Vec<(std::ops::Range<usize>, String)> =
+            s.draft.pills().map(|(r, id)| (r, id.to_string())).collect();
+        assert_eq!(pills, vec![(0..9, "data-bot".to_string())]);
+        assert!(s.draft.focused, "composer focus survives conversion");
+        assert_eq!(s.draft.focus, s.draft.text.len());
+    }
+
+    #[test]
+    fn send_with_mention_pill_serializes_plain_text() {
+        let mut s = demo_state();
+        s.draft.replace_text("");
+        s.draft.undo_group(|e| {
+            e.replace_with_pill(0..0, "data-bot", "@data-bot");
+            e.insert(" hello");
+        });
+        let mut tx = Tx::default();
+        send_current(&mut s, &mut tx);
+        assert!(s.draft.text.is_empty(), "draft cleared on send");
+        assert_eq!(s.draft.pills().count(), 0, "pills cleared with the draft");
+        let ses = s.cur().expect("session");
+        match ses.items.last() {
+            Some(Item::User { text, .. }) => assert_eq!(text, "@data-bot hello"),
+            other => panic!("expected user item, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn typing_a_mention_pillifies_on_space_and_keeps_focus() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.draft = TextEdit::new("");
+            s.draft.focused = true;
+        });
+        r.frame(1.0 / 60.0);
+        for ch in "@data-bot ".chars() {
+            r.key(rune::KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: rune::Mods::default(),
+            });
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.draft.text, "@data-bot ");
+        let pills: Vec<(std::ops::Range<usize>, String)> = r
+            .state
+            .draft
+            .pills()
+            .map(|(rg, id)| (rg, id.to_string()))
+            .collect();
+        assert_eq!(pills, vec![(0..9, "data-bot".to_string())]);
+        assert!(r.state.draft.focused, "focus survives typed conversion");
+        for ch in "hi".chars() {
+            r.key(rune::KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: rune::Mods::default(),
+            });
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.draft.text, "@data-bot hi");
+        assert_eq!(r.state.draft.pills().count(), 1, "pill survives typing on");
+    }
+
+    #[test]
+    fn chat_mentions_render_as_avatar_chips() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.items.push(Item::User {
+                    key: "msg/m1".into(),
+                    turn: "m1".into(),
+                    text: "@data-bot hi".into(),
+                    reacted: false,
+                });
+                ses.items.push(Item::Assistant {
+                    key: "msg/m2".into(),
+                    turn: "m2".into(),
+                    text: "ping @launch-bot please".into(),
+                    worked_s: None,
+                });
+            }
+        });
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        // User bubble chip (word 0) and assistant chip (word 1, via the
+        // has_mention_token wrap_text path) both carry the 18px avatar.
+        assert!(
+            r.find("wrap/msg/m1-mention-0-0").is_some(),
+            "user mention chip keyed in the tree"
+        );
+        assert!(
+            r.find("wrap/msg/m2-mention-0-1").is_some(),
+            "assistant mention chip keyed in the tree"
+        );
+        let els = r.elements();
+        // Avatar identity by element key (paths percent-encode the
+        // slashes inside keys); chip identity by its mention segment.
+        let in_chip = |chip: &str, avatar: &str| {
+            els.iter()
+                .any(|e| e.key.as_deref() == Some(avatar) && e.path.contains(chip))
+        };
+        assert!(
+            in_chip("mention-0-0", "avatar/data-bot/18"),
+            "user chip carries the data-bot avatar"
+        );
+        assert!(
+            in_chip("mention-0-1", "avatar/launch-bot/18"),
+            "assistant chip carries the launch-bot avatar"
+        );
+    }
+
+    #[test]
+    fn bot_avatar_pixels_rasterize_and_cache() {
+        let s = demo_state();
+        let bot = s
+            .bots
+            .iter()
+            .find(|b| b.id == "data-bot")
+            .expect("data bot");
+        let a = bot_avatar_pixels(bot);
+        let b = bot_avatar_pixels(bot);
+        assert!(
+            format!("{a:?}").contains("48x48"),
+            "raster face painted: {a:?}"
+        );
+        assert_eq!(format!("{a:?}"), format!("{b:?}"), "cached per bot");
+    }
+
+    #[test]
     fn compact_command_parse() {
         assert_eq!(parse_compact_command("/compact"), Some(None));
         assert_eq!(
@@ -8993,6 +10278,146 @@ mod tests {
         recall_last_user(&mut st, false);
         assert_eq!(st.draft.text, "amazing, what are people saying so far?");
         assert_eq!(st.recall_back, Some(0));
+    }
+
+    #[test]
+    fn escape_after_send_stops_turn_and_recalls_last_user() {
+        // Just-sent state: demo-launch is running, draft empty (send
+        // cleared it), last user message present.
+        let mut s = demo_state();
+        if let Some(ses) = s.session_mut("demo-launch") {
+            ses.streaming_turn = Some("t4".into());
+            ses.run_started_t = Some(1.0);
+        }
+        s.demo_reply = Some((12.0, "partial".into()));
+        assert_eq!(s.cur().unwrap().status, "running");
+        assert!(s.draft.text.is_empty());
+        let mut tx = Tx::default();
+        let consumed = composer_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: rune::Mods::default(),
+            },
+            &mut tx,
+        );
+        assert!(consumed, "just-sent Escape is consumed");
+        let ses = s.session("demo-launch").unwrap();
+        assert_eq!(ses.status, "idle", "demo stop_turn idles the session");
+        assert_eq!(ses.streaming_turn, None);
+        assert_eq!(ses.run_started_t, None);
+        assert_eq!(s.demo_reply, None, "demo stop_turn clears the reply");
+        assert_eq!(
+            s.draft.text, "amazing, what are people saying so far?",
+            "last user message recalled into the composer"
+        );
+        assert_eq!(s.draft.focus, s.draft.text.len(), "caret at end");
+        assert!(s.draft.focused, "recall focuses the composer");
+        assert_eq!(s.recall_back, Some(0));
+    }
+
+    #[test]
+    fn escape_with_draft_while_running_does_not_stop_or_recall() {
+        let mut s = demo_state();
+        s.draft.replace_text("still editing");
+        s.demo_reply = Some((12.0, "partial".into()));
+        let mut tx = Tx::default();
+        let consumed = composer_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: rune::Mods::default(),
+            },
+            &mut tx,
+        );
+        assert!(!consumed, "non-empty draft: Escape falls through");
+        assert_eq!(s.cur().unwrap().status, "running");
+        assert_eq!(s.draft.text, "still editing");
+        assert!(s.demo_reply.is_some(), "turn not stopped");
+    }
+
+    #[test]
+    fn escape_with_popup_open_dismisses_popup_only() {
+        let mut s = demo_state();
+        s.draft.replace_text("/mo");
+        assert!(popup_open(&s).is_some(), "slash popup open");
+        s.demo_reply = Some((12.0, "partial".into()));
+        let mut tx = Tx::default();
+        let consumed = composer_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: rune::Mods::default(),
+            },
+            &mut tx,
+        );
+        assert!(consumed, "popup Escape is consumed by the popup");
+        assert!(popup_open(&s).is_none(), "popup dismissed");
+        assert_eq!(s.cur().unwrap().status, "running", "turn not stopped");
+        assert_eq!(s.draft.text, "/mo", "no recall over the draft");
+        assert!(s.demo_reply.is_some(), "turn not stopped");
+    }
+
+    #[test]
+    fn escape_when_idle_empty_draft_does_nothing() {
+        let mut s = demo_state();
+        if let Some(ses) = s.session_mut("demo-launch") {
+            ses.status = "idle".into();
+        }
+        let mut tx = Tx::default();
+        let consumed = composer_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: rune::Mods::default(),
+            },
+            &mut tx,
+        );
+        assert!(!consumed);
+        assert_eq!(s.cur().unwrap().status, "idle");
+        assert!(s.draft.text.is_empty());
+        assert_eq!(s.error_note, "", "recall error path not taken");
+    }
+
+    #[test]
+    fn escape_with_panel_open_closes_panel_only_even_when_running_empty() {
+        let mut s = demo_state();
+        open_panel(&mut s, MODELS_PANEL_KEY);
+        assert!(panel_is_open(&s));
+        let mut tx = Tx::default();
+        let consumed = composer_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: rune::Mods::default(),
+            },
+            &mut tx,
+        );
+        assert!(consumed, "panel Escape is consumed by the panel");
+        assert!(!panel_is_open(&s), "panel closed");
+        assert_eq!(s.cur().unwrap().status, "running", "turn not stopped");
+        assert!(s.draft.text.is_empty(), "no recall behind the panel");
+    }
+
+    #[test]
+    fn escape_running_empty_draft_without_user_message_falls_through() {
+        let mut s = demo_state();
+        if let Some(ses) = s.session_mut("demo-launch") {
+            ses.items.clear();
+        }
+        let mut tx = Tx::default();
+        let consumed = composer_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: rune::Mods::default(),
+            },
+            &mut tx,
+        );
+        assert!(!consumed, "nothing to recall: Escape falls through");
+        assert_eq!(s.cur().unwrap().status, "running", "turn not stopped");
+        assert!(s.draft.text.is_empty());
+        assert_eq!(s.error_note, "", "recall error path not taken");
     }
 
     #[test]
@@ -9144,6 +10569,51 @@ mod tests {
         }
         assert_eq!(r.state.draft.text, "/usage", "keys reach the composer");
         assert!(popup_open(&r.state).is_some(), "next slash popup opens");
+    }
+
+    #[test]
+    fn composer_popup_pops_in_once_on_open_not_on_filter_edits() {
+        fn popup_opacity(r: &Runtime<State>) -> Option<f32> {
+            r.elements()
+                .into_iter()
+                .find(|e| e.path.contains("mention-popup") && !e.exiting)
+                .map(|e| e.opacity)
+        }
+        fn type_char(r: &mut Runtime<State>, ch: &str) {
+            r.key(rune::KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: rune::Mods::default(),
+            });
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.draft = TextEdit::new("");
+            s.draft.focused = true;
+        });
+        r.frame(1.0 / 60.0);
+        // Typing the trigger mounts the popup in the same (instant) typing
+        // commit: with `enter_in_instant` it must be mid-entrance, not final.
+        type_char(&mut r, "@");
+        r.frame(1.0 / 120.0);
+        let early = popup_opacity(&r).expect("mention popup mounted");
+        assert!(early < 0.5, "popup entering, not landed: opacity {early}");
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        let settled = popup_opacity(&r).expect("mention popup still mounted");
+        assert!(
+            (settled - 1.0).abs() < 1e-3,
+            "popup settles at final opacity: {settled}"
+        );
+        // A filter keystroke keeps the same card key/mount: no replay.
+        type_char(&mut r, "l");
+        r.frame(1.0 / 120.0);
+        let after_edit = popup_opacity(&r).expect("mention popup still mounted");
+        assert!(
+            after_edit > 0.99,
+            "filter edit does not restart the entrance: {after_edit}"
+        );
     }
 
     fn t_user(k: &str) -> Item {
@@ -9354,5 +10824,279 @@ mod tests {
             bot_activity("running", &[]),
             Some((BotActivity::Thinking, Some("Working…".into())))
         );
+    }
+
+    #[test]
+    fn expression_follows_tool_labels() {
+        let cases = [
+            ("read {\"path\":\"a.rs\"}", Expr::Reading),
+            ("grep {\"pattern\":\"x\"}", Expr::Reading),
+            ("glob {\"pattern\":\"*.rs\"}", Expr::Reading),
+            ("write {\"path\":\"a.rs\"}", Expr::Editing),
+            ("edit {\"path\":\"a.rs\"}", Expr::Editing),
+            ("bash {\"command\":\"ls\"}", Expr::Command),
+            ("http {\"url\":\"https://x.dev\"}", Expr::Command),
+            ("delegate {\"task\":\"x\"}", Expr::Command),
+            ("mcp__gh__issues {}", Expr::Command),
+            (
+                "memory {\"action\":\"recall\",\"query\":\"x\"}",
+                Expr::MemoryRecall,
+            ),
+            ("memory {}", Expr::MemoryRecall),
+            (
+                "memory {\"action\":\"remember\",\"text\":\"x\"}",
+                Expr::MemorySave,
+            ),
+            ("memory {\"action\":\"forget\",\"id\":3}", Expr::MemorySave),
+            (
+                "memory {\"action\":\"block\",\"block\":\"user\"}",
+                Expr::MemorySave,
+            ),
+            ("skill {\"action\":\"load\"}", Expr::Skill),
+        ];
+        for (label, want) in cases {
+            assert_eq!(tool_expr(label), want, "{label}");
+        }
+    }
+
+    #[test]
+    fn expression_only_from_real_state() {
+        let mut ses = Session::default();
+        ses.bot = "b".into();
+        ses.status = "idle".into();
+        assert_eq!(activity_expr("idle", &[&ses]), Expr::Idle);
+        assert_eq!(session_expr(&ses), Expr::Idle);
+        ses.status = "running".into();
+        assert_eq!(activity_expr("running", &[&ses]), Expr::Thinking);
+        ses.streaming_turn = Some("t".into());
+        assert_eq!(session_expr(&ses), Expr::Writing);
+        assert_eq!(activity_expr("running", &[&ses]), Expr::Writing);
+        ses.items.push(t_tool(
+            "tool/1",
+            "memory {\"action\":\"remember\",\"text\":\"x\"}",
+            None,
+        ));
+        assert_eq!(session_expr(&ses), Expr::MemorySave, "tool beats text");
+        assert_eq!(
+            bot_activity("running", &[&ses]).and_then(|a| a.1),
+            Some("Saving memory…".into())
+        );
+        // A finished tool no longer drives the face.
+        ses.items = vec![t_tool("tool/2", "bash {}", Some(true))];
+        ses.streaming_turn = None;
+        assert_eq!(session_expr(&ses), Expr::Thinking);
+        ses.status = "paused".into();
+        ses.paused_reason = Some("stuck".into());
+        assert_eq!(session_expr(&ses), Expr::Error);
+        assert_eq!(activity_expr("paused", &[&ses]), Expr::Error);
+        ses.paused_reason = Some("needs_approval".into());
+        assert_eq!(session_expr(&ses), Expr::NeedsApproval);
+        // Unloaded sessions: status-only Thinking, never a guessed tool.
+        assert_eq!(activity_expr("running", &[]), Expr::Thinking);
+        assert_eq!(activity_expr("idle", &[]), Expr::Idle);
+    }
+
+    /// Live prop roots of `bot`'s faces, as decoded paths (`/` inside
+    /// keys is percent-encoded in element paths).
+    fn prop_paths(r: &Runtime<State>, bot: &str) -> Vec<String> {
+        let needle = format!("#!avatar-prop%2F{bot}%2F");
+        r.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter(|e| {
+                e.path.rsplit('/').next().is_some_and(|last| {
+                    last.starts_with(&needle) && !last[needle.len()..].contains("%2F")
+                })
+            })
+            .map(|e| e.path.replace("%2F", "/"))
+            .collect()
+    }
+
+    #[test]
+    fn sidebar_and_chat_faces_act_out_activity() {
+        let mut r = rt();
+        expressions_scene(&mut r.state, None);
+        r.frame(0.0);
+        r.frame(0.5);
+        for (bot, slug) in [
+            ("data-bot", "reading"),
+            ("media-bot", "editing"),
+            ("design-bot", "memory-save"),
+            ("copy-bot", "command"),
+            ("expense-bot", "skill"),
+        ] {
+            let props = prop_paths(&r, bot);
+            assert_eq!(props.len(), 1, "{bot}: one prop in its sidebar row");
+            assert!(props[0].contains(&format!("botrow/{bot}")), "{props:?}");
+            assert!(props[0].ends_with(&format!("avatar-prop/{bot}/{slug}")));
+        }
+        // Launch: sidebar + chat latest face both think.
+        let launch = prop_paths(&r, "launch-bot");
+        assert_eq!(launch.len(), 2, "{launch:?}");
+        assert!(launch.iter().all(|p| p.ends_with("/thinking")));
+        assert!(launch.iter().any(|p| p.contains("latest-face")));
+        // Streaming text: the chat face switches to the pen.
+        r.update(|st, _| {
+            if let Some(x) = st.cur_mut() {
+                x.streaming_turn = Some("t5".into());
+            }
+        });
+        r.frame(1.0);
+        r.frame(2.0);
+        let launch = prop_paths(&r, "launch-bot");
+        assert!(
+            launch
+                .iter()
+                .any(|p| p.contains("latest-face") && p.ends_with("/writing")),
+            "{launch:?}"
+        );
+        // Idle wots and plain call sites (chips, headers) carry no prop.
+        r.update(|st, _| {
+            for b in st.bots.iter_mut() {
+                b.status = "idle".into();
+            }
+            st.sessions.retain(|x| !x.id.starts_with("demo-expr-"));
+            if let Some(x) = st.cur_mut() {
+                x.status = "idle".into();
+                x.streaming_turn = None;
+            }
+        });
+        r.frame(3.0);
+        r.frame(4.0);
+        assert!(prop_paths(&r, "data-bot").is_empty());
+        assert!(prop_paths(&r, "launch-bot").is_empty());
+    }
+
+    /// Loop phase of the first live element whose path ends with `suffix`.
+    fn loop_phase_of(r: &Runtime<State>, suffix: &str) -> Option<f64> {
+        r.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.path.ends_with(suffix))
+            .and_then(|e| e.loop_phase)
+    }
+
+    /// Phase step between two samples of a periodic loop, wrapped to [0, 1).
+    fn phase_step(a: f64, b: f64) -> f64 {
+        (b - a).rem_euclid(1.0)
+    }
+
+    fn start_running(r: &mut Runtime<State>) {
+        if let Some(x) = r.state.cur_mut() {
+            x.approvals.clear();
+            x.status = "running".into();
+        }
+    }
+
+    /// Engine proof for the frozen-loop report: with a daemon delta folded
+    /// on every frame (a rebuild each frame), the blob loops keep advancing
+    /// at their own period (phase survives rebuilds) and the renderer keeps
+    /// a paced wake scheduled (no dependence on incoming events).
+    #[test]
+    fn blob_loops_advance_and_wake_while_streaming() {
+        use serde_json::json;
+        let mut r = rt();
+        start_running(&mut r);
+        r.frame(0.0);
+        let sid = r.state.cur().unwrap().id.clone();
+        let inbox = r.state.inbox.clone();
+        let face = "latest-avatar-slot/latest-face";
+        let row_face = "botrow%2Flaunch-bot/botrow-face-breathe";
+        let mut seq = 1000u64;
+        let mut stream = |r: &mut Runtime<State>, frames: usize| {
+            for _ in 0..frames {
+                seq += 1;
+                inbox
+                    .lock()
+                    .unwrap()
+                    .push_back(json!({"type": "delta", "seq": seq,
+                    "session": sid, "event": {"type": "assistant_text_delta",
+                    "turn": "live", "text": "word "}}));
+                r.frame(1.0 / 30.0);
+            }
+        };
+        stream(&mut r, 6);
+        let f0 = loop_phase_of(&r, face).expect("latest face breathes");
+        let s0 = loop_phase_of(&r, row_face).expect("sidebar face breathes");
+        stream(&mut r, 12); // 0.4 s of rebuilds
+        let f1 = loop_phase_of(&r, face).unwrap();
+        let s1 = loop_phase_of(&r, row_face).unwrap();
+        // 1.6 s period: 0.4 s is a quarter turn. A loop restarted by a
+        // rebuild would sit near 0 every frame instead.
+        for (what, step) in [
+            ("latest face", phase_step(f0, f1)),
+            ("row face", phase_step(s0, s1)),
+        ] {
+            assert!(
+                (step - 0.25).abs() < 0.03,
+                "{what} phase stepped {step}, want ~0.25"
+            );
+        }
+        let wake = r.next_wake().expect("loops mounted keep a wake scheduled");
+        assert!(
+            wake.as_secs_f64() <= 1.0 / 30.0 + 1e-6,
+            "paced wake {wake:?}"
+        );
+    }
+
+    /// A sidebar row turning active must not remount its face: the blink
+    /// sequence keeps its phase across idle -> running.
+    #[test]
+    fn row_face_keeps_phase_when_activity_starts() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.frame(0.5);
+        // Matched by the sidebar row + eye only, so a remount under a new
+        // parent path (the old wrap-on-activity bug) still finds the eye.
+        let eye = |r: &Runtime<State>| {
+            r.elements()
+                .into_iter()
+                .find(|e| {
+                    !e.exiting
+                        && e.path.contains("botrow%2Flaunch-bot")
+                        && e.path.ends_with("eye%2Flaunch-bot%2F0")
+                })
+                .and_then(|e| e.loop_phase.map(|p| (e.path, p)))
+        };
+        let (path_before, before) = eye(&r).expect("eye blinks while idle");
+        start_running(&mut r);
+        r.frame(1.0 / 30.0);
+        r.frame(1.0 / 30.0);
+        let (path_after, after) = eye(&r).expect("eye still blinks");
+        assert_eq!(path_before, path_after, "face remounted under a new parent");
+        // Blink cycle 3.9 s: 2/30 s is ~0.017 of a cycle, never a reset.
+        let step = phase_step(before, after);
+        assert!(
+            step > 0.0 && step < 0.05,
+            "blink phase jumped {before} -> {after}"
+        );
+    }
+
+    /// Only the blob animates: the ornament loops (orbits, activity
+    /// spinners) are gone, and the row dot is static in the wot's accent.
+    #[test]
+    fn working_state_mounts_no_ornament_loops() {
+        let mut r = rt();
+        start_running(&mut r);
+        r.frame(0.0);
+        r.frame(1.0);
+        for key in [
+            "latest-orbit",
+            "orbit-rot",
+            "thinking-orbit",
+            "act-orbit",
+            "botrow-activity",
+        ] {
+            assert!(
+                !r.elements().iter().any(|e| e.key.as_deref() == Some(key)),
+                "{key} still mounted"
+            );
+        }
+        let dot = r
+            .elements()
+            .into_iter()
+            .find(|e| e.path.ends_with("botrow%2Flaunch-bot/botrow-dot"))
+            .expect("static row dot");
+        assert!(dot.loop_phase.is_none(), "row dot must not loop");
+        assert!(r.find("thinking").is_some(), "thinking verb row stays");
     }
 }
