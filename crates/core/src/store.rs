@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wot_protocol::{
-    BotId, RunInfo, RunStatus, SessionEvent, SessionId, SessionSnapshot, SessionStatus,
-    SessionSummary,
+    BotId, QueuedMessage, RunInfo, RunStatus, SessionEvent, SessionId, SessionSnapshot,
+    SessionStatus, SessionSummary,
 };
 
 use crate::state;
@@ -26,6 +26,9 @@ pub enum StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// A snapshot, its `seq`, and the parsed log it was folded from.
+pub type SnapshotWithEvents = (SessionSnapshot, u64, Vec<(u64, SessionEvent)>);
 
 /// One of a single bot's sessions, for the `sessions` tool's `list` action.
 /// Unlike [`SessionSummary`] (the UI list), the title is the first user
@@ -170,6 +173,21 @@ fn run_status_from_str(s: &str) -> RunStatus {
 
 fn status_from_str(s: &str) -> SessionStatus {
     serde_json::from_value(serde_json::Value::String(s.to_owned())).unwrap_or(SessionStatus::Idle)
+}
+
+/// The `kind` column value for a serialized event: its serde tag. Internally
+/// tagged enums serialize the tag first, so the hot path is a prefix scan;
+/// anything unexpected falls back to a full parse rather than guessing.
+fn kind_tag(payload: &str) -> String {
+    if let Some(rest) = payload.strip_prefix("{\"type\":\"")
+        && let Some(end) = rest.find('"')
+    {
+        return rest[..end].to_owned();
+    }
+    serde_json::from_str::<serde_json::Value>(payload)
+        .ok()
+        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into())
 }
 
 impl Store {
@@ -459,25 +477,21 @@ impl Store {
         event: &SessionEvent,
         idempotency_key: Option<&str>,
     ) -> Result<Appended> {
-        let payload = serde_json::to_value(event)?;
-        let kind = payload
-            .get("type")
-            .and_then(|t| t.as_str())
-            .unwrap_or("unknown")
-            .to_owned();
-        let payload = payload.to_string();
+        // One serialization serves both the stored payload and the `kind`
+        // column (previously `to_value` + `to_string` walked the event twice).
+        let payload = serde_json::to_string(event)?;
+        let kind = kind_tag(&payload);
 
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         if let Some(key) = idempotency_key {
-            let existing: Option<i64> = tx
-                .query_row(
-                    "SELECT seq FROM events WHERE session_id = ?1 AND idem = ?2",
-                    params![session.0, key],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            let existing: Option<i64> = {
+                let mut stmt = tx
+                    .prepare_cached("SELECT seq FROM events WHERE session_id = ?1 AND idem = ?2")?;
+                stmt.query_row(params![session.0, key], |r| r.get(0))
+                    .optional()?
+            };
             if let Some(seq) = existing {
                 return Ok(Appended {
                     seq: seq as u64,
@@ -486,30 +500,32 @@ impl Store {
             }
         }
 
-        let current: String = tx
-            .query_row(
-                "SELECT status FROM sessions WHERE id = ?1",
-                params![session.0],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| StoreError::NotFound(session.clone()))?;
+        let current: String = {
+            let mut stmt = tx.prepare_cached("SELECT status FROM sessions WHERE id = ?1")?;
+            stmt.query_row(params![session.0], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(session.clone()))?
+        };
         let next = state::next_status(status_from_str(&current), event);
 
-        let seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id = ?1",
-            params![session.0],
-            |r| r.get(0),
-        )?;
+        let seq: i64 = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id = ?1",
+            )?;
+            stmt.query_row(params![session.0], |r| r.get(0))?
+        };
         let now = now_ms();
-        tx.execute(
-            "INSERT INTO events (session_id, seq, ts_ms, kind, payload, idem) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![session.0, seq, now, kind, payload, idempotency_key],
-        )?;
-        tx.execute(
-            "UPDATE sessions SET status = ?2, updated_ms = ?3 WHERE id = ?1",
-            params![session.0, status_to_str(next), now],
-        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO events (session_id, seq, ts_ms, kind, payload, idem) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            stmt.execute(params![session.0, seq, now, kind, payload, idempotency_key])?;
+        }
+        {
+            let mut stmt = tx
+                .prepare_cached("UPDATE sessions SET status = ?2, updated_ms = ?3 WHERE id = ?1")?;
+            stmt.execute(params![session.0, status_to_str(next), now])?;
+        }
         tx.commit()?;
         Ok(Appended {
             seq: seq as u64,
@@ -542,20 +558,25 @@ impl Store {
         session: &SessionId,
         since: u64,
     ) -> Result<Vec<(u64, i64, SessionEvent)>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT seq, ts_ms, payload FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq",
-        )?;
-        let rows = stmt.query_map(params![session.0, since as i64], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (seq, ts_ms, payload) = row?;
+        // Collect the raw payload strings under the lock, then release it
+        // before JSON parsing (the expensive part) so appends are not
+        // stalled behind it. Row order is preserved in the Vec.
+        let rows: Vec<(i64, i64, String)> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT seq, ts_ms, payload FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq",
+            )?;
+            let mapped = stmt.query_map(params![session.0, since as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for (seq, ts_ms, payload) in rows {
             out.push((seq as u64, ts_ms, serde_json::from_str(&payload)?));
         }
         Ok(out)
@@ -580,6 +601,16 @@ impl Store {
 
     /// Current snapshot plus the `seq` it is valid at.
     pub fn snapshot(&self, session: &SessionId) -> Result<(SessionSnapshot, u64)> {
+        let (snap, seq, _) = self.snapshot_with_events(session)?;
+        Ok((snap, seq))
+    }
+
+    /// Like [`Self::snapshot`], but also returns the parsed log the snapshot
+    /// was folded from, so a caller that needs the events (the daemon's
+    /// usage enrichment) does not load and parse them all a second time.
+    /// The events are the untimed `(seq, event)` pairs of
+    /// [`Self::events_since`] over the whole log.
+    pub fn snapshot_with_events(&self, session: &SessionId) -> Result<SnapshotWithEvents> {
         let bot: String = self
             .conn()
             .query_row(
@@ -589,14 +620,93 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| StoreError::NotFound(session.clone()))?;
-        let events = self.events_since_timed(session, 0)?;
-        let seq = events.last().map(|(s, _, _)| *s).unwrap_or(0);
+        let timed = self.events_since_timed(session, 0)?;
+        let seq = timed.last().map(|(s, _, _)| *s).unwrap_or(0);
         let snap = state::fold_numbered_timed(
             session.clone(),
             BotId(bot),
-            events.iter().map(|(s, ts, e)| (*s, *ts, e)),
+            timed.iter().map(|(s, ts, e)| (*s, *ts, e)),
         );
-        Ok((snap, seq))
+        let events = timed.into_iter().map(|(s, _, e)| (s, e)).collect();
+        Ok((snap, seq, events))
+    }
+
+    /// Text of the session's last assistant message in the active
+    /// (post-`Rewound`) log — the same message a full snapshot fold ends
+    /// with — without loading the whole log. `None` when the log has no
+    /// assistant text (or no such session).
+    ///
+    /// A turn's deltas always merge into one message in the fold (tool
+    /// events add no message, and a user message starts a new turn), so
+    /// the last assistant message is the concatenation of the active
+    /// deltas of the turn owning the latest active delta. The active
+    /// window is fixed by the latest `Rewound`: `seq <= to_seq OR
+    /// seq > rewound_seq`, mirroring the fold's pruning.
+    pub fn last_assistant_text(&self, session: &SessionId) -> Result<Option<String>> {
+        let conn = self.conn();
+        let rewound: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT seq, json_extract(payload, '$.to_seq') FROM events
+                 WHERE session_id = ?1 AND kind = 'rewound' ORDER BY seq DESC LIMIT 1",
+                params![session.0],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let (rewound_seq, kept_to) = rewound.unwrap_or((0, i64::MAX));
+        let turn: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(payload, '$.turn') FROM events
+                 WHERE session_id = ?1 AND kind = 'assistant_text_delta'
+                   AND (seq <= ?2 OR seq > ?3)
+                 ORDER BY seq DESC LIMIT 1",
+                params![session.0, kept_to, rewound_seq],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(turn) = turn else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(payload, '$.text') FROM events
+             WHERE session_id = ?1 AND kind = 'assistant_text_delta'
+               AND json_extract(payload, '$.turn') = ?2
+               AND (seq <= ?3 OR seq > ?4)
+             ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![session.0, turn, kept_to, rewound_seq], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut text = String::new();
+        for row in rows {
+            text.push_str(&row?);
+        }
+        Ok(Some(text))
+    }
+
+    /// Messages still waiting in the session's queue, oldest first — the
+    /// same fold a snapshot performs (`MessageQueued` appends,
+    /// `MessageDequeued` removes by id; `Rewound` does not prune the
+    /// queue there either), but reading only the two queue kinds.
+    pub fn queued_messages(&self, session: &SessionId) -> Result<Vec<QueuedMessage>> {
+        let payloads: Vec<String> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT payload FROM events
+                 WHERE session_id = ?1 AND kind IN ('message_queued', 'message_dequeued')
+                 ORDER BY seq",
+            )?;
+            let rows = stmt.query_map(params![session.0], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut queue: Vec<QueuedMessage> = Vec::new();
+        for payload in &payloads {
+            match serde_json::from_str::<SessionEvent>(payload)? {
+                SessionEvent::MessageQueued { id, text } => queue.push(QueuedMessage { id, text }),
+                SessionEvent::MessageDequeued { id, .. } => queue.retain(|q| q.id != id),
+                _ => {}
+            }
+        }
+        Ok(queue)
     }
 
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
@@ -995,5 +1105,255 @@ mod tests {
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
         }
+    }
+
+    fn compacted(method: wot_protocol::CompactMethod, frames: Vec<String>) -> SessionEvent {
+        SessionEvent::Compacted {
+            method,
+            summary: "guide".into(),
+            first_kept_seq: 1,
+            tokens_before: 9_000,
+            tokens_after: 2_000,
+            files_read: vec![],
+            files_modified: vec![],
+            frames,
+            archive: "the full archive".into(),
+            saved_memories: 1,
+            focus: None,
+            manual: false,
+        }
+    }
+
+    #[test]
+    fn snapshot_with_events_matches_snapshot_and_the_log() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_session(&bot(), None).unwrap();
+        let t = TurnId::new();
+        s.append(
+            &id,
+            &SessionEvent::UserMessage {
+                turn: t.clone(),
+                text: "hi".into(),
+            },
+            None,
+        )
+        .unwrap();
+        s.append(
+            &id,
+            &SessionEvent::AssistantTextDelta {
+                turn: t.clone(),
+                text: "yo".into(),
+            },
+            None,
+        )
+        .unwrap();
+        s.append(&id, &SessionEvent::TurnCompleted { turn: t }, None)
+            .unwrap();
+
+        let (snap, seq) = s.snapshot(&id).unwrap();
+        let (snap2, seq2, events) = s.snapshot_with_events(&id).unwrap();
+        assert_eq!(seq, seq2);
+        assert_eq!(
+            serde_json::to_string(&snap).unwrap(),
+            serde_json::to_string(&snap2).unwrap(),
+            "snapshot JSON is identical with or without the threaded events"
+        );
+        assert_eq!(events, s.events_since(&id, 0).unwrap());
+    }
+
+    #[test]
+    fn kind_column_matches_the_serde_tag_and_frames_survive_in_the_db() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_session(&bot(), None).unwrap();
+        let t = TurnId::new();
+        s.append(
+            &id,
+            &SessionEvent::UserMessage {
+                turn: t.clone(),
+                text: "hi".into(),
+            },
+            None,
+        )
+        .unwrap();
+        s.append(&id, &SessionEvent::Resumed, None).unwrap();
+        s.append(
+            &id,
+            &compacted(
+                wot_protocol::CompactMethod::Snap,
+                vec!["QUJD".repeat(100), "REVG".repeat(100)],
+            ),
+            None,
+        )
+        .unwrap();
+
+        // Scoped so the connection guard drops before `events_since` below
+        // locks it again (the store mutex is not reentrant).
+        let rows: Vec<(String, String)> = {
+            let conn = s.conn();
+            let mut stmt = conn
+                .prepare("SELECT kind, payload FROM events WHERE session_id = ?1 ORDER BY seq")
+                .unwrap();
+            stmt.query_map(params![id.0], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        for (kind, payload) in &rows {
+            let tag = serde_json::from_str::<serde_json::Value>(payload).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(&tag, kind, "kind column must track the payload tag");
+        }
+
+        // The model-facing reload keeps the full snap payload.
+        let events = s.events_since(&id, 0).unwrap();
+        match &events[2].1 {
+            SessionEvent::Compacted {
+                frames, archive, ..
+            } => {
+                assert_eq!(frames.len(), 2);
+                assert!(frames.iter().all(|f| f.len() == 400));
+                assert_eq!(archive, "the full archive");
+            }
+            other => panic!("expected compacted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn last_assistant_text_matches_the_fold_on_a_mixed_log() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_session(&bot(), None).unwrap();
+        let (t1, t2, t3) = (TurnId::new(), TurnId::new(), TurnId::new());
+        let say = |turn: &TurnId, text: &str| SessionEvent::AssistantTextDelta {
+            turn: turn.clone(),
+            text: text.into(),
+        };
+        s.append(
+            &id,
+            &SessionEvent::UserMessage {
+                turn: t1.clone(),
+                text: "hi".into(),
+            },
+            None,
+        )
+        .unwrap(); // 1
+        s.append(&id, &say(&t1, "@bob hel"), None).unwrap(); // 2
+        s.append(&id, &say(&t1, "lo"), None).unwrap(); // 3
+        s.append(
+            &id,
+            &SessionEvent::MessageQueued {
+                id: "q1".into(),
+                text: "later".into(),
+            },
+            None,
+        )
+        .unwrap(); // 4
+        s.append(
+            &id,
+            &compacted(wot_protocol::CompactMethod::Summary, vec![]),
+            None,
+        )
+        .unwrap(); // 5
+        s.append(
+            &id,
+            &SessionEvent::UserMessage {
+                turn: t2.clone(),
+                text: "again".into(),
+            },
+            None,
+        )
+        .unwrap(); // 6
+        s.append(&id, &say(&t2, "bad answer"), None).unwrap(); // 7
+        s.append(&id, &SessionEvent::TurnCompleted { turn: t2 }, None)
+            .unwrap(); // 8
+        // Rewind away the second turn: the fold's last assistant text is t1's.
+        s.append(&id, &SessionEvent::Rewound { to_seq: 3 }, None)
+            .unwrap(); // 9
+
+        let fold_last = |s: &Store| {
+            let events = s.events_since(&id, 0).unwrap();
+            let snap =
+                state::fold_numbered(id.clone(), bot(), events.iter().map(|(seq, e)| (*seq, e)));
+            snap.messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant)
+                .map(|m| m.text.clone())
+        };
+        assert_eq!(fold_last(&s).as_deref(), Some("@bob hello"));
+        assert_eq!(
+            s.last_assistant_text(&id).unwrap().as_deref(),
+            fold_last(&s).as_deref()
+        );
+
+        // A fresh delta after the rewind becomes the new last message.
+        s.append(&id, &say(&t3, "fresh"), None).unwrap(); // 10
+        assert_eq!(
+            s.last_assistant_text(&id).unwrap().as_deref(),
+            fold_last(&s).as_deref()
+        );
+        assert_eq!(
+            s.last_assistant_text(&id).unwrap().as_deref(),
+            Some("fresh")
+        );
+
+        // No assistant text anywhere: None, for known and unknown sessions.
+        let empty = s.create_session(&bot(), None).unwrap();
+        assert_eq!(s.last_assistant_text(&empty).unwrap(), None);
+        assert_eq!(s.last_assistant_text(&SessionId::new()).unwrap(), None);
+    }
+
+    #[test]
+    fn queued_messages_matches_the_fold_including_rewinds() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_session(&bot(), None).unwrap();
+        let queued = |id_: &str, text: &str| SessionEvent::MessageQueued {
+            id: id_.into(),
+            text: text.into(),
+        };
+        s.append(&id, &queued("q1", "one"), None).unwrap(); // 1
+        s.append(&id, &queued("q2", "two"), None).unwrap(); // 2
+        s.append(
+            &id,
+            &SessionEvent::MessageDequeued {
+                id: "q1".into(),
+                sent: true,
+            },
+            None,
+        )
+        .unwrap(); // 3
+        s.append(
+            &id,
+            &compacted(wot_protocol::CompactMethod::Summary, vec![]),
+            None,
+        )
+        .unwrap(); // 4
+        // The snapshot fold does not prune the queue on rewind; the helper
+        // must agree (queue is still [q2] here).
+        s.append(&id, &SessionEvent::Rewound { to_seq: 1 }, None)
+            .unwrap(); // 5
+
+        assert_eq!(
+            s.queued_messages(&id).unwrap(),
+            s.snapshot(&id).unwrap().0.queue
+        );
+        assert_eq!(
+            s.queued_messages(&id).unwrap()[0].text,
+            "two",
+            "only q2 remains"
+        );
+
+        s.append(
+            &id,
+            &SessionEvent::MessageDequeued {
+                id: "q2".into(),
+                sent: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(s.queued_messages(&id).unwrap().is_empty());
+        assert!(s.queued_messages(&SessionId::new()).unwrap().is_empty());
     }
 }
