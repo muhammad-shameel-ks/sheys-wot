@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rune::tok::motion;
@@ -46,7 +46,21 @@ mod wot_admin;
 // ---------------------------------------------------------------- tokens
 
 fn c(hex: &str) -> Color {
-    color::hex(hex).unwrap_or(Color::WHITE)
+    // Perf-UI1: `color::hex` re-parses (and sRGB-decodes) the same palette
+    // strings for every element on every rebuild. Cache by hex string;
+    // the parse happens once per distinct colour for the process life.
+    static CACHE: OnceLock<Mutex<HashMap<String, Color>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(col) = guard.get(hex) {
+            return *col;
+        }
+    }
+    let col = color::hex(hex).unwrap_or(Color::WHITE);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(hex.to_string(), col);
+    }
+    col
 }
 
 const APP_BG: &str = "#0a0a0a";
@@ -158,7 +172,7 @@ struct ModelEntry {
     has_metadata: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Bot {
     id: String,
     preview: String,
@@ -196,6 +210,13 @@ enum Item {
         /// (M-B1); from a snapshot, from the turn's message timestamps
         /// (M-D1). `None` while streaming / when no ts pair is known.
         worked_s: Option<u64>,
+        /// Incremental `has_long_token`/`has_mention_token` scan state
+        /// (Perf-UI1): fed per appended delta, so the view never
+        /// rescans the whole message per streamed token. `len` is the
+        /// byte length of `text` it covers; a mismatch (items built
+        /// directly, e.g. tests/demo literals) falls back to the full
+        /// scan in `assistant_flags`.
+        scan: AssistantScan,
     },
     /// A message another wot sent this wot. The daemon delivers it as a
     /// plain user turn whose text starts `From @<sender>: ` (daemon.rs
@@ -234,6 +255,90 @@ impl Item {
             | Item::Relay { key, .. }
             | Item::Tool { key, .. }
             | Item::Notice { key, .. } => key.as_str(),
+        }
+    }
+}
+
+/// Incremental scan state for an assistant item's text (Perf-UI1).
+/// Both flags are monotonic under append-only growth (a token can only
+/// grow or terminate — its char count and its `@name` core never
+/// shrink), so feeding each appended delta char-by-char exactly
+/// reproduces `has_long_token`/`has_mention_token` over the whole
+/// text in O(delta) total, including tokens spanning a delta boundary
+/// (the in-flight token state carries over). Equivalence notes:
+/// a token is a mention iff it starts with `@` and the rest contains
+/// a char outside `.,!?;:` (exactly when `split_mention_word`'s
+/// trimmed name is non-empty); long iff its char count exceeds 28
+/// (count capped at 29).
+#[derive(Clone, Debug, Default)]
+struct AssistantScan {
+    /// Byte length of the text this state covers.
+    len: usize,
+    long: bool,
+    mention: bool,
+    /// In-flight token state (reset on whitespace).
+    tok_chars: u8,
+    tok_at: bool,
+    tok_name: bool,
+}
+
+impl AssistantScan {
+    fn feed(&mut self, delta: &str) {
+        self.len += delta.len();
+        for ch in delta.chars() {
+            if ch.is_whitespace() {
+                self.tok_chars = 0;
+                self.tok_at = false;
+                self.tok_name = false;
+                continue;
+            }
+            if self.tok_chars == 0 {
+                self.tok_at = ch == '@';
+            } else if self.tok_at && !matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
+                self.tok_name = true;
+            }
+            if self.tok_chars < 29 {
+                self.tok_chars += 1;
+            }
+            if self.tok_chars > 28 {
+                self.long = true;
+            }
+            if self.tok_at && self.tok_name {
+                self.mention = true;
+            }
+        }
+    }
+
+    fn flags(&self) -> (bool, bool) {
+        (self.long, self.mention)
+    }
+}
+
+fn scan_of(text: &str) -> AssistantScan {
+    let mut scan = AssistantScan::default();
+    scan.feed(text);
+    scan
+}
+
+/// `(has_long_token, has_mention_token)` for an assistant item: the
+/// cached scan when it covers exactly this text, else the full scan
+/// (directly-built items whose `scan` was never fed).
+fn assistant_flags(text: &str, scan: &AssistantScan) -> (bool, bool) {
+    if scan.len == text.len() {
+        scan.flags()
+    } else {
+        (has_long_token(text), has_mention_token(text))
+    }
+}
+
+/// Feed every assistant item's scan over its full text (snapshot /
+/// demo-seed builds, where the text arrives whole rather than by
+/// delta). One O(n) pass at build time; streaming appends stay
+/// incremental afterwards.
+fn fill_assistant_scans(items: &mut [Item]) {
+    for item in items.iter_mut() {
+        if let Item::Assistant { text, scan, .. } = item {
+            *scan = scan_of(text);
         }
     }
 }
@@ -292,6 +397,17 @@ struct Session {
     /// bump never moves a chat backwards. 0 = unknown (older daemon/demo).
     updated_at_ms: i64,
     items: Vec<Item>,
+    /// Fold indexes (Perf-UI1): user turn → item index, tool call →
+    /// item index, first occurrence wins. Maintained at fold time
+    /// (push sites + `rebuild_item_index` after a snapshot) so
+    /// reaction/tool-finished/guardian deltas don't scan every item.
+    /// A stale/missing entry self-heals via a break-on-hit scan in
+    /// `user_item_idx`/`tool_item_idx`, so behaviour is identical for
+    /// directly-built items. Indices stay valid because items are
+    /// append-only between wholesale rebuilds (snapshot/rewound,
+    /// which rebuild/clear the maps).
+    turn_index: HashMap<String, usize>,
+    tool_index: HashMap<String, usize>,
     /// Client transcript window: index into `items` of the first row
     /// the view builds. `apply_snapshot` snaps it to the last user
     /// boundary at/before `len − TRANSCRIPT_WINDOW_ITEMS` (0 = full),
@@ -331,6 +447,61 @@ struct Session {
     /// deltas: run tokens reset per run, counters per tool start,
     /// compaction savings per `compacted`, context = last prompt size.
     usage: Option<SessionUsageData>,
+}
+
+impl Session {
+    /// Rebuild both fold indexes from `items` (first occurrence wins,
+    /// matching a break-on-hit forward scan).
+    fn rebuild_item_index(&mut self) {
+        self.turn_index.clear();
+        self.tool_index.clear();
+        for (i, item) in self.items.iter().enumerate() {
+            match item {
+                Item::User { turn, .. } => {
+                    self.turn_index.entry(turn.clone()).or_insert(i);
+                }
+                Item::Tool { call, .. } => {
+                    self.tool_index.entry(call.clone()).or_insert(i);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Index of the user item for `turn`: the fold index when it still
+    /// points at a matching item, else a break-on-hit scan that
+    /// self-heals the index.
+    fn user_item_idx(&mut self, turn: &str) -> Option<usize> {
+        if let Some(&i) = self.turn_index.get(turn) {
+            if matches!(&self.items.get(i), Some(Item::User { turn: t, .. }) if t == turn) {
+                return Some(i);
+            }
+        }
+        let found = self.items.iter().position(|it| {
+            matches!(it, Item::User { turn: t, .. } if t == turn)
+        });
+        if let Some(i) = found {
+            self.turn_index.insert(turn.to_string(), i);
+        }
+        found
+    }
+
+    /// Index of the tool item for `call`: same index-then-scan rule
+    /// as `user_item_idx`.
+    fn tool_item_idx(&mut self, call: &str) -> Option<usize> {
+        if let Some(&i) = self.tool_index.get(call) {
+            if matches!(&self.items.get(i), Some(Item::Tool { call: c, .. }) if c == call) {
+                return Some(i);
+            }
+        }
+        let found = self.items.iter().position(|it| {
+            matches!(it, Item::Tool { call: c, .. } if c == call)
+        });
+        if let Some(i) = found {
+            self.tool_index.insert(call.to_string(), i);
+        }
+        found
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -477,6 +648,12 @@ struct State {
     /// Secret input drafts, parallel to the current session's `secrets` order is NOT
     /// guaranteed—keyed by request id; the parallel-vec index is resolved in the view.
     secret_drafts: Vec<(String, TextEdit)>,
+    /// Parsed-markdown cache (Perf-UI1): `(item key, text len, text
+    /// hash)` → parsed blocks+spans, shared across rebuilds so the
+    /// view doesn't re-parse every assistant message per token.
+    /// Interior mutability because `view` takes `&State`. Bounded:
+    /// cleared wholesale once it would exceed 512 entries.
+    md_cache: Mutex<HashMap<markdown::MdKey, Arc<markdown::ParsedMd>>>,
     expanded: HashSet<String>,
     /// Send scroll anchor: `Some((prev_last_user_key, bound_session_id,
     /// armed_at_clock))` after a send, until the new user row exists and
@@ -613,6 +790,25 @@ impl State {
         self.req_seq += 1;
         format!("r{}-{}", self.req_seq, nanos())
     }
+    /// Parsed markdown for `(item_key, text)`, reusing the `State`
+    /// cache on a key+len+hash hit and parsing once on a miss
+    /// (Perf-UI1). Eviction is wholesale at >512 entries.
+    fn md_parsed(&self, item_key: &str, text: &str) -> Arc<markdown::ParsedMd> {
+        let key = markdown::md_key(item_key, text);
+        if let Ok(guard) = self.md_cache.lock() {
+            if let Some(hit) = guard.get(&key) {
+                return hit.clone();
+            }
+        }
+        let parsed: Arc<markdown::ParsedMd> = Arc::new(markdown::ParsedMd::parse(text));
+        if let Ok(mut guard) = self.md_cache.lock() {
+            if guard.len() >= 512 {
+                guard.clear();
+            }
+            guard.insert(key, parsed.clone());
+        }
+        parsed
+    }
 }
 
 /// Stamp `at_ms` (epoch ms, the `SessionSummary.updated_at_ms` base) as
@@ -708,6 +904,27 @@ fn prettify(id: &str) -> String {
         .join(" ")
 }
 
+/// `(user name, initials)` from `$USER`, computed once per process
+/// (Perf-UI1): the sidebar footer previously re-read the env and
+/// re-derived the initials on every rebuild.
+fn cached_user_identity() -> (String, String) {
+    static IDENTITY: OnceLock<(String, String)> = OnceLock::new();
+    let (name, _) = IDENTITY.get_or_init(|| {
+        let name = std::env::var("USER")
+            .ok()
+            .filter(|x| !x.is_empty())
+            .unwrap_or_else(|| "wot user".into());
+        let initials: String = name
+            .split([' ', '_', '-'])
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect::<String>()
+            .to_uppercase();
+        (name, if initials.is_empty() { "W".into() } else { initials })
+    });
+    (name.clone(), IDENTITY.get().expect("init above").1.clone())
+}
+
 /// Curated look for the screenshot bots; everything else is a deterministic hash
 /// (accent + shape), so a new wot always gets a stable face.
 fn appearance(id: &str) -> (usize, u8) {
@@ -763,24 +980,36 @@ static FOCUS_BLINK_BEATS: [Beat; 5] = [
 fn focus_blink_anim(delay: f64) -> Sequence {
     Sequence::new(&FOCUS_BLINK_BEATS)
         .delay(delay)
-        .fps(30.0)
+        .fps(10.0)
         .repeating()
 }
 
 fn blink_anim(delay: f64) -> Sequence {
     // Uniform-scale squint: 1 -> 0.15 -> 1, repeating every ~3.9s, staggered per bot.
-    // Paced at fps 30 (animation audit §6 P0-3) so the loop self-wakes on an
-    // idle window instead of depending on the display link.
+    // Perf-UI1: paced at fps 10 (was 30) and only mounted on animated
+    // faces (see `avatar_animated`) — at fps 30 every face in the
+    // roster, chips included, kept the idle app waking every 33ms.
     Sequence::new(&BLINK_BEATS)
         .delay(delay)
-        .fps(30.0)
+        .fps(10.0)
         .repeating()
 }
 
+/// Whether a face carries the perpetual loops (breathe + blink).
+/// Perf-UI1: only the large (28px) sidebar/chat faces, and only while
+/// the wot is actually working (`running` or a non-idle expression).
+/// Small/chip/mention/relay/header faces and idle roster rows are
+/// plain static faces — identical shape/eyes, no loops — so an idle
+/// app can sleep instead of waking at 30fps forever.
+fn avatar_animated(size: f32, running: bool, expr: Expr) -> bool {
+    size >= 28.0 && (running || expr != Expr::Idle)
+}
+
 /// A bot face: one filled shape + two pill eyes (the identity constant).
-/// Breathing (`looping` scale) + blinking eyes make the roster feel alive.
-/// The plain face: every chip, header and empty state uses this; only
-/// the sidebar row and the chat's latest face act out an `Expr`.
+/// Breathing (`looping` scale) + blinking eyes make the roster feel alive
+/// — on animated faces only (`avatar_animated`); this plain face is
+/// static. Every chip, header and empty state uses this; only the
+/// sidebar row and the chat's latest face act out an `Expr`.
 fn avatar(bot: &Bot, size: f32, idx: usize, running: bool) -> El {
     avatar_with(bot, size, idx, running, Expr::Idle, 0)
 }
@@ -794,6 +1023,7 @@ fn avatar(bot: &Bot, size: f32, idx: usize, running: bool) -> El {
 /// (`avatar_settle`, keyed by the generation so each run replays once).
 fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, settle: u32) -> El {
     let (light, base) = ACCENTS[bot.accent % ACCENTS.len()];
+    let animate = avatar_animated(size, running, expr);
     let breathe =
         LoopSpec::scale(3.2 + (idx % 3) as f64 * 0.4, idx as f64 * 0.37, 0.99, 1.015).fps(30.0);
     let blink_delay = (idx as f64 * 0.53) % 2.4;
@@ -876,15 +1106,19 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
     let cx = size * 0.5;
     let eye = |i: usize, ex: f32| {
         let (sx, sy, ox, oy) = eye_pose(expr, running, i, size / 28.0);
-        el().key(format!("eye/{}/{i}", bot.id))
+        let mut eye = el()
+            .key(format!("eye/{}/{i}", bot.id))
             .absolute(ex - eye_w / 2.0, cy - eye_h / 2.0)
             .size(eye_w, eye_h)
             .radius(eye_w / 2.0)
             .fill(c(FACE_INK))
             .scale_xy(sx, sy)
             .offset(ox, oy)
-            .motion(motion::SNAP)
-            .sequence(blink)
+            .motion(motion::SNAP);
+        if animate {
+            eye = eye.sequence(blink);
+        }
+        eye
     };
     // The eyes share one always-mounted group so a scanning glance
     // (reading / recalling) can move both without touching the blink.
@@ -892,7 +1126,7 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
         .key(format!("eyes/{}", bot.id))
         .absolute(0.0, 0.0)
         .size(size, size);
-    if expr == Expr::Reading {
+    if animate && expr == Expr::Reading {
         eyes = eyes.sequence(Sequence::new(&EYE_SCAN_BEATS).fps(30.0).repeating());
     } else if expr == Expr::Search {
         eyes = eyes.sequence(prop_loop(&EYE_SEARCH_BEATS));
@@ -900,8 +1134,10 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
     let eyes = eyes.child(eye(0, cx - spread)).child(eye(1, cx + spread));
     let mut face = el()
         .key(format!("avatar/{}/{}", bot.id, size as i32))
-        .size(size, size)
-        .looping(breathe);
+        .size(size, size);
+    if animate {
+        face = face.looping(breathe);
+    }
     if let Some(halo) = avatar_halo(&bot.id, expr, size, light) {
         face = face.child(halo);
     }
@@ -2040,6 +2276,7 @@ fn demo_state() -> State {
     launch.items = vec![
         Item::Date("Monday 9:15 AM".into()),
         Item::Assistant {
+            scan: AssistantScan::default(),
             key: "msg/t1".into(),
             turn: "t1".into(),
             text: "Proofs look right, so the cards ship tomorrow. Reviewers have their units, and social posts are queued. Last thing is the launch email. The copy is ready, and I set it for 9 AM since that's when your last launch email got the most opens.".into(),
@@ -2048,6 +2285,7 @@ fn demo_state() -> State {
         Item::User { key: "msg/t2".into(), turn: "t2".into(), text: "love the subject line. schedule it".into(), reactions: vec!["❤️".to_string()] },
         Item::Date("Thursday 10:12 AM".into()),
         Item::Assistant {
+            scan: AssistantScan::default(),
             key: "msg/t3".into(),
             turn: "t3".into(),
             text: "Pendel Arc is live! I pinged @Social Bot to keep an eye on the conversation on X.".into(),
@@ -2082,6 +2320,7 @@ fn demo_state() -> State {
             reactions: Vec::new(),
         },
         Item::Assistant {
+            scan: AssistantScan::default(),
             key: "msg/c2".into(),
             turn: "c2".into(),
             text: "Two follow-ups drafted — a short bump and a longer value recap.".into(),
@@ -2131,6 +2370,7 @@ fn demo_state() -> State {
         pending: HashMap::new(),
         subscribed: HashSet::new(),
         secret_drafts: Vec::new(),
+        md_cache: Mutex::new(HashMap::new()),
         expanded: HashSet::new(),
         send_anchor: None,
         relay_widths: HashMap::new(),
@@ -2160,6 +2400,12 @@ fn demo_state() -> State {
         secrets_admin: secrets_page::SecretsState::default(),
         wot_admin: wot_admin::WotAdminState::default(),
     };
+    // Perf-UI1: seed the per-item scans + fold indexes for the demo
+    // transcript so its first rebuild doesn't fall back to full scans.
+    for ses in state.sessions.iter_mut() {
+        fill_assistant_scans(&mut ses.items);
+        ses.rebuild_item_index();
+    }
     // Seed the sidebar Chats order so the very first frame (before poll)
     // already virtualizes over the demo chat.
     refresh_chat_order(&mut state);
@@ -2498,7 +2744,12 @@ fn get_i64(v: &serde_json::Value, key: &str) -> i64 {
     get(v, key).as_i64().unwrap_or(0)
 }
 
-fn apply_bots(s: &mut State, arr: &[serde_json::Value]) {
+/// Fold a `bots` reply; returns whether anything visible changed
+/// (Perf-UI1: an unchanged 3s relist must not rebuild the view).
+/// `preview`/`status` are carried over from the current roster, so
+/// equality against the incoming build is exact.
+fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
+    let mut changed = s.demo;
     if s.demo {
         s.demo = false;
         s.sessions.retain(|x| !x.id.starts_with("demo-"));
@@ -2507,7 +2758,7 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) {
         }
     }
     let old: HashMap<String, Bot> = s.bots.iter().map(|b| (b.id.clone(), b.clone())).collect();
-    s.bots = arr
+    let new_bots: Vec<Bot> = arr
         .iter()
         .map(|b| {
             let id = get_str(b, "id");
@@ -2537,15 +2788,32 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) {
             }
         })
         .collect();
+    if new_bots != s.bots {
+        changed = true;
+    }
+    s.bots = new_bots;
     if s.bots.iter().all(|b| b.id != s.selected_bot) {
+        let before = s.selected_bot.clone();
         s.selected_bot = s.default_bot();
         s.draft_bot = s.selected_bot.clone();
+        if s.selected_bot != before {
+            changed = true;
+        }
     }
+    changed
 }
 
-fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
+/// Fold a `sessions` reply; returns whether anything visible
+/// changed (Perf-UI1: an unchanged 3s relist must not rebuild).
+/// Subscription sends for already-known sessions don't count.
+fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
+    let mut changed = false;
     let keep_ids: HashSet<String> = arr.iter().map(|x| get_str(x, "id")).collect();
+    let before_len = s.sessions.len();
     s.sessions.retain(|x| keep_ids.contains(&x.id));
+    if s.sessions.len() != before_len {
+        changed = true;
+    }
     for sum in arr {
         let id = get_str(sum, "id");
         let kind = get(sum, "kind").as_str().map(|x| x.to_string());
@@ -2560,17 +2828,27 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
         match s.session(&id) {
             Some(_) => {
                 let ses = s.session_mut(&id).unwrap();
+                if ses.bot != bot || ses.kind != kind || ses.title != title {
+                    changed = true;
+                }
                 ses.bot = bot;
                 ses.kind = kind;
                 ses.peer = peer;
                 ses.title = title;
-                ses.status = if ses.status.is_empty() {
-                    status
+                let new_status = if ses.status.is_empty() {
+                    status.clone()
                 } else {
                     ses.status.clone()
                 };
+                if new_status != ses.status {
+                    changed = true;
+                }
+                ses.status = new_status;
                 // Max, so an older daemon's absent field (0) or a relist
                 // racing ahead of a local bump never moves recency back.
+                if updated_at_ms > ses.updated_at_ms {
+                    changed = true;
+                }
                 bump_session_activity(ses, updated_at_ms);
             }
             None => {
@@ -2583,6 +2861,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
                 ses.status = status;
                 ses.updated_at_ms = updated_at_ms;
                 s.sessions.push(ses);
+                changed = true;
             }
         }
         if !s.subscribed.contains(&id) {
@@ -2613,11 +2892,18 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) {
                 preview = ses.title.clone().unwrap_or_default();
             }
         }
+        if b.status != agg {
+            changed = true;
+        }
         b.status = agg.into();
         if !preview.is_empty() {
+            if b.preview != preview {
+                changed = true;
+            }
             b.preview = preview;
         }
     }
+    changed
 }
 
 fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
@@ -2729,6 +3015,7 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
                 ses.msg_ts.insert(key.clone(), ts_ms);
             }
             ses.items.push(Item::Assistant {
+                scan: AssistantScan::default(),
                 key,
                 turn,
                 text,
@@ -2806,13 +3093,21 @@ fn apply_snapshot(s: &mut State, snap: &serde_json::Value) {
         ses.spend_seen = true;
     }
     ses.usage = parse_session_usage(get(snap, "usage"));
+    // Perf-UI1: the shell above dropped the old indexes/scans with the
+    // old items; rebuild both for the snapshot's items.
+    fill_assistant_scans(&mut ses.items);
+    ses.rebuild_item_index();
     match s.session_mut(&id) {
         Some(x) => *x = ses,
         None => s.sessions.push(ses),
     }
 }
 
-fn apply_delta(s: &mut State, msg: &serde_json::Value) {
+/// Fold one `delta` event; returns whether anything visible changed
+/// (Perf-UI1: deduped replays and no-op deltas — duplicate reactions,
+/// empty text deltas, unmatched tool finishes — must not rebuild).
+/// Most arms change state by construction and report `true`.
+fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
     let sid = get_str(msg, "session");
     let seq = get(msg, "seq").as_u64().unwrap_or(0);
     let ev = get(msg, "event").clone();
@@ -2822,17 +3117,20 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
     let now = s.clock_t;
     let ses = match s.session_mut(&sid) {
         Some(x) => x,
-        None => return,
+        None => return false,
     };
     if seq > 0 && seq <= ses.seq {
-        return; // dedupe replayed deltas
+        return false; // dedupe replayed deltas
     }
     ses.seq = seq.max(ses.seq);
     // Recency mirrors the daemon, which stamps `updated_ms` on every
     // appended event: the event's own `ts_ms` when it carries one, else
     // this delta's arrival time on the same wall-ms base.
     let ev_ts = get_i64(&ev, "ts_ms");
-    bump_session_activity(ses, if ev_ts > 0 { ev_ts } else { now_ms() });
+    let at_ms = if ev_ts > 0 { ev_ts } else { now_ms() };
+    let activity_bumped = at_ms > ses.updated_at_ms;
+    bump_session_activity(ses, at_ms);
+    let mut changed = false;
     match etype.as_str() {
         "user_message" => {
             let turn = id_str(get(&ev, "turn"));
@@ -2846,9 +3144,13 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                     ses.status = "running".into();
                 }
             }
-            if !suppressed_hit {
+            if suppressed_hit {
+                changed = true; // status flips to running
+            } else {
                 // Live events carry no ts today, so a live relay omits its
                 // time word until a snapshot reload stamps it (M-D1).
+                let idx = ses.items.len();
+                let turn_key = turn.clone();
                 ses.items.push(user_item(
                     &ses.bot.clone(),
                     format!("msg/{turn}"),
@@ -2857,21 +3159,23 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                     get_i64(&ev, "ts_ms"),
                     Vec::new(),
                 ));
+                if matches!(&ses.items[idx], Item::User { turn: t, .. } if *t == turn_key) {
+                    ses.turn_index.entry(turn_key).or_insert(idx);
+                }
                 ses.status = "running".into();
+                changed = true;
             }
         }
         "message_reacted" => {
             let turn = id_str(get(&ev, "turn"));
             let emoji = get_str(&ev, "emoji");
             if !emoji.is_empty() {
-                for it in ses.items.iter_mut() {
-                    if let Item::User {
-                        turn: t, reactions, ..
-                    } = it
-                        && *t == turn
+                if let Some(i) = ses.user_item_idx(&turn) {
+                    if let Item::User { reactions, .. } = &mut ses.items[i]
                         && !reactions.contains(&emoji)
                     {
                         reactions.push(emoji.clone());
+                        changed = true;
                     }
                 }
             }
@@ -2879,21 +3183,40 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
         "assistant_text_delta" => {
             let turn = id_str(get(&ev, "turn"));
             let text = get_str(&ev, "text");
-            ses.streaming_turn = Some(turn.clone());
-            match ses.items.last_mut() {
-                Some(Item::Assistant {
-                    turn: t, text: tx, ..
-                }) if *t == turn => tx.push_str(&text),
-                _ => ses.items.push(Item::Assistant {
-                    key: format!("msg/{turn}"),
-                    turn,
-                    text,
-                    worked_s: None,
-                }),
+            // No-op delta: empty text for the already-streaming turn
+            // whose item already exists — nothing on screen can move.
+            let already = text.is_empty()
+                && ses.streaming_turn.as_deref() == Some(turn.as_str())
+                && ses.status == "running"
+                && matches!(ses.items.last(), Some(Item::Assistant { turn: t, .. }) if *t == turn);
+            if !already {
+                ses.streaming_turn = Some(turn.clone());
+                match ses.items.last_mut() {
+                    Some(Item::Assistant {
+                        turn: t,
+                        text: tx,
+                        scan,
+                        ..
+                    }) if *t == turn => {
+                        tx.push_str(&text);
+                        scan.feed(&text);
+                    }
+                    _ => ses.items.push(Item::Assistant {
+                        scan: scan_of(&text),
+                        key: format!("msg/{turn}"),
+                        turn,
+                        text,
+                        worked_s: None,
+                    }),
+                }
+                ses.status = "running".into();
+                changed = true;
             }
-            ses.status = "running".into();
         }
         "assistant_message_done" => {
+            if ses.streaming_turn.is_some() {
+                changed = true; // plain streaming text swaps to markdown
+            }
             ses.streaming_turn = None;
         }
         "tool_call_started" => {
@@ -2910,6 +3233,8 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
             } else {
                 format!("{tool} {detail}")
             };
+            let idx = ses.items.len();
+            ses.tool_index.entry(call.clone()).or_insert(idx);
             ses.items.push(Item::Tool {
                 key: format!("tool/{call}"),
                 call,
@@ -2918,6 +3243,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 output: String::new(),
                 guardian: None,
             });
+            changed = true;
             if let Some(u) = ses.usage.as_mut() {
                 u.tool_calls = u.tool_calls.saturating_add(1);
                 if tool == "skill" {
@@ -2936,18 +3262,20 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
             let call = id_str(get(&ev, "call"));
             let ok = get(&ev, "ok").as_bool().unwrap_or(false);
             let out = get_str(&ev, "output");
-            for it in ses.items.iter_mut() {
+            // First 1200 chars by byte slice (no per-char collect);
+            // short outputs move as-is without a copy.
+            let truncated = match out.char_indices().nth(1200) {
+                Some((byte, _)) => out[..byte].to_string(),
+                None => out,
+            };
+            if let Some(i) = ses.tool_item_idx(&call) {
                 if let Item::Tool {
-                    call: c,
-                    ok: o,
-                    output,
-                    ..
-                } = it
+                    ok: o, output, ..
+                } = &mut ses.items[i]
                 {
-                    if *c == call {
-                        *o = Some(ok);
-                        *output = out.chars().take(1200).collect();
-                    }
+                    *o = Some(ok);
+                    *output = truncated;
+                    changed = true;
                 }
             }
         }
@@ -2963,12 +3291,18 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 secondary: None,
             });
             ses.status = "awaiting_approval".into();
+            changed = true;
         }
         "approval_resolved" => {
             let aid = id_str(get(&ev, "approval"));
+            let before = ses.approvals.len();
             ses.approvals.retain(|a| a.id != aid);
+            if ses.approvals.len() != before {
+                changed = true;
+            }
             if ses.status == "awaiting_approval" {
                 ses.status = "running".into();
+                changed = true;
             }
         }
         "secret_requested" => {
@@ -2987,6 +3321,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                     .unwrap_or_default(),
             });
             ses.status = "awaiting_approval".into();
+            changed = true;
         }
         "secret_resolved" => {
             let rid = id_str(get(&ev, "id"));
@@ -3006,6 +3341,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
             if ses.status == "awaiting_approval" {
                 ses.status = "running".into();
             }
+            changed = true;
         }
         "guardian_review" => {
             let call = id_str(get(&ev, "call"));
@@ -3013,15 +3349,10 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
             let reason = get_str(&ev, "reason");
             let label = format!("Guardian {verdict} — {reason}");
             let mut placed = false;
-            for it in ses.items.iter_mut() {
-                if let Item::Tool {
-                    call: c, guardian, ..
-                } = it
-                {
-                    if *c == call {
-                        *guardian = Some(label.clone());
-                        placed = true;
-                    }
+            if let Some(i) = ses.tool_item_idx(&call) {
+                if let Item::Tool { guardian, .. } = &mut ses.items[i] {
+                    *guardian = Some(label.clone());
+                    placed = true;
                 }
             }
             if !placed {
@@ -3032,16 +3363,20 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                     detail: String::new(),
                 });
             }
+            changed = true;
         }
         "message_queued" => {
             ses.queue.push(QueuedMsg {
                 id: get_str(&ev, "id"),
                 text: get_str(&ev, "text"),
             });
+            changed = true;
         }
         "message_dequeued" => {
             let qid = get_str(&ev, "id");
+            let before = ses.queue.len();
             ses.queue.retain(|q| q.id != qid);
+            changed = ses.queue.len() != before;
         }
         "memory_recalled" => {
             let n = get(&ev, "count").as_u64().unwrap_or(0);
@@ -3051,6 +3386,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 title: format!("Recalled {n} memories"),
                 detail: get_str(&ev, "text"),
             });
+            changed = true;
         }
         "skills_changed" => {
             ses.items.push(Item::Notice {
@@ -3059,6 +3395,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 title: "Skills updated for this turn".into(),
                 detail: get_str(&ev, "text"),
             });
+            changed = true;
         }
         "mcp_tools_changed" => {
             // Legacy logs carry a fake first-sync baseline event before any
@@ -3078,6 +3415,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                     title: format!("MCP tools changed (+{added} −{removed})"),
                     detail: String::new(),
                 });
+                changed = true;
             }
         }
         "skill_learned" => {
@@ -3096,6 +3434,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 ),
                 detail: get_str(&ev, "reason"),
             });
+            changed = true;
         }
         "compacted" => {
             let before = get(&ev, "tokens_before").as_u64().unwrap_or(0);
@@ -3125,6 +3464,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                     d
                 },
             });
+            changed = true;
         }
         "shaken" => {
             let before = get(&ev, "tokens_before").as_u64().unwrap_or(0);
@@ -3135,6 +3475,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 title: format!("Freed context · {before} → {after} tokens"),
                 detail: String::new(),
             });
+            changed = true;
         }
         "paused" => {
             let reason = get(&ev, "reason");
@@ -3146,6 +3487,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 format!("{kind}: {detail}")
             });
             ses.status = "paused".into();
+            changed = true;
         }
         "resumed" => {
             ses.paused_reason = None;
@@ -3153,6 +3495,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
             if let Some(u) = ses.usage.as_mut() {
                 u.run_tokens = 0; // resume starts a fresh run
             }
+            changed = true;
         }
         "usage" => {
             let sp = get(&ev, "spend");
@@ -3171,6 +3514,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 // Last reported prompt size (the fold's context fallback).
                 u.context_tokens = Some(inp);
             }
+            changed = true;
         }
         "turn_completed" => {
             if ses.status == "running" {
@@ -3201,6 +3545,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                     }
                 }
             }
+            changed = true;
         }
         "turn_failed" => {
             if ses.status == "running" {
@@ -3215,9 +3560,12 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 title: "Turn failed".into(),
                 detail: get_str(&ev, "message"),
             });
+            changed = true;
         }
         "rewound" => {
             ses.items.clear();
+            ses.turn_index.clear();
+            ses.tool_index.clear();
             ses.run_started_t = None;
             ses.seq = 0;
             let sid2 = sid.clone();
@@ -3227,13 +3575,18 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) {
                 s,
                 serde_json::json!({ "type": "subscribe", "session": sid2, "since_seq": null }),
             );
-            return;
+            return true;
         }
-        _ => {}
+        // Unknown/future events: only the recency stamp can have moved
+        // anything visible (sidebar chat order).
+        _ => {
+            changed = activity_bumped;
+        }
     }
     if suppressed_hit {
         s.suppress_edit = None;
     }
+    changed
 }
 
 /// Post-wipe local reset (the ack of a tracked `wipe_all` op): drop every
@@ -3323,18 +3676,14 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             }
             true
         }
-        "bots" => {
-            if let Some(a) = get(msg, "bots").as_array() {
-                apply_bots(s, a);
-            }
-            true
-        }
-        "sessions" => {
-            if let Some(a) = get(msg, "sessions").as_array() {
-                apply_sessions(s, a);
-            }
-            true
-        }
+        "bots" => match get(msg, "bots").as_array() {
+            Some(a) => apply_bots(s, a),
+            None => false,
+        },
+        "sessions" => match get(msg, "sessions").as_array() {
+            Some(a) => apply_sessions(s, a),
+            None => false,
+        },
         // Reply to `list_models`: entries are protocol `ModelInfo` objects
         // (`id`/`efforts`/`reasoning`/`context`); plain strings and
         // `name`-keyed objects are tolerated for older daemons. Entries
@@ -3468,15 +3817,26 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             true
         }
         "delta" => {
-            // Secret drafts for resolved ids are pruned after the fold.
-            apply_delta(s, msg);
-            let live: HashSet<String> = s
-                .sessions
-                .iter()
-                .flat_map(|x| x.secrets.iter().map(|y| y.id.clone()))
-                .collect();
-            s.secret_drafts.retain(|(id, _)| live.contains(id));
-            true
+            // Secret drafts for resolved ids are pruned after the fold —
+            // but only when a draft is actually stale (Perf-UI1: no
+            // per-token HashSet clone when nothing is pending/dangling).
+            let changed = apply_delta(s, msg);
+            if changed && !s.secret_drafts.is_empty() {
+                let has_stale = s.secret_drafts.iter().any(|(id, _)| {
+                    !s.sessions
+                        .iter()
+                        .any(|x| x.secrets.iter().any(|y| &y.id == id))
+                });
+                if has_stale {
+                    let live: HashSet<String> = s
+                        .sessions
+                        .iter()
+                        .flat_map(|x| x.secrets.iter().map(|y| y.id.clone()))
+                        .collect();
+                    s.secret_drafts.retain(|(id, _)| live.contains(id));
+                }
+            }
+            changed
         }
         "error" => {
             s.error_note = get_str(msg, "message");
@@ -3534,6 +3894,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                     .map(|started| elapsed_secs(started, t).max(1));
                 ses.msg_ts.insert(format!("msg/{turn}"), now_ms());
                 ses.items.push(Item::Assistant {
+                    scan: scan_of(&text),
                     key: format!("msg/{turn}"),
                     turn,
                     text,
@@ -7200,6 +7561,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             key,
             text: txt,
             worked_s,
+            scan,
             ..
         } => {
             let streaming = ses.streaming_turn.as_deref()
@@ -7215,14 +7577,28 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .enter_in_instant()
                 .enter_delay((window_rel_idx(ses, idx) % 5) as f32 * 0.03)
                 .opacity(if ses.status == "paused" { 0.65 } else { 1.0 });
+            let (long_tok, mention_tok) = assistant_flags(txt, scan);
             let mut body_col = col()
                 .key(format!("abody/{key}"))
                 .w_full()
                 .max_w(640.0)
-                // Word-span markdown normally; a message carrying a >28-char
-                // unbroken token goes through the chunked wrapper so the
-                // token breaks inside the measure instead of past its edge.
-                .child(if has_long_token(txt) || has_mention_token(txt) {
+                // Perf-UI1: while streaming, plain text only — no
+                // markdown parse per token (the final frame at
+                // `assistant_message_done` parses once, from cache).
+                // Visual delta during the stream: raw markers/mentions
+                // and no long-token chunking until the turn completes.
+                // Finished messages: word-span markdown (cached parse);
+                // a >28-char unbroken token goes through the chunked
+                // wrapper so it breaks inside the measure instead of
+                // past its edge. Flags come from the item's incremental
+                // scan, never a full-text rescan per rebuild.
+                .child(if streaming {
+                    text(txt.clone())
+                        .key(format!("md-plain/{key}"))
+                        .font(body(15.0, 400.0))
+                        .color(c(TEXT))
+                        .w_full()
+                } else if long_tok || mention_tok {
                     wrap_text(
                         &format!("wrap/{key}"),
                         txt,
@@ -7231,7 +7607,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                         Some(&s.bots),
                     )
                 } else {
-                    markdown::render_markdown(txt)
+                    markdown::render_markdown_parsed(&s.md_parsed(key, txt))
                 });
             if streaming {
                 body_col = body_col.child(
@@ -11401,28 +11777,10 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // keeps the screenshot's). Alignment law: sidebar px16 + row px10
     // puts the avatar's left edge on the wot reference x26, and
     // + 28 avatar + 10 gap lands the name column on x64.
-    let user_name = if s.demo {
-        "Armand Segall".to_string()
+    let (user_name, initial_str) = if s.demo {
+        ("Armand Segall".to_string(), "AS".to_string())
     } else {
-        std::env::var("USER")
-            .ok()
-            .filter(|x| !x.is_empty())
-            .unwrap_or_else(|| "wot user".into())
-    };
-    let initials: String = if s.demo {
-        "AS".into()
-    } else {
-        user_name
-            .split([' ', '_', '-'])
-            .filter_map(|w| w.chars().next())
-            .take(2)
-            .collect::<String>()
-            .to_uppercase()
-    };
-    let initial_str = if initials.is_empty() {
-        "W".into()
-    } else {
-        initials
+        cached_user_identity()
     };
     let daemon_line = daemon_status_line(s.connected, &s.daemon_version, &s.conn_label);
     let daemon_dot = if s.connected { GREEN_OK } else { AMBER };
@@ -12591,6 +12949,7 @@ fn main() {
                 if let Some(x) = s.cur_mut() {
                     for i in 0..20 {
                         x.items.push(Item::Assistant {
+                            scan: AssistantScan::default(),
                             key: format!("msg/long-{i}"),
                             turn: format!("long-{i}"),
                             text: "Here is a longer update so the transcript runs past the \
@@ -13414,20 +13773,230 @@ mod tests {
             json!({ "type": "delta", "seq": seq, "session": "demo-launch",
                      "event": { "type": "message_reacted", "turn": "t2", "emoji": emoji } })
         };
-        r.update(|s, _| apply_delta(s, &delta(41, "👍")));
+        r.update(|s, _| {
+            apply_delta(s, &delta(41, "👍"));
+        });
         r.frame(1.0 / 60.0);
         assert!(has_key(&r, "reaction/msg/t2/1"), "👍 badge mounted");
-        r.update(|s, _| apply_delta(s, &delta(42, "👍")));
+        r.update(|s, _| {
+            apply_delta(s, &delta(42, "👍"));
+        });
         r.frame(1.0 / 60.0);
         assert!(
             !has_key(&r, "reaction/msg/t2/2"),
             "duplicate 👍 adds no badge"
         );
-        r.update(|s, _| apply_delta(s, &delta(43, "🔥")));
+        r.update(|s, _| {
+            apply_delta(s, &delta(43, "🔥"));
+        });
         r.frame(1.0 / 60.0);
         assert!(
             has_key(&r, "reaction/msg/t2/2"),
             "distinct 🔥 badge mounted"
+        );
+    }
+
+    #[test]
+    fn deduped_and_noop_deltas_report_unchanged() {
+        use serde_json::json;
+        let mut s = demo_state();
+        let d = |seq: u64, ev: serde_json::Value| {
+            json!({ "type": "delta", "seq": seq, "session": "demo-launch", "event": ev })
+        };
+        assert!(apply_delta(
+            &mut s,
+            &d(
+                5,
+                json!({"type": "assistant_text_delta", "turn": "live", "text": "hi "})
+            )
+        ));
+        // Replayed seq: deduped, no rebuild.
+        assert!(!apply_delta(
+            &mut s,
+            &d(
+                5,
+                json!({"type": "assistant_text_delta", "turn": "live", "text": "hi "})
+            )
+        ));
+        // Empty delta for the streaming turn: no-op.
+        assert!(!apply_delta(
+            &mut s,
+            &d(
+                6,
+                json!({"type": "assistant_text_delta", "turn": "live", "text": ""})
+            )
+        ));
+        assert!(apply_delta(
+            &mut s,
+            &d(
+                7,
+                json!({"type": "assistant_text_delta", "turn": "live", "text": "there"})
+            )
+        ));
+        // The appended item's incremental scan stayed in step.
+        let ses = s.session("demo-launch").unwrap();
+        let (txt, scan) = ses.items.iter().rev().find_map(|it| match it {
+            Item::Assistant { text, scan, .. } => Some((text.clone(), scan.clone())),
+            _ => None,
+        }).unwrap();
+        assert_eq!(txt, "hi there");
+        assert_eq!(assistant_flags(&txt, &scan), (false, false));
+        // `assistant_message_done` flips plain -> markdown exactly once.
+        assert!(apply_delta(
+            &mut s,
+            &d(8, json!({"type": "assistant_message_done", "turn": "live"}))
+        ));
+        assert!(!apply_delta(
+            &mut s,
+            &d(9, json!({"type": "assistant_message_done", "turn": "live"}))
+        ));
+        // Unmatched reaction / tool finish / duplicate reaction: no-ops.
+        assert!(!apply_delta(
+            &mut s,
+            &d(10, json!({"type": "message_reacted", "turn": "nope", "emoji": "x"}))
+        ));
+        assert!(!apply_delta(
+            &mut s,
+            &d(11, json!({"type": "tool_call_finished", "call": "nope", "ok": true, "output": "o"}))
+        ));
+        assert!(!apply_delta(
+            &mut s,
+            &d(12, json!({"type": "message_reacted", "turn": "t2", "emoji": "❤️"}))
+        ));
+        assert!(apply_delta(
+            &mut s,
+            &d(13, json!({"type": "message_reacted", "turn": "t2", "emoji": "👍"}))
+        ));
+        // Unknown session: no-op.
+        let ghost = json!({ "type": "delta", "seq": 1, "session": "ghost",
+            "event": {"type": "assistant_text_delta", "turn": "x", "text": "y"} });
+        assert!(!apply_delta(&mut s, &ghost));
+    }
+
+    #[test]
+    fn unchanged_relists_report_unchanged() {
+        use serde_json::json;
+        let mut s = demo_state();
+        let bots: Vec<serde_json::Value> = s
+            .bots
+            .iter()
+            .map(|b| json!({ "id": b.id, "is_default": b.is_default, "agents_md": b.agents_md }))
+            .collect();
+        let msg = json!({ "type": "bots", "bots": bots });
+        assert!(apply_message(&mut s, &msg), "demo seed swaps out once");
+        assert!(!apply_message(&mut s, &msg), "identical relist: no rebuild");
+
+        s.sessions.clear();
+        let mut ses = Session::default();
+        ses.id = "s1".into();
+        ses.bot = "launch-bot".into();
+        s.sessions.push(ses);
+        let smsg = json!({ "type": "sessions", "sessions": [
+            { "id": "s1", "bot": "launch-bot", "kind": "chat",
+              "title": "T", "status": "idle", "updated_at_ms": 5 }
+        ] });
+        assert!(apply_message(&mut s, &smsg), "first fold lands title/status");
+        assert!(!apply_message(&mut s, &smsg), "identical relist: no rebuild");
+    }
+
+    #[test]
+    fn assistant_scan_incremental_matches_full_scan() {
+        // Feed in 3-char chunks: boundaries split tokens/`@mentions`.
+        let feed_chunked = |text: &str| {
+            let mut scan = AssistantScan::default();
+            let mut start = 0usize;
+            let mut n = 0usize;
+            for (i, _) in text.char_indices() {
+                if i > start && n == 3 {
+                    scan.feed(&text[start..i]);
+                    start = i;
+                    n = 0;
+                }
+                n += 1;
+            }
+            scan.feed(&text[start..]);
+            scan
+        };
+        let long29 = "a".repeat(29);
+        let long28 = "a".repeat(28);
+        for text in [
+            "ordinary words only here".to_string(),
+            "ping @data-bot please".into(),
+            "@@ double at".into(),
+            "@!!? still not a name".into(),
+            "@!!!x now a name".into(),
+            format!("short {long28} exactly28"),
+            format!("short {long29} over"),
+            format!("{} tail @{}", "w".repeat(40), "x".repeat(40)),
+            "multi\nline\t@tabbed words".into(),
+        ] {
+            let scan = feed_chunked(&text);
+            assert_eq!(scan.len, text.len(), "{text:?}");
+            assert_eq!(
+                assistant_flags(&text, &scan),
+                (has_long_token(&text), has_mention_token(&text)),
+                "{text:?}"
+            );
+        }
+        // Boundary-spanning, fed explicitly in two appends.
+        let mut scan = AssistantScan::default();
+        scan.feed("@data-bo");
+        assert_eq!(scan.flags(), (false, true)); // "@data-bo" already a mention
+        scan.feed("t please");
+        assert_eq!(scan.flags(), (false, true));
+        let mut scan = AssistantScan::default();
+        scan.feed(&"a".repeat(20));
+        assert_eq!(scan.flags(), (false, false));
+        scan.feed(&"b".repeat(10)); // 30-char token across the boundary
+        assert_eq!(scan.flags(), (true, false));
+        let mut scan = AssistantScan::default();
+        scan.feed("@");
+        scan.feed(&"!".repeat(40));
+        // 41-char token: long, but the name is still all punctuation.
+        assert_eq!(scan.flags(), (true, false));
+        scan.feed("x");
+        assert_eq!(scan.flags(), (true, true)); // long token, and the name lands
+    }
+
+    #[test]
+    fn markdown_cache_hits_same_key_and_misses_on_mutation() {
+        let s = demo_state();
+        let a = s.md_parsed("msg/x", "**hi** there @data-bot");
+        let b = s.md_parsed("msg/x", "**hi** there @data-bot");
+        assert!(Arc::ptr_eq(&a, &b), "same key+len+hash reuses the parse");
+        let c = s.md_parsed("msg/x", "**hi** there @data-bot!");
+        assert!(!Arc::ptr_eq(&a, &c), "mutated text reparses");
+        let other = s.md_parsed("msg/y", "**hi** there @data-bot");
+        assert!(!Arc::ptr_eq(&a, &other), "different item key parses afresh");
+    }
+
+    #[test]
+    fn streaming_assistant_renders_plain_fewer_elements() {
+        let mut r = rt();
+        r.frame(0.0);
+        let count_t1 = |r: &Runtime<State>| {
+            r.elements()
+                .into_iter()
+                .filter(|e| !e.exiting && e.path.contains("msg%2Ft1"))
+                .count()
+        };
+        let done_count = count_t1(&r);
+        assert!(has_key(&r, "md"), "finished message renders markdown tree");
+        r.update(|s, _| {
+            if let Some(x) = s.cur_mut() {
+                x.streaming_turn = Some("t1".into());
+            }
+        });
+        r.frame(1.0 / 30.0);
+        r.frame(1.0 / 30.0);
+        let stream_count = count_t1(&r);
+        assert!(
+            has_key(&r, "md-plain/msg/t1"),
+            "streaming renders the plain-text path"
+        );
+        assert!(
+            stream_count < done_count,
+            "plain streaming path builds fewer elements ({stream_count} < {done_count})"
         );
     }
 
@@ -13670,6 +14239,7 @@ mod tests {
     #[test]
     fn assistant_run_grouping_bounds_worked_meta() {
         let a = |k: &str| Item::Assistant {
+            scan: AssistantScan::default(),
             key: k.into(),
             turn: k.into(),
             text: "x".into(),
@@ -13724,6 +14294,7 @@ mod tests {
             tool("c1"),
             tool("c2"),
             Item::Assistant {
+                scan: AssistantScan::default(),
                 key: "msg/a1".into(),
                 turn: "a1".into(),
                 text: "done".into(),
@@ -14119,6 +14690,7 @@ mod tests {
                     guardian: None,
                 },
                 Item::Assistant {
+                    scan: AssistantScan::default(),
                     key: "msg/a1".into(),
                     turn: "a1".into(),
                     text: "done".into(),
@@ -16635,12 +17207,14 @@ mod tests {
                     reactions: Vec::new(),
                 });
                 ses.items.push(Item::Assistant {
+                    scan: AssistantScan::default(),
                     key: "msg/m2".into(),
                     turn: "m2".into(),
                     text: "ping @launch-bot please".into(),
                     worked_s: None,
                 });
                 ses.items.push(Item::Assistant {
+                    scan: AssistantScan::default(),
                     key: "msg/m3".into(),
                     turn: "m3".into(),
                     text: "@Social hi".into(),
@@ -17164,6 +17738,7 @@ mod tests {
                 reactions: Vec::new(),
             },
             Item::Assistant {
+                scan: AssistantScan::default(),
                 key: "a1".into(),
                 turn: "t1".into(),
                 text: "yo".into(),
@@ -18629,6 +19204,7 @@ mod tests {
     }
     fn t_asst(k: &str, text: &str) -> Item {
         Item::Assistant {
+            scan: AssistantScan::default(),
             key: k.into(),
             turn: k.into(),
             text: text.into(),
@@ -18877,6 +19453,7 @@ mod tests {
                 reactions: Vec::new(),
             });
             items.push(Item::Assistant {
+                scan: AssistantScan::default(),
                 key: format!("msg/{prefix}-a{i}"),
                 turn: format!("{prefix}-a{i}"),
                 text: format!(
@@ -19392,6 +19969,7 @@ mod tests {
             if let Some(ses) = s.session_mut("demo-launch") {
                 for i in 0..6 {
                     ses.items.push(Item::Assistant {
+                        scan: AssistantScan::default(),
                         key: format!("msg/g{i}"),
                         turn: format!("g{i}"),
                         text: "streaming reply growth that extends the transcript \
@@ -19680,6 +20258,7 @@ mod tests {
                 ses.status = "running".into();
                 for i in 0..6 {
                     ses.items.push(Item::Assistant {
+                        scan: AssistantScan::default(),
                         key: format!("msg/g{i}"),
                         turn: format!("g{i}"),
                         text: "streaming reply growth that extends the transcript \
@@ -19859,6 +20438,7 @@ mod tests {
                 ses.status = "running".into();
                 for i in 0..6 {
                     ses.items.push(Item::Assistant {
+                        scan: AssistantScan::default(),
                         key: format!("msg/j{i}"),
                         turn: format!("j{i}"),
                         text: "reply growth after the jump that extends the \
@@ -20658,38 +21238,86 @@ mod tests {
             wake.as_secs_f64() <= 1.0 / 30.0 + 1e-6,
             "paced wake {wake:?}"
         );
+        // Perf-UI1: once the run finishes and the one-shot settle burst
+        // has played out, an idle app must not keep waking at 30fps —
+        // no wake at all, or one far slower than the 33ms loop pace.
+        seq += 1;
+        inbox.lock().unwrap().push_back(json!({"type": "delta", "seq": seq,
+            "session": sid, "event": {"type": "turn_completed", "turn": "live"}}));
+        for _ in 0..45 {
+            r.frame(1.0 / 30.0);
+        }
+        match r.next_wake() {
+            None => {}
+            Some(idle_wake) => assert!(
+                idle_wake.as_secs_f64() > 1.0 / 30.0 + 1e-6,
+                "idle wake {idle_wake:?} still at loop pace"
+            ),
+        }
     }
 
-    /// A sidebar row turning active must not remount its face: the blink
-    /// sequence keeps its phase across idle -> running.
+    /// A sidebar row turning active must not remount its face. Perf-UI1:
+    /// the idle eye is static (no blink loop — that's what let the app
+    /// sleep); running mounts the blink on the same element path.
     #[test]
     fn row_face_keeps_phase_when_activity_starts() {
         let mut r = rt();
         r.frame(0.0);
         r.frame(0.5);
+        // Genuinely idle (the demo seed's launch session starts running):
+        // every bot + the open session idle, then settle a frame.
+        r.update(|s, _| {
+            for b in s.bots.iter_mut() {
+                b.status = "idle".into();
+            }
+            if let Some(x) = s.cur_mut() {
+                x.status = "idle".into();
+                x.streaming_turn = None;
+                x.approvals.clear(); // else the face is NeedsApproval, not idle
+            }
+        });
+        // Let the running->idle eye-pose SNAP transition finish, so a
+        // surviving `loop_phase` can only mean a perpetual loop.
+        for _ in 0..30 {
+            r.frame(1.0 / 30.0);
+        }
         // Matched by the sidebar row + eye only, so a remount under a new
         // parent path (the old wrap-on-activity bug) still finds the eye.
         let eye = |r: &Runtime<State>| {
-            r.elements()
-                .into_iter()
-                .find(|e| {
-                    !e.exiting
-                        && e.path.contains("botrow%2Flaunch-bot")
-                        && e.path.ends_with("eye%2Flaunch-bot%2F0")
-                })
-                .and_then(|e| e.loop_phase.map(|p| (e.path, p)))
+            r.elements().into_iter().find(|e| {
+                !e.exiting
+                    && e.path.contains("botrow%2Flaunch-bot")
+                    && e.path.ends_with("eye%2Flaunch-bot%2F0")
+            })
         };
-        let (path_before, before) = eye(&r).expect("eye blinks while idle");
+        let before = eye(&r).expect("row eye mounted while idle");
+        // Perf-UI1 gate, directly and at app level: an idle/small face
+        // never animates. (The harness keeps reporting the eye's old
+        // blink `loop_phase` after the sequence unmounts, so the
+        // wake schedule — not the phase — is the live-loop probe.)
+        assert!(!avatar_animated(28.0, false, Expr::Idle));
+        assert!(!avatar_animated(18.0, true, Expr::Thinking));
+        assert!(avatar_animated(28.0, true, Expr::Idle));
+        assert!(avatar_animated(28.0, false, Expr::Thinking));
+        match r.next_wake() {
+            None => {}
+            Some(w) => assert!(
+                w.as_secs_f64() > 1.0 / 30.0 + 1e-6,
+                "idle app still waking at loop pace: {w:?}"
+            ),
+        }
         start_running(&mut r);
         r.frame(1.0 / 30.0);
         r.frame(1.0 / 30.0);
-        let (path_after, after) = eye(&r).expect("eye still blinks");
-        assert_eq!(path_before, path_after, "face remounted under a new parent");
-        // Blink cycle 3.9 s: 2/30 s is ~0.017 of a cycle, never a reset.
-        let step = phase_step(before, after);
+        let after = eye(&r).expect("eye still mounted");
+        assert_eq!(before.path, after.path, "face remounted under a new parent");
+        let run_phase = after.loop_phase.expect("running eye track");
+        r.frame(0.5);
+        let run_later = eye(&r).expect("eye still mounted");
+        let step = phase_step(run_phase, run_later.loop_phase.expect("phase track"));
         assert!(
-            step > 0.0 && step < 0.05,
-            "blink phase jumped {before} -> {after}"
+            step > 0.01 && step < 0.9,
+            "running eye phase should advance, stepped {step}"
         );
     }
 
