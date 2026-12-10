@@ -31,7 +31,7 @@ use rune::tok::motion;
 use rune::{
     Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, Key, KeyEvent, LoopSpec, Mark, MarkRange,
     PillStyle, Pixels, ScrollFade, ScrollSpec, Sequence, Span, TextEdit, TextStyle, Transition, Tx,
-    Waker, col, color, el, row, text, text_input,
+    Waker, auto_grow, col, color, el, row, text, text_input,
 };
 
 mod jobs_page;
@@ -84,6 +84,20 @@ const PILL_BUTTON_RADIUS: f32 = 18.0;
 /// Relay body measure (Messages A token): the one width both the relay
 /// body's `max_w` and the 3-line clamp budget read.
 const RELAY_BODY_W: f32 = 600.0;
+
+/// Composer growth cap: the field auto-grows line by line (`auto_grow`)
+/// up to this many wrapped lines, then scrolls inside the bar with the
+/// caret kept in view. Six lines at the composer's 15px/1.5 type
+/// (22.5px line) is a 135px field / 147px bar — tall enough for a pasted
+/// paragraph, short enough (~18% of an 800px viewport) that the
+/// transcript stays readable; the kit's plain-composer example grows to
+/// 8 lines and its trailing-button one only 4.
+const COMPOSER_MAX_LINES: usize = 6;
+const COMPOSER_LINE_H: f32 = 22.5;
+/// Single-line bar height (unchanged rest size) and the grown cap:
+/// max lines of field plus the bar's 6px top/bottom padding.
+const COMPOSER_BAR_MIN_H: f32 = 56.0;
+const COMPOSER_BAR_MAX_H: f32 = COMPOSER_MAX_LINES as f32 * COMPOSER_LINE_H + 12.0;
 
 /// User bubble (Claude-style): radius and max width (~70% of the 720
 /// column).
@@ -9590,10 +9604,19 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .placeholder(placeholder, c(MUTED))
         .color(c(TEXT))
         .align_y(Align::Center)
-        .grow(1.0)
+        .w_full()
         .shrink()
         .min_w(0.0)
-        .h(44.0)
+        // `text_input` wraps only at spaces by default (its
+        // `wrap_anywhere` is set for secure fields only), so a long
+        // unbroken word's min-content is the whole word: the glyphs
+        // paint past the field, over the Send slot and out of the
+        // window. `El::wrap_anywhere` breaks inside a word only when
+        // the word alone would overflow the line and lowers the
+        // min-content width (rune `el/text/wrap.rs`); with the
+        // shrink/min_w(0) above the row can then keep the field
+        // inside the bar. Spaced text wraps exactly as before.
+        .wrap_anywhere()
         .px(8.0)
         .pill_style(|_id| {
             PillStyle::new()
@@ -9618,6 +9641,17 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .on_key_preview(composer_preview_key)
         .on_input_key(composer_on_key)
         .on_submit(send_current);
+    // Growth: the kit `auto_grow` viewport fits the field to its wrapped
+    // lines (1..`COMPOSER_MAX_LINES`), then scrolls inside with the caret
+    // kept in view, so the bar grows in height instead of the text
+    // overflowing horizontally or painting over the Send slot. The
+    // viewport takes the row's flexible width; the field keeps its key
+    // and handlers (attached above, per `auto_grow`'s contract).
+    let field = auto_grow(field, 1, COMPOSER_MAX_LINES)
+        .key("composer-scroll")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
     // Focus expansion: unfocused the bar rests at 0.98 paint scale
     // (layout box unchanged; kit scale pivots about the centre) and
     // expands to 1.0 on field focus while a pinned TEXT ring fades
@@ -9642,7 +9676,12 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .key("composer-bar")
         .w_full()
         .max_w(720.0)
-        .h(56.0)
+        // Height follows the auto-grown field (plus this 6px vertical
+        // padding): 56px at one line, capped at `COMPOSER_BAR_MAX_H`
+        // once the field scrolls internally.
+        .min_h(COMPOSER_BAR_MIN_H)
+        .max_h(COMPOSER_BAR_MAX_H)
+        .py(6.0)
         .px(8.0)
         .gap(6.0)
         .center_y()
@@ -13562,6 +13601,176 @@ mod tests {
             (rm_focus_scale - 1.0).abs() < 0.005,
             "Reduce Motion focused scale stays 1.0: {rm_focus_scale}"
         );
+    }
+
+    /// Rect + caret of a mounted element by key (rect is `[x, y, w, h]`).
+    fn composer_elem(r: &Runtime<State>, key: &str) -> ([f32; 4], Option<[f32; 4]>) {
+        let e = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("element {key} present"));
+        (e.rect, e.caret)
+    }
+
+    /// The auto-grow viewport inside the bar, slot disjoint from the
+    /// field, and the caret — the text's right edge when parked at the
+    /// end, as after typing — inside the bar and left of the slot.
+    /// The field's own rect is its full content height, which legitimately
+    /// extends past the viewport once the text scrolls inside the cap,
+    /// so containment is asserted on the viewport (the shown text
+    /// window), not on the unscrolled content rect.
+    fn assert_composer_text_inside_bar(r: &Runtime<State>) {
+        let (bar, _) = composer_elem(r, "composer-bar");
+        let (viewport, _) = composer_elem(r, "composer-scroll");
+        let (field, caret) = composer_elem(r, "composer");
+        let els = r.elements();
+        let slot = ["composer-slot-send", "composer-slot-stop"]
+            .iter()
+            .find_map(|k| {
+                els.iter()
+                    .find(|e| e.key.as_deref() == Some(*k) && !e.exiting)
+                    .map(|e| e.rect)
+            })
+            .expect("composer slot present");
+        assert!(
+            viewport[0] >= bar[0] - 0.5
+                && viewport[1] >= bar[1] - 0.5
+                && viewport[0] + viewport[2] <= bar[0] + bar[2] + 0.5
+                && viewport[1] + viewport[3] <= bar[1] + bar[3] + 0.5,
+            "viewport {viewport:?} inside bar {bar:?}"
+        );
+        assert!(
+            field[0] >= bar[0] - 0.5
+                && field[0] + field[2] <= bar[0] + bar[2] + 0.5
+                && field[0] + field[2] <= slot[0] + 0.5,
+            "field {field:?} horizontally inside bar {bar:?}, disjoint from slot {slot:?}"
+        );
+        let caret = caret.expect("focused composer caret");
+        assert!(
+            caret[0] >= bar[0] - 0.5
+                && caret[1] >= bar[1] - 0.5
+                && caret[0] + caret[2] <= bar[0] + bar[2] + 0.5
+                && caret[1] + caret[3] <= bar[1] + bar[3] + 0.5,
+            "caret {caret:?} inside bar {bar:?}"
+        );
+        assert!(
+            caret[0] < slot[0],
+            "caret {caret:?} left of send slot {slot:?}"
+        );
+    }
+
+    /// Let the auto-grow height spring and the caret reveal settle.
+    fn settle_composer(r: &mut Runtime<State>) {
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn composer_long_unbroken_word_stays_inside_bar() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        composer_type(&mut r, &"adfa".repeat(75));
+        // Let the height spring settle (typing retargets it per key).
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.draft.text.len(), 300);
+        assert!(r.state.draft.focused, "composer still focused");
+        // The bar grew past its single-line height for the wrapped word,
+        // without exceeding the cap.
+        let (bar, _) = composer_elem(&r, "composer-bar");
+        assert!(
+            bar[3] > COMPOSER_BAR_MIN_H && bar[3] <= COMPOSER_BAR_MAX_H + 0.5,
+            "bar grew beyond single-line height, within cap: {bar:?}"
+        );
+        assert_composer_text_inside_bar(&r);
+    }
+
+    #[test]
+    fn composer_long_spaced_text_still_wraps_inside_bar() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        composer_type(&mut r, &"word ".repeat(80));
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.draft.text.len(), 400);
+        let (bar, _) = composer_elem(&r, "composer-bar");
+        assert!(
+            bar[3] > COMPOSER_BAR_MIN_H && bar[3] <= COMPOSER_BAR_MAX_H + 0.5,
+            "spaced text grows the bar line by line, within cap: {bar:?}"
+        );
+        assert_composer_text_inside_bar(&r);
+    }
+
+    #[test]
+    fn composer_very_long_text_caps_bar_and_scrolls_with_caret_visible() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        composer_type(&mut r, &"word ".repeat(400));
+        settle_composer(&mut r);
+        assert_eq!(r.state.draft.text.len(), 2000);
+        assert_eq!(
+            r.state.draft.focus,
+            r.state.draft.text.len(),
+            "caret parked at the end after typing"
+        );
+        // Height stops exactly at the cap: max lines of field + padding.
+        let (bar, _) = composer_elem(&r, "composer-bar");
+        assert!(
+            (bar[3] - COMPOSER_BAR_MAX_H).abs() < 1.5,
+            "bar height at the exact cap {COMPOSER_BAR_MAX_H}: {bar:?}"
+        );
+        let (viewport, _) = composer_elem(&r, "composer-scroll");
+        assert!(
+            (viewport[3] - COMPOSER_MAX_LINES as f32 * COMPOSER_LINE_H).abs() < 1.5,
+            "field viewport capped at {COMPOSER_MAX_LINES} lines: {viewport:?}"
+        );
+        // The text scrolls inside the capped field, pinned near the
+        // bottom so the end caret stays visible.
+        let (off, max) = scroll_y(&r, "composer-scroll");
+        assert!(
+            max > 0.0
+                && off > 0.0
+                && off <= max + 0.5
+                && (max - off) < f64::from(COMPOSER_LINE_H) + 1.0,
+            "field scrolled to the caret at the end: off={off} max={max}"
+        );
+        let (_, caret) = composer_elem(&r, "composer");
+        let caret = caret.expect("focused composer caret");
+        assert!(
+            caret[1] >= viewport[1] - 0.5 && caret[1] + caret[3] <= viewport[1] + viewport[3] + 1.5,
+            "caret {caret:?} visible inside the capped viewport {viewport:?}"
+        );
+        assert_composer_text_inside_bar(&r);
+    }
+
+    #[test]
+    fn composer_long_word_stays_inside_bar_at_narrow_width() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut r = Runtime::new(demo_state(), view, (640.0, 800.0), env);
+        r.poll = Some(poll);
+        focus_composer_via_pointer(&mut r);
+        composer_type(&mut r, &"adfa".repeat(75));
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.draft.text.len(), 300);
+        let (bar, _) = composer_elem(&r, "composer-bar");
+        assert!(
+            bar[2] < 720.0 && bar[0] + bar[2] <= 640.0 + 0.5,
+            "bar shrinks with the pane: {bar:?}"
+        );
+        assert!(
+            (bar[3] - COMPOSER_BAR_MAX_H).abs() < 1.5,
+            "narrow pane caps the bar at the exact max height: {bar:?}"
+        );
+        assert_composer_text_inside_bar(&r);
     }
 
     #[test]
