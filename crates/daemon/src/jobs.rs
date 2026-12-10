@@ -7,7 +7,7 @@
 //! parent asked for that when it started it).
 
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::future::BoxFuture;
 use serde_json::json;
@@ -59,11 +59,46 @@ fn clip(s: &str, n: usize) -> String {
 }
 
 impl Daemon {
-    pub(crate) fn job_reply(&self, bot: Option<&str>) -> Result<Reply, OpError> {
+    /// `(mtime, len)` of `jobs.json`, the cache key for [`Self::cached_jobs`].
+    fn jobs_key(&self) -> Option<(SystemTime, u64)> {
+        std::fs::metadata(&self.jobs_path)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (t, m.len())))
+    }
+
+    /// Drop the parsed-jobs cache. Called after every daemon-initiated job
+    /// save; writes from outside the daemon (the CLI) are still picked up
+    /// because the cache is keyed by the file's mtime + length.
+    pub(crate) fn invalidate_jobs_cache(&self) {
+        *self.jobs_cache.lock().expect("jobs cache poisoned") = None;
+    }
+
+    /// The parsed job list, re-read from disk only when `jobs.json`
+    /// changes. (The 20s tick's `take_due` still loads inside core's
+    /// `Jobs` — that file is outside this change's scope.)
+    pub(crate) fn cached_jobs(&self) -> Result<Vec<Job>, OpError> {
+        let key = self.jobs_key();
+        {
+            let cache = self.jobs_cache.lock().expect("jobs cache poisoned");
+            if let Some((k, all)) = cache.as_ref()
+                && *k == key
+            {
+                return Ok((**all).clone());
+            }
+        }
         let all = self
             .jobs
             .list()
             .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
+        if self.jobs_key() == key {
+            let mut cache = self.jobs_cache.lock().expect("jobs cache poisoned");
+            *cache = Some((key, Arc::new(all.clone())));
+        }
+        Ok(all)
+    }
+
+    pub(crate) fn job_reply(&self, bot: Option<&str>) -> Result<Reply, OpError> {
+        let all = self.cached_jobs()?;
         Ok(Reply::Jobs(
             all.into_iter()
                 .filter(|j| bot.is_none_or(|b| j.bot == b))
@@ -231,6 +266,7 @@ impl Daemon {
 
         let me = self.clone();
         let started = run.clone();
+        let start_seq = store.last_seq(&session).unwrap_or(0);
         tokio::spawn(async move {
             let key = format!("start-{}", started.id);
             let result = agent.run_turn(&session, &r.text, &key, &token).await;
@@ -240,7 +276,7 @@ impl Daemon {
                 .expect("running map poisoned")
                 .remove(&session);
             me.finish_run(&started, status, &report);
-            me.index_session(&session);
+            me.index_session(&session, start_seq);
             if r.report_to_parent
                 && let Some(parent) = r.parent_session
             {
@@ -268,6 +304,7 @@ impl Daemon {
         let _ = store.finish_run(&run.id, status, report, now);
         if let Some(job) = &run.job_id {
             let _ = self.jobs.record_run(job, now, status, &clip(report, 200));
+            self.invalidate_jobs_cache();
             let _ = store.prune_runs(job, KEEP_RUNS);
         }
     }
@@ -286,15 +323,9 @@ impl Daemon {
         let last_text = || {
             self.journal
                 .store()
-                .snapshot(session)
+                .last_assistant_text(session)
                 .ok()
-                .and_then(|(s, _)| {
-                    s.messages
-                        .into_iter()
-                        .rev()
-                        .find(|m| m.role == wot_protocol::Role::Assistant)
-                        .map(|m| m.text)
-                })
+                .flatten()
                 .unwrap_or_default()
         };
         match result {
@@ -356,6 +387,7 @@ impl Daemon {
                 RunStatus::Failed,
                 "the wot no longer exists",
             );
+            self.invalidate_jobs_cache();
             return Err(OpError::new(
                 ErrorCode::NotFound,
                 "the wot no longer exists",
@@ -385,6 +417,7 @@ impl Daemon {
                 RunStatus::Failed,
                 &format!("could not start: {}", e.message),
             );
+            self.invalidate_jobs_cache();
         }
         result
     }
@@ -487,6 +520,11 @@ impl Daemon {
         self.journal.store().create_run(&run)?;
         let me = self.clone();
         let job = job.clone();
+        let script_token = me
+            .script_cancel
+            .lock()
+            .expect("script cancel poisoned")
+            .clone();
         tokio::spawn(async move {
             let ctx = ToolCtx {
                 workspace: dir,
@@ -499,9 +537,11 @@ impl Daemon {
                 jobs: None,
                 delegator: None,
                 background: None,
+                wots: None,
+                sessions: None,
             };
             let result = tokio::select! {
-                () = me.shutdown.cancelled() => {
+                () = script_token.cancelled() => {
                     wot_core::tools::ToolResult::err("interrupted: the daemon is shutting down")
                 }
                 r = wot_core::tools::bash::BashTool.call(
@@ -529,6 +569,8 @@ impl Daemon {
                 return;
             }
         };
+        // `take_due` may have advanced next_run times on disk.
+        self.invalidate_jobs_cache();
         for (job, late) in due {
             if late > MAX_LATE_MS {
                 let _ = self.jobs.record_run(
@@ -537,6 +579,7 @@ impl Daemon {
                     RunStatus::Cancelled,
                     &format!("skipped: missed by {} hours", late / 3_600_000),
                 );
+                self.invalidate_jobs_cache();
                 continue;
             }
             if let Err(e) = self.run_job(&job, late) {
@@ -624,3 +667,66 @@ impl Delegator for Handle {
 // Make `AGENT` used for documentation of the two kinds.
 #[allow(dead_code)]
 const _KINDS: [&str; 2] = [AGENT, SCRIPT];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::FixedProvider;
+    use wot_core::journal::Journal;
+    use wot_core::store::Store;
+    use wot_core::testing::ScriptedLlm;
+    use wot_protocol::Op;
+
+    fn jobs_of(daemon: &Daemon) -> Vec<JobInfo> {
+        match daemon.job_reply(None).unwrap() {
+            Reply::Jobs(jobs) => jobs,
+            _other => panic!("expected a jobs reply"),
+        }
+    }
+
+    #[test]
+    fn jobs_cache_invalidates_on_create_and_on_external_save() {
+        let root =
+            std::env::temp_dir().join(format!("wot-perf-jobs-{}", wot_protocol::TurnId::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let daemon = Daemon::new(
+            Arc::new(Journal::new(Store::open_in_memory().unwrap())),
+            Arc::new(FixedProvider(ScriptedLlm::new(vec![]))),
+            wot_core::settings::Settings::default,
+            root.join("bots"),
+            Arc::new(wot_core::memory::MemoryStore::open_in_memory().unwrap()),
+        );
+        assert!(jobs_of(&daemon).is_empty());
+
+        // Create through the daemon op (which invalidates explicitly).
+        match daemon
+            .handle(Op::CreateJob {
+                bot: BotId("default".into()),
+                name: "nightly".into(),
+                kind: AGENT.into(),
+                cron: "0 9 * * *".into(),
+                task: "do the thing".into(),
+                script: String::new(),
+                secrets: vec![],
+            })
+            .unwrap()
+        {
+            Reply::Jobs(jobs) => assert_eq!(jobs.len(), 1),
+            _other => panic!("expected a jobs reply"),
+        }
+        let jobs = jobs_of(&daemon);
+        assert_eq!(jobs[0].name, "nightly");
+        assert!(jobs[0].enabled);
+
+        // A save that bypasses the daemon (the CLI writing jobs.json
+        // directly) is picked up via the mtime+len key, no restart.
+        daemon
+            .jobs
+            .set_enabled(&jobs[0].id, None, false, 1_700_000_000_000)
+            .unwrap();
+        let jobs = jobs_of(&daemon);
+        assert!(!jobs[0].enabled, "external save must invalidate the cache");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

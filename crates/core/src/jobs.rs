@@ -164,6 +164,12 @@ impl Jobs {
         self.load()
     }
 
+    /// Debug reset: forget every job (the file is rewritten as `[]`).
+    pub fn wipe_all(&self) -> Result<(), ScheduleError> {
+        let _g = self.lock.lock().expect("jobs poisoned");
+        self.save(&[])
+    }
+
     /// Create a job. `min_minutes` is the shortest allowed gap between runs.
     pub fn add(&self, n: &NewJob<'_>, min_minutes: i64, now_ms: i64) -> Result<Job, ScheduleError> {
         let name = n.name.trim();

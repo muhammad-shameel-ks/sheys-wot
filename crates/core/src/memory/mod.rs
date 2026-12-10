@@ -209,6 +209,7 @@ pub struct SearchOpts<'a> {
 #[derive(Debug, Clone)]
 pub struct MessageHit {
     pub session: String,
+    pub turn: String,
     pub role: String,
     pub text: String,
     pub ts_ms: i64,
@@ -452,6 +453,23 @@ impl MemoryStore {
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().expect("memory db mutex poisoned")
+    }
+
+    /// Debug reset: erase every memory, transcript message and skill
+    /// change/stat. FTS indexes follow their tables via the delete
+    /// triggers; `VACUUM` reclaims the pages. Idempotent.
+    pub fn wipe_all(&self) -> Result<()> {
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM skill_changes", [])?;
+            tx.execute("DELETE FROM skill_stats", [])?;
+            tx.execute("DELETE FROM messages", [])?;
+            tx.execute("DELETE FROM memories", [])?;
+            tx.commit()?;
+        }
+        let _ = self.conn().execute_batch("VACUUM");
+        Ok(())
     }
 
     pub fn get(&self, bot: &str, id: i64) -> Result<Option<Memory>> {
@@ -770,7 +788,7 @@ impl MemoryStore {
         };
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT m.session, m.role, snippet(messages_fts, 0, '', '', ' … ', 40), m.ts_ms
+            "SELECT m.session, m.turn, m.role, snippet(messages_fts, 0, '', '', ' … ', 40), m.ts_ms
              FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
              WHERE messages_fts MATCH ?1 AND m.bot = ?2
              ORDER BY bm25(messages_fts) LIMIT ?3",
@@ -780,9 +798,10 @@ impl MemoryStore {
             |r| {
                 Ok(MessageHit {
                     session: r.get(0)?,
-                    role: r.get(1)?,
-                    text: r.get(2)?,
-                    ts_ms: r.get(3)?,
+                    turn: r.get(1)?,
+                    role: r.get(2)?,
+                    text: r.get(3)?,
+                    ts_ms: r.get(4)?,
                 })
             },
         )?;
