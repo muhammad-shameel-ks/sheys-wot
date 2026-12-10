@@ -56,6 +56,25 @@ pub struct Settings {
     pub guard: Option<GuardSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embeddings: Option<EmbeddingSettings>,
+    /// Web-search tool setup. `None` = the default free chain (auto).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<WebSearchSettings>,
+}
+
+/// Web-search preferences for the `websearch` tool. Every field optional:
+/// unset is the built-in default (auto free chain, no secret, no SearXNG).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSearchSettings {
+    /// `auto` (default) | `parallel` | `exa` | `keenable` | `hackernews` |
+    /// `tavily` | `brave` | `searxng` | `off` (tool not registered).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Vault secret *name* (never a value) used by REST/keyed providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// Self-hosted SearXNG base URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searxng_endpoint: Option<String>,
 }
 
 /// Optional OpenAI-compatible embeddings endpoint for Tier 2 hybrid memory search.
@@ -134,6 +153,37 @@ impl Settings {
             cfg.method = m;
         }
         cfg
+    }
+
+    /// Resolved web-search config for one agent; `None` when the user turned
+    /// the tool off (`provider = "off"`), meaning it is not registered.
+    /// Unknown provider names fall back to `auto`.
+    pub fn web_search_config(&self) -> Option<crate::tools::websearch::WebSearchConfig> {
+        let ws = self.web_search.clone().unwrap_or_default();
+        let provider = ws
+            .provider
+            .as_deref()
+            .unwrap_or("auto")
+            .trim()
+            .to_ascii_lowercase();
+        if provider == "off" {
+            return None;
+        }
+        let provider = match provider.as_str() {
+            "parallel" | "exa" | "keenable" | "hackernews" | "tavily" | "brave" | "searxng" => {
+                provider
+            }
+            _ => "auto".to_string(),
+        };
+        let clean = |v: Option<String>| {
+            v.filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+        };
+        Some(crate::tools::websearch::WebSearchConfig {
+            provider,
+            secret: clean(ws.secret),
+            searxng_endpoint: clean(ws.searxng_endpoint),
+        })
     }
 
     /// The model to use when the user did not pass one.
@@ -319,6 +369,53 @@ mod tests {
         let s = SettingsStore::at(d.path());
         std::fs::write(s.path(), r#"{"default_model":"a","future_flag":true}"#).unwrap();
         assert_eq!(s.load().unwrap().default_model.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn web_search_config_defaults_auto_and_off_unregisters() {
+        // Unset = auto free chain, no secret.
+        let s = Settings::default();
+        let cfg = s.web_search_config().expect("auto by default");
+        assert_eq!(cfg.provider, "auto");
+        assert_eq!(cfg.secret, None);
+        assert_eq!(cfg.searxng_endpoint, None);
+
+        // Explicit provider + secret name + endpoint resolve (trimmed).
+        let s: Settings = serde_json::from_str(
+            r#"{"web_search":{"provider":" Tavily ","secret":" SEARCH_KEY ","searxng_endpoint":"https://searx.example"}}"#,
+        )
+        .unwrap();
+        let cfg = s.web_search_config().unwrap();
+        assert_eq!(cfg.provider, "tavily");
+        assert_eq!(cfg.secret.as_deref(), Some("SEARCH_KEY"));
+        assert_eq!(
+            cfg.searxng_endpoint.as_deref(),
+            Some("https://searx.example")
+        );
+
+        // Off = no registration.
+        let s: Settings = serde_json::from_str(r#"{"web_search":{"provider":"off"}}"#).unwrap();
+        assert!(s.web_search_config().is_none());
+
+        // Unknown providers fall back to auto rather than breaking the tool.
+        let s: Settings = serde_json::from_str(r#"{"web_search":{"provider":"yahoo"}}"#).unwrap();
+        assert_eq!(s.web_search_config().unwrap().provider, "auto");
+
+        // Round-trip through the store.
+        let d = TempDir::new();
+        let store = SettingsStore::at(d.path());
+        let s = Settings {
+            web_search: Some(WebSearchSettings {
+                provider: Some("exa".into()),
+                secret: Some("EXA_KEY".into()),
+                searxng_endpoint: None,
+            }),
+            ..Settings::default()
+        };
+        store.save(&s).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.web_search_config().unwrap().provider, "exa");
+        assert_eq!(loaded.web_search, s.web_search);
     }
 
     #[test]

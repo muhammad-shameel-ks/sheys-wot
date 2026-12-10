@@ -329,6 +329,12 @@ pub enum Op {
         #[serde(default)]
         options: TurnOptions,
     },
+    /// Debug reset: delete every wot, session, job/run, memory, shared
+    /// skill, background task log, per-wot MCP config and vault secret,
+    /// then recreate the built-in `default` wot fresh. Login credentials
+    /// and config-dir settings (global MCP config, models) are kept so
+    /// the user does not sign in again. Replies `Ack`.
+    WipeAllData,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

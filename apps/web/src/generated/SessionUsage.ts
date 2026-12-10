@@ -5,7 +5,7 @@
  * its event log (core) and enriched by the daemon (window, threshold,
  * guard cap, context size). Counters count `ToolCallStarted` events
  * over the active (post-rewind) log; `compaction_saved_total` sums
- * `tokens_before - tokens_after` over `Compacted` events only.
+ * `tokens_before - tokens_after` over `Compacted` and `Shaken` events.
  */
 export type SessionUsage = { 
 /**
