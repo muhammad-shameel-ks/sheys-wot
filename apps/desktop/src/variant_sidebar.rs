@@ -1,21 +1,21 @@
 //! Variant-sidebar designer file: scenes `variant-sidebar-a|b`
 //! (`which` = 1|2). Owns the whole root element for those scenes.
 //!
-//! Round 3, `which == 1` "Current sidebar, fixed": today's sidebar order
-//! and look kept (search + New chat on top, blob tiles / bot rows, Chats,
-//! Library and Workspace nav) with the round-2 flaws fixed in place. The
+//! Round 4, `which == 1` "Current sidebar, fixed": today's sidebar order
+//! and look kept (search + New chat on top, uniform bot rows, Chats,
+//! Library and Workspace nav) with the round-3 flaws fixed in place. The
 //! middle (Wots, Chats, Library, Workspace) is the only scrolling column
 //! (`grow` + `shrink` + `min_h(0)`, `ScrollSpec`, stick_bottom false, no
 //! edge fade, 32 generated chat rows), so it clips hard at its own box —
 //! never behind the pinned bottom block, which is a solid-filled column
-//! (hairline on top, offline banner when down, Settings row, user row)
-//! painted after the scroller. Exactly one plus glyph in the whole scene:
-//! inside the neutral raised "New chat" pill. The main chat header leads
-//! with the wot's own blob avatar, name + status, and one trailing
-//! overflow button; the second frame strip below (same width, full-width
-//! hairline above it) shows that same header with the menu open
-//! (Memory, Skills, MCP servers, Persona; icon glyph + label rows
-//! separated by hairlines inside a rounded card).
+//! (line-2 hairline on top, raised offline banner box when down, Settings
+//! row, user row) painted after the scroller. Exactly one plus in the
+//! whole scene: drawn bars inside the neutral raised "New chat" pill.
+//! Every nav/menu icon is a drawn-shape construction in a fixed 16x16
+//! slot (`fixed_icon`, SB14) — no text glyphs, no dot bullets. Below the
+//! main frame, a bordered specimen box labelled "Menu states" holds two
+//! compact header bars (closed, then open with the menu card attached
+//! under its `…` button) so the open menu never reads as a second window.
 //!
 //! B "Grok Bot roster" (docs/research/grok-chat.md Bot section): one
 //! circle plus button + search icon on top, then pinned bots, all bots,
@@ -516,12 +516,418 @@ fn fixed_scroll_middle(key: String, inner: El) -> El {
         .child(inner)
 }
 
-/// Branch-1 overflow-menu item (SB6, account-menu anatomy): a 16px glyph
-/// slot + 13px label row, hover raised one step, press 0.97. Rows are
-/// separated by hairlines in the card (see `fixed_open_strip`).
-fn fixed_menu_item(prefix: &str, label: &str, glyph: &str, page: Option<Page>) -> El {
+/// SB14 drawn-shape icon family: every icon is `el()` shapes (bars,
+/// rings, rotated rects) in a fixed 16x16 slot, one colour per icon,
+/// `TEXT3` at rest / `TEXT` when its row is selected. No text glyphs.
+#[derive(Clone, Copy)]
+enum FixedIcon {
+    Memory,
+    Skills,
+    Mcp,
+    Jobs,
+    Secrets,
+    Settings,
+    Persona,
+    Search,
+    Plus,
+    Overflow,
+    Chevron,
+    ArrowUp,
+}
+
+fn fi_bar(key: &str, x: f32, y: f32, w: f32, h: f32, r: f32, angle: f32, colour: &str) -> El {
+    el().key(key.to_string())
+        .absolute(x, y)
+        .size(w, h)
+        .radius(r)
+        .fill(c(colour))
+        .rotate(angle)
+}
+
+fn fi_ring(key: &str, x: f32, y: f32, size: f32, colour: &str) -> El {
+    el().key(key.to_string())
+        .absolute(x, y)
+        .size(size, size)
+        .radius(size / 2.0)
+        .border(2.0, c(colour))
+}
+
+fn fixed_icon(kind: FixedIcon, key: &str, colour: &str) -> El {
+    let mut s = el().key(key.to_string()).size(16.0, 16.0).shrink();
+    match kind {
+        // Memory: three stacked layers, slight x-offset reads as sheets.
+        FixedIcon::Memory => {
+            s = s
+                .child(fi_bar(
+                    &format!("{key}-l1"),
+                    2.0,
+                    3.0,
+                    12.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-l2"),
+                    3.0,
+                    7.0,
+                    12.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-l3"),
+                    2.0,
+                    11.0,
+                    12.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ));
+        }
+        // Skills: star badge — upright square over a 45°-rotated square,
+        // squares large + corners sharp enough that the 8 points read.
+        FixedIcon::Skills => {
+            s = s
+                .child(fi_bar(
+                    &format!("{key}-dia"),
+                    2.5,
+                    2.5,
+                    11.0,
+                    11.0,
+                    0.6,
+                    std::f32::consts::FRAC_PI_4,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-sq"),
+                    2.5,
+                    2.5,
+                    11.0,
+                    11.0,
+                    0.6,
+                    0.0,
+                    colour,
+                ));
+        }
+        // MCP servers: plug — two prongs, body, centred cable.
+        FixedIcon::Mcp => {
+            s = s
+                .child(fi_bar(
+                    &format!("{key}-p1"),
+                    4.0,
+                    1.0,
+                    2.0,
+                    4.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-p2"),
+                    10.0,
+                    1.0,
+                    2.0,
+                    4.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-body"),
+                    2.0,
+                    5.0,
+                    12.0,
+                    7.0,
+                    2.0,
+                    0.0,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-cable"),
+                    7.0,
+                    12.0,
+                    2.0,
+                    4.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ));
+        }
+        // Jobs & Runs: clock — ring, hands up + right from the centre.
+        FixedIcon::Jobs => {
+            s = s
+                .child(fi_ring(&format!("{key}-ring"), 1.5, 1.5, 13.0, colour))
+                .child(fi_bar(
+                    &format!("{key}-hup"),
+                    7.0,
+                    3.0,
+                    2.0,
+                    5.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-hright"),
+                    8.0,
+                    7.0,
+                    4.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ));
+        }
+        // Secrets: key — ring bow, shaft, one tooth down at the end.
+        FixedIcon::Secrets => {
+            s = s
+                .child(fi_ring(&format!("{key}-bow"), 1.0, 4.5, 7.0, colour))
+                .child(fi_bar(
+                    &format!("{key}-shaft"),
+                    7.0,
+                    7.0,
+                    8.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-tooth"),
+                    12.0,
+                    8.0,
+                    2.0,
+                    4.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ));
+        }
+        // Settings: gear — a solid disc with eight short, chunky teeth
+        // protruding past its edge (long thin teeth read as an asterisk).
+        FixedIcon::Settings => {
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                let cx = 8.0 + 5.25 * a.sin();
+                let cy = 8.0 - 5.25 * a.cos();
+                s = s.child(fi_bar(
+                    &format!("{key}-tooth{k}"),
+                    cx - 1.75,
+                    cy - 2.25,
+                    3.5,
+                    4.5,
+                    0.8,
+                    a,
+                    colour,
+                ));
+            }
+            s = s.child(fi_bar(
+                &format!("{key}-disc"),
+                2.5,
+                2.5,
+                11.0,
+                11.0,
+                5.5,
+                0.0,
+                colour,
+            ));
+        }
+        // Persona (menu): head circle + shoulders bar.
+        FixedIcon::Persona => {
+            s = s
+                .child(fi_bar(
+                    &format!("{key}-head"),
+                    5.0,
+                    1.0,
+                    6.0,
+                    6.0,
+                    3.0,
+                    0.0,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-shoulders"),
+                    2.0,
+                    10.0,
+                    12.0,
+                    3.0,
+                    1.5,
+                    0.0,
+                    colour,
+                ));
+        }
+        // Search: magnifier — ring + diagonal handle at bottom-right.
+        FixedIcon::Search => {
+            s = s
+                .child(fi_ring(&format!("{key}-lens"), 1.0, 1.0, 9.0, colour))
+                .child(fi_bar(
+                    &format!("{key}-handle"),
+                    10.0,
+                    8.0,
+                    2.0,
+                    6.0,
+                    1.0,
+                    -std::f32::consts::FRAC_PI_4,
+                    colour,
+                ));
+        }
+        // New chat plus: two centred bars (the scene's only plus).
+        FixedIcon::Plus => {
+            s = s
+                .child(fi_bar(
+                    &format!("{key}-h"),
+                    2.0,
+                    7.0,
+                    12.0,
+                    2.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-v"),
+                    7.0,
+                    2.0,
+                    2.0,
+                    12.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ));
+        }
+        // Overflow: three dots in a row.
+        FixedIcon::Overflow => {
+            s = s
+                .child(fi_bar(
+                    &format!("{key}-d1"),
+                    2.5,
+                    6.5,
+                    3.0,
+                    3.0,
+                    1.5,
+                    0.0,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-d2"),
+                    6.5,
+                    6.5,
+                    3.0,
+                    3.0,
+                    1.5,
+                    0.0,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-d3"),
+                    10.5,
+                    6.5,
+                    3.0,
+                    3.0,
+                    1.5,
+                    0.0,
+                    colour,
+                ));
+        }
+        // Chevron right: two bars rotated ±45° meeting at a point.
+        FixedIcon::Chevron => {
+            s = s
+                .child(fi_bar(
+                    &format!("{key}-up"),
+                    4.5,
+                    2.0,
+                    2.0,
+                    7.0,
+                    1.0,
+                    -std::f32::consts::FRAC_PI_4,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-lo"),
+                    4.5,
+                    7.0,
+                    2.0,
+                    7.0,
+                    1.0,
+                    std::f32::consts::FRAC_PI_4,
+                    colour,
+                ));
+        }
+        // Composer send arrow: stem + two head bars meeting at the top.
+        FixedIcon::ArrowUp => {
+            s = s
+                .child(fi_bar(
+                    &format!("{key}-stem"),
+                    7.0,
+                    5.0,
+                    2.0,
+                    9.0,
+                    1.0,
+                    0.0,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-hl"),
+                    4.5,
+                    2.5,
+                    2.0,
+                    6.0,
+                    1.0,
+                    std::f32::consts::FRAC_PI_4,
+                    colour,
+                ))
+                .child(fi_bar(
+                    &format!("{key}-hr"),
+                    9.5,
+                    2.5,
+                    2.0,
+                    6.0,
+                    1.0,
+                    -std::f32::consts::FRAC_PI_4,
+                    colour,
+                ));
+        }
+    }
+    s
+}
+
+/// Chat-row delete ×: two 10x2 bars rotated ±45° in a 24px slot (SB14).
+fn fixed_delete_icon(key: &str, colour: &str) -> El {
+    el().key(key.to_string())
+        .size(24.0, 24.0)
+        .shrink()
+        .child(fi_bar(
+            &format!("{key}-a"),
+            7.0,
+            11.0,
+            10.0,
+            2.0,
+            1.0,
+            std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+        .child(fi_bar(
+            &format!("{key}-b"),
+            7.0,
+            11.0,
+            10.0,
+            2.0,
+            1.0,
+            -std::f32::consts::FRAC_PI_4,
+            colour,
+        ))
+}
+
+/// Branch-1 overflow-menu item (SB6, account-menu anatomy): a fixed
+/// 16px drawn-icon slot + 13px label (8px gap), hover raised one step,
+/// press 0.97. Rows are separated by hairlines in the card.
+fn fixed_menu_item(prefix: &str, label: &str, icon: FixedIcon, page: Option<Page>) -> El {
     let key = format!("{prefix}-overflow-{label}");
-    let glyph = glyph.to_string();
     let mut item = el()
         .key(key)
         .role("button")
@@ -535,13 +941,11 @@ fn fixed_menu_item(prefix: &str, label: &str, glyph: &str, page: Option<Page>) -
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
-        .child(
-            el().key(format!("{prefix}-menu-glyph-{label}"))
-                .size(16.0, 16.0)
-                .center()
-                .shrink()
-                .child(text(glyph).font(body(14.0, 400.0)).color(c(TEXT3))),
-        )
+        .child(fixed_icon(
+            icon,
+            &format!("{prefix}-menu-icon-{label}"),
+            TEXT3,
+        ))
         .child(
             text(label.to_string())
                 .ml(8.0)
@@ -561,9 +965,9 @@ fn fixed_menu_item(prefix: &str, label: &str, glyph: &str, page: Option<Page>) -
     item
 }
 
-/// Branch-1 search button (SB2): the `⌕` glyph centred at 18px in a 36px
-/// neutral circle (`SURFACE2` fill, `BORDER2` hairline) beside the pill —
-/// no plus glyph here.
+/// Branch-1 search button (SB2/SB14): a drawn magnifier (16px slot) in a
+/// 36px neutral circle (`SURFACE2` fill, `BORDER2` hairline) beside the
+/// pill — no plus here.
 fn fixed_search_btn(key: &str) -> El {
     el().key(key.to_string())
         .role("button")
@@ -583,121 +987,34 @@ fn fixed_search_btn(key: &str) -> El {
                 st.search.clear();
             }
         })
-        .child(
-            text(SEARCH_GLYPH.to_string())
-                .font(body(18.0, 400.0))
-                .color(c(TEXT2)),
-        )
+        .child(fixed_icon(FixedIcon::Search, "fixed-search-icon", TEXT2))
 }
 
-/// Blob avatar in the current app's spirit: the bot's rounded shape in
-/// its own accent colour with the two dark eyes. The accent is used
-/// exactly as stored (`ACCENTS[bot.accent]`) — no remapping, so a blue
-/// wot wears blue.
-fn blob_avatar_fixed(key: String, accent_idx: usize, shape_idx: usize, size: f32) -> El {
-    let idx = accent_idx % ACCENTS.len();
-    let (light, base) = ACCENTS[idx];
-    let eye_w = (size * 0.1).max(3.0);
-    let eye_h = (size * 0.18).max(5.0);
-    let eyes = row()
-        .key(format!("{key}-eyes"))
-        .gap(4.0)
-        .center()
-        .child(
-            el().key(format!("{key}-eye-l"))
-                .w(eye_w)
-                .h(eye_h)
-                .radius(eye_w / 2.0)
-                .fill(c(APP_BG))
-                .shrink(),
-        )
-        .child(
-            el().key(format!("{key}-eye-r"))
-                .w(eye_w)
-                .h(eye_h)
-                .radius(eye_w / 2.0)
-                .fill(c(APP_BG))
-                .shrink(),
-        );
-    let blob = el()
-        .key(key)
-        .size(size, size)
-        .center()
-        .gradient(c(light), c(base))
-        .shrink()
-        .child(eyes);
-    match shape_idx % 6 {
-        1 => blob.radius(size * 0.28).rotate(-0.21),
-        3 => blob.radius(size * 0.24).rotate(std::f32::consts::FRAC_PI_4),
-        4 => blob.w(size * 0.52).h(size * 0.88).radius(size * 0.26),
-        _ => blob.radius(size / 2.0),
-    }
-}
-
-/// Today's bot tile (first three bots), same size and density.
-fn fixed_tile(
-    key: String,
-    name: &str,
-    accent: usize,
-    shape: usize,
-    selected: bool,
-    idx: usize,
-) -> El {
-    let mut t = el()
-        .key(key)
+/// Uniform wot row (SB11/SB17): every bot is the same h44 row with the
+/// real `avatar()` face at 28px (breathing/blink loops from main.rs, its
+/// own ACCENTS entry exactly as stored), name + one-line preview + status
+/// dot. Selected = neutral `SURFACE2` fill only — colour stays in the face.
+fn fixed_bot_row(idx: usize, bot: &Bot, selected: bool) -> El {
+    let name = prettify(&bot.id);
+    let running = bot.status == "running";
+    let mut r = el()
+        .key(format!("fixed-bot-row-{idx}"))
         .role("button")
-        .label(name.to_string())
-        .grow(1.0)
-        .h(60.0)
-        .center()
-        .radius(18.0)
+        .label(name.clone())
+        .w_full()
+        .h(44.0)
+        .px(10.0)
+        .radius(10.0)
+        .center_y()
         .hover_fill(c(SURFACE))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .on_press(|_st: &mut State| {});
     if selected {
-        // Selection ring in this wot's OWN accent (identity lives here).
-        t = t
-            .fill(c(SURFACE2))
-            .border(2.0, c(ACCENTS[accent % ACCENTS.len()].0));
+        r = r.fill(c(SURFACE2));
     }
-    t.child(blob_avatar_fixed(
-        format!("fixed-tile-face-{idx}"),
-        accent,
-        shape,
-        40.0,
-    ))
-}
-
-/// Today's two-line bot row: blob, name, preview, status dot.
-fn fixed_bot_row(
-    idx: usize,
-    name: &str,
-    preview: &str,
-    accent: usize,
-    shape: usize,
-    running: bool,
-) -> El {
-    el().key(format!("fixed-bot-row-{idx}"))
-        .role("button")
-        .label(name.to_string())
-        .w_full()
-        .h(48.0)
-        .px(10.0)
-        .radius(12.0)
-        .center_y()
-        .hover_fill(c(SURFACE))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP)
-        .on_press(|_st: &mut State| {})
-        .child(blob_avatar_fixed(
-            format!("fixed-bot-face-{idx}"),
-            accent,
-            shape,
-            34.0,
-        ))
+    r.child(avatar(bot, 28.0, idx, running))
         .child(
             col()
                 .key(format!("fixed-bot-text-{idx}"))
@@ -705,14 +1022,9 @@ fn fixed_bot_row(
                 .shrink()
                 .min_w(0.0)
                 .ml(10.0)
+                .child(text(name).font(body(14.0, 600.0)).color(c(TEXT)).truncate())
                 .child(
-                    text(name.to_string())
-                        .font(body(14.0, 600.0))
-                        .color(c(TEXT))
-                        .truncate(),
-                )
-                .child(
-                    text(preview.to_string())
+                    text(bot.preview.clone())
                         .font(body(13.0, 400.0))
                         .color(c(TEXT3))
                         .truncate(),
@@ -724,7 +1036,7 @@ fn fixed_bot_row(
                 .radius(4.0)
                 // Running = this wot's own accent (data); idle stays neutral.
                 .fill(if running {
-                    c(ACCENTS[accent % ACCENTS.len()].0)
+                    c(ACCENTS[bot.accent % ACCENTS.len()].0)
                 } else {
                     c(BORDER3)
                 })
@@ -778,36 +1090,51 @@ fn fixed_chat_row(idx: usize, title: &str, tag: &str, selected: bool) -> El {
                 .shrink(),
         );
     if selected {
-        // Delete as a real 24px hit target (was a bare 10px glyph).
-        r = r.child(
-            el().key(format!("fixed-chat-delete-{idx}"))
-                .role("button")
-                .label("Delete chat".to_string())
-                .size(24.0, 24.0)
-                .ml(4.0)
-                .center()
-                .radius(12.0)
-                .hover_fill(c(BUBBLE_BOT))
-                .press_scale(0.97)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .on_press(|_st: &mut State| {})
-                .shrink()
-                .child(
-                    text("\u{2715}".to_string())
-                        .font(body(12.0, 500.0))
-                        .color(c(TEXT3)),
-                ),
-        );
+        // SB16: delete is out of flow — an absolutely positioned 24px
+        // overlay at the row's right edge (shown here on the selected /
+        // focused row; hover/focus reveals it in the real app), over a
+        // 28px spacer so it never covers the pinned @tag. Title + tag
+        // keep the flex width; the × is drawn bars (SB14), no glyph.
+        r = r
+            .child(
+                el().key(format!("fixed-chat-delete-space-{idx}"))
+                    .w(28.0)
+                    .shrink(),
+            )
+            .child(
+                el().key(format!("fixed-chat-delete-{idx}"))
+                    .role("button")
+                    .label("Delete chat".to_string())
+                    .absolute(198.0, 5.0)
+                    .size(24.0, 24.0)
+                    .center()
+                    .radius(12.0)
+                    .hover_fill(c(BUBBLE_BOT))
+                    .press_scale(0.97)
+                    .token_press_motion(motion::INSTANT, motion::SNAP)
+                    .motion(motion::SNAP)
+                    .on_press(|_st: &mut State| {})
+                    .shrink()
+                    .child(fixed_delete_icon(
+                        &format!("fixed-chat-delete-icon-{idx}"),
+                        TEXT3,
+                    )),
+            );
     }
     r
 }
 
-/// Today's nav row, dot included, with a neutral selected surface. The
-/// leading dot is the honest existing glyph for these rows (no fake gear
-/// icon asset exists in this app); `chevron` adds the reference-style
-/// trailing chevron where a row opens something (Settings, SB5/SB8).
-fn fixed_nav_row(key: String, label: &str, page: Page, active: bool, chevron: bool) -> El {
+/// Nav row (SB14): a drawn-shape icon in a fixed 16px slot (`TEXT3` at
+/// rest, `TEXT` when active), 8px gap to the label, neutral selected
+/// surface. `chevron` adds a drawn trailing chevron (Settings, SB5/SB8).
+fn fixed_nav_row(
+    key: String,
+    label: &str,
+    icon: FixedIcon,
+    page: Page,
+    active: bool,
+    chevron: bool,
+) -> El {
     let mut r = el()
         .key(key)
         .role("button")
@@ -828,16 +1155,14 @@ fn fixed_nav_row(key: String, label: &str, page: Page, active: bool, chevron: bo
         r = r.fill(c(SURFACE2));
     }
     r = r
-        .child(
-            el().key(format!("fixed-nav-dot-{label}"))
-                .size(7.0, 7.0)
-                .radius(3.5)
-                .fill(if active { c(TEXT2) } else { c(BORDER3) })
-                .shrink(),
-        )
+        .child(fixed_icon(
+            icon,
+            &format!("fixed-nav-icon-{label}"),
+            if active { TEXT } else { TEXT3 },
+        ))
         .child(
             text(label.to_string())
-                .ml(9.0)
+                .ml(8.0)
                 .font(body(13.0, if active { 600.0 } else { 500.0 }))
                 .color(if active { c(TEXT) } else { c(TEXT2) })
                 .grow(1.0)
@@ -846,43 +1171,31 @@ fn fixed_nav_row(key: String, label: &str, page: Page, active: bool, chevron: bo
                 .truncate(),
         );
     if chevron {
-        r = r.child(
-            text("\u{203a}".to_string())
-                .ml(8.0)
-                .font(body(14.0, 400.0))
-                .color(c(TEXT3))
-                .shrink(),
-        );
+        r = r.child(fixed_icon(
+            FixedIcon::Chevron,
+            &format!("fixed-nav-chevron-{label}"),
+            TEXT3,
+        ));
     }
     r
 }
 
 fn sidebar_current_fixed(s: &State) -> El {
-    // Bot data from the State, in today's order: the first three bots
-    // as the tile row, the rest as two-line bot rows below it.
-    let mut bot_data: Vec<(String, String, usize, usize, bool)> = Vec::new();
-    for b in &s.bots {
-        bot_data.push((
-            prettify(&b.id),
-            b.preview.clone(),
-            b.accent,
-            b.shape as usize,
-            b.status == "running",
-        ));
-    }
+    // Bot data from the State, in today's order. SB11: no tile row —
+    // every bot is one uniform h44 row (see `fixed_bot_row`).
+    let mut bot_data: Vec<Bot> = s.bots.clone();
     if bot_data.is_empty() {
-        for (i, (id, preview)) in FIXED_FALLBACK_BOTS.iter().enumerate() {
-            bot_data.push((
-                prettify(id),
-                preview.to_string(),
-                i,
-                match i {
-                    1 => 1,
-                    3 => 4,
-                    _ => 0,
-                },
-                false,
-            ));
+        for (id, preview) in FIXED_FALLBACK_BOTS.iter() {
+            let (accent, shape) = appearance(id);
+            bot_data.push(Bot {
+                id: (*id).to_string(),
+                preview: (*preview).to_string(),
+                status: "idle".to_string(),
+                is_default: *id == "launch-bot",
+                accent,
+                shape,
+                agents_md: String::new(),
+            });
         }
     }
 
@@ -977,32 +1290,38 @@ fn sidebar_current_fixed(s: &State) -> El {
                 .motion(motion::SNAP)
                 .on_press(|_st: &mut State| {})
                 .shrink()
-                .child(
-                    text("\u{203a}".to_string())
-                        .font(body(15.0, 400.0))
-                        .color(c(TEXT2)),
-                ),
+                .child(fixed_icon(FixedIcon::Chevron, "fixed-user-chevron", TEXT2)),
         );
-    // SB8 daemon-down banner: calm, pinned inside the solid footer just
-    // below its top hairline, with a neutral Retry pill — never a subtitle.
-    // Solid pinned block (SB1): hairline on its top edge, banner (when
-    // offline) inside it below the hairline, then Settings + user rows.
+    // SB12/OQ6 daemon banner: it stays in the pinned footer below its
+    // hairline and above Settings, but gets banner anatomy — a visible
+    // line-2 (`BORDER2`) hairline above it and a raised rounded box
+    // (`SURFACE2` fill, `BORDER2` border, py8) — so it can never be read
+    // as a scrolling chat row. Solid pinned block (SB1): painted after
+    // the scroller, so it never scrolls and nothing bleeds behind it.
     let mut footer = col()
         .key("fixed-footer")
         .w_full()
         .fill(c(SIDEBAR_BG))
         .shrink()
         .pb(6.0)
-        .child(hairline("fixed-bottom-hairline".into()));
+        .child(
+            el().key("fixed-bottom-hairline")
+                .w_full()
+                .h(1.0)
+                .fill(c(BORDER2)),
+        );
     if offline {
         footer = footer.child(
             row()
                 .key("fixed-offline-banner")
                 .w_full()
-                .h(26.0)
-                .mt(4.0)
-                .mb(4.0)
+                .mt(8.0)
+                .mb(2.0)
                 .px(10.0)
+                .py(8.0)
+                .radius(10.0)
+                .fill(c(SURFACE2))
+                .border(1.0, c(BORDER2))
                 .center_y()
                 .child(
                     el().key("fixed-offline-dot")
@@ -1051,11 +1370,12 @@ fn sidebar_current_fixed(s: &State) -> El {
             fixed_nav_row(
                 "fixed-settings".into(),
                 "Settings",
+                FixedIcon::Settings,
                 Page::Settings,
                 s.page == Page::Settings,
                 true,
             )
-            .mt(6.0),
+            .mt(8.0),
         )
         .child(user_row);
 
@@ -1105,30 +1425,11 @@ fn sidebar_current_fixed(s: &State) -> El {
                     ),
             ),
     );
-    if !bot_data.is_empty() {
-        let mut tiles = row().key("fixed-tiles").w_full().gap(8.0).mt(6.0);
-        for (i, (name, _, accent, shape, _)) in bot_data.iter().take(3).enumerate() {
-            tiles = tiles.child(fixed_tile(
-                format!("fixed-tile-{i}"),
-                name,
-                *accent,
-                *shape,
-                i == 0,
-                i,
-            ));
-        }
-        middle = middle.child(tiles);
-    }
+    // SB11: no tile row — every bot is the same uniform h44 row, first
+    // (the current chat's wot) selected with a neutral fill only.
     let mut bot_list = col().key("fixed-bot-list").w_full().mt(6.0).gap(2.0);
-    for (i, (name, preview, accent, shape, running)) in bot_data.iter().skip(3).enumerate() {
-        bot_list = bot_list.child(fixed_bot_row(
-            i + 3,
-            name,
-            preview,
-            *accent,
-            *shape,
-            *running,
-        ));
+    for (i, bot) in bot_data.iter().enumerate() {
+        bot_list = bot_list.child(fixed_bot_row(i, bot, i == 0));
     }
     middle = middle.child(bot_list);
     middle = middle.child(fixed_section_label("fixed-chats-label".into(), "Chats"));
@@ -1144,6 +1445,7 @@ fn sidebar_current_fixed(s: &State) -> El {
     middle = middle.child(fixed_nav_row(
         "fixed-nav-memory".into(),
         "Memory",
+        FixedIcon::Memory,
         Page::Memory,
         s.page == Page::Memory,
         false,
@@ -1151,6 +1453,7 @@ fn sidebar_current_fixed(s: &State) -> El {
     middle = middle.child(fixed_nav_row(
         "fixed-nav-skills".into(),
         "Skills",
+        FixedIcon::Skills,
         Page::Skills,
         s.page == Page::Skills,
         false,
@@ -1158,6 +1461,7 @@ fn sidebar_current_fixed(s: &State) -> El {
     middle = middle.child(fixed_nav_row(
         "fixed-nav-mcp".into(),
         "MCP servers",
+        FixedIcon::Mcp,
         Page::Mcp,
         s.page == Page::Mcp,
         false,
@@ -1168,7 +1472,8 @@ fn sidebar_current_fixed(s: &State) -> El {
     ));
     middle = middle.child(fixed_nav_row(
         "fixed-nav-jobs".into(),
-        "Jobs",
+        "Jobs & Runs",
+        FixedIcon::Jobs,
         Page::Jobs,
         s.page == Page::Jobs,
         false,
@@ -1176,6 +1481,7 @@ fn sidebar_current_fixed(s: &State) -> El {
     middle = middle.child(fixed_nav_row(
         "fixed-nav-secrets".into(),
         "Secrets",
+        FixedIcon::Secrets,
         Page::Secrets,
         s.page == Page::Secrets,
         false,
@@ -1190,11 +1496,11 @@ fn sidebar_current_fixed(s: &State) -> El {
         .pt(12.0)
         .px(14.0)
         .pb(0.0)
-        // Fixed top block (SB2): traffic-light space totalling ~52px at the
-        // left top (pt12 + 40 spacer, as in the current app), then the one
-        // neutral raised pill + search circle. The pill's plus is the only
-        // plus glyph in the scene.
-        .child(el().key("fixed-traffic-space").h(40.0).w_full())
+        // Fixed top block (SB2/SB13): traffic-light space totalling 32px
+        // at the left top (pt12 + 20 spacer), then the one neutral raised
+        // pill + search circle. The pill's drawn plus bars are the only
+        // plus in the scene.
+        .child(el().key("fixed-traffic-space").h(20.0).w_full())
         .child(
             row()
                 .key("fixed-top-row")
@@ -1210,17 +1516,13 @@ fn sidebar_current_fixed(s: &State) -> El {
                         .center()
                         .radius(18.0)
                         // Neutral raised inverse pill (identity §3.6/SB3):
-                        // TEXT fill, APP_BG glyph+label, 8px glyph gap.
+                        // TEXT fill, APP_BG drawn-plus+label, 8px gap.
                         .fill(c(TEXT))
                         .press_scale(0.97)
                         .token_press_motion(motion::INSTANT, motion::SNAP)
                         .motion(motion::SNAP)
                         .on_press(|st: &mut State| new_chat(st))
-                        .child(
-                            text(PLUS.to_string())
-                                .font(body(16.0, 600.0))
-                                .color(c(APP_BG)),
-                        )
+                        .child(fixed_icon(FixedIcon::Plus, "fixed-new-chat-plus", APP_BG))
                         .child(
                             text("New chat".to_string())
                                 .ml(8.0)
@@ -1239,8 +1541,8 @@ fn sidebar_current_fixed(s: &State) -> El {
 }
 
 /// Chat header with no pills: the wot's blob avatar, name + status, and
-/// the single trailing overflow button. Used closed (main frame) and with
-/// the menu open (strip frame) so both frames read as the same header.
+/// the single trailing overflow button (drawn `…` bars, SB14). Main frame
+/// only — the specimen box below uses compact single-line bars instead.
 fn fixed_header(s: &State, prefix: &str, height: f32) -> El {
     let bot_id = s.display_bot();
     let bot_name = prettify(&bot_id);
@@ -1305,18 +1607,30 @@ fn fixed_header(s: &State, prefix: &str, height: f32) -> El {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .shrink()
-                .child(
-                    text("\u{2026}".to_string())
-                        .font(body(15.0, 600.0))
-                        .color(c(TEXT2)),
-                ),
+                .child(fixed_icon(
+                    FixedIcon::Overflow,
+                    &format!("{prefix}-overflow-icon"),
+                    TEXT2,
+                )),
         )
 }
 
-/// Main frame chat pane: header closed ("…" only, no menu, no pills)
+/// Main frame chat pane: header closed (drawn `…` only, no menu, no pills)
 /// and a composer whose only trailing control is the send slot.
 fn fixed_chat_pane(s: &State) -> El {
-    let bot_name = prettify(&s.display_bot());
+    let bot_id = s.display_bot();
+    let bot_name = prettify(&bot_id);
+    // SB19: a real empty-chat specimen — wot face + name + guidance in
+    // words, focused composer below — never a bare placeholder line.
+    let empty_face = match s.bots.iter().find(|b| b.id == bot_id) {
+        Some(bot) => avatar(bot, 44.0, 0, false),
+        None => el()
+            .key("fixed-empty-face-fallback")
+            .size(44.0, 44.0)
+            .radius(22.0)
+            .fill(c(SURFACE2))
+            .shrink(),
+    };
     col()
         .key("fixed-chat-pane")
         .grow(1.0)
@@ -1333,15 +1647,42 @@ fn fixed_chat_pane(s: &State) -> El {
                 .grow(1.0)
                 .shrink()
                 .px(24.0)
-                .pt(24.0)
+                .pt(48.0)
                 .child(
-                    text(format!("Chat with {bot_name}"))
-                        .font(body(15.0, 500.0))
-                        .color(c(TEXT3))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate(),
+                    col()
+                        .key("fixed-empty-state")
+                        .w_full()
+                        .child(
+                            row()
+                                .key("fixed-empty-face-row")
+                                .w_full()
+                                .center()
+                                .child(empty_face),
+                        )
+                        .child(
+                            row()
+                                .key("fixed-empty-name-row")
+                                .w_full()
+                                .mt(12.0)
+                                .center()
+                                .child(
+                                    text(bot_name.clone())
+                                        .font(body(15.0, 600.0))
+                                        .color(c(TEXT)),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key("fixed-empty-guide-row")
+                                .w_full()
+                                .mt(4.0)
+                                .center()
+                                .child(
+                                    text(format!("Message {bot_name} to start"))
+                                        .font(body(13.0, 400.0))
+                                        .color(c(TEXT3)),
+                                ),
+                        ),
                 ),
         )
         .child(
@@ -1370,13 +1711,17 @@ fn fixed_chat_pane(s: &State) -> El {
                                 .truncate(),
                         )
                         .child(
+                            // SB18: the shared 36px send slot token (white
+                            // TEXT fill when a draft is present, drawn
+                            // arrow); this empty draft shows its disabled
+                            // specimen — dimmed fill, muted arrow.
                             el().key("fixed-composer-send")
                                 .role("button")
                                 .label("Send".to_string())
-                                .size(32.0, 32.0)
+                                .size(36.0, 36.0)
                                 .ml(8.0)
                                 .center()
-                                .radius(16.0)
+                                .radius(18.0)
                                 .fill(c(SURFACE2))
                                 .border(1.0, c(BORDER2))
                                 .hover_fill(c(BUBBLE_BOT))
@@ -1384,63 +1729,161 @@ fn fixed_chat_pane(s: &State) -> El {
                                 .token_press_motion(motion::INSTANT, motion::SNAP)
                                 .motion(motion::SNAP)
                                 .shrink()
-                                .child(
-                                    text("\u{2191}".to_string())
-                                        .font(body(15.0, 600.0))
-                                        .color(c(TEXT2)),
-                                ),
+                                .child(fixed_icon(
+                                    FixedIcon::ArrowUp,
+                                    "fixed-composer-send-icon",
+                                    TEXT3,
+                                )),
                         ),
                 ),
         )
 }
 
-/// Second smaller frame strip: the same header with the overflow menu
-/// open, listing where the old header pills went.
-fn fixed_open_strip(s: &State) -> El {
-    // SB6 account-menu anatomy at small scale: w220 rounded card, glyph +
-    // label rows, hairline between items, anchored right under the `…`
-    // button (8px below the header row, right edge aligned to it).
-    let items: [(&str, &str, Option<Page>); 4] = [
-        ("Memory", "\u{2630}", Some(Page::Memory)),
-        ("Skills", "\u{2726}", Some(Page::Skills)),
-        ("MCP servers", "\u{2b22}", Some(Page::Mcp)),
-        ("Persona", "\u{25ce}", None),
+/// Compact single-line specimen header bar: small face, the wot's name
+/// once, one trailing overflow button. `open` highlights the button so
+/// the second bar reads as the pressed state behind the menu card.
+fn fixed_specimen_bar(s: &State, prefix: &str, open: bool) -> El {
+    let bot_id = s.display_bot();
+    let bot_name = prettify(&bot_id);
+    let status = s
+        .cur()
+        .map(|x| x.status.clone())
+        .filter(|x| !x.is_empty())
+        .unwrap_or_else(|| "idle".into());
+    let face = match s.bots.iter().find(|b| b.id == bot_id) {
+        Some(bot) => avatar(bot, 22.0, 0, status == "running"),
+        None => el()
+            .key(format!("{prefix}-face-fallback"))
+            .size(22.0, 22.0)
+            .radius(11.0)
+            .fill(c(SURFACE2))
+            .shrink(),
+    };
+    row()
+        .key(format!("{prefix}-bar"))
+        .w_full()
+        .h(44.0)
+        .px(16.0)
+        .gap(10.0)
+        .center_y()
+        .child(face)
+        .child(
+            text(bot_name)
+                .font(body(13.5, 600.0))
+                .color(c(TEXT))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            el().key(format!("{prefix}-overflow-btn"))
+                .role("button")
+                .label("More actions for this wot".to_string())
+                .size(28.0, 28.0)
+                .center()
+                .radius(14.0)
+                .fill(if open { c(SURFACE2) } else { c(SURFACE) })
+                .border(1.0, c(if open { BORDER3 } else { BORDER2 }))
+                .hover_fill(c(SURFACE2))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .shrink()
+                .child(fixed_icon(
+                    FixedIcon::Overflow,
+                    &format!("{prefix}-overflow-icon"),
+                    TEXT2,
+                )),
+        )
+}
+
+/// Specimen box (round-4 redesign of the old open-menu strip): ONE
+/// bordered, rounded box that hugs its content — a tiny muted "Menu
+/// states" label (specimen furniture, not app chrome), then two compact
+/// header bars stacked (closed, then open with the menu card attached
+/// below it, right-aligned under its `…` button). No full second window,
+/// no name repeated as a fake window header, nothing bleeding at the
+/// bottom edge. Menu items reuse the SB14 drawn icons (Memory layers,
+/// Skills star badge, MCP plug, Persona) at the same 16px slot.
+fn fixed_specimen_box(s: &State) -> El {
+    // SB6 account-menu anatomy: w220 rounded raised card, drawn icon +
+    // label rows, hairline between items.
+    let items: [(&str, FixedIcon, Option<Page>); 4] = [
+        ("Memory", FixedIcon::Memory, Some(Page::Memory)),
+        ("Skills", FixedIcon::Skills, Some(Page::Skills)),
+        ("MCP servers", FixedIcon::Mcp, Some(Page::Mcp)),
+        ("Persona", FixedIcon::Persona, None),
     ];
     let mut menu = col()
-        .key("fixed-open-menu")
+        .key("fixed-specimen-menu")
         .w(220.0)
         .px(6.0)
         .py(6.0)
         .radius(12.0)
-        .fill(c(SURFACE))
+        .fill(c(SURFACE2))
         .border(1.0, c(BORDER2));
-    for (i, (label, glyph, page)) in items.iter().enumerate() {
+    for (i, (label, icon, page)) in items.iter().enumerate() {
         if i > 0 {
-            menu = menu.child(hairline(format!("fixed-open-menu-div-{i}")));
+            menu = menu.child(hairline(format!("fixed-specimen-menu-div-{i}")));
         }
-        menu = menu.child(fixed_menu_item("fixed-open", label, glyph, *page));
+        menu = menu.child(fixed_menu_item("fixed-specimen", label, *icon, *page));
     }
-    col()
-        .key("fixed-open-strip")
+    row()
+        .key("fixed-specimen-outer")
         .w_full()
-        .fill(c(APP_BG))
-        .child(hairline("fixed-strip-hairline".into()))
-        .child(fixed_header(s, "fixed-open", 44.0))
+        .px(16.0)
+        .mt(12.0)
+        .mb(16.0)
+        .shrink()
         .child(
-            row()
-                .key("fixed-open-menu-row")
-                .w_full()
-                .px(24.0)
-                .mt(6.0)
-                .pb(8.0)
-                .justify_end()
-                .child(menu),
+            col()
+                .key("fixed-specimen-box")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .radius(16.0)
+                .fill(c(SURFACE))
+                .border(1.0, c(BORDER2))
+                .child(
+                    text("Menu states".to_string())
+                        .key("fixed-specimen-label")
+                        .ml(16.0)
+                        .mt(12.0)
+                        .mb(2.0)
+                        .font(body(12.0, 600.0))
+                        .color(c(TEXT3)),
+                )
+                .child(
+                    col()
+                        .key("fixed-specimen-closed")
+                        .w_full()
+                        .child(fixed_specimen_bar(s, "fixed-closed", false)),
+                )
+                .child(hairline("fixed-specimen-bar-div".into()))
+                .child(
+                    col()
+                        .key("fixed-specimen-open-wrap")
+                        .w_full()
+                        .child(fixed_specimen_bar(s, "fixed-open", true))
+                        .child(
+                            row()
+                                .key("fixed-specimen-menu-row")
+                                .w_full()
+                                .px(16.0)
+                                .pt(8.0)
+                                .pb(8.0)
+                                .justify_end()
+                                .child(menu),
+                        ),
+                ),
         )
 }
 
 /// Branch 1 scene: main window frame (sidebar fixed in place, header
-/// menu closed) with the open-menu strip frame below it, so one snap
-/// proves both header states at once.
+/// menu closed) at full height, with the bordered specimen box below it
+/// (closed + open header bars), so one snap proves both header states
+/// without a duplicate window frame.
 fn current_sidebar_scene(s: &State) -> El {
     col()
         .key("variant-sidebar-fixed")
@@ -1458,7 +1901,7 @@ fn current_sidebar_scene(s: &State) -> El {
                 .child(el().key("fixed-divider").w(1.0).h_full().fill(c(BORDER)))
                 .child(fixed_chat_pane(s)),
         )
-        .child(fixed_open_strip(s))
+        .child(fixed_specimen_box(s))
 }
 
 fn sidebar_b(s: &State) -> El {
