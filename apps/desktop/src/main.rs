@@ -7336,6 +7336,52 @@ fn ensure_composer_skills(s: &mut State) {
     }
 }
 
+/// Earliest element hook for composer-popup navigation: kit runs
+/// `on_key_preview` on the focused element and its ancestors before
+/// the keymap, `on_key`, the default button and `on_input_key`
+/// (`runtime/input/keys.rs` `element_key_preview`), so an arrow-made
+/// popup selection cannot be pre-empted by any of those layers in
+/// the live window. Acts only while the popup is open: Down/Up move
+/// the selection, Enter accepts ONLY an existing selection (plain
+/// Enter with no selection falls through and still sends). Returning
+/// false leaves typing, caret movement, Tab/Esc and the panel and
+/// history handling in `composer_on_key` untouched.
+fn composer_preview_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if panel_is_open(s) {
+        return false;
+    }
+    let Some(open) = popup_open(s) else {
+        return false;
+    };
+    let n = open.items.len();
+    match &ev.key {
+        Key::Down if n > 0 => {
+            let next = match s.popup_sel.filter(|i| *i < n) {
+                None => 0,
+                Some(i) => (i + 1) % n,
+            };
+            s.popup_sel = Some(next);
+            true
+        }
+        Key::Up if n > 0 => {
+            let next = match s.popup_sel.filter(|i| *i < n) {
+                None => n - 1,
+                Some(i) => (i + n - 1) % n,
+            };
+            s.popup_sel = Some(next);
+            true
+        }
+        Key::Enter => match s.popup_sel.filter(|i| *i < n) {
+            Some(i) => {
+                accept_popup_item(s, open.items[i]);
+                true
+            }
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 /// Composer key interceptor (kit `text_input.on_key`): with the popup
 /// open, Up/Down move the selection, Enter accepts ONLY an
 /// arrow-made selection (plain Enter still sends via `on_submit`),
@@ -9312,7 +9358,12 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         // `on_input_key`, not `on_key`: generic `on_key` is skipped
         // while a text field has focus (kit `element_key` bails when a
         // field is focused), so the popup/typed-mention interception
-        // in `composer_on_key` must hang off the input itself.
+        // in `composer_on_key` must hang off the input itself. Popup
+        // arrow/Enter navigation also hangs off `on_key_preview`,
+        // the earliest element hook (it runs before the keymap, the
+        // default button and `on_input_key`), and only while the
+        // popup is open with a selection to move/accept.
+        .on_key_preview(composer_preview_key)
         .on_input_key(composer_on_key)
         .on_submit(send_current);
     // Focus expansion: unfocused the bar rests at 0.98 paint scale
@@ -12333,6 +12384,242 @@ mod tests {
         }
         assert_eq!(r.state.draft.text, "/usage", "keys reach the composer");
         assert!(popup_open(&r.state).is_some(), "next slash popup opens");
+    }
+
+    /// Focus the composer the way the pointer does, then drive keys
+    /// through the Runtime (not `composer_on_key` directly).
+    fn focus_composer_via_pointer(r: &mut Runtime<State>) {
+        r.frame(0.0);
+        let (x, y) = r.find("composer").expect("composer field");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.draft.focused, "pointer press focuses the composer");
+    }
+
+    fn composer_key(r: &mut Runtime<State>, key: Key) {
+        r.key(rune::KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+    }
+
+    fn composer_type(r: &mut Runtime<State>, text: &str) {
+        for ch in text.chars() {
+            composer_key(r, Key::Text(ch.to_string()));
+        }
+    }
+
+    fn user_item_count(r: &Runtime<State>) -> usize {
+        r.state
+            .cur()
+            .map(|ses| {
+                ses.items
+                    .iter()
+                    .filter(|i| matches!(i, Item::User { .. }))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn row_fill(r: &Runtime<State>, key: &str) -> Color {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("row {key} present"))
+            .fill
+    }
+
+    #[test]
+    fn slash_popup_arrows_then_enter_accepts_via_runtime_keys() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        let sent_before = user_item_count(&r);
+        composer_type(&mut r, "/mo");
+        assert_eq!(r.state.draft.text, "/mo");
+        assert!(popup_open(&r.state).is_some(), "slash popup open");
+        assert_eq!(r.state.popup_sel, None, "no selection before arrows");
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.popup_sel, Some(0), "first Down selects row 0");
+        composer_key(&mut r, Key::Down);
+        // `/mo` may match only one command in demo data; a second Down
+        // wraps/clamps within the open list, so assert a selection
+        // exists and Enter accepts it without sending.
+        let sel = r.state.popup_sel.expect("arrow selection made");
+        let open = popup_open(&r.state).expect("slash popup still open");
+        let item = open.items[sel];
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(
+            user_item_count(&r),
+            sent_before,
+            "Enter on a selection accepts, never sends"
+        );
+        match item {
+            PopupItem::Command(ci) if SLASH_COMMANDS[ci].name == "models" => {
+                assert!(
+                    r.state.expanded.contains(MODELS_PANEL_KEY),
+                    "models row opened its panel"
+                );
+                assert_eq!(r.state.draft.text, "", "trigger cleared");
+            }
+            PopupItem::Command(ci) => {
+                assert_eq!(
+                    r.state.draft.text,
+                    format!("/{} ", SLASH_COMMANDS[ci].name),
+                    "insert command accepted"
+                );
+            }
+            PopupItem::Skill(si) => {
+                assert_eq!(
+                    r.state.draft.text,
+                    format!("/{} ", r.state.library.skills.skills[si].name),
+                    "skill row accepted"
+                );
+            }
+            PopupItem::Bot(_) => panic!("slash popup holds no bot rows"),
+        }
+    }
+
+    #[test]
+    fn slash_popup_down_down_enter_selects_second_row_via_runtime_keys() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        let sent_before = user_item_count(&r);
+        composer_type(&mut r, "/");
+        assert!(popup_open(&r.state).is_some(), "slash popup open");
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.popup_sel, Some(0), "Down selects first command");
+        // The highlight fill tweens in (SNAP): let it land before reading it.
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            row_fill(&r, "slash-cmd/compact"),
+            c(SURFACE2),
+            "first row highlighted"
+        );
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.popup_sel, Some(1), "second Down selects models");
+        for _ in 0..90 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            row_fill(&r, "slash-cmd/models"),
+            c(SURFACE2),
+            "second row highlighted"
+        );
+        assert_ne!(
+            row_fill(&r, "slash-cmd/compact"),
+            c(SURFACE2),
+            "highlight moved off the first row"
+        );
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(user_item_count(&r), sent_before, "accept, do not send");
+        assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "Enter accepted the models row"
+        );
+        assert_eq!(r.state.draft.text, "", "trigger cleared by accept");
+    }
+
+    #[test]
+    fn slash_popup_up_then_enter_accepts_last_row_via_runtime_keys() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        let sent_before = user_item_count(&r);
+        composer_type(&mut r, "/");
+        assert!(popup_open(&r.state).is_some(), "slash popup open");
+        composer_key(&mut r, Key::Up);
+        let open = popup_open(&r.state).expect("slash popup still open");
+        let last = *open.items.last().expect("rows present");
+        assert_eq!(
+            r.state.popup_sel,
+            Some(open.items.len() - 1),
+            "Up with no selection lands on the last row"
+        );
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(user_item_count(&r), sent_before, "accept, do not send");
+        match last {
+            PopupItem::Command(ci) => match SLASH_COMMANDS[ci].action {
+                SlashAction::Recall => assert_eq!(
+                    r.state.draft.text, "amazing, what are people saying so far?",
+                    "/undo row recalled the last user message"
+                ),
+                SlashAction::Insert => assert_eq!(
+                    r.state.draft.text,
+                    format!("/{} ", SLASH_COMMANDS[ci].name),
+                    "insert command accepted"
+                ),
+                SlashAction::OpenModels => {
+                    assert!(r.state.expanded.contains(MODELS_PANEL_KEY));
+                }
+                SlashAction::OpenUsage => {
+                    assert!(r.state.expanded.contains(USAGE_PANEL_KEY));
+                }
+            },
+            PopupItem::Skill(si) => assert_eq!(
+                r.state.draft.text,
+                format!("/{} ", r.state.library.skills.skills[si].name),
+                "skill row accepted"
+            ),
+            PopupItem::Bot(_) => panic!("slash popup holds no bot rows"),
+        }
+    }
+
+    #[test]
+    fn mention_popup_arrows_then_enter_forms_pill_via_runtime_keys() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        let sent_before = user_item_count(&r);
+        composer_type(&mut r, "@da");
+        assert_eq!(r.state.draft.text, "@da");
+        assert!(popup_open(&r.state).is_some(), "mention popup open");
+        composer_key(&mut r, Key::Down);
+        assert_eq!(r.state.popup_sel, Some(0), "Down selects data-bot");
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(user_item_count(&r), sent_before, "accept, do not send");
+        assert_eq!(r.state.draft.text, "Data Bot ", "pill formed, no send");
+        let pills: Vec<(std::ops::Range<usize>, String)> = r
+            .state
+            .draft
+            .pills()
+            .map(|(rg, id)| (rg, id.to_string()))
+            .collect();
+        assert_eq!(pills, vec![(0..8, "data-bot".to_string())]);
+    }
+
+    #[test]
+    fn plain_enter_with_popup_open_but_no_selection_still_sends_via_runtime_keys() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        let sent_before = user_item_count(&r);
+        composer_type(&mut r, "/mo");
+        assert!(popup_open(&r.state).is_some(), "slash popup open");
+        assert_eq!(r.state.popup_sel, None, "no arrow selection");
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(
+            user_item_count(&r),
+            sent_before + 1,
+            "plain Enter still sends (existing design)"
+        );
+        assert!(r.state.draft.text.is_empty(), "draft cleared on send");
+        assert!(
+            !r.state.expanded.contains(MODELS_PANEL_KEY),
+            "no popup accept happened"
+        );
+    }
+
+    #[test]
+    fn enter_with_popup_closed_sends_via_runtime_keys() {
+        let mut r = rt();
+        focus_composer_via_pointer(&mut r);
+        composer_type(&mut r, "hello there");
+        assert!(popup_open(&r.state).is_none(), "no popup");
+        let sent_before = user_item_count(&r);
+        composer_key(&mut r, Key::Enter);
+        assert_eq!(user_item_count(&r), sent_before + 1, "Enter sends");
+        assert!(r.state.draft.text.is_empty(), "draft cleared on send");
     }
 
     #[test]
