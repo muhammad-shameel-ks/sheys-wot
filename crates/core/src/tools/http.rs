@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::{MAX_OUTPUT_BYTES, Risk, Tool, ToolCtx, ToolResult, bound, secrets_in_call};
 use crate::llm::ToolSpec;
-use crate::vault::host_allowed;
+use crate::vault::{Policy, host_allowed};
 
 pub struct HttpTool;
 
@@ -26,6 +26,35 @@ fn substitute(s: &str, values: &[(String, String)]) -> String {
         out = out.replace(&format!("{{{{secret:{name}}}}}"), v);
     }
     out
+}
+
+/// True for a loopback target: `localhost` or a loopback IP literal (`127.0.0.0/8`, `::1`).
+fn is_loopback_host(host: &str) -> bool {
+    if host == "localhost" {
+        return true;
+    }
+    match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(a)) => a.is_loopback(),
+        Ok(std::net::IpAddr::V6(a)) => a.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+/// The host-policy refusal for the first secret whose allowed hosts do not
+/// include `host` (an empty host list allows nowhere in this message).
+fn disallowed_secret_msg(policies: &[(String, Policy)], host: &str) -> String {
+    let (name, p) = policies
+        .iter()
+        .find(|(_, p)| !host_allowed(&p.hosts, host))
+        .unwrap_or(&policies[0]);
+    format!(
+        "{name} may only be sent to: {}. {host} is not allowed.",
+        if p.hosts.is_empty() {
+            "none".to_string()
+        } else {
+            p.hosts.join(", ")
+        }
+    )
 }
 
 /// Loopback, private and link-local literals: a wot has no business calling the user's LAN.
@@ -55,14 +84,15 @@ impl Tool for HttpTool {
             description: "Make an HTTPS request. To authenticate, write `{{secret:NAME}}` where \
                 the credential goes (e.g. header `Authorization: Bearer {{secret:LINKEDIN_TOKEN}}`); \
                 it is filled in for you and you never see the value. A secret can only be sent to \
-                the hosts the user allowed for it. Redirects are not followed. Returns the status \
-                and the (truncated) response body."
+                the hosts the user allowed for it. Plain http:// is allowed only to a loopback \
+                host (127.0.0.1, localhost, ::1) that every used secret's allowed hosts include. \
+                Redirects are not followed. Returns the status and the (truncated) response body."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
-                    "url": {"type": "string", "description": "https:// only"},
+                    "url": {"type": "string", "description": "https:// only (plain http:// to a loopback host only when a used secret explicitly allows that host)"},
                     "headers": {"type": "object", "additionalProperties": {"type": "string"}},
                     "body": {"type": "string"}
                 },
@@ -117,18 +147,15 @@ impl Tool for HttpTool {
             let Ok(parsed) = Url::parse(template) else {
                 return ToolResult::err("not a valid URL");
             };
-            if parsed.scheme() != "https" {
-                return ToolResult::err("only https:// URLs are allowed");
-            }
             let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
                 return ToolResult::err("the URL has no host");
             };
-            if internal_host(&host) {
-                return ToolResult::err("local and private network addresses are not allowed");
-            }
 
+            // Resolve the used secrets' policies first: a missing secret must
+            // surface as not-found, never masked by the scheme/SSRF refusals
+            // below. (Policies carry no values; nothing is sent while blocked.)
             let used = secrets_in_call("http", &args);
-            let mut values = Vec::new();
+            let mut policies: Vec<(String, Policy)> = Vec::new();
             if !used.is_empty() {
                 let Some(v) = &ctx.vault else {
                     return ToolResult::err("the secret vault is not available");
@@ -140,15 +167,61 @@ impl Tool for HttpTool {
                                 "no secret named {name}. Ask the user with the secret tool (action `request`)."
                             ));
                         }
-                        Some(p) if !p.hosts.is_empty() && !host_allowed(&p.hosts, &host) => {
-                            return ToolResult::err(format!(
-                                "{name} may only be sent to: {}. {host} is not allowed.",
-                                p.hosts.join(", ")
-                            ));
-                        }
-                        Some(_) => {}
+                        Some(p) => policies.push((name.clone(), p)),
                     }
                 }
+            }
+
+            // The loopback exception: plain http:// (and https:// to loopback)
+            // only when at least one secret is used and *every* used secret's
+            // allowed hosts include this host (empty hosts = nowhere, as in
+            // websearch). Private LAN hosts stay blocked even with a secret.
+            let loopback = is_loopback_host(&host);
+            let loopback_ok = loopback
+                && !policies.is_empty()
+                && policies.iter().all(|(_, p)| host_allowed(&p.hosts, &host));
+            match parsed.scheme() {
+                "http" => {
+                    if !loopback {
+                        return ToolResult::err("only https:// URLs are allowed");
+                    }
+                    if !loopback_ok {
+                        return ToolResult::err(if policies.is_empty() {
+                            format!(
+                                "only https:// URLs are allowed; plain http to a loopback host \
+                                 needs a secret whose allowed hosts include {host}"
+                            )
+                        } else {
+                            disallowed_secret_msg(&policies, &host)
+                        });
+                    }
+                }
+                "https" => {
+                    if internal_host(&host) && !loopback_ok {
+                        return ToolResult::err(if loopback && !policies.is_empty() {
+                            disallowed_secret_msg(&policies, &host)
+                        } else {
+                            "local and private network addresses are not allowed".to_string()
+                        });
+                    }
+                }
+                _ => return ToolResult::err("only https:// URLs are allowed"),
+            }
+
+            // Every used secret's host policy, for the public-host path
+            // (the loopback exception above already checked its own).
+            for (name, p) in &policies {
+                if !p.hosts.is_empty() && !host_allowed(&p.hosts, &host) {
+                    return ToolResult::err(format!(
+                        "{name} may only be sent to: {}. {host} is not allowed.",
+                        p.hosts.join(", ")
+                    ));
+                }
+            }
+
+            let mut values = Vec::new();
+            if !used.is_empty() {
+                let v = ctx.vault.as_ref().expect("vault checked above");
                 match v.vault.resolve(&v.bot, &used, crate::memory::now_ms()) {
                     Ok(pairs) => values = pairs,
                     Err(e) => return ToolResult::err(e.to_string()),
@@ -247,6 +320,32 @@ mod tests {
                 1,
             )
             .unwrap();
+        for (name, value, hosts, autonomous) in [
+            (
+                "LOCAL",
+                "local-tok-123",
+                vec!["127.0.0.1".to_string()],
+                true,
+            ),
+            // No allowed hosts at all: only a non-autonomous secret may look
+            // like that, and it must still allow loopback nowhere.
+            ("LOCALEMPTY", "empty-tok-123", Vec::new(), false),
+            ("LAN", "lan-tok-123", vec!["192.168.1.5".to_string()], true),
+        ] {
+            vault
+                .set(
+                    "ada",
+                    name,
+                    value,
+                    &Policy {
+                        description: String::new(),
+                        autonomous,
+                        hosts,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
         ToolCtx {
             workspace: d.path().to_path_buf(),
             global_access: false,
@@ -304,6 +403,143 @@ mod tests {
             )
             .await;
         assert!(!r.ok && r.output.contains("no secret named NOPE"));
+    }
+
+    /// A one-shot loopback HTTP server: counts connections (transport hits)
+    /// and captures the last request head, answering a fixed plain body.
+    async fn loopback_server() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::Mutex<String>>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let head = Arc::new(std::sync::Mutex::new(String::new()));
+        let (hits2, head2) = (hits.clone(), head.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits2.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 8192];
+                let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(0);
+                *head2.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 14\r\nconnection: close\r\n\r\nhello-loopback",
+                    )
+                    .await;
+            }
+        });
+        (port, hits, head)
+    }
+
+    #[tokio::test]
+    async fn loopback_http_needs_a_secret_that_explicitly_allows_the_host() {
+        use std::sync::atomic::Ordering;
+        let d = TempDir::new();
+        let c = ctx(&d);
+        let (port, hits, head) = loopback_server().await;
+        let url = |secret: &str| {
+            json!({
+                "url": format!("http://127.0.0.1:{port}/x"),
+                "headers": {"Authorization": format!("Bearer {{{{secret:{secret}}}}}")},
+            })
+        };
+        let call = |args: Value| {
+            let c = &c;
+            async move {
+                tokio::time::timeout(Duration::from_secs(15), HttpTool.call(c, args))
+                    .await
+                    .expect("http call timed out")
+            }
+        };
+
+        // Allowed: the secret's policy includes 127.0.0.1, so the plain-http
+        // loopback request is made (with the value substituted, never shown).
+        let r = call(url("LOCAL")).await;
+        assert!(r.ok && r.output.contains("hello-loopback"), "{}", r.output);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            head.lock().unwrap().contains("Bearer local-tok-123"),
+            "the secret was substituted into the request"
+        );
+        assert!(
+            !r.output.contains("local-tok-123"),
+            "the value never comes back"
+        );
+
+        // The secret exists but its policy does not include the loopback host:
+        // blocked before any request is made.
+        let r = call(url("LI")).await;
+        assert!(
+            !r.ok && r.output.contains("may only be sent to: api.linkedin.com"),
+            "{}",
+            r.output
+        );
+        // A secret with no allowed hosts allows nowhere (fail-closed).
+        let r = call(url("LOCALEMPTY")).await;
+        assert!(!r.ok && r.output.contains("not allowed"), "{}", r.output);
+        // No secret at all: plain http to loopback stays blocked.
+        let r = call(json!({"url": format!("http://127.0.0.1:{port}/x")})).await;
+        assert!(!r.ok && r.output.contains("https"), "{}", r.output);
+        // A missing secret on a loopback URL surfaces as not-found, not SSRF.
+        let r = call(url("NOPE")).await;
+        assert!(
+            !r.ok && r.output.contains("no secret named NOPE"),
+            "{}",
+            r.output
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "blocked calls made no request"
+        );
+
+        // Private LAN stays blocked even when a secret explicitly allows it.
+        let r = call(json!({
+            "url": "https://192.168.1.5/x",
+            "headers": {"Authorization": "Bearer {{secret:LAN}}"},
+        }))
+        .await;
+        assert!(!r.ok && r.output.contains("private"), "{}", r.output);
+        let r = call(json!({
+            "url": "http://192.168.1.5/x",
+            "headers": {"Authorization": "Bearer {{secret:LAN}}"},
+        }))
+        .await;
+        assert!(!r.ok && r.output.contains("https"), "{}", r.output);
+
+        // Public https host policy is unchanged (one bad secret blocks all).
+        let r = call(json!({
+            "url": format!("http://127.0.0.1:{port}/x"),
+            "headers": {"Authorization": "Bearer {{secret:LOCAL}} {{secret:LI}}"},
+        }))
+        .await;
+        assert!(
+            !r.ok && r.output.contains("api.linkedin.com"),
+            "{}",
+            r.output
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn loopback_host_classification() {
+        for h in ["127.0.0.1", "127.0.0.2", "localhost", "::1", "[::1]"] {
+            assert!(is_loopback_host(h), "{h}");
+        }
+        for h in ["192.168.1.5", "10.0.0.1", "example.com", "api.localhost"] {
+            assert!(!is_loopback_host(h), "{h}");
+        }
     }
 
     #[test]
