@@ -892,6 +892,15 @@ struct State {
     search_open: bool,
     search: TextEdit,
     suppress_edit: Option<(String, String)>, // (turn, text) of a locally-applied edit
+    /// Sub-agent strip fetch state (see `maybe_refresh_subagent_strip`):
+    /// the session the last `list_runs` fetch was issued for, its
+    /// poll-clock stamp, and the last `delegate` tool call seen in it —
+    /// a change in any of these (plus the 2s cadence while a matching
+    /// run shows as running) is the only thing that re-lists runs.
+    sub_strip_fetch_session: Option<String>,
+    sub_strip_last_fetch_t: f64,
+    sub_strip_seen_session: Option<String>,
+    sub_strip_delegate_call: Option<String>,
     last_list_t: f64,
     clock_t: f64,
     demo_reply: Option<(f64, String)>,
@@ -3047,6 +3056,10 @@ fn demo_state() -> State {
         search_open: false,
         search: TextEdit::new(""),
         suppress_edit: None,
+        sub_strip_fetch_session: None,
+        sub_strip_last_fetch_t: -100.0,
+        sub_strip_seen_session: None,
+        sub_strip_delegate_call: None,
         last_list_t: -10.0,
         clock_t: 0.0,
         demo_reply: None,
@@ -4174,6 +4187,38 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             ses.queue.retain(|q| q.id != qid);
             changed = ses.queue.len() != before;
         }
+        "steer_received" => {
+            // Parent steering a running sub-agent: a user bubble under the
+            // steer's own unique turn, with the same framing the core
+            // snapshot fold applies — live and snapshot shapes agree.
+            let turn = {
+                let turn = id_str(get(ev, "turn"));
+                if turn.is_empty() {
+                    format!("steer-{seq}")
+                } else {
+                    turn
+                }
+            };
+            let text = format!(
+                "[Steering message from the parent agent (@{}): {}]",
+                get_str(ev, "from_bot"),
+                get_str(ev, "text")
+            );
+            let idx = ses.items.len();
+            let turn_key = turn.clone();
+            ses.items.push(user_item(
+                &ses.bot.clone(),
+                format!("msg/{turn}"),
+                turn,
+                text,
+                get_i64(ev, "ts_ms"),
+                Vec::new(),
+            ));
+            if matches!(&ses.items[idx], Item::User { turn: t, .. } if *t == turn_key) {
+                ses.turn_index.entry(turn_key).or_insert(idx);
+            }
+            changed = true;
+        }
         "memory_recalled" => {
             let n = get(ev, "count").as_u64().unwrap_or(0);
             ses.items.push(Item::Notice {
@@ -4458,6 +4503,9 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.jobs = jobs_page::JobsState::default();
     s.secrets_admin = secrets_page::SecretsState::default();
     s.wot_admin = wot_admin::WotAdminState::default();
+    s.sub_strip_fetch_session = None;
+    s.sub_strip_seen_session = None;
+    s.sub_strip_delegate_call = None;
     s.demo = false;
     set_error_note(s, "Everything deleted. Fresh start.");
     list_all(s);
@@ -5005,6 +5053,10 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             ses.run_started_t = Some(t);
         }
     }
+    // Sub-agent strip freshness: re-list runs on session switch, on a new
+    // delegate call in this transcript, and ~2s while a matching run shows
+    // as running (see `maybe_refresh_subagent_strip`).
+    maybe_refresh_subagent_strip(s, t);
     // Page/bot transitions fetch their data (on_open sends the list ops, or
     // seeds demo rows when offline).
     let bot_now = s.display_bot();
@@ -5100,6 +5152,7 @@ fn open_bot(s: &mut State, bot_id: &str) {
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
+    s.sub_strip_fetch_session = None;
     // A session waiting on approval wins (including a legacy peer session:
     // that is where its card is); otherwise the newest ordinary main
     // session for this wot (non-chat, non-peer), else draft.
@@ -5164,6 +5217,7 @@ fn new_chat(s: &mut State) {
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
+    s.sub_strip_fetch_session = None;
 }
 
 /// Open any session by id (chat or a sub/job run transcript from the Jobs page),
@@ -5198,6 +5252,7 @@ fn open_session_by_id(s: &mut State, id: &str) {
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
+    s.sub_strip_fetch_session = None;
     if let Some(b) = s.session(id).map(|x| x.bot.clone()) {
         if !b.is_empty() {
             s.selected_bot = b;
@@ -10928,6 +10983,246 @@ fn usage_progress(used: u64, window: u64) -> Option<f32> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live sub-agent strip (above the composer, chat view only)
+//
+// One row per RUNNING run whose `parent_session` is the active session —
+// runs spawned from this chat. Cron job runs have no parent and stay on
+// the Jobs page. Display-only: no actions. Data is the latest `runs`
+// reply folded into `s.jobs.runs` (see `maybe_refresh_subagent_strip`);
+// the filter on parent + status is what makes a session switch or a
+// finished run hide the strip with no stale rows.
+
+/// Running runs spawned from `session_id`, in reply order (newest first).
+fn subagent_strip_runs<'a>(s: &'a State, session_id: &str) -> Vec<&'a jobs_page::RunRow> {
+    s.jobs
+        .runs
+        .iter()
+        .filter(|r| r.status == "running" && r.parent_session.as_deref() == Some(session_id))
+        .collect()
+}
+
+/// Strip title: the run's name, falling back to a clipped first line of
+/// its task when the name is empty/blank.
+fn subagent_run_title(run: &jobs_page::RunRow) -> String {
+    let name = run.name.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    run.task
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("sub-agent")
+        .to_string()
+}
+
+/// Model label: the full resolved model id (the row truncates it), `—`
+/// when the daemon/row has none (script-shaped or pre-field rows).
+fn subagent_model_label(run: &jobs_page::RunRow) -> String {
+    run.model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("\u{2014}")
+        .to_string()
+}
+
+/// Effort label: the wire value, lowercased; `auto` when unset (the
+/// model's own default — what the daemon resolves `None` effort to).
+fn subagent_effort_label(run: &jobs_page::RunRow) -> String {
+    run.effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .unwrap_or("auto")
+        .to_ascii_lowercase()
+}
+
+/// Context label: the daemon-computed percent rounded (`42%`), or `—`
+/// when unknown (no events/usage reported yet — never a fake 0%).
+fn subagent_context_label(context_pct: Option<f64>) -> String {
+    match context_pct {
+        Some(p) if p.is_finite() => format!("{}%", p.max(0.0).round() as i64),
+        _ => "\u{2014}".to_string(),
+    }
+}
+
+/// Context bar fraction (percent → clamped 0..1; >100% fills the bar).
+fn subagent_context_frac(context_pct: Option<f64>) -> Option<f32> {
+    context_pct
+        .filter(|p| p.is_finite())
+        .map(|p| (p as f32 / 100.0).clamp(0.0, 1.0))
+}
+
+/// The newest `delegate` tool call in a transcript: `(call id, finished)`.
+/// Reverse scan — delegate calls sit in the latest run at the tail.
+fn last_delegate_tool(ses: &Session) -> Option<(String, bool)> {
+    ses.items.iter().rev().find_map(|item| match item {
+        Item::Tool {
+            call, label, ok, ..
+        } if tool_name_of(label) == "delegate" => Some((call.clone(), ok.is_some())),
+        _ => None,
+    })
+}
+
+/// Fetch `list_runs` for the active session's strip when warranted:
+/// the session changed (switch/open — also clears any stale fetch
+/// marker), a new `delegate` tool call appeared in this transcript, or
+/// ~2s elapsed while a matching run shows as running (or its delegate
+/// call is still in flight, covering a fetch that raced the spawn).
+/// Nothing polls while no run is shown and no delegate is in flight.
+fn maybe_refresh_subagent_strip(s: &mut State, t: f64) {
+    if s.page != Page::Chat || !s.connected || s.demo {
+        return;
+    }
+    let Some(cur) = s.cur() else {
+        s.sub_strip_fetch_session = None;
+        s.sub_strip_seen_session = None;
+        s.sub_strip_delegate_call = None;
+        return;
+    };
+    let (cur_id, bot) = (cur.id.clone(), cur.bot.clone());
+    let delegate = last_delegate_tool(cur);
+    let shown_running = !subagent_strip_runs(s, &cur_id).is_empty();
+    let session_changed = s.sub_strip_fetch_session.as_deref() != Some(cur_id.as_str());
+    let delegate_new = delegate.as_ref().is_some_and(|(call, _)| {
+        s.sub_strip_seen_session.as_deref() != Some(cur_id.as_str())
+            || s.sub_strip_delegate_call.as_deref() != Some(call.as_str())
+    });
+    let delegate_open = delegate.as_ref().is_some_and(|(_, finished)| !finished);
+    let periodic_due = t - s.sub_strip_last_fetch_t >= 2.0 && (shown_running || delegate_open);
+    if !session_changed && !delegate_new && !periodic_due {
+        return;
+    }
+    // Mark what we have seen before sending, so a slow/failed send does
+    // not refetch every poll; the periodic gate above paces retries
+    // while a delegate is open or a run is shown.
+    s.sub_strip_seen_session = Some(cur_id.clone());
+    s.sub_strip_delegate_call = delegate.map(|(call, _)| call);
+    let bot_for_op = if bot.trim().is_empty() {
+        s.display_bot()
+    } else {
+        bot
+    };
+    if send_op(s, jobs_page::runs_list_op(&bot_for_op)) {
+        s.sub_strip_fetch_session = Some(cur_id);
+        s.sub_strip_last_fetch_t = t;
+    }
+}
+
+/// The strip itself: `None` (no element, no layout reservation) when no
+/// running run was spawned from the active session.
+fn subagent_strip(s: &State) -> Option<El> {
+    if s.page != Page::Chat {
+        return None;
+    }
+    let ses = s.cur()?;
+    let runs = subagent_strip_runs(s, &ses.id);
+    if runs.is_empty() {
+        return None;
+    }
+    let accent_hex = s
+        .bot(&ses.bot)
+        .map(|b| ACCENTS[b.accent % ACCENTS.len()].0)
+        .unwrap_or(TEXT3);
+    let mut col_el = col()
+        .key("subagent-strip")
+        .w_full()
+        .px(24.0)
+        .gap(6.0)
+        .pb(6.0);
+    for run in runs {
+        let id = run.id.clone();
+        let frac = subagent_context_frac(run.context_pct);
+        let mut bar = el()
+            .key(format!("subagent-strip-bar/{id}"))
+            .w(56.0)
+            .h(4.0)
+            .radius(2.0)
+            .fill(c(SURFACE2))
+            .shrink_by(0.0);
+        if let Some(frac) = frac {
+            bar = bar.child(
+                el().key(format!("subagent-strip-bar-fill/{id}"))
+                    .w(56.0 * frac)
+                    .h(4.0)
+                    .radius(2.0)
+                    .fill(c(usage_bar_color(frac))),
+            );
+        }
+        let row_el = row()
+            .key(format!("subagent-strip-row/{id}"))
+            .w_full()
+            .max_w(720.0)
+            .h(36.0)
+            .px(12.0)
+            .gap(8.0)
+            .center_y()
+            .radius(18.0)
+            .fill(c(SURFACE))
+            .border(1.0, c(BORDER2))
+            .child(
+                el().key(format!("subagent-strip-dot/{id}"))
+                    .size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(c(accent_hex))
+                    .shrink_by(0.0)
+                    .looping(LoopSpec::opacity(1.6, 0.0, 0.35, 1.0).fps(30.0)),
+            )
+            .child(
+                text(subagent_run_title(run))
+                    .key(format!("subagent-strip-title/{id}"))
+                    .font(body(13.0, 500.0))
+                    .color(c(TEXT))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                text(subagent_model_label(run))
+                    .key(format!("subagent-strip-model/{id}"))
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT2))
+                    .max_w(160.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                text(subagent_effort_label(run))
+                    .key(format!("subagent-strip-effort/{id}"))
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .shrink_by(0.0),
+            )
+            .child(bar)
+            .child(
+                text(subagent_context_label(run.context_pct))
+                    .key(format!("subagent-strip-context/{id}"))
+                    .font(body(13.0, 400.0).features("'tnum' 1"))
+                    .color(c(TEXT2))
+                    .shrink_by(0.0),
+            )
+            .child(
+                text(jobs_page::duration_str(run.started_ms, None))
+                    .key(format!("subagent-strip-elapsed/{id}"))
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .shrink_by(0.0),
+            );
+        col_el = col_el.child(
+            row()
+                .key(format!("subagent-strip-centre/{id}"))
+                .w_full()
+                .center()
+                .child(row_el),
+        );
+    }
+    Some(col_el)
+}
+
 /// Parse a settings token-count text field (comma-grouped ok).
 fn settings_token_value(text: &str) -> Option<u64> {
     let t: String = text.chars().filter(|c| *c != ',').collect();
@@ -14180,6 +14475,15 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     .truncate(),
             ),
         );
+    }
+
+    // ---- live sub-agents (below the queue rows, directly above the
+    // composer bar): running runs spawned from this session. Absent
+    // entirely (no box, no reservation) when none match.
+    if s.page == Page::Chat
+        && let Some(strip) = subagent_strip(s)
+    {
+        main = main.child(strip);
     }
 
     // ---- composer: one pill, one trailing slot. The slot state is
@@ -17996,6 +18300,181 @@ mod tests {
         assert_inside(label, bar, "model label inside bar");
         let field = keyed_rect(&r, "composer").expect("composer field");
         assert!(field[2] > 120.0, "field keeps usable width: {field:?}");
+    }
+
+    fn strip_run(status: &str, parent: Option<&str>) -> jobs_page::RunRow {
+        jobs_page::RunRow {
+            id: "run-strip-1".into(),
+            bot: "launch-bot".into(),
+            kind: "delegate".into(),
+            job_id: None,
+            name: "Scout the launch thread".into(),
+            task: "look around".into(),
+            status: status.into(),
+            report: String::new(),
+            session: Some("sub-1".into()),
+            parent_session: parent.map(str::to_string),
+            started_ms: now_ms() - 91_200,
+            finished_ms: None,
+            model: Some("fake-sub-model".into()),
+            effort: Some("high".into()),
+            context_pct: Some(42.0),
+        }
+    }
+
+    fn text_of(r: &Runtime<State>, key: &str) -> Option<String> {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .and_then(|e| e.text)
+    }
+
+    #[test]
+    fn subagent_strip_labels_fall_back_honestly() {
+        let mut run = strip_run("running", Some("demo-launch"));
+        assert_eq!(subagent_run_title(&run), "Scout the launch thread");
+        run.name = "  ".into();
+        run.task = "\n  first line here\nsecond".into();
+        assert_eq!(subagent_run_title(&run), "first line here");
+        assert_eq!(subagent_model_label(&run), "fake-sub-model");
+        run.model = None;
+        assert_eq!(subagent_model_label(&run), "\u{2014}");
+        assert_eq!(subagent_effort_label(&run), "high");
+        run.effort = Some("HIGH".into());
+        assert_eq!(subagent_effort_label(&run), "high");
+        run.effort = None;
+        assert_eq!(subagent_effort_label(&run), "auto");
+        assert_eq!(subagent_context_label(Some(42.0)), "42%");
+        assert_eq!(subagent_context_label(Some(42.4)), "42%");
+        assert_eq!(subagent_context_label(Some(100.6)), "101%");
+        assert_eq!(subagent_context_label(None), "\u{2014}");
+        assert_eq!(subagent_context_frac(Some(150.0)), Some(1.0));
+        assert_eq!(subagent_context_frac(None), None);
+    }
+
+    #[test]
+    fn subagent_strip_visible_above_composer_at_900_and_1280() {
+        for (w, h) in [(900.0f32, 600.0f32), (1280.0, 800.0)] {
+            let mut r = rt_at(w, h);
+            r.frame(0.0);
+            r.update(|s, _| {
+                s.jobs.runs = vec![strip_run("running", Some("demo-launch"))];
+                if let Some(ses) = s.session_mut("demo-launch") {
+                    ses.queue.push(QueuedMsg {
+                        id: "q-strip".into(),
+                        text: "queued behind the turn".into(),
+                    });
+                }
+            });
+            settle_frames(&mut r, 10);
+            let strip = keyed_rect(&r, "subagent-strip")
+                .unwrap_or_else(|| panic!("strip visible at {w}x{h}"));
+            assert_inside(strip, [0.0, 0.0, w, h], "strip in window");
+            let row = keyed_rect(&r, "subagent-strip-row/run-strip-1").expect("strip row");
+            assert_inside(row, strip, "row inside strip");
+            assert_inside(row, [0.0, 0.0, w, h], "row in window");
+            // Below the queue rows, directly above the composer bar.
+            let queue = keyed_rect(&r, "queue/q-strip").expect("queue row");
+            assert!(
+                queue[1] + queue[3] <= strip[1] + 1.0,
+                "strip below queue: queue {queue:?} strip {strip:?}"
+            );
+            let bar = keyed_rect(&r, "composer-bar").expect("composer bar");
+            assert!(
+                strip[1] + strip[3] <= bar[1] + 1.0,
+                "strip above composer: strip {strip:?} bar {bar:?}"
+            );
+            for (key, want) in [
+                (
+                    "subagent-strip-title/run-strip-1",
+                    "Scout the launch thread",
+                ),
+                ("subagent-strip-model/run-strip-1", "fake-sub-model"),
+                ("subagent-strip-effort/run-strip-1", "high"),
+                ("subagent-strip-context/run-strip-1", "42%"),
+                ("subagent-strip-elapsed/run-strip-1", "1m 31s"),
+            ] {
+                assert_eq!(text_of(&r, key).as_deref(), Some(want), "{key} at {w}x{h}");
+                let rect = keyed_rect(&r, key).unwrap_or_else(|| panic!("{key} rect"));
+                assert_inside(rect, row, key);
+            }
+            assert!(keyed_rect(&r, "subagent-strip-dot/run-strip-1").is_some());
+            assert!(keyed_rect(&r, "subagent-strip-bar-fill/run-strip-1").is_some());
+        }
+    }
+
+    #[test]
+    fn subagent_strip_long_title_and_model_truncate_inside_row_at_900() {
+        let mut r = rt_at(900.0, 600.0);
+        r.frame(0.0);
+        r.update(|s, _| {
+            let mut run = strip_run("running", Some("demo-launch"));
+            run.name = format!("A very long sub-agent title {}", "segment ".repeat(30));
+            run.model = Some(format!("provider/{}", "m".repeat(90)));
+            s.jobs.runs = vec![run];
+        });
+        settle_frames(&mut r, 10);
+        let row = keyed_rect(&r, "subagent-strip-row/run-strip-1").expect("strip row");
+        assert_inside(row, [0.0, 0.0, 900.0, 600.0], "row in window at 900");
+        for key in [
+            "subagent-strip-title/run-strip-1",
+            "subagent-strip-model/run-strip-1",
+            "subagent-strip-effort/run-strip-1",
+            "subagent-strip-context/run-strip-1",
+            "subagent-strip-elapsed/run-strip-1",
+        ] {
+            let rect = keyed_rect(&r, key).unwrap_or_else(|| panic!("{key}"));
+            assert_inside(rect, row, key);
+        }
+        let bar = keyed_rect(&r, "composer-bar").expect("composer bar");
+        assert!(row[1] + row[3] <= bar[1] + 1.0, "row above composer");
+    }
+
+    #[test]
+    fn subagent_strip_hidden_without_matching_running_run() {
+        // No runs at all (seeded demo state has none for this session).
+        let mut r = rt_at(900.0, 600.0);
+        r.frame(0.0);
+        settle_frames(&mut r, 5);
+        assert!(!has_key(&r, "subagent-strip"), "no runs: no strip");
+
+        // Parent mismatch (cron-shaped / another chat's run).
+        r.update(|s, _| {
+            s.jobs.runs = vec![strip_run("running", Some("someone-elses-session"))];
+        });
+        settle_frames(&mut r, 10);
+        assert!(!has_key(&r, "subagent-strip"), "parent mismatch: no strip");
+
+        // No parent at all (cron job run).
+        r.update(|s, _| {
+            s.jobs.runs = vec![strip_run("running", None)];
+        });
+        settle_frames(&mut r, 10);
+        assert!(!has_key(&r, "subagent-strip"), "cron run: no strip");
+
+        // Matching but finished.
+        r.update(|s, _| {
+            s.jobs.runs = vec![strip_run("succeeded", Some("demo-launch"))];
+        });
+        settle_frames(&mut r, 10);
+        assert!(!has_key(&r, "subagent-strip"), "finished: no strip");
+
+        // Running -> visible -> leaves Running -> gone after the refresh.
+        r.update(|s, _| {
+            s.jobs.runs = vec![strip_run("running", Some("demo-launch"))];
+        });
+        settle_frames(&mut r, 10);
+        assert!(has_key(&r, "subagent-strip"), "running: strip shown");
+        r.update(|s, _| {
+            if let Some(run) = s.jobs.runs.first_mut() {
+                run.status = "succeeded".into();
+            }
+        });
+        settle_frames(&mut r, 10);
+        assert!(
+            !has_key(&r, "subagent-strip"),
+            "after leaving Running the strip disappears"
+        );
     }
 
     #[test]

@@ -135,4 +135,56 @@ pub struct RunInfo {
     pub started_ms: i64,
     #[ts(type = "number | null")]
     pub finished_ms: Option<i64>,
+    /// Resolved model the sub-agent actually runs (or script runs: `None`).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Resolved thinking effort, wire-simple/lowercase (`auto` = the
+    /// model's own default); `None` for script runs / older rows.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Live context usage as a percent of the model's window (e.g. 42.0),
+    /// computed by the daemon on read for running runs only — never
+    /// persisted. Always serialized; null = no usage reported yet.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub context_pct: Option<f64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_info_without_new_fields_still_deserializes() {
+        // Old daemon/rows predate model/effort/context_pct: every new
+        // field defaults, so mixed-version wires keep parsing.
+        let old = r#"{
+            "id":"run-1","bot":"default","kind":"delegate","job_id":null,
+            "name":"scout","task":"look","status":"running","report":"",
+            "session":"s1","parent_session":"p1","started_ms":10,
+            "finished_ms":null
+        }"#;
+        let run: RunInfo = serde_json::from_str(old).unwrap();
+        assert_eq!(run.model, None);
+        assert_eq!(run.effort, None);
+        assert_eq!(run.context_pct, None);
+        assert_eq!(run.name, "scout");
+        // New fields always serialize (present-but-null), never omitted.
+        let bare = serde_json::to_string(&run).unwrap();
+        assert!(bare.contains(r#""model":null"#), "{bare}");
+        assert!(bare.contains(r#""effort":null"#), "{bare}");
+        assert!(bare.contains(r#""context_pct":null"#), "{bare}");
+        let stamped = RunInfo {
+            model: Some("cheap-model".into()),
+            effort: Some("low".into()),
+            context_pct: Some(42.5),
+            ..run
+        };
+        let json = serde_json::to_string(&stamped).unwrap();
+        assert!(json.contains(r#""model":"cheap-model""#), "{json}");
+        assert!(json.contains(r#""effort":"low""#), "{json}");
+        assert!(json.contains(r#""context_pct":42.5"#), "{json}");
+        let back: RunInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, stamped);
+    }
 }
