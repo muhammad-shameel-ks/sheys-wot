@@ -469,6 +469,9 @@ struct RunLog {
     tok_pending_calls: usize,
     tok_pending_call_tokens: u64,
     tok_unresolved: Vec<String>,
+    /// Buffered steer lens, emitted (into `tok_total`) only once no tool
+    /// calls are unresolved — mirrors `history::build_messages`.
+    tok_pending_steers: Vec<usize>,
     tok_last_user_len: Option<usize>,
     tok_shaken: HashSet<String>,
     /// Last Usage (input+output) after the last Compacted/Shaken.
@@ -514,6 +517,7 @@ impl RunLog {
             tok_pending_calls: 0,
             tok_pending_call_tokens: 0,
             tok_unresolved: Vec::new(),
+            tok_pending_steers: Vec::new(),
             tok_last_user_len: None,
             tok_shaken: HashSet::new(),
             tok_usage: None,
@@ -605,6 +609,15 @@ impl RunLog {
                 unresolved.clear();
             };
         }
+        let mut pending_steers: Vec<usize> = Vec::new();
+        macro_rules! emit_steers {
+            () => {
+                for len in pending_steers.drain(..) {
+                    total += estimate_tokens(len) + 4;
+                    last_user_len = Some(len);
+                }
+            };
+        }
         for (seq, ev) in active {
             if *seq < first_kept {
                 continue;
@@ -613,8 +626,19 @@ impl RunLog {
                 SessionEvent::UserMessage { text, .. } => {
                     flush_pending!();
                     close_unresolved!();
+                    emit_steers!();
                     total += estimate_tokens(text.len()) + 4;
                     last_user_len = Some(text.len());
+                }
+                SessionEvent::SteerReceived { text, from_bot, .. } => {
+                    let len = crate::history::steer_text(from_bot, text).len();
+                    if unresolved.is_empty() && pending_text == 0 && pending_calls == 0 {
+                        emit_steers!();
+                        total += estimate_tokens(len) + 4;
+                        last_user_len = Some(len);
+                    } else {
+                        pending_steers.push(len);
+                    }
                 }
                 SessionEvent::MemoryRecalled { text, .. }
                 | SessionEvent::SkillsChanged { text, .. } => {
@@ -627,6 +651,7 @@ impl RunLog {
                 SessionEvent::Resumed => {
                     flush_pending!();
                     close_unresolved!();
+                    emit_steers!();
                 }
                 SessionEvent::AssistantTextDelta { text, .. } => {
                     if pending_calls > 0 {
@@ -645,7 +670,12 @@ impl RunLog {
                     pending_call_tokens += estimate_tokens(tool.len() + args_len);
                     unresolved.push(call.0.clone());
                 }
-                SessionEvent::AssistantMessageDone { .. } => flush_pending!(),
+                SessionEvent::AssistantMessageDone { .. } => {
+                    flush_pending!();
+                    if unresolved.is_empty() {
+                        emit_steers!();
+                    }
+                }
                 SessionEvent::ToolCallFinished { call, output, .. } => {
                     flush_pending!();
                     unresolved.retain(|id| id != &call.0);
@@ -656,10 +686,14 @@ impl RunLog {
                     };
                     total += estimate_tokens(len) + 4;
                     last_user_len = None;
+                    if unresolved.is_empty() {
+                        emit_steers!();
+                    }
                 }
                 _ => {}
             }
         }
+        emit_steers!();
         // Usage suffix: last Usage after the last Compacted/Shaken, plus
         // the event tokens appended after it (as `context_tokens` does).
         let mut usage: Option<u64> = None;
@@ -704,6 +738,7 @@ impl RunLog {
         self.tok_pending_calls = fold.pending_calls;
         self.tok_pending_call_tokens = fold.pending_call_tokens;
         self.tok_unresolved = fold.unresolved;
+        self.tok_pending_steers.clear();
         self.tok_last_user_len = fold.last_user_len;
         self.tok_shaken = fold.shaken;
         self.tok_usage = fold.usage;
@@ -738,6 +773,12 @@ impl RunLog {
         }
         built += self.tok_unresolved.len() as u64
             * (estimate_tokens(crate::history::INTERRUPTED.len()) + 4);
+        // Buffered steers are emitted by the builder at end-of-log even
+        // when tool calls never resolved, so count the not-yet-emitted
+        // ones here too (once emitted they move into `tok_total`).
+        for len in &self.tok_pending_steers {
+            built += estimate_tokens(*len) + 4;
+        }
         match self.tok_usage {
             Some(u) => built.max(u + self.tok_after_usage),
             None => built,
@@ -770,6 +811,14 @@ impl RunLog {
             return;
         }
         self.guard.observe(ev);
+    }
+
+    fn tok_emit_steers(&mut self) {
+        use crate::compact::estimate_tokens;
+        for len in std::mem::take(&mut self.tok_pending_steers) {
+            self.tok_total += estimate_tokens(len) + 4;
+            self.tok_last_user_len = Some(len);
+        }
     }
 
     fn tok_flush(&mut self) {
@@ -815,8 +864,27 @@ impl RunLog {
             SessionEvent::UserMessage { text, .. } => {
                 self.tok_flush();
                 self.tok_close();
+                self.tok_emit_steers();
                 self.tok_total += estimate_tokens(text.len()) + 4;
                 self.tok_last_user_len = Some(text.len());
+            }
+            SessionEvent::SteerReceived { text, from_bot, .. } => {
+                let len = crate::history::steer_text(from_bot, text).len();
+                if self.tok_unresolved.is_empty()
+                    && self.tok_pending_text == 0
+                    && self.tok_pending_calls == 0
+                {
+                    // Nothing in flight: count it here, exactly where the
+                    // builder emits it (see `history::build_messages`).
+                    self.tok_emit_steers();
+                    self.tok_total += estimate_tokens(len) + 4;
+                    self.tok_last_user_len = Some(len);
+                } else {
+                    // Buffered, not counted yet: the estimate lands where
+                    // the builder emits it, or the incremental digest
+                    // diverges from the whole-log fold.
+                    self.tok_pending_steers.push(len);
+                }
             }
             SessionEvent::MemoryRecalled { text, .. }
             | SessionEvent::SkillsChanged { text, .. } => {
@@ -829,6 +897,7 @@ impl RunLog {
             SessionEvent::Resumed => {
                 self.tok_flush();
                 self.tok_close();
+                self.tok_emit_steers();
             }
             SessionEvent::AssistantTextDelta { text, .. } => {
                 if self.tok_pending_calls > 0 {
@@ -847,7 +916,12 @@ impl RunLog {
                 self.tok_pending_call_tokens += estimate_tokens(tool.len() + args_len);
                 self.tok_unresolved.push(call.0.clone());
             }
-            SessionEvent::AssistantMessageDone { .. } => self.tok_flush(),
+            SessionEvent::AssistantMessageDone { .. } => {
+                self.tok_flush();
+                if self.tok_unresolved.is_empty() {
+                    self.tok_emit_steers();
+                }
+            }
             SessionEvent::ToolCallFinished { call, output, .. } => {
                 self.tok_flush();
                 self.tok_unresolved.retain(|id| id != &call.0);
@@ -858,6 +932,9 @@ impl RunLog {
                 };
                 self.tok_total += estimate_tokens(len) + 4;
                 self.tok_last_user_len = None;
+                if self.tok_unresolved.is_empty() {
+                    self.tok_emit_steers();
+                }
             }
             _ => {}
         }
@@ -1413,13 +1490,16 @@ impl Agent {
     ) -> Result<TurnOutcome, AgentError> {
         // The one full load of the run: every step, compaction check,
         // pre-compact kick and guard below reads (and appends to) this copy.
-        // Events committed by others mid-run (a queued message, a rewind)
-        // are picked up by the next run's load.
+        // Events committed by others mid-run are otherwise picked up by
+        // the next run's load — except at this loop's step boundary
+        // (`refresh_log`), where a reload makes a steering message land
+        // in the next step. Never mid-step, never mid-tool-batch.
         let mut log = RunLog::new(
             self.journal.store().events_since(session, 0)?,
             &self.cfg.system_prompt,
         );
         for _ in 0..self.cfg.max_steps {
+            self.refresh_log(session, &mut log)?;
             self.sync_mcp(session, &mut log).await?;
             let result = self.step(session, turn, cancel, &mut log).await?;
             self.kick_precompact(session, &mut log);
@@ -1444,6 +1524,30 @@ impl Agent {
             },
         )?;
         Ok(TurnOutcome::Paused)
+    }
+
+    /// Step-boundary pickup of events committed by others while the
+    /// previous step ran (a parent agent's steering message above all):
+    /// reload the in-memory log from the store when the store has moved
+    /// past it — or when this run's own appends skipped a seq another
+    /// writer took in between (a gap means an external event interleaved
+    /// with this run's appends, invisible to a `since = last` merge and
+    /// out of place in the incremental folds). A reload rebuilds those
+    /// folds over the true seq order, so the history the next step
+    /// builds (and any later rebuild) is identical. No-op when nothing
+    /// external landed, the common case.
+    fn refresh_log(&self, session: &SessionId, log: &mut Log) -> Result<(), AgentError> {
+        let last = log.events.last().map(|(seq, _)| *seq).unwrap_or(0);
+        let stored_last = self.journal.store().last_seq(session)?;
+        let has_gap = log.events.len() as u64 != last;
+        if stored_last == last && !has_gap {
+            return Ok(());
+        }
+        *log = RunLog::new(
+            self.journal.store().events_since(session, 0)?,
+            &self.cfg.system_prompt,
+        );
+        Ok(())
     }
 
     /// Stuck detector and token cap, checked between steps over the run
@@ -2657,6 +2761,153 @@ mod tests {
                 .spend
                 .input_tokens,
             10
+        );
+    }
+
+    #[tokio::test]
+    async fn steering_message_appended_mid_batch_lands_in_next_request_once() {
+        // The sub-agent's first step issues a slow bash call; a steer
+        // appended to the log while that batch is in flight (seq between
+        // ToolCallStarted and ToolCallFinished) must appear in the NEXT
+        // provider request exactly once, after the tool result — and a
+        // rebuild from the store must reproduce that request byte-for-byte
+        // (modulo the system prompt, which the harness sets identically).
+        let h = harness(
+            vec![
+                call("c1", "bash", json!({"command": "sleep 2"})),
+                say("steered report"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |_| {},
+        );
+        let Harness {
+            agent,
+            llm,
+            journal,
+            session,
+            dir: _dir,
+        } = h;
+        let running_session = session.clone();
+        let task = tokio::spawn(async move {
+            agent
+                .run_turn(
+                    &running_session,
+                    "do the slow thing",
+                    "k1",
+                    &CancellationToken::new(),
+                )
+                .await
+        });
+        // Wait until the tool call has started (its seq is committed),
+        // then append the steer mid-batch, like the daemon does.
+        let mut started_seq = None;
+        for _ in 0..400 {
+            let events = journal.store().events_since(&session, 0).unwrap();
+            if let Some((seq, _)) = events
+                .iter()
+                .find(|(_, e)| matches!(e, SessionEvent::ToolCallStarted { .. }))
+            {
+                started_seq = Some(*seq);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let started_seq = started_seq.expect("tool call started");
+        let appended = journal
+            .append(
+                &session,
+                &SessionEvent::SteerReceived {
+                    turn: TurnId::new(),
+                    id: "steer-test-1".into(),
+                    from_bot: "t".into(),
+                    text: "STEER_TOKEN focus on tests".into(),
+                },
+                Some("steer-test-1"),
+            )
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(15), task)
+            .await
+            .expect("run finishes")
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, TurnOutcome::Completed);
+
+        let events = journal.store().events_since(&session, 0).unwrap();
+        let finished_seq = events
+            .iter()
+            .find_map(|(seq, e)| match e {
+                SessionEvent::ToolCallFinished { .. } => Some(*seq),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            started_seq < appended.seq && appended.seq < finished_seq,
+            "steer seq {} must sit mid-batch ({started_seq}..{finished_seq})",
+            appended.seq
+        );
+
+        let reqs = llm.requests();
+        assert_eq!(reqs.len(), 2);
+        let first = serde_json::to_string(&reqs[0].messages).unwrap();
+        assert!(
+            !first.contains("STEER_TOKEN"),
+            "first request predates the steer"
+        );
+        let roles: Vec<_> = reqs[1].messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "user"]);
+        let steer_msgs: Vec<_> = reqs[1]
+            .messages
+            .iter()
+            .filter(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("STEER_TOKEN"))
+            })
+            .collect();
+        assert_eq!(steer_msgs.len(), 1, "steer appears exactly once");
+        assert_eq!(steer_msgs[0].role, "user");
+        assert!(
+            steer_msgs[0]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("[Steering message from the parent agent (@t):")
+        );
+
+        // Rebuild-from-store over the log as it stood when the second
+        // request was built (through the batch's last finish) == that
+        // live request, byte-for-byte. The full-log rebuild additionally
+        // carries the response itself, with the steer still exactly once.
+        let prefix: Vec<_> = events
+            .iter()
+            .filter(|(seq, _)| *seq <= finished_seq)
+            .cloned()
+            .collect();
+        let rebuilt = crate::history::build_messages(DEFAULT_SYSTEM_PROMPT, &prefix);
+        assert_eq!(
+            serde_json::to_string(&reqs[1].messages).unwrap(),
+            serde_json::to_string(&rebuilt).unwrap()
+        );
+        let full = crate::history::build_messages(DEFAULT_SYSTEM_PROMPT, &events);
+        assert_eq!(
+            full.iter()
+                .filter(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("STEER_TOKEN"))
+                })
+                .count(),
+            1
+        );
+        // And the snapshot fold carries it exactly once, as a user bubble
+        // under the steer's own turn.
+        let snap = journal.store().snapshot(&session).unwrap().0;
+        assert_eq!(
+            snap.messages
+                .iter()
+                .filter(|m| m.text.contains("STEER_TOKEN"))
+                .count(),
+            1
         );
     }
 

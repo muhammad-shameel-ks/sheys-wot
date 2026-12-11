@@ -16,4 +16,19 @@ report: string,
 /**
  * The sub-agent's transcript, for agent runs.
  */
-session: string | null, parent_session: string | null, started_ms: number, finished_ms: number | null, };
+session: string | null, parent_session: string | null, started_ms: number, finished_ms: number | null, 
+/**
+ * Resolved model the sub-agent actually runs (or script runs: `None`).
+ */
+model: string | null, 
+/**
+ * Resolved thinking effort, wire-simple/lowercase (`auto` = the
+ * model's own default); `None` for script runs / older rows.
+ */
+effort: string | null, 
+/**
+ * Live context usage as a percent of the model's window (e.g. 42.0),
+ * computed by the daemon on read for running runs only — never
+ * persisted. Always serialized; null = no usage reported yet.
+ */
+context_pct: number | null, };
