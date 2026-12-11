@@ -24,7 +24,7 @@ scope: string, reason: string,
 /**
  * `review` today; the id is the revertible change in the skill log.
  */
-source: string, change_id: number, } | { "type": "secret_requested", request: SecretRequest, } | { "type": "secret_resolved", id: string, stored: boolean, } | { "type": "guardian_review", call: ToolCallId, verdict: string, reason: string, } | { "type": "message_queued", id: string, text: string, } | { "type": "message_dequeued", id: string, sent: boolean, } | { "type": "message_reacted", turn: TurnId, emoji: string, } | { "type": "shaken", calls: Array<ToolCallId>, tokens_before: number, tokens_after: number, } | { "type": "compacted", method: CompactMethod, 
+source: string, change_id: number, } | { "type": "secret_requested", request: SecretRequest, } | { "type": "secret_resolved", id: string, stored: boolean, } | { "type": "guardian_review", call: ToolCallId, verdict: string, reason: string, } | { "type": "message_queued", id: string, text: string, } | { "type": "message_dequeued", id: string, sent: boolean, } | { "type": "steer_received", turn: TurnId, id: string, from_bot: string, text: string, } | { "type": "message_reacted", turn: TurnId, emoji: string, } | { "type": "shaken", calls: Array<ToolCallId>, tokens_before: number, tokens_after: number, } | { "type": "compacted", method: CompactMethod, 
 /**
  * Summary text, or for `snap` the reading guide + the plain-text edges of the archive.
  */
