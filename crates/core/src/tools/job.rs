@@ -50,7 +50,8 @@ impl Tool for JobTool {
                 the secrets the user marked autonomous); `script` — runs `script` (shell) with no \
                 AI, with optional `secrets` as environment variables. A run never messages you: its \
                 result is recorded. When the user asks how a job is doing, use `list` and `runs`. \
-                The user approves creation once, seeing exactly what will run."
+                The user approves creation once, seeing exactly what will run \
+                (in yolo mode it runs without asking)."
                 .into(),
             parameters: json!({
                 "type": "object",

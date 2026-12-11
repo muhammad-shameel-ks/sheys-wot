@@ -1,4 +1,5 @@
-//! The four core tools: `read`, `write`, `edit`, `bash`. Everything else loads lazily.
+//! The core file/shell tools: `read`, `write`, `edit`, `bash`, plus the always-registered
+//! `react`. Everything else loads lazily.
 
 pub mod background;
 pub mod bash;
