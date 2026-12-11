@@ -867,6 +867,28 @@ struct State {
     /// the pinned landing too: end−offset there is spacer + 16 > the
     /// margin).
     scroll_pos: Arc<Mutex<rune::ScrollPos>>,
+    /// Tail-follow latch: the reader was at the bottom (guard landing or
+    /// deflated max) and has not manually scrolled away since. The Rune
+    /// stop guard is one-shot — it releases `stick_bottom` at the first
+    /// landing — so while the spacer is inflated a follower's offset
+    /// freezes at the old guard landing as streamed growth moves the
+    /// real bottom away (`scroll_at_bottom` alone then reads false at
+    /// turn end). This latch is the memory the guard lacks: set on a
+    /// fresh pinned mount, on a manual landing at the bottom and on the
+    /// deflate crossings; cleared by manual scroll away (see `poll`)
+    /// and by a send-anchor landing (`try_send_anchor`). At turn end a
+    /// set latch lands the view at the true bottom in that same frame
+    /// (see the consume site in `poll`), instead of leaving the spacer
+    /// inflated for the reader's next wheel notch to cross, deflate
+    /// and clamp them to a stale bottom.
+    follow_tail: bool,
+    /// Session whose turn just finished (`assistant_message_done` /
+    /// `turn_completed` / `turn_failed`, or the demo reply in `poll`),
+    /// awaiting `poll`'s consume site: if that session is current and
+    /// `follow_tail` holds, `poll` deflates the spacer and lands at
+    /// the true bottom then, so the post-message state is already
+    /// locked instead of snapping on the next manual scroll.
+    turn_end_pending_for: Option<String>,
     search_open: bool,
     search: TextEdit,
     suppress_edit: Option<(String, String)>, // (turn, text) of a locally-applied edit
@@ -3020,6 +3042,8 @@ fn demo_state() -> State {
         jump_latest_visible: false,
         earlier_auto_latched: false,
         scroll_pos: Arc::new(Mutex::new(rune::ScrollPos::default())),
+        follow_tail: false,
+        turn_end_pending_for: None,
         search_open: false,
         search: TextEdit::new(""),
         suppress_edit: None,
@@ -3874,6 +3898,10 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
     // renders when a draft exists): recorded here, created after the
     // match, once the `ses` borrow has ended.
     let mut new_secret_draft: Option<String> = None;
+    // Set by the turn-end arms below; published to `poll` after the
+    // session borrow ends so its landing site can lock a following
+    // reader to the true bottom in the same frame.
+    let mut turn_ended = false;
     match etype.as_str() {
         "user_message" => {
             let turn = id_str(get(ev, "turn"));
@@ -3969,6 +3997,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
         "assistant_message_done" => {
             if ses.streaming_turn.is_some() {
                 changed = true; // plain streaming text swaps to markdown
+                turn_ended = true;
             }
             ses.streaming_turn = None;
         }
@@ -4284,6 +4313,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             changed = true;
         }
         "turn_completed" => {
+            turn_ended = ses.streaming_turn.is_some() || ses.status == "running";
             if ses.status == "running" {
                 ses.settle_gen += 1;
             }
@@ -4320,6 +4350,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             changed = true;
         }
         "turn_failed" => {
+            turn_ended = ses.streaming_turn.is_some() || ses.status == "running";
             if ses.status == "running" {
                 ses.settle_gen += 1;
             }
@@ -4368,6 +4399,9 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
     }
     if suppressed_hit {
         s.suppress_edit = None;
+    }
+    if turn_ended {
+        s.turn_end_pending_for = Some(sid.clone());
     }
     changed
 }
@@ -4762,6 +4796,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             s.demo_reply = None;
             s.demo_turn += 1;
             let turn = format!("demo-{}", s.demo_turn);
+            let demo_done_for = s.cur().map(|x| x.id.clone());
             if let Some(ses) = s.cur_mut() {
                 let worked = ses
                     .run_started_t
@@ -4781,6 +4816,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                 ses.status = "idle".into();
                 ses.streaming_turn = None;
                 bump_session_activity(ses, now_ms());
+            }
+            if let Some(id) = demo_done_for {
+                s.turn_end_pending_for = Some(id);
             }
             changed = true;
         }
@@ -4833,8 +4871,50 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         s.jump_latest_pending = false;
         s.spacer_deflated = true;
         s.tail_far_prev = Some(false);
+        s.follow_tail = true;
         tx.scroll_to_bottom(BOTTOM_SPACER_KEY);
         changed = true;
+    }
+    // Tail-follow latch maintenance: a manual wheel/touch landing
+    // updates what the reader is following (at the bottom → following,
+    // anywhere above → reading). Programmatic motion (anchor glides,
+    // stick-follow, guard landings) leaves it untouched — those paths
+    // set/clear it at their own sites. Gated on this session's scroller
+    // having laid out so a stale cell from the previous session cannot
+    // flip it (same gate as the auto-expand trigger below).
+    if s.page == Page::Chat
+        && let Some(cur_id) = s.cur().map(|x| x.id.clone())
+        && s.messages_scroller_session.as_deref() == Some(cur_id.as_str())
+    {
+        let manual = matches!(
+            s.scroll_pos.lock().map(|g| g.source),
+            Ok(rune::ScrollSource::Direct | rune::ScrollSource::Momentum)
+        );
+        if manual {
+            s.follow_tail = scroll_at_bottom(s);
+        }
+    }
+    // Turn-end lock-down: a turn just finished in the current session
+    // and the reader is following the tail. Deflate the spacer first
+    // (so the glide's bottom is the real content bottom, exactly like
+    // the jump-to-latest consume above) and land there now — the
+    // post-message view is already locked, stick-bottom re-engages at
+    // the deflated max, and the reader's next wheel notch has no
+    // inflated-spacer crossing left to snap them back with. A reader
+    // who scrolled up (`follow_tail` cleared above, or an anchor
+    // landing) keeps their exact offset: nothing is issued.
+    if let Some(finished_id) = s.turn_end_pending_for.take() {
+        let land_here = s.page == Page::Chat
+            && s.follow_tail
+            && !send_anchor_pending_for_current(s)
+            && matches!(s.cur(), Some(x) if x.id == finished_id)
+            && s.messages_scroller_session.as_deref() == Some(finished_id.as_str());
+        if land_here {
+            s.spacer_deflated = true;
+            s.tail_far_prev = Some(false);
+            tx.scroll_to_bottom(BOTTOM_SPACER_KEY);
+            changed = true;
+        }
     }
     // Jump-to-latest visibility, recomputed each cycle from the
     // scroll-pos cell: the tail-gap `far` report AND the reported
@@ -5193,6 +5273,9 @@ fn send_current(s: &mut State, tx: &mut Tx) {
     }
     // Last user row before this send: the send anchor waits for a newer one.
     let prev_user = s.cur().and_then(|x| last_user_key(&x.items));
+    // Send-anchor gating (see `send_anchor_should_arm`): judged on the
+    // pre-send scroll position, before anything below moves rows.
+    let arm_anchor = send_anchor_should_arm(s);
     // Exact-text panel/recall commands, never chat messages: opening
     // a panel clears the command text (a closed panel leaves an
     // empty composer); /undo recall replaces it with the recalled
@@ -5340,16 +5423,22 @@ fn send_current(s: &mut State, tx: &mut Tx) {
     s.draft.clear();
     // A sent message retires any stale error banner with it.
     s.error_note.clear();
-    // Send scroll anchor (Claude-style): arm, then land the new user row
-    // at the top of the transcript once it exists (demo: now; live: when
-    // the daemon's `user_message` / snapshot folds it in `poll`).
-    s.send_anchor = Some((prev_user, s.cur().map(|x| x.id.clone()), s.clock_t));
-    // Re-inflate the bottom spacer: the anchor needs the full spacer
-    // below the new user row to land it at the transcript top. The
-    // anchor merely resolving/consuming must not deflate it again —
-    // only a later tail-gap crossing does (see `on_messages_tail_gap`).
-    s.spacer_deflated = false;
-    try_send_anchor(s, tx);
+    // Send scroll anchor (Claude-style): only when the pre-send gate
+    // passed (pinned at the bottom of an overflowing transcript) —
+    // arm, then land the new user row at the top of the transcript
+    // once it exists (demo: now; live: when the daemon's
+    // `user_message` / snapshot folds it in `poll`). Otherwise the
+    // view stays exactly where it is: no arm, no spacer inflation.
+    if arm_anchor {
+        s.send_anchor = Some((prev_user, s.cur().map(|x| x.id.clone()), s.clock_t));
+        // Re-inflate the bottom spacer: the anchor needs the full spacer
+        // below the new user row to land it at the transcript top. The
+        // anchor merely resolving/consuming must not deflate it again —
+        // only a later tail-gap crossing (or the turn-end landing in
+        // `poll`) does.
+        s.spacer_deflated = false;
+        try_send_anchor(s, tx);
+    }
 }
 
 /// Gap between the transcript top and an anchored user row: clears the
@@ -5420,6 +5509,9 @@ fn on_messages_tail_gap(s: &mut State, far: bool) -> bool {
     if crossed_down && s.send_anchor.is_none() && !s.spacer_deflated && !scroll_was_programmatic(s)
     {
         s.spacer_deflated = true;
+        // A manual crossing down past the real content bottom is a
+        // landing at the tail: the reader is following again.
+        s.follow_tail = true;
         return true;
     }
     false
@@ -5443,6 +5535,7 @@ fn on_messages_at_bottom(s: &mut State, at: bool) -> bool {
         && !scroll_was_programmatic(s)
     {
         s.spacer_deflated = true;
+        s.follow_tail = true;
         return true;
     }
     false
@@ -5476,6 +5569,10 @@ fn messages_viewport_layout(st: &mut State, rect: [f32; 4], tx: &mut Tx) {
         // and resetting it would erase that report's prev value.
         st.spacer_deflated = false;
         st.earlier_auto_latched = false;
+        // A fresh per-session scroller mounts pinned (stick-bottom +
+        // stop guard): the reader starts out following the tail. The
+        // empty-draft column has no scroller and follows nothing.
+        st.follow_tail = st.messages_scroller_session.is_some();
         st.messages_viewport_h = Some(h);
         if measured_viewport_h(Some(h)).is_some() {
             tx.scroll_key_to(BOTTOM_SPACER_KEY, h);
@@ -5547,6 +5644,10 @@ fn try_send_anchor(s: &mut State, tx: &mut Tx) {
         tx.release_stick_bottom(scroller_key);
         tx.scroll_key_to(format!("urow/{key}"), SEND_ANCHOR_GAP);
         s.send_anchor = None;
+        // The anchored reader is deliberately not following the tail:
+        // the turn-end landing in `poll` must not yank them back down
+        // when this reply finishes.
+        s.follow_tail = false;
     }
 }
 
@@ -5657,6 +5758,37 @@ fn scroll_at_bottom(s: &State) -> bool {
     };
     let pos = s.scroll_pos.lock().map(|g| *g).unwrap_or_default();
     pos.offset[1] >= pos.max[1] - spacer_h - 16.0 - 1.5
+}
+
+/// Whether a send should arm the scroll anchor (and re-inflate the
+/// spacer), captured against the last reported scroll position before
+/// the send mutates anything: only a reader pinned at the bottom of a
+/// transcript that actually overflows the viewport gets the
+/// jump-to-my-message landing. The overflow test subtracts the
+/// effective spacer the same way `scroll_at_bottom` does — with the
+/// spacer inflated `max` is positive even for a fitting transcript,
+/// so the real-content overflow is `max − spacer − 16` (the guard
+/// landing offset), gated by the same 1.5 pt epsilon. Scrolled-up
+/// readers, fitting transcripts and a brand-new draft (no bound
+/// session/scroller yet) never arm: the view stays exactly where it
+/// is and the reply streams in due course.
+fn send_anchor_should_arm(s: &State) -> bool {
+    let Some(cur_id) = s.cur().map(|x| x.id.clone()) else {
+        return false;
+    };
+    if s.messages_scroller_session.as_deref() != Some(cur_id.as_str()) {
+        return false;
+    }
+    if !scroll_at_bottom(s) {
+        return false;
+    }
+    let spacer_h = if s.spacer_deflated && s.send_anchor.is_none() {
+        0.0
+    } else {
+        bottom_spacer_height(s.messages_viewport_h)
+    };
+    let pos = s.scroll_pos.lock().map(|g| *g).unwrap_or_default();
+    pos.max[1] - spacer_h - 16.0 > 1.5
 }
 
 /// Whether a send anchor is armed for the session currently shown (an
@@ -21618,10 +21750,21 @@ mod tests {
     #[test]
     fn demo_send_arms_and_resolves_anchor_immediately() {
         let mut s = demo_state();
+        // Arm gate inputs (pinned at the bottom of an overflowing
+        // transcript): under the send-gating rule a bare demo send
+        // without a laid-out scroller never arms.
+        s.messages_scroller_session = s.cur().map(|x| x.id.clone());
+        {
+            let mut pos = s.scroll_pos.lock().unwrap();
+            pos.offset = [0.0, 2000.0];
+            pos.max = [0.0, 2600.0];
+        }
+        s.follow_tail = true;
         s.draft = TextEdit::new("hello there");
         let mut tx = Tx::default();
         send_current(&mut s, &mut tx);
         assert!(s.send_anchor.is_none(), "demo row exists, anchor resolved");
+        assert!(!s.follow_tail, "anchor landing clears tail-follow");
     }
 
     #[test]
@@ -21923,6 +22066,272 @@ mod tests {
             s.sel = Sel::Session("demo-launch".into());
         });
         scroll_frames(r);
+    }
+
+    fn push_live_delta(r: &Runtime<State>, seq: u64, event: serde_json::Value) {
+        let inbox = r.state.inbox.clone();
+        inbox.lock().unwrap().push_back(serde_json::json!({
+            "type": "delta", "seq": seq, "session": "demo-launch", "event": event
+        }));
+    }
+
+    /// Bug (A) reproduction/fix: a reader pinned at the guard landing
+    /// is frozen there while streamed growth moves the real bottom
+    /// away (the one-shot stop guard released stick-bottom). Before
+    /// the fix the spacer stayed inflated after `assistant_message_done`
+    /// and the reader's next wheel crossing deflated it and clamped
+    /// them to the bottom then. Now the turn end itself lands them:
+    /// spacer deflated, offset at the true (deflated) max, stick
+    /// re-engaged — and a manual scroll up afterwards simply stays put.
+    #[test]
+    fn pinned_follower_locks_to_true_bottom_at_turn_end() {
+        use serde_json::json;
+        let mut r = rt();
+        load_long_a(&mut r);
+        let key = "messages/demo-launch";
+        settle_frames(&mut r, 30);
+        let (off0, _) = scroll_y(&r, key);
+        let guard0 = guard_landing(&r, key);
+        assert!(
+            (off0 - guard0).abs() < 4.0,
+            "pinned load at guard landing: off {off0}, guard {guard0}"
+        );
+        assert!(r.state.follow_tail, "pinned load follows the tail");
+        assert!(!r.state.spacer_deflated, "spacer inflated on load");
+
+        let big = "streamed reply text that keeps arriving token after token so the transcript \
+             grows by a visible amount at the tail while the reader believes they are \
+             pinned at the bottom following the tail"
+            .repeat(4);
+        push_live_delta(
+            &r,
+            5001,
+            json!({"type": "assistant_text_delta", "turn": "live1", "text": big}),
+        );
+        scroll_frames(&mut r);
+        let (off1, _) = scroll_y(&r, key);
+        assert!(
+            (off1 - off0).abs() < 2.0,
+            "streaming froze the follower at the old guard landing: {off0} -> {off1}"
+        );
+        assert!(
+            guard_landing(&r, key) > off1 + 20.0,
+            "the real bottom moved away during streaming: off {off1}, guard {}",
+            guard_landing(&r, key)
+        );
+
+        push_live_delta(
+            &r,
+            5002,
+            json!({"type": "assistant_message_done", "turn": "live1"}),
+        );
+        // Bounded settle for the turn-end glide to the deflated bottom.
+        let mut landed = false;
+        for _ in 0..600 {
+            r.frame(1.0 / 60.0);
+            let (off, max) = scroll_y(&r, key);
+            if (max - off).abs() < 4.0 && r.state.spacer_deflated {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "turn end landed the follower at the true bottom");
+        settle_frames(&mut r, 120);
+        assert!(r.state.spacer_deflated, "spacer deflated at turn end");
+        assert!(
+            spacer_h(&r) < 1.0,
+            "deflated spacer height 0: h {}",
+            spacer_h(&r)
+        );
+        let (off2, max2) = scroll_y(&r, key);
+        assert!(
+            (max2 - off2).abs() < 4.0,
+            "locked at the deflated max: off {off2}, max {max2}"
+        );
+        assert_eq!(
+            r.scroll_pinned(key),
+            Some(true),
+            "stick-bottom re-engaged at the deflated max"
+        );
+        assert_eq!(r.state.tail_far_prev, Some(false));
+
+        // A manual scroll up stays exactly where the reader puts it:
+        // no inflated-spacer crossing remains to snap them back.
+        wheel_settled(&mut r, key, 120.0, 1);
+        settle_frames(&mut r, 30);
+        let (off3, max3) = scroll_y(&r, key);
+        assert!(
+            max3 - off3 > 60.0 && (off3 - (max3 - 120.0)).abs() < 30.0,
+            "wheel up stayed put: off {off3}, max {max3}"
+        );
+        // And wheeling back down returns to the same max, nothing jumps.
+        wheel_settled(&mut r, key, -120.0, 1);
+        settle_frames(&mut r, 30);
+        let (off4, max4) = scroll_y(&r, key);
+        assert!(
+            (max4 - off4).abs() < 4.0,
+            "wheel back down lands at the same max: off {off4}, max {max4}"
+        );
+    }
+
+    /// Bug (A), reader side: a scrolled-up reader's offset is preserved
+    /// across a turn completing and across further streaming appends —
+    /// the turn-end landing must never yank them to the bottom.
+    #[test]
+    fn scrolled_up_reader_keeps_offset_across_turn_end_and_growth() {
+        use serde_json::json;
+        let mut r = rt();
+        load_long_a(&mut r);
+        let key = "messages/demo-launch";
+        settle_frames(&mut r, 30);
+        wheel_settled(&mut r, key, 400.0, 2);
+        let (mid, _) = scroll_y(&r, key);
+        let guard = guard_landing(&r, key);
+        assert!(mid < guard - 100.0, "scrolled up: mid {mid}, guard {guard}");
+        assert!(!r.state.follow_tail, "manual scroll up cleared tail-follow");
+
+        let big = "a further streamed reply growing below the reader who scrolled up \
+             to re-read earlier messages and must not be moved by it"
+            .repeat(3);
+        push_live_delta(
+            &r,
+            6001,
+            json!({"type": "assistant_text_delta", "turn": "live2", "text": big}),
+        );
+        scroll_frames(&mut r);
+        settle_frames(&mut r, 10);
+        let (off1, _) = scroll_y(&r, key);
+        assert!(
+            (off1 - mid).abs() < 2.0,
+            "streaming append preserved the reader offset: {mid} -> {off1}"
+        );
+
+        push_live_delta(
+            &r,
+            6002,
+            json!({"type": "assistant_message_done", "turn": "live2"}),
+        );
+        scroll_frames(&mut r);
+        settle_frames(&mut r, 30);
+        let (off2, _) = scroll_y(&r, key);
+        assert!(
+            (off2 - mid).abs() < 2.0,
+            "turn end preserved the reader offset: {mid} -> {off2}"
+        );
+        assert!(
+            !r.state.spacer_deflated,
+            "no landing for a scrolled-up reader"
+        );
+        assert!(!r.state.follow_tail);
+
+        push_live_delta(
+            &r,
+            6003,
+            json!({"type": "assistant_text_delta", "turn": "live3", "text": big}),
+        );
+        scroll_frames(&mut r);
+        settle_frames(&mut r, 10);
+        let (off3, _) = scroll_y(&r, key);
+        assert!(
+            (off3 - mid).abs() < 2.0,
+            "further growth preserved the reader offset: {mid} -> {off3}"
+        );
+    }
+
+    /// Bug (B): sending from a scrolled-up position never arms the
+    /// anchor — no jump to the new user row, no spacer re-inflation,
+    /// the reader offset is untouched. (The pinned+overflow case that
+    /// does arm is covered by
+    /// `send_anchor_releases_the_per_session_scroller_stick`.)
+    #[test]
+    fn send_from_scrolled_up_position_does_not_arm_anchor() {
+        let mut r = rt();
+        load_long_a(&mut r);
+        let key = "messages/demo-launch";
+        settle_frames(&mut r, 30);
+        wheel_settled(&mut r, key, 400.0, 2);
+        let (mid, _) = scroll_y(&r, key);
+        let guard = guard_landing(&r, key);
+        assert!(
+            mid < guard - 100.0,
+            "scrolled up before send: mid {mid}, guard {guard}"
+        );
+
+        r.update(|s, tx| {
+            s.draft = TextEdit::new("brand new question");
+            send_current(s, tx);
+        });
+        scroll_frames(&mut r);
+        settle_frames(&mut r, 10);
+        assert!(
+            r.state.send_anchor.is_none(),
+            "scrolled-up send did not arm the anchor"
+        );
+        assert!(
+            !r.state.spacer_deflated,
+            "spacer not re-inflated by an unarmed send (was inflated, stays inflated)"
+        );
+        let (off, _) = scroll_y(&r, key);
+        assert!(
+            (off - mid).abs() < 2.0,
+            "send left the reader offset untouched: {mid} -> {off}"
+        );
+        assert_eq!(r.scroll_pinned(key), Some(false), "still detached, reading");
+    }
+
+    /// Bug (B): sending while pinned but the whole transcript fits the
+    /// viewport (deflated `max` 0) never arms the anchor — the spacer
+    /// is not re-inflated and the view stays at offset 0. (Arming here
+    /// would re-inflate the spacer and jump the new row to the top of
+    /// an otherwise still, fitting transcript.)
+    #[test]
+    fn send_when_content_fits_viewport_does_not_arm_anchor() {
+        let mut r = rt();
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.items = vec![t_user("msg/only"), t_asst("msg/reply", "short answer")];
+                ses.approvals.clear();
+                ses.secrets.clear();
+                ses.status = "idle".into();
+                ses.streaming_turn = None;
+            }
+            s.sel = Sel::Session("demo-launch".into());
+        });
+        scroll_frames(&mut r);
+        settle_frames(&mut r, 30);
+        let key = "messages/demo-launch";
+        wheel_down_until_deflated(&mut r, key);
+        settle_frames(&mut r, 60);
+        assert!(r.state.spacer_deflated, "deflated before send");
+        assert!(
+            spacer_h(&r) < 1.0,
+            "deflated spacer height 0: h {}",
+            spacer_h(&r)
+        );
+        let (off0, max0) = scroll_y(&r, key);
+        assert!(
+            off0 < 4.0 && max0 < 4.0,
+            "fitting transcript at rest: off {off0}, max {max0}"
+        );
+
+        r.update(|s, tx| {
+            s.draft = TextEdit::new("hello there");
+            send_current(s, tx);
+        });
+        scroll_frames(&mut r);
+        assert!(
+            r.state.send_anchor.is_none(),
+            "send on a fitting transcript did not arm the anchor"
+        );
+        assert!(
+            r.state.spacer_deflated,
+            "spacer not re-inflated by an unarmed send"
+        );
+        let (off1, _) = scroll_y(&r, key);
+        assert!(
+            (off1 - off0).abs() < 2.0,
+            "send left the offset untouched: {off0} -> {off1}"
+        );
     }
 
     /// Load the long transcript into demo-launch and settle pinned.

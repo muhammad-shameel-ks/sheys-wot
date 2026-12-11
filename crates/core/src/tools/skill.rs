@@ -54,7 +54,11 @@ impl Tool for SkillTool {
                 (name, find, with, reason): fix one passage of a skill. action=feedback (name, \
                 worked true/false, note): rate a skill after using it. action=share (name, \
                 shared true/false): move a skill between private and shared. Changes take effect \
-                immediately and are recorded so the user can revert them."
+                immediately and are recorded so the user can revert them. \
+                `list` marks pinned skills; a pinned skill cannot be saved or patched — tell \
+                the user what you would change instead. \
+                `share shared=false` on a shared skill makes it private to you alone (gone for \
+                everyone) — only when the user explicitly asked about that skill."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -101,7 +105,7 @@ impl Tool for SkillTool {
             };
             if mem.read_only && !matches!(a.action.as_str(), "list" | "load" | "feedback") {
                 return ToolResult::err(
-                    "skills are read-only in a sub-agent (use `list` or `load`)",
+                    "skills are read-only in a sub-agent (use `list`, `load` or `feedback`)",
                 );
             }
             let (store, sk, bot, now) = (&mem.store, &mem.skills, mem.bot.as_str(), now_ms());
@@ -122,13 +126,14 @@ impl Tool for SkillTool {
                             .map(|s| {
                                 let (st, _) = skills::stats(store, bot, sk, &s.name);
                                 format!(
-                                    "- {}{} — {} [used {}×, {} worked, {} failed]",
+                                    "- {}{}{} — {} [used {}×, {} worked, {} failed]",
                                     s.name,
                                     if s.scope == Scope::Shared {
                                         " (shared)"
                                     } else {
                                         ""
                                     },
+                                    if s.pinned { " (pinned)" } else { "" },
                                     s.description,
                                     st.loads,
                                     st.wins,
@@ -391,6 +396,58 @@ mod tests {
                 .ok
         );
         assert!(!run(&bob, json!({"action":"load","name":"mine"})).await.ok);
+    }
+
+    #[tokio::test]
+    async fn pinned_skills_are_marked_and_the_spec_says_what_that_means() {
+        let d = TempDir::new();
+        let c = ctx(&d, "ada", Arc::new(MemoryStore::open_in_memory().unwrap()));
+        run(
+            &c,
+            json!({"action":"save","name":"deploy","description":"Deploy with Docker","body":"1. build"}),
+        )
+        .await;
+        c.memory
+            .as_ref()
+            .unwrap()
+            .skills
+            .set_pinned("deploy", true)
+            .unwrap();
+        let list = run(&c, json!({"action":"list"})).await.output;
+        assert!(list.contains("deploy (pinned)"), "{list}");
+
+        let spec = SkillTool.spec();
+        assert!(
+            spec.description.contains(
+                "`list` marks pinned skills; a pinned skill cannot be saved or patched — tell the user what you would change instead"
+            ),
+            "{}",
+            spec.description
+        );
+        assert!(
+            spec.description.contains(
+                "`share shared=false` on a shared skill makes it private to you alone (gone for everyone) — only when the user explicitly asked about that skill"
+            ),
+            "{}",
+            spec.description
+        );
+
+        // The read-only (sub-agent) refusal names every action still allowed.
+        let mut ro = ToolCtx {
+            memory: Some(c.memory.as_ref().unwrap().clone()),
+            ..ctx(&d, "ada", Arc::new(MemoryStore::open_in_memory().unwrap()))
+        };
+        ro.memory.as_mut().unwrap().read_only = true;
+        let r = run(
+            &ro,
+            json!({"action":"save","name":"x","description":"d","body":"b"}),
+        )
+        .await;
+        assert!(
+            !r.ok && r.output.contains("(use `list`, `load` or `feedback`)"),
+            "{}",
+            r.output
+        );
     }
 
     #[tokio::test]
