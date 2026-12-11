@@ -30,7 +30,10 @@ impl Tool for SecretTool {
                 Prefer `http`: a secret can only go to its allowed hosts. A secret the user marked \
                 autonomous is used without asking them each time, but every use is reviewed, so \
                 only do what the user asked for. \
-                Never ask the user to paste a key into the chat."
+                Never ask the user to paste a key into the chat. \
+                There is no delete action for secrets: if the user asks you to delete or revoke one, \
+                say plainly that you cannot delete it yourself and they can run \
+                `wot secret delete NAME`."
                 .into(),
             parameters: json!({
                 "type": "object",
