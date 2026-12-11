@@ -1084,11 +1084,20 @@ fn is_excluded(path: &Path, ctx: &Ctx) -> bool {
 /// whole point is to be shared), PEM/key material, SSH private keys and
 /// anything under a `.ssh` component, plus the daemon's own `memory.db` and
 /// vault files. Applies to the basename (and, for `.ssh`, to any component).
-fn is_secret_str(s: &str) -> bool {
-    if s.split('/').any(|c| c == ".ssh") {
+///
+/// Shared with the `read`/`write`/`edit` tools so `cat` via bash and the fs
+/// tools demote the same paths; extracted verbatim, so the classifier's
+/// tiers are unchanged.
+pub(crate) fn is_credential_path(path: &Path) -> bool {
+    if path
+        .components()
+        .any(|c| matches!(c, Component::Normal(n) if n == ".ssh"))
+    {
         return true;
     }
-    let base = s.split('/').rev().find(|c| !c.is_empty()).unwrap_or("");
+    let base = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let lower = base.to_ascii_lowercase();
     if lower == ".env.example" || lower == ".env.sample" {
         return false;
@@ -1101,6 +1110,10 @@ fn is_secret_str(s: &str) -> bool {
         || lower.starts_with("memory.db")
         || lower == "vault.json"
         || lower == "vault.key"
+}
+
+fn is_secret_str(s: &str) -> bool {
+    is_credential_path(Path::new(s))
 }
 
 /// Resolve `arg` (relative to the workspace, `~` expanded via `$HOME`) the way
@@ -1419,6 +1432,40 @@ mod tests {
 
     fn tier_global(cmd: &str) -> BashTier {
         classify_for(cmd, Path::new("/work/space"), true)
+    }
+
+    #[test]
+    fn credential_path_predicate_matches_the_classifier_guard() {
+        for p in [
+            ".env",
+            "config/.env.production",
+            "cert.pem",
+            "tls.key",
+            "id_rsa",
+            "id_ed25519-work",
+            "/home/u/.ssh/config",
+            "/home/u/.ssh/id_rsa",
+            "memory.db",
+            "memory.db-wal",
+            "vault.json",
+            "vault.key",
+            ".ENV",
+        ] {
+            assert!(is_credential_path(Path::new(p)), "{p}");
+            assert!(is_secret_str(p), "{p}");
+        }
+        for p in [
+            ".env.example",
+            "sub/.env.sample",
+            "src/main.rs",
+            "keystore.txt",
+            "notes.md",
+        ] {
+            assert!(!is_credential_path(Path::new(p)), "{p}");
+            assert!(!is_secret_str(p), "{p}");
+        }
+        // Even a template name under .ssh stays credential-looking.
+        assert!(is_credential_path(Path::new(".ssh/.env.example")));
     }
 
     #[test]
