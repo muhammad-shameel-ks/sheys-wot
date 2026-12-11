@@ -104,7 +104,10 @@ It runs primarily on Linux, is developed on macOS, and talks to an OpenCode Go s
   Its outcome is a `runs` row (`RunInfo`: running/succeeded/failed/blocked/incomplete/cancelled +
   report + transcript session); it ends its report with `STATUS: success|failed - why`. The wot
   starts one with `delegate`, choosing `model`, `effort` and `tools` per spawn (`tools`: `read_only` preset or any of read/write/edit/bash/memory/skill/http; it can only narrow, never add job/delegate/messaging; unset = the wot's own) (waits for the report, or `wait:false` and the report arrives later as a
-  message). A **job** is cron (5 fields, daemon local time) owned by ONE wot, two kinds, neither
+  message). A running delegate can be steered mid-run with `delegate message` (id + message
+  text): the daemon appends a `SteerReceived` event to the sub session and it reaches the
+  sub-agent as a user message at its next step boundary (never mid-tool-batch); finished,
+  paused or blocked runs reject it. A **job** is cron (5 fields, daemon local time) owned by ONE wot, two kinds, neither
   reports back to the wot: `agent` (a sub-agent does `task` each run; it is given the summaries of
   its last 5 runs and a notes file) and `script` (shell, no AI, optional vault secrets as env vars;
   exit status and output tail recorded). Last 30 runs kept per job; a wot answers "how is job X
@@ -178,6 +181,12 @@ The current web UI is throwaway. The real one must handle these durable events (
 - `secret_requested` (`request`: name, description, shared, hosts) / `secret_resolved`: render a private
   input (password field), send `submit_secret`; never echo the value, never put it in chat; `pending_secrets` in the snapshot for late joiners.
 - `mcp_tools_changed` (`added`, `removed`, `tools`): a quiet note that the wot's MCP tool list changed. Server state/management is `Op::ListMcp`/`SetMcp`/... (reply `mcp`); show `needs_auth` with a sign-in button (`Op::McpAuth` → open the returned link).
+- Live sub-agent strip (desktop chat view, directly above the composer, below queued rows):
+  one row per RUNNING run with `parent_session` == the active session, refreshed via
+  `list_runs` — title, resolved `RunInfo.model`/`effort`, daemon-computed `context_pct`
+  (percent of window; null renders `—`), elapsed. Cron job runs have no parent and stay
+  Jobs-page-only; display-only. Generic chat sends to sub/job run transcripts are rejected
+  by the daemon (steering is the parent wot's `delegate message`, never the chat queue).
 - `memory_recalled`, `skills_changed`: collapsed context notes attached to the user message.
 - Frames in `compacted` are large base64 PNGs; do not render them as chat content.
 

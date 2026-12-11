@@ -3804,6 +3804,16 @@ async fn the_wot_chooses_the_sub_agents_model_effort_and_tools() {
         "Some(Low)",
         "effort is passed through"
     );
+    // The resolved model/effort are recorded on the run row itself.
+    let runs = env
+        .daemon
+        .journal()
+        .store()
+        .list_runs(None, Some("default"), 10)
+        .unwrap();
+    let scout = runs.iter().find(|r| r.name == "scout").expect("scout run");
+    assert_eq!(scout.model.as_deref(), Some("cheap-model"));
+    assert_eq!(scout.effort.as_deref(), Some("low"));
     // The parent keeps its own model, and an unknown tool name is refused with a tool error.
     assert_ne!(reqs[0].model, "cheap-model");
     send(&mut c, &s, "again", "k2", TurnOptions::default())
@@ -3815,6 +3825,89 @@ async fn the_wot_chooses_the_sub_agents_model_effort_and_tools() {
         e,
         SessionEvent::ToolCallFinished { ok: false, output, .. } if output.contains("unknown tool")
     )));
+}
+
+#[tokio::test]
+async fn list_runs_reports_context_pct_only_for_running_runs_with_usage() {
+    let env = start(vec![]).await;
+    let mut c = connect(&env).await;
+    let store = env.daemon.journal().store();
+    let session = store
+        .create_session(&BotId("default".into()), None)
+        .unwrap();
+    store.set_session_kind(&session, "sub").unwrap();
+    store
+        .create_run(&RunInfo {
+            id: "run-ctx".into(),
+            bot: "default".into(),
+            kind: "delegate".into(),
+            job_id: None,
+            name: "scout".into(),
+            task: "look".into(),
+            status: RunStatus::Running,
+            report: String::new(),
+            session: Some(session.0.clone()),
+            parent_session: Some("parent-1".into()),
+            started_ms: 1,
+            finished_ms: None,
+            model: Some("fake-model".into()),
+            effort: Some("high".into()),
+            context_pct: None,
+        })
+        .unwrap();
+
+    async fn listed(c: &mut Client) -> RunInfo {
+        match c
+            .request(Op::ListRuns {
+                job: None,
+                bot: Some(BotId("default".into())),
+                limit: Some(10),
+            })
+            .await
+            .unwrap()
+        {
+            ServerMessage::Runs { runs, .. } => {
+                runs.into_iter().find(|r| r.id == "run-ctx").unwrap()
+            }
+            other => panic!("expected runs reply, got {other:?}"),
+        }
+    }
+
+    // No usage reported yet: context_pct stays None (never invented).
+    let run = listed(&mut c).await;
+    assert_eq!(run.model.as_deref(), Some("fake-model"));
+    assert_eq!(run.effort.as_deref(), Some("high"));
+    assert_eq!(run.context_pct, None);
+
+    // A Usage event in the sub session: percent of the model's window
+    // (unknown model -> the conservative 128k guess).
+    store
+        .append(
+            &session,
+            &SessionEvent::Usage {
+                turn: TurnId::new(),
+                spend: Spend {
+                    input_tokens: 50_000,
+                    output_tokens: 5,
+                    cached_tokens: 0,
+                    cost_micro_usd: 0,
+                },
+            },
+            None,
+        )
+        .unwrap();
+    let run = listed(&mut c).await;
+    let pct = run.context_pct.expect("context_pct after usage");
+    assert!((38.0..40.0).contains(&pct), "50k/128k: {pct}");
+
+    // Finished runs never report a live context percent.
+    store
+        .finish_run("run-ctx", RunStatus::Succeeded, "done", 2)
+        .unwrap();
+    let run = listed(&mut c).await;
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert_eq!(run.context_pct, None);
+    assert_eq!(run.model.as_deref(), Some("fake-model"));
 }
 
 #[tokio::test]

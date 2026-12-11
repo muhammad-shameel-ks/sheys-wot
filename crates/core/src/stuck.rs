@@ -145,6 +145,11 @@ impl GuardDigest {
                 self.t_has_tool = false;
                 self.t_buf.clear();
             }
+            // A parent steering message is NOT a run start: it must not
+            // reset the run (pending tool calls, ring and run tokens all
+            // survive), or repeated steers could evade the spend cap and
+            // in-flight finishes would lose their pending entry.
+            SessionEvent::SteerReceived { .. } => {}
             SessionEvent::Usage { spend, .. } => {
                 self.tokens = self
                     .tokens
