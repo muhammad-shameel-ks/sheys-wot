@@ -1282,7 +1282,13 @@ fn mem_wrap_text(
                 continue;
             }
             if core.chars().count() <= 28 {
-                prow = prow.child(text(word.to_string()).font(style).color(color).shrink());
+                prow = prow.child(
+                    text(word.to_string())
+                        .font(style)
+                        .color(color)
+                        .shrink()
+                        .wrap_anywhere(),
+                );
                 continue;
             }
             let chars: Vec<char> = core.chars().collect();
@@ -1292,7 +1298,13 @@ fn mem_wrap_text(
                 if i + 1 == chunks && trailing_space {
                     piece.push(' ');
                 }
-                prow = prow.child(text(piece).font(style).color(color).shrink());
+                prow = prow.child(
+                    text(piece)
+                        .font(style)
+                        .color(color)
+                        .shrink()
+                        .wrap_anywhere(),
+                );
             }
         }
         out = out.child(prow);
@@ -1510,7 +1522,9 @@ fn mem_meta_item(key: &str, label: &str, value: El) -> El {
                 .key(format!("{key}-label"))
                 .font(body(13.0, 600.0))
                 .color(c(MUTED))
-                .shrink(),
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
         )
         .child(value)
 }
@@ -1978,7 +1992,9 @@ fn mem_row(s: &State, f: &MemoryFact, idx: usize, selected: bool) -> El {
                 .label(format!("Importance {} of 5", f.importance.min(5)))
                 .font(body(13.0, 400.0))
                 .color(if forgotten { c(MUTED) } else { c(TEXT3) })
-                .shrink(),
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
         );
     if superseded {
         micro = micro.child(
@@ -1986,7 +2002,9 @@ fn mem_row(s: &State, f: &MemoryFact, idx: usize, selected: bool) -> El {
                 .key(format!("memrow-superseded/{fid}"))
                 .font(body(13.0, 400.0))
                 .color(c(MUTED))
-                .shrink(),
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
         );
     }
     micro = micro.child(el().key(format!("memrow-micro-spacer/{fid}")).grow(1.0));
@@ -2002,7 +2020,9 @@ fn mem_row(s: &State, f: &MemoryFact, idx: usize, selected: bool) -> El {
                 .key(format!("memrow-tags/{fid}"))
                 .font(body(13.0, 400.0))
                 .color(c(MUTED))
-                .shrink(),
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
         );
     }
 
@@ -2118,6 +2138,8 @@ fn mem_detail_pane(s: &State, f: &MemoryFact) -> El {
             .font(body(13.0, wt))
             .color(c(fg))
             .shrink()
+            .min_w(0.0)
+            .truncate()
     };
 
     let head = row()
@@ -2209,6 +2231,7 @@ fn mem_detail_pane(s: &State, f: &MemoryFact) -> El {
     let importance_value = row()
         .key(format!("memdetail-importance/{fid}"))
         .gap(8.0)
+        .min_w(0.0)
         .center_y()
         .child(mem_stars(
             format!("memdetail-stars/{fid}"),
@@ -2383,14 +2406,18 @@ fn mem_detail_pane(s: &State, f: &MemoryFact) -> El {
             pane = pane.child(
                 row()
                     .key(format!("memdetail-actions/{fid}"))
+                    .w_full()
                     .gap(8.0)
                     .center_y()
+                    .flex_wrap()
                     .child(
                         text("Share with all wots?")
                             .key(format!("memdetail-share-confirm-text/{fid}"))
                             .font(body(13.0, 600.0))
                             .color(c(TEXT))
-                            .shrink(),
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
                     )
                     .child(pill_button(
                         format!("memdetail-share-confirm/{fid}"),
@@ -2420,8 +2447,10 @@ fn mem_detail_pane(s: &State, f: &MemoryFact) -> El {
             pane = pane.child(
                 row()
                     .key(format!("memdetail-actions/{fid}"))
+                    .w_full()
                     .gap(8.0)
                     .center_y()
+                    .flex_wrap()
                     .child(pill_button(
                         format!("memdetail-share/{fid}"),
                         share_label,
@@ -2700,14 +2729,18 @@ pub fn memory_view(s: &State) -> El {
                                 .key("memory-head-name")
                                 .font(body(13.0, 600.0))
                                 .color(c(TEXT2))
-                                .shrink(),
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
                         )
                         .child(
                             text(" \u{b7} private unless marked shared")
                                 .key("memory-head-sub")
                                 .font(body(13.0, 400.0))
                                 .color(c(TEXT3))
-                                .shrink(),
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
                         ),
                 ),
         )
@@ -4421,6 +4454,104 @@ mod tests {
         ];
         assert_eq!(memory_segment_counts(&facts), [4, 2, 2, 2]);
         assert_eq!(memory_segment_counts(&[]), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn memory_meta_and_long_tokens_stay_inside_cells_at_900() {
+        // UI-wave-B items 3/4/10/11: at 900 the detail meta cells, the
+        // list-row micro line and long detail tokens ellipsise/wrap
+        // inside their cells instead of overprinting neighbours.
+        let mut s = crate::demo_state();
+        s.page = Page::Memory;
+        s.last_page = Page::Memory;
+        let bot = s.display_bot();
+        s.last_page_bot = bot.clone();
+        s.library.memory.loaded_bot = bot;
+        seed_memory_demo(&mut s);
+        s.library.memory.facts.push(MemoryFact {
+            id: 99,
+            kind: "fact".into(),
+            text: format!("word {} tail", "m".repeat(300)),
+            tags: vec![format!("launch-{}", "t".repeat(90))],
+            importance: 5,
+            updated_at_ms: now_ms() - 86_400_000,
+            use_count: 7,
+            shared: false,
+            superseded_by: Some(12),
+            source: Some("learned in a chat".into()),
+            score: None,
+        });
+        s.library.memory.selected_fact = Some(99);
+        s.last_page = Page::Memory;
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (900.0, 600.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        let find = |r: &rune::Runtime<crate::State>, key: &str| {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap_or_else(|| panic!("element {key} present"))
+        };
+        let inside = |inner: [f32; 4], outer: [f32; 4], what: &str| {
+            assert!(
+                inner[0] >= outer[0] - 1.0 && inner[0] + inner[2] <= outer[0] + outer[2] + 1.0,
+                "{what} {inner:?} escapes {outer:?} horizontally"
+            );
+        };
+        // Item 10: header sub is a single line.
+        let sub = find(&r, "memory-head-sub");
+        assert!(sub.rect[3] < 24.0, "header sub one line: {:?}", sub.rect);
+        // Item 4: list-row micro line ellipsises inside the row.
+        let row = find(&r, "memrow/99");
+        for key in ["memrow-meta/99", "memrow-superseded/99", "memrow-tags/99"] {
+            let e = find(&r, key);
+            assert!(e.truncate, "{key} truncates");
+            inside(e.rect, row.rect, key);
+        }
+        // Item 3: detail meta values truncate inside their cells (no
+        // overprint into the Importance cell).
+        let vis_cell = find(&r, "memdetail-meta-visibility/99");
+        let vis = find(&r, "memdetail-meta-visibility-v/99");
+        assert!(vis.truncate, "visibility value truncates");
+        inside(vis.rect, vis_cell.rect, "visibility value");
+        let imp_cell = find(&r, "memdetail-meta-importance/99");
+        let imp_n = find(&r, "memdetail-importance-n/99");
+        inside(imp_n.rect, imp_cell.rect, "importance value");
+        let tags_cell = find(&r, "memdetail-meta-tags/99");
+        let tags_v = find(&r, "memdetail-meta-tags-v/99");
+        assert!(tags_v.truncate, "tags value truncates");
+        inside(tags_v.rect, tags_cell.rect, "tags value");
+        // Item 11: long-token detail spans wrap inside the detail pane.
+        let pane = find(&r, "memory-detail-pane");
+        let wide: Vec<_> = r
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("memdetail-text/99"))
+                    && e.rect[0] + e.rect[2] > pane.rect[0] + pane.rect[2] + 1.0
+            })
+            .collect();
+        assert!(
+            wide.is_empty(),
+            "detail token spans escape pane: {:?}",
+            wide.iter()
+                .map(|e| (e.key.clone(), e.rect))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
