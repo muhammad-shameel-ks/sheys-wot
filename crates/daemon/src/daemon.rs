@@ -2281,7 +2281,17 @@ impl Daemon {
                     .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
             }
             // The turn may have ended while we were queueing; then nothing else would start it.
-            self.drain_queue(&session, false);
+            // But while a turn is running (its end drains the queue) or the session is
+            // waiting on the user, do not drain speculatively: a failed spawn would
+            // otherwise report a message as started before it has.
+            let running = self
+                .running
+                .lock()
+                .expect("running map poisoned")
+                .contains_key(&session);
+            if !running && !self.waiting_on_user(&session) {
+                self.drain_queue(&session, false);
+            }
             return Ok(Reply::Ack);
         }
         self.hops.lock().expect("hops poisoned").remove(&session);
@@ -2342,6 +2352,17 @@ impl Daemon {
         Ok(Reply::Ack)
     }
 
+    /// The session cannot start a queued turn right now: it is awaiting an
+    /// approval answer or paused (a pending approval card counts too).
+    fn waiting_on_user(&self, session: &SessionId) -> bool {
+        let store = self.journal.store();
+        store.session_status(session).is_ok_and(|status| {
+            status == SessionStatus::AwaitingApproval || status == SessionStatus::Paused
+        }) || store
+            .pending_approvals(session)
+            .is_ok_and(|pending| !pending.is_empty())
+    }
+
     fn queued(&self, session: &SessionId) -> Result<Vec<wot_protocol::QueuedMessage>, OpError> {
         // Kind-filtered store query instead of folding a whole snapshot.
         Ok(self.journal.store().queued_messages(session)?)
@@ -2385,6 +2406,7 @@ impl Daemon {
             .expect("urgent poisoned")
             .remove(session)
             .filter(|id| queue.iter().any(|q| &q.id == id));
+        let urgent_id = urgent.clone();
         let next = match urgent {
             Some(id) => queue.into_iter().find(|q| q.id == id),
             None if only_urgent => None,
@@ -2424,19 +2446,23 @@ impl Daemon {
                         .expect("queue hops poisoned")
                         .insert(queued_key, hop);
                 }
+                if let Some(id) = &urgent_id {
+                    self.urgent
+                        .lock()
+                        .expect("urgent poisoned")
+                        .insert(session.clone(), id.clone());
+                }
                 tracing::warn!(%session, error = %e.message, "queued message stays queued");
                 return;
             }
         };
-        let _ = self.journal.append(
-            session,
-            &SessionEvent::MessageDequeued {
-                id: next.id.clone(),
-                sent: true,
-            },
-            None,
-        );
         // A queued bot message keeps its hop count; a human message resets it.
+        let prev_hop = self
+            .hops
+            .lock()
+            .expect("hops poisoned")
+            .get(session)
+            .copied();
         match queued_hop {
             Some(hop) => {
                 self.hops
@@ -2452,29 +2478,65 @@ impl Daemon {
             text: next.text.clone(),
             key: next.id.clone(),
         };
-        if self
-            .spawn_turn(session.clone(), work, backend, cfg)
-            .is_err()
-        {
-            // Another turn took the slot first: put the message back, hop included.
-            self.queue_options
-                .lock()
-                .expect("queue options poisoned")
-                .insert(queued_key.clone(), options);
-            if let Some(hop) = queued_hop {
-                self.queue_hops
-                    .lock()
-                    .expect("queue hops poisoned")
-                    .insert(queued_key, hop);
+        match self.spawn_turn(session.clone(), work, backend, cfg) {
+            Ok(()) => {
+                // Only now has the message actually started: reporting it
+                // dequeued-sent any earlier would lie to live clients when
+                // the spawn loses the race for the turn slot.
+                let _ = self.journal.append(
+                    session,
+                    &SessionEvent::MessageDequeued {
+                        id: next.id.clone(),
+                        sent: true,
+                    },
+                    None,
+                );
             }
-            let _ = self.journal.append(
-                session,
-                &SessionEvent::MessageQueued {
-                    id: next.id,
-                    text: next.text,
-                },
-                None,
-            );
+            Err(_) => {
+                // Another turn took the slot first: put the message back, hop
+                // included. It never left the folded queue (no dequeued event
+                // was appended), so do not append a second MessageQueued.
+                self.queue_options
+                    .lock()
+                    .expect("queue options poisoned")
+                    .insert(queued_key.clone(), options);
+                if let Some(hop) = queued_hop {
+                    self.queue_hops
+                        .lock()
+                        .expect("queue hops poisoned")
+                        .insert(queued_key, hop);
+                }
+                match prev_hop {
+                    Some(hop) => {
+                        self.hops
+                            .lock()
+                            .expect("hops poisoned")
+                            .insert(session.clone(), hop);
+                    }
+                    None => {
+                        self.hops.lock().expect("hops poisoned").remove(session);
+                    }
+                }
+                if let Some(id) = &urgent_id {
+                    self.urgent
+                        .lock()
+                        .expect("urgent poisoned")
+                        .insert(session.clone(), id.clone());
+                }
+                let still_queued = self
+                    .queued(session)
+                    .is_ok_and(|q| q.iter().any(|m| m.id == next.id));
+                if !still_queued {
+                    let _ = self.journal.append(
+                        session,
+                        &SessionEvent::MessageQueued {
+                            id: next.id,
+                            text: next.text,
+                        },
+                        None,
+                    );
+                }
+            }
         }
     }
 
@@ -2629,18 +2691,7 @@ impl Daemon {
             .lock()
             .expect("running map poisoned")
             .contains_key(target);
-        let waiting_on_user = self
-            .journal
-            .store()
-            .session_status(target)
-            .is_ok_and(|status| {
-                status == SessionStatus::AwaitingApproval || status == SessionStatus::Paused
-            })
-            || self
-                .journal
-                .store()
-                .pending_approvals(target)
-                .is_ok_and(|pending| !pending.is_empty());
+        let waiting_on_user = self.waiting_on_user(target);
         if !running && !waiting_on_user {
             self.drain_queue(target, false);
         }

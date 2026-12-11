@@ -9,8 +9,27 @@ use std::path::Path;
 
 use super::{
     MAX_OUTPUT_BYTES, Risk, Tool, ToolCtx, ToolResult, bound, resolve_path, resolve_path_for,
+    safe_bash::is_credential_path,
 };
 use crate::llm::ToolSpec;
+
+/// Shared `path` parameter description for the fs tools.
+const PATH_DESC: &str = "Path relative to the workspace (absolute/outside paths allowed only in \
+    quick chats; the secret vault is always off limits)";
+
+/// True when the `path` argument names a credential file (`.env*` beyond the
+/// templates, keys, `.ssh/…`, the daemon's own `memory.db`/vault files), by
+/// its literal path or after resolving symlinks — the same predicate the
+/// bash classifier demotes, so `read` cannot evade `cat`'s guard.
+fn credential_path_for(args: &Value, workspace: &Path) -> bool {
+    let Some(p) = args.get("path").and_then(Value::as_str) else {
+        return false;
+    };
+    if is_credential_path(Path::new(p)) {
+        return true;
+    }
+    resolve_path_for(workspace, p, true).is_ok_and(|resolved| is_credential_path(&resolved))
+}
 
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_READ_LINES: usize = 2000;
@@ -66,7 +85,7 @@ impl Tool for ReadTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Path relative to the workspace"},
+                    "path": {"type": "string", "description": PATH_DESC},
                     "offset": {"type": "integer", "description": "1-based first line (default 1)"},
                     "limit": {"type": "integer", "description": "Max lines (default and max 2000)"}
                 },
@@ -79,8 +98,14 @@ impl Tool for ReadTool {
         None
     }
 
-    fn risk(&self, _: &Value, _: &Path) -> Risk {
-        Risk::ReadOnly
+    fn risk(&self, args: &Value, workspace: &Path) -> Risk {
+        // Reading most files is free, but a credential path asks — in every
+        // mode and even with global access (parity with the bash guard).
+        if credential_path_for(args, workspace) {
+            Risk::Other
+        } else {
+            Risk::ReadOnly
+        }
     }
 
     fn is_parallel_safe(&self, _: &Value, _: &Path) -> bool {
@@ -148,7 +173,7 @@ impl Tool for WriteTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string"},
+                    "path": {"type": "string", "description": PATH_DESC},
                     "content": {"type": "string"}
                 },
                 "required": ["path", "content"]
@@ -223,7 +248,7 @@ impl Tool for EditTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string"},
+                    "path": {"type": "string", "description": PATH_DESC},
                     "edits": {
                         "type": "array",
                         "items": {
@@ -293,8 +318,12 @@ impl Tool for EditTool {
 }
 
 /// A write inside the workspace is `WorkspaceWrite`; anywhere else (only reachable with global
-/// access) it is `Other`, so `auto` mode still asks first.
+/// access) it is `Other`, so `auto` mode still asks first. A credential target
+/// (`.env*` beyond the templates, keys, `.ssh/…`) is always `Other`.
 fn write_risk(args: &Value, workspace: &Path) -> Risk {
+    if credential_path_for(args, workspace) {
+        return Risk::Other;
+    }
     match args.get("path").and_then(Value::as_str) {
         Some(p) if resolve_path(workspace, p).is_ok() => Risk::WorkspaceWrite,
         _ => Risk::Other,
@@ -388,6 +417,75 @@ mod tests {
 
         std::fs::write(d.path().join("bin"), [0u8, 1, 2]).unwrap();
         assert!(!ReadTool.call(&c, json!({"path": "bin"})).await.ok);
+    }
+
+    #[test]
+    fn credential_paths_are_other_for_read_write_and_edit() {
+        let d = TempDir::new();
+        let ws = d.path();
+        let read_risk = |p: &str| ReadTool.risk(&json!({"path": p}), ws);
+        let read_risk_global = |p: &str| ReadTool.risk_for(&json!({"path": p}), ws, true);
+        assert_eq!(read_risk("src/main.rs"), Risk::ReadOnly);
+        assert_eq!(read_risk(".env.example"), Risk::ReadOnly);
+        assert_eq!(read_risk(".env"), Risk::Other);
+        assert_eq!(read_risk("sub/.env.production"), Risk::Other);
+        assert_eq!(read_risk("cert.pem"), Risk::Other);
+        // An absolute SSH key path stays Other even with global access.
+        assert_eq!(read_risk_global("/home/u/.ssh/id_rsa"), Risk::Other);
+        assert_eq!(read_risk_global("~/.ssh/id_rsa"), Risk::Other);
+        assert_eq!(
+            read_risk_global("/home/u/project/src/main.rs"),
+            Risk::ReadOnly
+        );
+
+        assert_eq!(
+            WriteTool.risk(&json!({"path": "src/a.txt", "content": "x"}), ws),
+            Risk::WorkspaceWrite
+        );
+        assert_eq!(
+            WriteTool.risk(&json!({"path": ".env.example", "content": "x"}), ws),
+            Risk::WorkspaceWrite,
+            "the template stays a plain workspace write"
+        );
+        assert_eq!(
+            WriteTool.risk(&json!({"path": ".env", "content": "x"}), ws),
+            Risk::Other
+        );
+        assert_eq!(
+            EditTool.risk(&json!({"path": ".env", "edits": []}), ws),
+            Risk::Other
+        );
+        assert_eq!(
+            EditTool.risk(&json!({"path": "vault.key", "edits": []}), ws),
+            Risk::Other
+        );
+
+        // Every fs spec carries the same path clause.
+        for spec in [ReadTool.spec(), WriteTool.spec(), EditTool.spec()] {
+            let desc = spec.parameters["properties"]["path"]["description"]
+                .as_str()
+                .unwrap();
+            assert!(
+                desc.contains("absolute/outside paths allowed only in quick chats")
+                    && desc.contains("the secret vault is always off limits"),
+                "{}: {desc}",
+                spec.name
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_guard_follows_symlinks() {
+        let d = TempDir::new();
+        let outside = TempDir::new();
+        std::fs::write(outside.path().join(".env"), "TOKEN=x\n").unwrap();
+        std::os::unix::fs::symlink(outside.path().join(".env"), d.path().join("link")).unwrap();
+        assert_eq!(
+            ReadTool.risk_for(&json!({"path": "link"}), d.path(), true),
+            Risk::Other,
+            "a symlink to a credential file demotes the read"
+        );
     }
 
     #[tokio::test]

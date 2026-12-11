@@ -87,13 +87,17 @@ impl Tool for MemoryTool {
                 visible to ALL wots: use it for facts about the user such as their name, location or \
                 preferences; leave it false for things only your own work needs). action=share: move a \
                 memory (id) to shared true/false. action=forget: \
-                drop a wrong memory (id). action=block: edit the always-loaded notes (block user|memory|soul|tasks|daily, \
+                drop a wrong memory (id). action=restore: bring back a forgotten memory (id). \
+                `forget` also drops shared memories for every wot; \
+                `share shared=false` on a shared memory makes it private to you alone (gone for \
+                everyone) — only when the user explicitly asked about that memory. \
+                action=block: edit the always-loaded notes (block user|memory|soul|tasks|daily, \
                 mode append|replace|rewrite|read, text, find for replace, optional date YYYY-MM-DD for daily)."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["recall", "remember", "forget", "share", "block"]},
+                    "action": {"type": "string", "enum": ["recall", "remember", "forget", "restore", "share", "block"]},
                     "query": {"type": "string"},
                     "scope": {"type": "string", "enum": ["memories", "history", "all"]},
                     "limit": {"type": "integer"},
@@ -142,10 +146,11 @@ impl Tool for MemoryTool {
                 "recall" => recall(mem, a).await,
                 "remember" => remember(mem, a).await,
                 "forget" => forget(mem, a),
+                "restore" => restore(mem, a),
                 "share" => share(mem, &a),
                 "block" => block(mem, a),
                 other => ToolResult::err(format!(
-                    "unknown action {other:?}; use recall, remember, forget, share or block"
+                    "unknown action {other:?}; use recall, remember, forget, restore, share or block"
                 )),
             }
         })
@@ -291,6 +296,17 @@ fn forget(mem: &MemoryCtx, a: Args) -> ToolResult {
     match mem.store.forget(&mem.bot, id, now_ms()) {
         Ok(true) => ToolResult::ok(format!("Forgot #{id}.")),
         Ok(false) => ToolResult::err(format!("no active memory #{id} of yours")),
+        Err(e) => ToolResult::err(e.to_string()),
+    }
+}
+
+fn restore(mem: &MemoryCtx, a: Args) -> ToolResult {
+    let Some(id) = a.id else {
+        return ToolResult::err("restore needs `id`");
+    };
+    match mem.store.restore_fact(&mem.bot, id) {
+        Ok(true) => ToolResult::ok(format!("Restored #{id}.")),
+        Ok(false) => ToolResult::err(format!("no forgotten memory #{id} of yours")),
         Err(e) => ToolResult::err(e.to_string()),
     }
 }
@@ -473,6 +489,86 @@ mod tests {
             r.output.contains("Lisbon now"),
             "the other Lisbon memory remains"
         );
+    }
+
+    #[tokio::test]
+    async fn restore_undoes_forget_for_visible_memories_only() {
+        let d = TempDir::new();
+        let c = ctx(&d);
+        let r = run(
+            &c,
+            json!({"action":"remember","text":"The user lives in Berlin"}),
+        )
+        .await;
+        assert!(r.ok && r.output.contains("Saved as #1"), "{}", r.output);
+        // Not forgotten yet: restore is a not-found error, like forget's.
+        let r = run(&c, json!({"action":"restore","id":1})).await;
+        assert!(
+            !r.ok && r.output.contains("no forgotten memory #1"),
+            "{}",
+            r.output
+        );
+        assert!(
+            run(&c, json!({"action":"restore"}))
+                .await
+                .output
+                .contains("id")
+        );
+
+        assert!(run(&c, json!({"action":"forget","id":1})).await.ok);
+        // Another wot cannot see (or restore) ada's private memory.
+        let mut bob = ToolCtx {
+            memory: Some(c.memory.as_ref().unwrap().clone()),
+            ..ctx(&d)
+        };
+        bob.memory.as_mut().unwrap().bot = "bob".into();
+        let r = run(&bob, json!({"action":"restore","id":1})).await;
+        assert!(
+            !r.ok && r.output.contains("no forgotten memory #1"),
+            "{}",
+            r.output
+        );
+
+        let r = run(&c, json!({"action":"restore","id":1})).await;
+        assert!(r.ok && r.output.contains("Restored #1"), "{}", r.output);
+        let r = run(
+            &c,
+            json!({"action":"recall","query":"where does the user live","scope":"memories"}),
+        )
+        .await;
+        assert!(r.ok && r.output.contains("Berlin"), "{}", r.output);
+        // Restoring twice is again not-found.
+        assert!(!run(&c, json!({"action":"restore","id":1})).await.ok);
+    }
+
+    #[test]
+    fn spec_documents_restore_and_the_shared_ownership_warning() {
+        let spec = MemoryTool.spec();
+        assert!(
+            spec.description.contains("action=restore"),
+            "{}",
+            spec.description
+        );
+        assert!(
+            spec.description
+                .contains("`forget` also drops shared memories for every wot"),
+            "{}",
+            spec.description
+        );
+        assert!(
+            spec.description.contains(
+                "`share shared=false` on a shared memory makes it private to you alone (gone for everyone) — only when the user explicitly asked about that memory"
+            ),
+            "{}",
+            spec.description
+        );
+        let actions = spec.parameters["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(actions.contains(&"restore"), "{actions:?}");
     }
 
     #[tokio::test]

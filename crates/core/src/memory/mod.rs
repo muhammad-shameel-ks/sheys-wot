@@ -630,6 +630,22 @@ impl MemoryStore {
         )? > 0)
     }
 
+    /// Undo a [`forget`](Self::forget): clear `forgotten_ms` so the memory is
+    /// recallable again. Only a forgotten fact visible to `bot` (its own, or a
+    /// shared `'*'` one) can be restored; anything else is `Ok(false)`, the
+    /// same not-found shape as `forget`.
+    pub fn restore_fact(&self, bot: &str, id: i64) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE memories SET forgotten_ms = NULL WHERE id = ?1 AND bot IN (?2, '*') AND forgotten_ms IS NOT NULL",
+            params![id, bot],
+        )? > 0)
+    }
+
+    /// Alias for [`restore_fact`](Self::restore_fact), symmetric with `forget`.
+    pub fn restore(&self, bot: &str, id: i64) -> Result<bool> {
+        self.restore_fact(bot, id)
+    }
+
     /// Record that these memories were useful (reinforces them against decay).
     pub fn touch(&self, ids: &[i64], now: i64) -> Result<()> {
         let conn = self.conn();
@@ -1064,6 +1080,44 @@ mod tests {
         assert!(
             !s.forget("ada", a.id, T0).unwrap(),
             "second forget is a no-op"
+        );
+    }
+
+    #[test]
+    fn forgotten_memories_can_be_restored_by_their_owner_only() {
+        let s = store();
+        let a = s
+            .add("ada", fact("The wifi password hint is the dog's name"), T0)
+            .unwrap();
+        let shared = s
+            .add(
+                "ada",
+                NewMemory {
+                    global: true,
+                    text: "The user lives in Berlin".into(),
+                    ..NewMemory::default()
+                },
+                T0,
+            )
+            .unwrap();
+        assert!(!s.restore_fact("ada", a.id).unwrap(), "not forgotten yet");
+        assert!(s.forget("ada", a.id, T0).unwrap());
+        assert!(
+            s.forget("bob", shared.id, T0).unwrap(),
+            "shared can be forgotten"
+        );
+        // Another wot's private memory is not-found, exactly like forget.
+        assert!(!s.restore_fact("bob", a.id).unwrap());
+        assert!(!s.restore_fact("ada", 999).unwrap());
+        // The owner restores her own; any wot restores a shared one.
+        assert!(s.restore_fact("ada", a.id).unwrap());
+        assert!(s.restore("bob", shared.id).unwrap());
+        assert!(!s.get("ada", a.id).unwrap().unwrap().forgotten);
+        assert_eq!(s.search("ada", "wifi", &q(5), T0).unwrap().len(), 1);
+        assert_eq!(
+            s.search("ada", "Berlin", &q(5), T0).unwrap().len(),
+            1,
+            "the restored shared memory is recallable again"
         );
     }
 
