@@ -140,10 +140,12 @@ impl Tool for DelegateTool {
                 anyone. `start` waits for its report (default) or, with wait=false, returns at \
                 once and the report arrives later as a message. Size the sub-agent to the job: for \
                 exploration or lookups pass a cheaper `model`, `effort` low and `tools` \
-                [\"read_only\"] (read, memory recall, skill load; no writes, no shell); add \
+                [\"read_only\"] (read, memory, skill and sessions; no writes, no shell); add \
                 \"bash\", \"write\", \"edit\" or \"http\" only when the task needs them. \
                 Omit them to inherit your own model, effort and tools. `list` / `get` show \
-                recent runs; `cancel` stops one."
+                recent runs; `cancel` stops one. \
+                Starting a sub-agent never asks the user for approval. Inside it, risky or \
+                credentialed actions are safety-checked because nobody is watching."
                 .into(),
             parameters: json!({
                 "type": "object",
