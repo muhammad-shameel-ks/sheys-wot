@@ -52,8 +52,18 @@ pub struct RunRow {
     pub status: String,
     pub report: String,
     pub session: Option<String>,
+    /// Session that spawned this run (delegated runs only; cron job runs
+    /// have none). The chat sub-agent strip matches on this.
+    pub parent_session: Option<String>,
     pub started_ms: i64,
     pub finished_ms: Option<i64>,
+    /// Resolved model/effort the sub-agent runs with (absent on older
+    /// daemons; script runs have neither).
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Live context usage percent for running runs (daemon-computed on
+    /// read); absent/`None` renders as `—` in the strip.
+    pub context_pct: Option<f64>,
 }
 
 pub struct JobsState {
@@ -190,7 +200,7 @@ fn jobs_list_op(bot: &str) -> Value {
 /// `list_runs` op, scoped to one wot: the global newest-30 window could
 /// push this wot's running run out entirely, making the preview card and
 /// the derived Running states falsely report not-running.
-fn runs_list_op(bot: &str) -> Value {
+pub(crate) fn runs_list_op(bot: &str) -> Value {
     serde_json::json!({ "type": "list_runs", "job": null, "bot": bot, "limit": 30 })
 }
 
@@ -389,8 +399,21 @@ fn parse_run(v: &Value) -> RunRow {
             .as_str()
             .filter(|x| !x.is_empty())
             .map(|x| x.to_string()),
+        parent_session: get(v, "parent_session")
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .map(|x| x.to_string()),
         started_ms: get(v, "started_ms").as_i64().unwrap_or(0),
         finished_ms: get(v, "finished_ms").as_i64(),
+        model: get(v, "model")
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .map(|x| x.to_string()),
+        effort: get(v, "effort")
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .map(|x| x.to_string()),
+        context_pct: get(v, "context_pct").as_f64().filter(|p| p.is_finite()),
     }
 }
 
@@ -690,7 +713,7 @@ fn human_schedule(cron: &str) -> String {
     cron.to_string()
 }
 
-fn duration_str(started_ms: i64, finished_ms: Option<i64>) -> String {
+pub(crate) fn duration_str(started_ms: i64, finished_ms: Option<i64>) -> String {
     let end = finished_ms.unwrap_or_else(now_ms);
     let secs = ((end - started_ms) / 1000).max(0);
     if secs < 60 {
@@ -870,8 +893,12 @@ fn run_job_now(s: &mut State, job: &JobRow) {
                 } else {
                     None
                 },
+                parent_session: None,
                 started_ms: now_ms(),
                 finished_ms: None,
+                model: None,
+                effort: None,
+                context_pct: None,
             },
         );
         s.jobs.runs_gen = s.jobs.runs_gen.wrapping_add(1);
@@ -1809,15 +1836,20 @@ fn rail_l3(s: &State) -> El {
                 ));
             }
         }
-        // Honest steer copy (backend audit §3a): a message sent to a running
-        // agent run queues but never drains when the turn ends today, so
-        // this line must not promise queued steering.
+        // Honest steer copy: chat messages to a run transcript are rejected
+        // (they used to strand in the queue or spawn zombie turns);
+        // steering a running sub-agent happens from its parent chat via
+        // the delegate tool's `message` action, delivered at its next step.
         panel_col = panel_col.child(
-            text("Open transcript to follow along.".to_string())
-                .key("jobs-rail-follow-hint")
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .w_full(),
+            text(
+                "Open transcript to follow along. Steering happens from the parent \
+                 chat (delegate message), not here."
+                    .to_string(),
+            )
+            .key("jobs-rail-follow-hint")
+            .font(body(13.0, 400.0))
+            .color(c(TEXT3))
+            .w_full(),
         );
     }
     // Cancel only exists for runs with a transcript session (agent runs):
@@ -2839,13 +2871,18 @@ mod tests {
             "runs": [{
                 "id": "r9", "bot": "default", "kind": "job", "job_id": "j9",
                 "name": "Nightly", "task": "tidy", "status": "failed",
-                "report": "exit 1\nboom", "session": null, "parent_session": null,
-                "started_ms": 1_700_000_000_000_i64, "finished_ms": null
+                "report": "exit 1\nboom", "session": null, "parent_session": "sess-1",
+                "started_ms": 1_700_000_000_000_i64, "finished_ms": null,
+                "model": "fake-sub", "effort": "high", "context_pct": 42.5
             }]
         });
         assert!(handle_runs(&mut s, &msg));
         assert_eq!(s.jobs.runs.len(), 1);
         let run = &s.jobs.runs[0];
+        assert_eq!(run.parent_session.as_deref(), Some("sess-1"));
+        assert_eq!(run.model.as_deref(), Some("fake-sub"));
+        assert_eq!(run.effort.as_deref(), Some("high"));
+        assert_eq!(run.context_pct, Some(42.5));
         assert_eq!(run.id, "r9");
         assert_eq!(run.status, "failed");
         assert_eq!(run.report, "exit 1\nboom");
@@ -2988,8 +3025,12 @@ mod tests {
             status: "running".into(),
             report: String::new(),
             session: None,
+            parent_session: None,
             started_ms: 1_700_000_000_000,
             finished_ms: None,
+            model: None,
+            effort: None,
+            context_pct: None,
         }];
         let mut r = rune::Runtime::new(
             s,

@@ -94,6 +94,11 @@ pub trait Delegator: Send + Sync {
     fn get(&self, bot: &str, run_id: &str) -> Option<RunInfo>;
     fn list(&self, bot: &str, job_id: Option<&str>, limit: u32) -> Vec<RunInfo>;
     fn cancel(&self, bot: &str, run_id: &str) -> bool;
+    /// Steer a still-running sub-agent: the daemon appends `text` to its
+    /// log and the sub-agent sees it at its next step (never by aborting
+    /// the step in flight). Errors carry the reason (unknown run, another
+    /// wot's run, already finished) and append no event.
+    fn message(&self, bot: &str, run_id: &str, text: &str) -> Result<RunInfo, String>;
 }
 
 #[derive(Clone)]
@@ -143,21 +148,28 @@ impl Tool for DelegateTool {
                 [\"read_only\"] (read, memory, skill and sessions; no writes, no shell); add \
                 \"bash\", \"write\", \"edit\" or \"http\" only when the task needs them. \
                 Omit them to inherit your own model, effort and tools. `list` / `get` show \
-                recent runs; `cancel` stops one. \
+                recent runs; `cancel` stops one. While a sub-agent is still running you can \
+                steer it with `message` (id + message text): it sees the text at its next step, \
+                not instantly, and can change course without restarting. Note a parent that is \
+                blocked in a waiting `start` cannot message until it returns — use wait=false \
+                (or another session of yours) to steer mid-run. If the sub-agent is already on \
+                its final step it may finish without seeing the message. A finished, paused or \
+                blocked run cannot be messaged — start a new sub-agent to continue the work. \
                 Starting a sub-agent never asks the user for approval. Inside it, risky or \
                 credentialed actions are safety-checked because nobody is watching."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["start", "list", "get", "cancel"]},
+                    "action": {"type": "string", "enum": ["start", "list", "get", "cancel", "message"]},
                     "name": {"type": "string", "description": "start: a short label"},
                     "task": {"type": "string", "description": "start: the complete task"},
                     "wait": {"type": "boolean", "description": "start: wait for the report (default true)"},
                     "model": {"type": "string", "description": "start: model id for the sub-agent (default: yours)"},
                     "effort": {"type": "string", "enum": ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "start: thinking effort (default: yours; availability depends on the model)"},
                     "tools": {"type": "array", "items": {"type": "string"}, "description": "start: tools it may use: read_only (preset) or any of read, write, edit, bash, memory, skill, http, websearch, sessions, react, wots, mcp_tools (all your MCP tools), mcp__<server> (one server's tools). Default: all"},
-                    "id": {"type": "string", "description": "get / cancel: the run id"}
+                    "id": {"type": "string", "description": "get / cancel / message: the run id"},
+                    "message": {"type": "string", "description": "message: steering text for a running sub-agent (it sees it at its next step)"}
                 },
                 "required": ["action"]
             }),
@@ -260,6 +272,28 @@ impl Tool for DelegateTool {
                     Some(r) => ToolResult::ok(render_run(&r, true)),
                     None => ToolResult::err("no such run"),
                 },
+                "message" => {
+                    let id = s("id");
+                    // Canonical key is `message`; `text` is tolerated as an
+                    // alias (extra keys never error the tool).
+                    let mut text = s("message");
+                    if text.trim().is_empty() {
+                        text = s("text");
+                    }
+                    if id.trim().is_empty() {
+                        return ToolResult::err("`id` is required");
+                    }
+                    if text.trim().is_empty() {
+                        return ToolResult::err("`message` is required");
+                    }
+                    match c.delegator.message(&c.bot, &id, &text) {
+                        Ok(run) => ToolResult::ok(format!(
+                            "Message queued for {} ({}); it will see it at its next step.",
+                            run.name, run.id
+                        )),
+                        Err(e) => ToolResult::err(e),
+                    }
+                }
                 "cancel" => {
                     if c.delegator.cancel(&c.bot, &s("id")) {
                         ToolResult::ok("cancelled")
@@ -267,7 +301,7 @@ impl Tool for DelegateTool {
                         ToolResult::err("no such running sub-agent")
                     }
                 }
-                _ => ToolResult::err("action must be start, list, get or cancel"),
+                _ => ToolResult::err("action must be start, list, get, cancel or message"),
             }
         })
     }

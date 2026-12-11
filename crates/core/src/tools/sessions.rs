@@ -359,6 +359,13 @@ impl<'a> Pieces<'a> {
                     text: format!("[seq {seq}] [User]: {text}"),
                 });
             }
+            SessionEvent::SteerReceived { text, from_bot, .. } => {
+                self.flush_assistant();
+                self.ready.push_back(Piece {
+                    seq,
+                    text: format!("[seq {seq}] [Steer from @{from_bot}]: {text}"),
+                });
+            }
             SessionEvent::AssistantTextDelta { text, .. } => {
                 if self.assistant_seq.is_none() {
                     self.assistant_seq = Some(seq);

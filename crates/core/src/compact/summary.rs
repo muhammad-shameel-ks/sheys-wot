@@ -43,6 +43,10 @@ pub fn serialize(events: &Events, tool_cap: usize) -> String {
                 flush(&mut assistant, &mut out);
                 out.push_str(&format!("[User]: {text}\n\n"));
             }
+            SessionEvent::SteerReceived { text, from_bot, .. } => {
+                flush(&mut assistant, &mut out);
+                out.push_str(&format!("[Steer from @{from_bot}]: {text}\n\n"));
+            }
             SessionEvent::AssistantTextDelta { text, .. } => assistant.push_str(text),
             SessionEvent::ToolCallStarted {
                 call, tool, args, ..
@@ -80,6 +84,12 @@ pub fn excerpts(events: &Events) -> Vec<(String, String)> {
                     out.push(("assistant".into(), std::mem::take(&mut assistant)));
                 }
                 out.push(("user".into(), text.clone()));
+            }
+            SessionEvent::SteerReceived { text, from_bot, .. } => {
+                if !assistant.trim().is_empty() {
+                    out.push(("assistant".into(), std::mem::take(&mut assistant)));
+                }
+                out.push(("user".into(), format!("[Steer from @{from_bot}]: {text}")));
             }
             SessionEvent::AssistantTextDelta { text, .. } => assistant.push_str(text),
             SessionEvent::ToolCallStarted { .. } if !assistant.trim().is_empty() => {
