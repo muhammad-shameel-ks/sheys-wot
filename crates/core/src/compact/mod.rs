@@ -226,6 +226,9 @@ pub(crate) fn event_tokens(ev: &SessionEvent, shaken: &HashSet<String>) -> u64 {
         | SessionEvent::MemoryRecalled { text, .. }
         | SessionEvent::SkillsChanged { text, .. }
         | SessionEvent::AssistantTextDelta { text, .. } => estimate_tokens(text.len()),
+        SessionEvent::SteerReceived { text, from_bot, .. } => {
+            estimate_tokens(history::steer_text(from_bot, text).len())
+        }
         SessionEvent::ToolCallStarted { args, tool, .. } => {
             estimate_tokens(args.to_string().len() + tool.len()) + 4
         }
@@ -311,6 +314,17 @@ fn built_messages_tokens(system: &str, events: &Events) -> u64 {
             }
         };
     }
+    // Steer lens buffered until no tool calls are unresolved, mirroring
+    // `history::build_messages`' deferred emission rule for rule.
+    let mut pending_steers: Vec<usize> = Vec::new();
+    macro_rules! emit_steers {
+        () => {
+            for len in pending_steers.drain(..) {
+                total += estimate_tokens(len) + 4;
+                last_user_len = Some(len);
+            }
+        };
+    }
     for (seq, ev) in events.iter() {
         if *seq < first_kept {
             continue;
@@ -319,8 +333,19 @@ fn built_messages_tokens(system: &str, events: &Events) -> u64 {
             SessionEvent::UserMessage { text, .. } => {
                 flush_pending!();
                 close_unresolved!();
+                emit_steers!();
                 total += estimate_tokens(text.len()) + 4;
                 last_user_len = Some(text.len());
+            }
+            SessionEvent::SteerReceived { text, from_bot, .. } => {
+                let len = history::steer_text(from_bot, text).len();
+                if unresolved.is_empty() && pending_text_len == 0 && pending_call_count == 0 {
+                    emit_steers!();
+                    total += estimate_tokens(len) + 4;
+                    last_user_len = Some(len);
+                } else {
+                    pending_steers.push(len);
+                }
             }
             SessionEvent::MemoryRecalled { text, .. }
             | SessionEvent::SkillsChanged { text, .. } => {
@@ -333,6 +358,7 @@ fn built_messages_tokens(system: &str, events: &Events) -> u64 {
             SessionEvent::Resumed => {
                 flush_pending!();
                 close_unresolved!();
+                emit_steers!();
             }
             SessionEvent::AssistantTextDelta { text, .. } => {
                 if pending_call_count > 0 {
@@ -351,7 +377,12 @@ fn built_messages_tokens(system: &str, events: &Events) -> u64 {
                 pending_calls_tokens += estimate_tokens(tool.len() + args_len);
                 unresolved.push(call.0.as_str());
             }
-            SessionEvent::AssistantMessageDone { .. } => flush_pending!(),
+            SessionEvent::AssistantMessageDone { .. } => {
+                flush_pending!();
+                if unresolved.is_empty() {
+                    emit_steers!();
+                }
+            }
             SessionEvent::ToolCallFinished { call, output, .. } => {
                 flush_pending!();
                 unresolved.retain(|id| *id != call.0.as_str());
@@ -362,12 +393,16 @@ fn built_messages_tokens(system: &str, events: &Events) -> u64 {
                 };
                 total += estimate_tokens(len) + 4;
                 last_user_len = None;
+                if unresolved.is_empty() {
+                    emit_steers!();
+                }
             }
             _ => {}
         }
     }
     flush_pending!();
     close_unresolved!();
+    emit_steers!();
     total
 }
 
@@ -411,6 +446,11 @@ pub fn cut_points(events: &Events, start: usize) -> Vec<usize> {
     let mut last_msg: Option<&SessionEvent> = None;
     for (i, (_, e)) in events.iter().enumerate().skip(start) {
         let boundary = match e {
+            // NB: a SteerReceived is deliberately NOT a cut point — its
+            // send-time seq usually sits mid-tool-batch, and the next
+            // genuine boundary (finished tool results / user message)
+            // covers it. Steers in a discarded region still reach the
+            // summarizer via `summary::serialize`.
             SessionEvent::UserMessage { .. } => true,
             SessionEvent::AssistantTextDelta { .. } | SessionEvent::ToolCallStarted { .. } => {
                 matches!(
@@ -1185,6 +1225,15 @@ mod tests {
                 tool: "bash".into(),
                 args: serde_json::Value::String("{bad json".into()),
             },
+            // Mid-batch steer: seq sits between a tool call and its
+            // result, so both token walkers must defer it exactly like
+            // the builder (parity asserted by `check` below).
+            SessionEvent::SteerReceived {
+                turn: TurnId::new(),
+                id: "steer-a".into(),
+                from_bot: "default".into(),
+                text: "mid-batch steering note".into(),
+            },
             SessionEvent::AssistantMessageDone { turn: t.clone() },
             SessionEvent::ToolCallStarted {
                 turn: t.clone(),
@@ -1198,6 +1247,12 @@ mod tests {
                 call: ToolCallId("done".into()),
                 ok: true,
                 output: "y".repeat(4000),
+            },
+            SessionEvent::SteerReceived {
+                turn: TurnId::new(),
+                id: "steer-b".into(),
+                from_bot: "default".into(),
+                text: "after the batch".into(),
             },
             SessionEvent::AssistantTextDelta {
                 turn: t.clone(),

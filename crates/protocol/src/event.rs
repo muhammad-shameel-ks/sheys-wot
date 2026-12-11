@@ -640,6 +640,21 @@ pub enum SessionEvent {
         id: String,
         sent: bool,
     },
+    /// The delegating (parent) agent steered a running sub-agent mid-run.
+    /// Appended to the sub session's log at send time (its seq is usually
+    /// mid-step, between tool calls), with `id` as the append idempotency
+    /// key and a fresh `turn` per steer so snapshot/desktop keys never
+    /// collide with the running turn. The sub-agent's loop only picks it
+    /// up at its next step boundary, and history rebuilds emit it as a
+    /// user message only once no tool calls are unresolved — a pure
+    /// function of the log, so rebuilds stay byte-identical. The attended
+    /// queue above is a different channel (next *turn*, not next step).
+    SteerReceived {
+        turn: TurnId,
+        id: String,
+        from_bot: String,
+        text: String,
+    },
     /// The wot reacted to the user message of `turn` with a single
     /// emoji. Informational: clients fold it onto that message's
     /// `reactions` (see `Message::reactions`); the prompt rebuild
@@ -873,6 +888,23 @@ mod tests {
         assert_eq!(json, r#"{"type":"get_go_usage"}"#);
         let back: crate::Op = serde_json::from_str(&json).unwrap();
         assert_eq!(back, op);
+    }
+
+    #[test]
+    fn steer_received_roundtrips() {
+        let ev = SessionEvent::SteerReceived {
+            turn: TurnId("steer-turn-1".into()),
+            id: "steer-1".into(),
+            from_bot: "default".into(),
+            text: "focus on tests".into(),
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains(r#""type":"steer_received""#), "json: {json}");
+        assert!(json.contains(r#""id":"steer-1""#), "json: {json}");
+        assert!(json.contains(r#""from_bot":"default""#), "json: {json}");
+        assert!(json.contains(r#""turn":"steer-turn-1""#), "json: {json}");
+        let back: SessionEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ev);
     }
 
     #[test]

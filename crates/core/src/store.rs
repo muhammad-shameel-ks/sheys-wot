@@ -90,7 +90,9 @@ CREATE TABLE IF NOT EXISTS runs (
     session_id     TEXT,
     parent_session TEXT,
     started_ms     INTEGER NOT NULL,
-    finished_ms    INTEGER
+    finished_ms    INTEGER,
+    model          TEXT,
+    effort         TEXT
 );
 CREATE INDEX IF NOT EXISTS runs_job ON runs(job_id, started_ms);
 CREATE INDEX IF NOT EXISTS runs_bot ON runs(bot, started_ms);
@@ -137,6 +139,22 @@ fn migrate(conn: &Connection) -> Result<()> {
         .any(|c| c == "kind");
     if !has_kind {
         conn.execute_batch("ALTER TABLE sessions ADD COLUMN kind TEXT;")?;
+    }
+    // Runs gained the resolved model/effort a sub-agent ran with (for the
+    // live sub-agent strip). `context_pct` is computed on read, never stored.
+    for (column, ddl) in [
+        ("model", "ALTER TABLE runs ADD COLUMN model TEXT;"),
+        ("effort", "ALTER TABLE runs ADD COLUMN effort TEXT;"),
+    ] {
+        let has_column = conn
+            .prepare("PRAGMA table_info(runs)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .iter()
+            .any(|c| c == column);
+        if !has_column {
+            conn.execute_batch(ddl)?;
+        }
     }
     Ok(())
 }
@@ -344,8 +362,8 @@ impl Store {
 
     pub fn create_run(&self, r: &RunInfo) -> Result<()> {
         self.conn().execute(
-            "INSERT INTO runs (id, bot, kind, job_id, name, task, status, report, session_id, parent_session, started_ms, finished_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO runs (id, bot, kind, job_id, name, task, status, report, session_id, parent_session, started_ms, finished_ms, model, effort)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 r.id,
                 r.bot,
@@ -358,8 +376,26 @@ impl Store {
                 r.session,
                 r.parent_session,
                 r.started_ms,
-                r.finished_ms
+                r.finished_ms,
+                r.model,
+                r.effort
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Record the resolved model/effort once `turn_config` has run: a run
+    /// row is created at spawn (so a failed start stays recorded) before
+    /// the inherited-from-settings resolution is known.
+    pub fn set_run_resolution(
+        &self,
+        id: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        self.conn().execute(
+            "UPDATE runs SET model = ?2, effort = ?3 WHERE id = ?1",
+            params![id, model, effort],
         )?;
         Ok(())
     }
@@ -401,7 +437,7 @@ impl Store {
     ) -> Result<Vec<RunInfo>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, bot, kind, job_id, name, task, status, report, session_id, parent_session, started_ms, finished_ms
+            "SELECT id, bot, kind, job_id, name, task, status, report, session_id, parent_session, started_ms, finished_ms, model, effort
              FROM runs {filter} ORDER BY started_ms DESC, id DESC LIMIT {limit}"
         ))?;
         let rows = stmt.query_map(args, |r| {
@@ -418,6 +454,11 @@ impl Store {
                 parent_session: r.get(9)?,
                 started_ms: r.get(10)?,
                 finished_ms: r.get(11)?,
+                model: r.get(12)?,
+                effort: r.get(13)?,
+                // Computed on read by the daemon for running runs; the
+                // store never persists (or invents) it.
+                context_pct: None,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -938,6 +979,37 @@ impl Store {
                 _ => Ok(None),
             },
             None => Ok(None),
+        }
+    }
+
+    /// Input tokens from the session's newest `Usage` event — the core
+    /// fold's context-size fallback (`state` usage side-channel) without
+    /// folding the log: one indexed row (`events_session_kind` index),
+    /// the targeted-read pattern `last_assistant_text` uses. `None` when
+    /// no Usage was ever reported, and also when the newest of
+    /// usage/compacted/shaken is a compaction: a pre-compaction Usage
+    /// describes a prompt that no longer exists (the trust rule in
+    /// `compact::context_tokens`), so reporting it would overstate.
+    pub fn last_context_usage(&self, session: &SessionId) -> Result<Option<u64>> {
+        let row: Option<(String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT kind, payload FROM events
+                 WHERE session_id = ?1 AND kind IN ('usage', 'compacted', 'shaken')
+                 ORDER BY seq DESC LIMIT 1",
+                params![session.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((kind, payload)) = row else {
+            return Ok(None);
+        };
+        if kind != "usage" {
+            return Ok(None);
+        }
+        match serde_json::from_str::<SessionEvent>(&payload)? {
+            SessionEvent::Usage { spend, .. } => Ok(Some(spend.input_tokens).filter(|n| *n > 0)),
+            _ => Ok(None),
         }
     }
 
@@ -1862,5 +1934,77 @@ mod tests {
         };
         assert_eq!(names.len(), 2, "both perf indexes created: {names:?}");
         assert_eq!(s.events_since(&id, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn runs_roundtrip_model_and_effort_and_old_databases_are_migrated() {
+        let run = |id: &str, model: Option<&str>, effort: Option<&str>| RunInfo {
+            id: id.into(),
+            bot: "default".into(),
+            kind: "delegate".into(),
+            job_id: None,
+            name: "scout".into(),
+            task: "look".into(),
+            status: RunStatus::Running,
+            report: String::new(),
+            session: Some("s1".into()),
+            parent_session: Some("p1".into()),
+            started_ms: 10,
+            finished_ms: None,
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+            context_pct: None,
+        };
+        let s = Store::open_in_memory().unwrap();
+        s.create_run(&run("r1", Some("cheap-model"), Some("low")))
+            .unwrap();
+        s.create_run(&run("r2", None, Some("auto"))).unwrap();
+        let got = s.get_run("r1").unwrap().unwrap();
+        assert_eq!(got.model.as_deref(), Some("cheap-model"));
+        assert_eq!(got.effort.as_deref(), Some("low"));
+        assert_eq!(got.context_pct, None, "never persisted by the store");
+        let got2 = s.list_runs(None, Some("default"), 10).unwrap();
+        assert_eq!(got2.len(), 2);
+        assert_eq!(got2[0].model, None, "script-shaped runs keep no model");
+        assert_eq!(got2[0].effort.as_deref(), Some("auto"));
+        // Resolution recorded after spawn lands too.
+        s.set_run_resolution("r2", Some("resolved"), Some("high"))
+            .unwrap();
+        assert_eq!(
+            s.get_run("r2").unwrap().unwrap().model.as_deref(),
+            Some("resolved")
+        );
+
+        // A database whose runs table predates model/effort: opening it
+        // adds the columns, the old row reads back with None, and new
+        // resolved rows round-trip.
+        let path = std::env::temp_dir().join(format!("wot-runs-mig-{}.db", SessionId::new()));
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE runs (
+                    id TEXT PRIMARY KEY, bot TEXT NOT NULL, kind TEXT NOT NULL,
+                    job_id TEXT, name TEXT NOT NULL, task TEXT NOT NULL,
+                    status TEXT NOT NULL, report TEXT NOT NULL DEFAULT '',
+                    session_id TEXT, parent_session TEXT,
+                    started_ms INTEGER NOT NULL, finished_ms INTEGER);
+                 INSERT INTO runs VALUES
+                    ('old', 'default', 'job', NULL, 'nightly', 'do it',
+                     'succeeded', 'done', NULL, NULL, 1, 2);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let old = s.get_run("old").unwrap().unwrap();
+        assert_eq!(old.model, None);
+        assert_eq!(old.effort, None);
+        s.create_run(&run("new", Some("m"), Some("max"))).unwrap();
+        assert_eq!(
+            s.get_run("new").unwrap().unwrap().effort.as_deref(),
+            Some("max")
+        );
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+        }
     }
 }
