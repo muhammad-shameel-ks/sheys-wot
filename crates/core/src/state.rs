@@ -18,6 +18,10 @@ pub fn next_status(current: SessionStatus, event: &SessionEvent) -> SessionStatu
         | E::SecretResolved { .. } => SessionStatus::Running,
         E::ApprovalRequested { .. } | E::SecretRequested { .. } => SessionStatus::AwaitingApproval,
         E::Paused { .. } => SessionStatus::Paused,
+        // A steer mid-run changes no status: a running session stays
+        // running, a paused one stays paused (steers are only appended
+        // to running runs, but the fold stays total either way).
+        E::SteerReceived { .. } => current,
         E::TurnCompleted { .. } | E::TurnFailed { .. } | E::Rewound { .. } => SessionStatus::Idle,
         _ => current,
     }
@@ -193,6 +197,23 @@ pub fn fold_numbered_timed<'a>(
                     m.ts_ms = ts_ms;
                 }
             }
+            // A parent agent's mid-run steering message folds to a user
+            // Message under its own unique turn (so desktop keys never
+            // collide with the running turn), carrying the same framing
+            // the history builder presents to the sub-agent. It is not a
+            // run start (see `run_starts` above) and does not move status.
+            SessionEvent::SteerReceived {
+                turn,
+                from_bot,
+                text,
+                ..
+            } => snap.messages.push(Message {
+                turn: turn.clone(),
+                role: Role::User,
+                text: crate::history::steer_text(from_bot, text),
+                ts_ms,
+                reactions: Vec::new(),
+            }),
             SessionEvent::SecretRequested { request } => snap.pending_secrets.push(request.clone()),
             SessionEvent::SecretResolved { id, .. } => snap.pending_secrets.retain(|r| &r.id != id),
             SessionEvent::ApprovalRequested { approval } => {

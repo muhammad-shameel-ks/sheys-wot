@@ -18,7 +18,7 @@ use wot_core::tools::delegate::Delegator;
 use wot_core::tools::{Tool, ToolCtx};
 use wot_protocol::{
     ApprovalDecision, BotId, ErrorCode, JobInfo, PauseReason, RunInfo, RunStatus, SessionId,
-    TurnOptions,
+    TurnId, TurnOptions,
 };
 
 use crate::daemon::{Daemon, OpError, Reply};
@@ -131,6 +131,109 @@ impl Daemon {
             .collect()
     }
 
+    /// Live context usage (percent of the run model's window) for each
+    /// running run in `runs`, computed the same honest way snapshots are
+    /// enriched (`subscribe_snapshot` → `enrich_snapshot_usage`: estimate
+    /// over the frozen system prompt + the sub-session's log, window from
+    /// the settings override or the run model's built-in window). Best
+    /// effort per run: any failure (no session, no events/usage yet, a
+    /// snapshot that cannot load) leaves `context_pct` as `None` — the
+    /// desktop strip renders `—`; the op never fails over this.
+    pub(crate) fn enrich_runs_context(&self, runs: &mut [RunInfo]) {
+        for run in runs.iter_mut() {
+            if run.status != RunStatus::Running {
+                continue;
+            }
+            run.context_pct = self.run_context_pct(run);
+        }
+    }
+
+    /// Steer a running delegated sub-agent: validate the run belongs to
+    /// `bot`, is a delegate run, and is still running with a live turn,
+    /// then append the steering message to the sub session's log. The
+    /// sub-agent's loop picks it up at its next step boundary (see
+    /// `Agent::refresh_log`); nothing is aborted mid-step and no event
+    /// is appended on any error path. Paused/blocked runs are rejected:
+    /// their rows are already terminal with no automatic resume, so a
+    /// recorded steer might never be consumed. This never routes
+    /// through the attended message queue (`MessageQueued`/`drain_queue`),
+    /// which for run sessions strands or spawns zombie turns.
+    pub(crate) fn message_sub_run(
+        &self,
+        bot: &str,
+        run_id: &str,
+        text: &str,
+    ) -> Result<RunInfo, String> {
+        let text = clip(text, 8000);
+        if text.trim().is_empty() {
+            return Err("`message` is required".into());
+        }
+        let run = self
+            .journal
+            .store()
+            .get_run(run_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no such sub-agent run {run_id}: not found"))?;
+        if run.bot != bot {
+            return Err(format!(
+                "sub-agent run {run_id} belongs to another wot, not @{bot}"
+            ));
+        }
+        if run.status != RunStatus::Running {
+            return Err(format!(
+                "sub-agent run {run_id} is not running (already {}) \u{2014} \
+                 start a new sub-agent to continue the work",
+                status_word(run.status)
+            ));
+        }
+        if run.kind != "delegate" {
+            return Err(format!(
+                "sub-agent run {run_id} is a {} run, not a delegated sub-agent; \
+                 only a running delegated sub-agent can be steered",
+                run.kind
+            ));
+        }
+        let Some(session) = run.session.clone() else {
+            return Err(format!(
+                "sub-agent run {run_id} has no sub-agent session to message"
+            ));
+        };
+        let steer_id = format!("steer-{}", TurnId::new().0);
+        let event = wot_protocol::SessionEvent::SteerReceived {
+            turn: TurnId::new(),
+            id: steer_id.clone(),
+            from_bot: bot.to_owned(),
+            text,
+        };
+        // Check + append under the running-map lock: a run whose turn has
+        // ended (token removed) is rejected here even if its row still
+        // reads Running in the finish window. The residue — a turn that
+        // ends after the append but before its next step — is inherent:
+        // the steer is durably in the log for any later resume/rebuild.
+        {
+            let running = self.running.lock().expect("running map poisoned");
+            if !running.contains_key(&SessionId(session.clone())) {
+                return Err(format!(
+                    "sub-agent run {run_id} is not running (already {}); \
+                     its turn has ended",
+                    status_word(run.status)
+                ));
+            }
+            self.journal
+                .append(
+                    &SessionId(session),
+                    &event,
+                    // The steer id is the append idempotency key: the
+                    // same id can never land twice (tool-level retries
+                    // generate a fresh id per call, so a repeated parent
+                    // call is a new, deliberate steer).
+                    Some(&steer_id),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(run)
+    }
+
     /// Stop a running sub-agent. `bot` limits it to that wot's own runs.
     pub(crate) fn cancel_run(&self, bot: Option<&str>, id: &str) -> bool {
         let Ok(Some(run)) = self.journal.store().get_run(id) else {
@@ -167,7 +270,10 @@ impl Daemon {
              - Reading and editing inside the workspace is free. Anything riskier (commands that \
              change things, network calls, credentials) is reviewed by a guardian. If it refuses, do \
              not look for another way around it: say so in your report.\n\
-             - You cannot message other wots, schedule jobs or start sub-agents.\n\
+             - You cannot message other wots, schedule jobs or start sub-agents. The agent that \
+             delegated to you may steer you mid-run: such a message arrives at your next step as a \
+             user message starting `[Steering message from the parent agent` — follow it (it may \
+             change or narrow the task) unless your original task forbids it.\n\
              - You cannot create wots or add MCP servers; those need a watching user.\n\
              - Never print or store credentials. For secrets the owner allowed, use \
              `{{{{secret:NAME}}}}` with `http`, or `secrets` with `bash` (see `secret` list).\n\
@@ -214,7 +320,7 @@ impl Daemon {
         };
         let session = store.create_session(&bot, Some(&workspace))?;
         store.set_session_kind(&session, if r.kind == "job" { "job" } else { "sub" })?;
-        let run = RunInfo {
+        let mut run = RunInfo {
             id: new_run_id(),
             bot: r.bot.clone(),
             kind: r.kind.to_owned(),
@@ -227,6 +333,17 @@ impl Daemon {
             parent_session: r.parent_session.clone(),
             started_ms: memory::now_ms(),
             finished_ms: None,
+            // Provisional (the wot's ask); replaced with the resolved
+            // model/effort `turn_config` actually settles on, below.
+            model: r.spec.model.clone(),
+            effort: Some(
+                r.spec
+                    .effort
+                    .clone()
+                    .unwrap_or_else(|| "auto".to_string())
+                    .to_ascii_lowercase(),
+            ),
+            context_pct: None,
         };
         store.create_run(&run)?;
 
@@ -253,6 +370,19 @@ impl Daemon {
             }
         };
         let mut cfg = cfg;
+        // Record what this sub-agent will actually run with: the first
+        // resolved model (the wot's pick, or the saved default) and the
+        // resolved effort (`auto` when the model/settings settle on none),
+        // so inherited sub-agents display truthfully too.
+        run.model = cfg.models.first().cloned().or_else(|| r.spec.model.clone());
+        run.effort = Some(
+            cfg.effort
+                .map(|e| e.to_string())
+                .or_else(|| r.spec.effort.clone())
+                .unwrap_or_else(|| "auto".to_string())
+                .to_ascii_lowercase(),
+        );
+        let _ = store.set_run_resolution(&run.id, run.model.as_deref(), run.effort.as_deref());
         cfg.allowed_tools = r.spec.tools.clone();
         let agent = Agent::new(
             self.journal.clone(),
@@ -511,6 +641,10 @@ impl Daemon {
             parent_session: None,
             started_ms: memory::now_ms(),
             finished_ms: None,
+            // Script runs have no model or effort.
+            model: None,
+            effort: None,
+            context_pct: None,
         };
         self.journal.store().create_run(&run)?;
         let me = self.clone();
@@ -650,19 +784,36 @@ impl Delegator for Handle {
 
     fn get(&self, bot: &str, run_id: &str) -> Option<RunInfo> {
         let d = self.0.upgrade()?;
-        d.journal
+        let mut run = d
+            .journal
             .store()
             .get_run(run_id)
             .ok()
             .flatten()
-            .filter(|r| r.bot == bot)
+            .filter(|r| r.bot == bot)?;
+        d.enrich_runs_context(std::slice::from_mut(&mut run));
+        Some(run)
     }
 
     fn list(&self, bot: &str, job_id: Option<&str>, limit: u32) -> Vec<RunInfo> {
-        self.0
+        let Some(d) = self.0.upgrade() else {
+            return Vec::new();
+        };
+        let mut runs = d
+            .journal
+            .store()
+            .list_runs(job_id, Some(bot), limit)
+            .unwrap_or_default();
+        d.enrich_runs_context(&mut runs);
+        runs
+    }
+
+    fn message(&self, bot: &str, run_id: &str, text: &str) -> Result<RunInfo, String> {
+        let d = self
+            .0
             .upgrade()
-            .and_then(|d| d.journal.store().list_runs(job_id, Some(bot), limit).ok())
-            .unwrap_or_default()
+            .ok_or_else(|| "the daemon is shutting down".to_string())?;
+        d.message_sub_run(bot, run_id, text)
     }
 
     fn cancel(&self, bot: &str, run_id: &str) -> bool {
@@ -763,6 +914,9 @@ mod tests {
             parent_session: None,
             started_ms: 1,
             finished_ms: None,
+            model: None,
+            effort: None,
+            context_pct: None,
         };
         daemon.journal.store().create_run(&run).unwrap();
         let handle = Handle(Arc::downgrade(&daemon));
@@ -778,6 +932,265 @@ mod tests {
             .expect("waiter gets the run");
         assert_eq!(got.status, RunStatus::Succeeded);
         assert_eq!(got.report, "done");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A backend that delays every provider call, so tests can act while
+    /// a sub-agent's step is still in flight (the probe's 3s-delay shape).
+    struct DelayedLlm {
+        inner: Arc<ScriptedLlm>,
+    }
+
+    impl wot_core::llm::LlmBackend for DelayedLlm {
+        fn stream<'a>(
+            &'a self,
+            req: &'a wot_core::llm::ChatRequest,
+            session_id: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<wot_core::llm::LlmStream, wot_core::llm::LlmError>> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                self.inner.stream(req, session_id).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn parent_can_steer_a_running_sub_agent_and_run_sessions_reject_chat() {
+        use wot_core::llm::{LlmEvent, TokenUsage};
+        use wot_core::testing::say;
+
+        let root = std::env::temp_dir().join(format!("wot-steer-{}", wot_protocol::TurnId::new()));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "hello\n").unwrap();
+        let step1 = Ok(vec![
+            LlmEvent::ToolCallDelta {
+                index: 0,
+                id: Some("c1".into()),
+                name: Some("read".into()),
+                arguments: Some(json!({"path": "a.txt"}).to_string()),
+            },
+            LlmEvent::Usage(TokenUsage {
+                input_tokens: 42_000,
+                output_tokens: 10,
+                cached_tokens: 0,
+            }),
+            LlmEvent::Finish("tool_calls".into()),
+        ]);
+        let llm = ScriptedLlm::new(vec![
+            step1,
+            say("steered report\nSTATUS: success"),
+            say("noted"),
+        ]);
+        let backend: Arc<dyn wot_core::llm::LlmBackend> =
+            Arc::new(DelayedLlm { inner: llm.clone() });
+        let daemon = Daemon::new(
+            Arc::new(Journal::new(Store::open_in_memory().unwrap())),
+            Arc::new(FixedProvider(backend)),
+            wot_core::settings::Settings::default,
+            root.join("bots"),
+            Arc::new(wot_core::memory::MemoryStore::open_in_memory().unwrap()),
+        );
+        let store = daemon.journal.store();
+        let parent = store
+            .create_session(&BotId("default".into()), Some(&ws.to_string_lossy()))
+            .unwrap();
+        let handle = Handle(Arc::downgrade(&daemon));
+        let run = handle
+            .start(
+                "default",
+                &parent.0,
+                "scout",
+                "read a.txt then report",
+                true,
+                wot_core::tools::delegate::SubSpec {
+                    model: Some("fake-sub".into()),
+                    effort: Some("high".into()),
+                    tools: None,
+                },
+            )
+            .unwrap();
+        // Resolved at spawn (not only after finish), on the running row.
+        assert_eq!(run.model.as_deref(), Some("fake-sub"));
+        assert_eq!(run.effort.as_deref(), Some("high"));
+        let sub_session = SessionId(run.session.clone().unwrap());
+
+        // Wait until the sub-agent's first step is in flight (its task
+        // message is committed; the provider call is still delayed).
+        for _ in 0..200 {
+            let events = store.events_since(&sub_session, 0).unwrap();
+            if events
+                .iter()
+                .any(|(_, e)| matches!(e, wot_protocol::SessionEvent::UserMessage { .. }))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Generic chat to a run session is rejected outright (running),
+        // never queued: no MessageQueued, no zombie turn later.
+        let err = match daemon.handle(Op::SendMessage {
+            session: sub_session.clone(),
+            text: "hello?".into(),
+            idempotency_key: "zombie-1".into(),
+            options: TurnOptions::default(),
+        }) {
+            Ok(_) => panic!("chat to a running run session must be rejected"),
+            Err(e) => e,
+        };
+        assert!(err.message.contains("does not accept"), "{err:?}");
+
+        // Steer it mid-run through the delegate channel.
+        let steered = handle
+            .message("default", &run.id, "STEER_TOKEN focus tests")
+            .unwrap();
+        assert_eq!(steered.name, "scout");
+
+        // While step 2 is in flight, list_runs reports the running row
+        // with resolved model/effort and a context % from the last Usage.
+        let mut running_snap = None;
+        for _ in 0..200 {
+            match daemon
+                .handle(Op::ListRuns {
+                    job: None,
+                    bot: Some(BotId("default".into())),
+                    limit: Some(10),
+                })
+                .unwrap()
+            {
+                Reply::Runs(mut runs) => {
+                    let r = runs.drain(..).find(|r| r.id == run.id).unwrap();
+                    if r.context_pct.is_some() {
+                        running_snap = Some(r);
+                        break;
+                    }
+                }
+                _other => panic!("expected runs reply"),
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let running_snap = running_snap.expect("context_pct while running");
+        assert_eq!(running_snap.status, RunStatus::Running);
+        assert_eq!(running_snap.model.as_deref(), Some("fake-sub"));
+        assert_eq!(running_snap.effort.as_deref(), Some("high"));
+        let pct = running_snap.context_pct.unwrap();
+        assert!((32.0..33.5).contains(&pct), "42k/128k window: {pct}");
+
+        // The run completes normally; waiting returns its report.
+        let done = tokio::time::timeout(Duration::from_secs(15), handle.wait(&run.id))
+            .await
+            .expect("run finishes")
+            .expect("run present");
+        assert_eq!(done.status, RunStatus::Succeeded);
+        assert!(done.report.contains("steered report"), "{}", done.report);
+
+        // The sub-agent's second provider request carries the steer
+        // exactly once; the first predates it.
+        let reqs = llm.requests();
+        assert!(reqs.len() >= 2);
+        let second = &reqs[1];
+        assert_eq!(
+            second
+                .messages
+                .iter()
+                .filter(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("STEER_TOKEN"))
+                })
+                .count(),
+            1
+        );
+        assert!(
+            !serde_json::to_string(&reqs[0].messages)
+                .unwrap()
+                .contains("STEER_TOKEN")
+        );
+        // Rebuild over the prefix the second request was built from
+        // (through the batch's ToolCallFinished) reproduces it exactly.
+        let events = store.events_since(&sub_session, 0).unwrap();
+        let finished_seq = events
+            .iter()
+            .find_map(|(seq, e)| match e {
+                wot_protocol::SessionEvent::ToolCallFinished { .. } => Some(*seq),
+                _ => None,
+            })
+            .unwrap();
+        let system = second.messages[0].content.clone().unwrap_or_default();
+        let prefix: Vec<_> = events
+            .iter()
+            .filter(|(seq, _)| *seq <= finished_seq)
+            .cloned()
+            .collect();
+        let rebuilt = wot_core::history::build_messages(&system, &prefix);
+        assert_eq!(
+            serde_json::to_string(&second.messages).unwrap(),
+            serde_json::to_string(&rebuilt).unwrap()
+        );
+
+        // Errors: unknown id, another bot's run, finished run — all tool
+        // errors from the daemon's point of view, no event appended.
+        let e = handle.message("default", "run-nope", "hi").unwrap_err();
+        assert!(e.contains("not found"), "unknown: {e}");
+        let e = handle.message("other-bot", &run.id, "hi").unwrap_err();
+        assert!(e.contains("another wot"), "other bot: {e}");
+        let e = handle.message("default", &run.id, "hi").unwrap_err();
+        assert!(e.contains("not running"), "finished: {e}");
+        assert!(e.contains("succeeded"), "finished names status: {e}");
+        let steer_count = store
+            .events_since(&sub_session, 0)
+            .unwrap()
+            .iter()
+            .filter(|(_, e)| matches!(e, wot_protocol::SessionEvent::SteerReceived { .. }))
+            .count();
+        assert_eq!(steer_count, 1, "failed steers append nothing");
+
+        // A second generic send after the finish is still rejected: no
+        // queued message drains into a zombie turn with widened tools.
+        let err = match daemon.handle(Op::SendMessage {
+            session: sub_session.clone(),
+            text: "anyone there?".into(),
+            idempotency_key: "zombie-2".into(),
+            options: TurnOptions::default(),
+        }) {
+            Ok(_) => panic!("chat to a finished run session must be rejected"),
+            Err(e) => e,
+        };
+        assert!(err.message.contains("does not accept"), "{err:?}");
+        let events = store.events_since(&sub_session, 0).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(_, e)| matches!(e, wot_protocol::SessionEvent::UserMessage { .. }))
+                .count(),
+            1,
+            "only the original task user message"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(_, e)| matches!(e, wot_protocol::SessionEvent::MessageQueued { .. })),
+            "nothing was ever queued in the run session"
+        );
+
+        // The report still arrives in the parent session as before.
+        let mut delivered = false;
+        for _ in 0..200 {
+            let parent_events = store.events_since(&parent, 0).unwrap();
+            if parent_events.iter().any(|(_, e)| match e {
+                wot_protocol::SessionEvent::UserMessage { text, .. } => {
+                    text.contains("steered report")
+                }
+                _ => false,
+            }) {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(delivered, "report delivered to the parent session");
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

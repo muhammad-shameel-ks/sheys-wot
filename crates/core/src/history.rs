@@ -36,6 +36,19 @@ fn flush(pending: &mut PendingAssistant, out: &mut Vec<ChatMessage>) {
 pub const SHAKE_STUB: &str =
     "[older tool output removed to save context; re-run the tool if you need it]";
 
+/// How a mid-run steering message (`SteerReceived`) is presented to the
+/// sub-agent: one deterministic user-role rendering, shared by the history
+/// builder and every token estimator that mirrors it, so a rebuild (and
+/// the estimates over it) is byte-identical every time.
+pub(crate) fn steer_text(from_bot: &str, text: &str) -> String {
+    let from = from_bot.trim();
+    if from.is_empty() {
+        format!("[Steering message from the parent agent: {text}]")
+    } else {
+        format!("[Steering message from the parent agent (@{from}): {text}]")
+    }
+}
+
 /// Intro line of the compacted-history message, by method.
 pub(crate) fn compacted_intro(method: wot_protocol::CompactMethod) -> &'static str {
     match method {
@@ -101,6 +114,14 @@ pub fn build_messages(system: &str, events: &[(u64, SessionEvent)]) -> Vec<ChatM
         .collect();
     let mut pending = PendingAssistant::default();
     let mut unresolved: Vec<String> = Vec::new();
+    let mut pending_steers: Vec<String> = Vec::new();
+    macro_rules! emit_steers {
+        () => {
+            for steer in pending_steers.drain(..) {
+                out.push(ChatMessage::user(steer));
+            }
+        };
+    }
 
     let close_unresolved = |unresolved: &mut Vec<String>, out: &mut Vec<ChatMessage>| {
         for id in unresolved.drain(..) {
@@ -116,7 +137,26 @@ pub fn build_messages(system: &str, events: &[(u64, SessionEvent)]) -> Vec<ChatM
             SessionEvent::UserMessage { text, .. } => {
                 flush(&mut pending, &mut out);
                 close_unresolved(&mut unresolved, &mut out);
+                emit_steers!();
                 out.push(ChatMessage::user(text.clone()));
+            }
+            // A steer is appended at send time, so its seq usually sits
+            // mid-step (between streaming deltas or between a tool call
+            // and its result). Buffer it and emit only once no tool
+            // calls are unresolved (see the emit points below) — never
+            // between an assistant tool-calls message and its results.
+            SessionEvent::SteerReceived { text, from_bot, .. } => {
+                if unresolved.is_empty() && pending.is_empty() {
+                    // Nothing in flight at this seq: emit right here, so
+                    // the position is stable no matter what appends next
+                    // (the live step-boundary prompt and every rebuild
+                    // agree). Only a steer that lands mid-batch/mid-text
+                    // defers to the next emit point below.
+                    emit_steers!();
+                    out.push(ChatMessage::user(steer_text(from_bot, text)));
+                } else {
+                    pending_steers.push(steer_text(from_bot, text));
+                }
             }
             SessionEvent::MemoryRecalled { text, .. }
             | SessionEvent::SkillsChanged { text, .. } => {
@@ -130,6 +170,7 @@ pub fn build_messages(system: &str, events: &[(u64, SessionEvent)]) -> Vec<ChatM
             SessionEvent::Resumed => {
                 flush(&mut pending, &mut out);
                 close_unresolved(&mut unresolved, &mut out);
+                emit_steers!();
             }
             SessionEvent::AssistantTextDelta { text, .. } => {
                 if !pending.calls.is_empty() {
@@ -154,7 +195,12 @@ pub fn build_messages(system: &str, events: &[(u64, SessionEvent)]) -> Vec<ChatM
                 });
                 unresolved.push(call.0.clone());
             }
-            SessionEvent::AssistantMessageDone { .. } => flush(&mut pending, &mut out),
+            SessionEvent::AssistantMessageDone { .. } => {
+                flush(&mut pending, &mut out);
+                if unresolved.is_empty() {
+                    emit_steers!();
+                }
+            }
             SessionEvent::ToolCallFinished { call, output, .. } => {
                 flush(&mut pending, &mut out);
                 unresolved.retain(|id| id != &call.0);
@@ -164,12 +210,18 @@ pub fn build_messages(system: &str, events: &[(u64, SessionEvent)]) -> Vec<ChatM
                     output.clone()
                 };
                 out.push(ChatMessage::tool_result(call.0.clone(), output));
+                // The last result of a batch: the buffered steers land
+                // right after it, before the next step's text.
+                if unresolved.is_empty() {
+                    emit_steers!();
+                }
             }
             _ => {}
         }
     }
     flush(&mut pending, &mut out);
     close_unresolved(&mut unresolved, &mut out);
+    emit_steers!();
     out
 }
 
@@ -337,5 +389,81 @@ mod tests {
         let m = build_messages("sys", &events);
         let contents: Vec<_> = m.iter().filter_map(|x| x.content.as_deref()).collect();
         assert_eq!(contents, ["sys", "keep", "kept", "edited"]);
+    }
+
+    #[test]
+    fn steering_messages_present_after_tool_results_in_order_exactly_once() {
+        // Mid-batch fixture: the first steer sits BETWEEN ToolCallStarted
+        // and its ToolCallFinished (its send-time seq), so it must be
+        // deferred past the tool result — never rendered between the
+        // assistant tool-calls message and its result, and never via a
+        // synthetic interrupted result.
+        let t = TurnId::new();
+        let c = ToolCallId("c".into());
+        let steer = |text: &str| SessionEvent::SteerReceived {
+            turn: TurnId::new(),
+            id: format!("steer-{text}"),
+            from_bot: "default".into(),
+            text: text.into(),
+        };
+        let events = vec![
+            SessionEvent::UserMessage {
+                turn: t.clone(),
+                text: "task".into(),
+            },
+            SessionEvent::AssistantTextDelta {
+                turn: t.clone(),
+                text: "working".into(),
+            },
+            SessionEvent::ToolCallStarted {
+                turn: t.clone(),
+                call: c.clone(),
+                tool: "read".into(),
+                args: json!({}),
+            },
+            steer("focus on tests"),
+            SessionEvent::AssistantMessageDone { turn: t.clone() },
+            SessionEvent::ToolCallFinished {
+                turn: t.clone(),
+                call: c,
+                ok: true,
+                output: "data".into(),
+            },
+            steer("and skip deploy"),
+            SessionEvent::AssistantTextDelta {
+                turn: t.clone(),
+                text: "will do".into(),
+            },
+        ];
+        let m = build_messages("sys", &numbered(events.clone()));
+        let roles: Vec<_> = m.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            [
+                "system",
+                "user",
+                "assistant",
+                "tool",
+                "user",
+                "user",
+                "assistant"
+            ]
+        );
+        assert_eq!(m[2].content.as_deref(), Some("working"));
+        assert_eq!(m[3].tool_call_id.as_deref(), Some("c"));
+        assert_eq!(
+            m[4].content.as_deref(),
+            Some("[Steering message from the parent agent (@default): focus on tests]")
+        );
+        assert_eq!(
+            m[5].content.as_deref(),
+            Some("[Steering message from the parent agent (@default): and skip deploy]")
+        );
+        assert_eq!(m[6].content.as_deref(), Some("will do"));
+        // Rebuilds are identical: no duplication, no drops.
+        assert_eq!(
+            serde_json::to_string(&m).unwrap(),
+            serde_json::to_string(&build_messages("sys", &numbered(events))).unwrap()
+        );
     }
 }
