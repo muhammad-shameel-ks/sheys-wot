@@ -8818,6 +8818,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             key,
             text: txt,
             worked_s,
+            scan,
             ..
         } => {
             let streaming = ses.streaming_turn.as_deref()
@@ -8841,7 +8842,14 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 // markdown parse per token (the final frame at
                 // `assistant_message_done` parses once, from cache).
                 // Visual delta during the stream: raw markers/mentions
-                // until the turn completes.
+                // until the turn completes. One exception: when the
+                // item's incremental `AssistantScan` (fed per delta at
+                // fold time, so this is an O(1) flag read, never a
+                // rescan) has flagged a >28-char token, the single
+                // `text()` would shape that token on one line past the
+                // window edge (probe: 4515pt) and hide the following
+                // words — chunk it with plain `wrap_text` instead.
+                // Short-token streams keep the single-text fast path.
                 // Finished messages: word-span markdown (cached parse)
                 // with the roster for @mention chips; over-long span
                 // words are chunked at render (markdown::chunk_span_text)
@@ -8852,11 +8860,21 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 // which made **bold**/[links] render literally in
                 // exactly the messages that contained URLs or mentions.
                 .child(if streaming {
-                    text(txt.clone())
-                        .key(format!("md-plain/{key}"))
-                        .font(body(15.0, 400.0))
-                        .color(c(TEXT))
-                        .w_full()
+                    if scan.long {
+                        wrap_text(
+                            &format!("md-plain-wrap/{key}"),
+                            txt,
+                            c(TEXT),
+                            body(15.0, 400.0),
+                            None,
+                        )
+                    } else {
+                        text(txt.clone())
+                            .key(format!("md-plain/{key}"))
+                            .font(body(15.0, 400.0))
+                            .color(c(TEXT))
+                            .w_full()
+                    }
                 } else {
                     markdown::render_markdown_parsed(&s.md_parsed(key, txt), Some(&s.bots), key)
                 });
@@ -14265,6 +14283,54 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     root
 }
 
+/// UI-overflow proof frames (docs/built-ui-wave-a/): a finished message
+/// with a fenced long line, nested/ordered list and a quote — plus, for
+/// the stream scene, a still-streaming reply carrying a 300-char token.
+/// `stream` leaves that last item as the active streaming turn.
+fn overflow_md_scene(s: &mut State, stream: bool) {
+    s.sel = Sel::Session("demo-launch".into());
+    let Some(ses) = s.session_mut("demo-launch") else {
+        return;
+    };
+    ses.approvals.clear();
+    ses.secrets.clear();
+    ses.queue.clear();
+    let code_line = format!(
+        "DEPLOY_PATH=/very/long/{} ./deploy.sh --region eu-west-1 --confirm-production",
+        "segment/".repeat(30)
+    );
+    let finished = format!(
+        "Run this exactly:\n\n```sh\n    {code_line}\n./ok.sh\n```\n\n- top level item with enough words to wrap onto a second line please\n  - second level item also wrapping for a while here now\n1. first ordered item\n2. second ordered item\n\n> Quoted wisdom with enough words to wrap onto a second line in the quote please"
+    );
+    ses.items = vec![Item::Assistant {
+        scan: scan_of(&finished),
+        key: "msg/overflow-finished".into(),
+        turn: "overflow-finished".into(),
+        text: finished,
+        worked_s: Some(9),
+    }];
+    if stream {
+        let txt = format!(
+            "Live plain text https://example.com/{} and {} tail words here",
+            "a".repeat(300),
+            "word ".repeat(40)
+        );
+        ses.items.push(Item::Assistant {
+            scan: scan_of(&txt),
+            key: "msg/overflow-stream".into(),
+            turn: "overflow-stream".into(),
+            text: txt,
+            worked_s: None,
+        });
+        ses.streaming_turn = Some("overflow-stream".into());
+        ses.status = "running".into();
+    } else {
+        ses.streaming_turn = None;
+        ses.status = "idle".into();
+    }
+    ses.rebuild_item_index();
+}
+
 fn main() {
     rune::set_app_id("dev.sheys.wot.desktop");
     rune::App::new(AppSpec::<State> {
@@ -14367,6 +14433,13 @@ fn main() {
                         });
                     }
                 }
+            }),
+            // Overflow proofs (docs/built-ui-wave-a/): fenced long line,
+            // nested/ordered list, quote; the stream scene adds a live
+            // reply carrying a 300-char token.
+            ("overflow-code", |s: &mut State| overflow_md_scene(s, false)),
+            ("overflow-stream", |s: &mut State| {
+                overflow_md_scene(s, true)
             }),
             // Finished latest run: latest face + quiet action row.
             ("actions", |s: &mut State| {
@@ -15872,6 +15945,314 @@ mod tests {
         assert!(
             stream_count < done_count,
             "plain streaming path builds fewer elements ({stream_count} < {done_count})"
+        );
+    }
+
+    #[test]
+    fn code_block_long_line_chunks_inside_box_at_900px() {
+        // Probe regression: a 315-char fenced line shaped to 2434pt in a
+        // 616pt box (1280) / 567pt box (900) and painted past the window.
+        // At the minimum 900px window every chunk row must now fit its
+        // box: chunk count, exact concatenation, and no chunk's shaped
+        // text (`text_size`, the probe's TEXTWIDE measure) wider than
+        // its rect or past the code box / window edge.
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut r = Runtime::new(demo_state(), view, (900.0, 600.0), env);
+        r.poll = Some(poll);
+        let long_line = format!(
+            "DEPLOY_PATH=/very/long/{} ./deploy.sh --region eu-west-1 --confirm-production",
+            "segment/".repeat(30)
+        );
+        assert_eq!(long_line.chars().count(), 315);
+        let text = format!("Run:\n\n```sh\n{long_line}\n./ok.sh\n```");
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.approvals.clear();
+                ses.secrets.clear();
+                ses.queue.clear();
+                ses.streaming_turn = None;
+                ses.status = "idle".into();
+                ses.items = vec![Item::Assistant {
+                    scan: scan_of(&text),
+                    key: "msg/code-long".into(),
+                    turn: "code-long".into(),
+                    text: text.clone(),
+                    worked_s: Some(9),
+                }];
+                ses.rebuild_item_index();
+            }
+        });
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        // Blocks: Para(0), Code(1) — the prompt line is block 0.
+        let code_box = keyed_rect(&r, "md-code1").expect("code box mounted");
+        assert!(
+            code_box[0] + code_box[2] <= 900.5,
+            "code box inside the 900px window: {code_box:?}"
+        );
+        let els = r.elements();
+        let chunks: Vec<_> = els
+            .iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("md-code1-chunk"))
+            })
+            .collect();
+        // 315 chars at 72/row = 5 rows, plus the short second line = 6.
+        assert_eq!(chunks.len(), 6, "chunk rows: {chunks:?}");
+        let joined: String = chunks.iter().filter_map(|e| e.text.clone()).collect();
+        assert_eq!(
+            joined,
+            format!("{long_line}./ok.sh"),
+            "chunk rows concatenate losslessly (newline is the row break)"
+        );
+        for e in &chunks {
+            let t = e.text.as_deref().expect("chunk text");
+            assert!(
+                t.chars().count() <= markdown::CODE_CHUNK_CHARS,
+                "chunk within char budget: {t:?}"
+            );
+            assert!(
+                e.rect[0] >= code_box[0] - 0.5
+                    && e.rect[0] + e.rect[2] <= code_box[0] + code_box[2] - 12.0 + 0.5,
+                "chunk rect inside code box padding: chunk {:?} box {code_box:?}",
+                e.rect
+            );
+            assert!(
+                e.rect[0] + e.rect[2] <= 900.5,
+                "chunk inside window: {:?}",
+                e.rect
+            );
+            if let Some(ts) = e.text_size {
+                assert!(
+                    ts[0] <= e.rect[2] + 1.0,
+                    "shaped chunk text no wider than its rect (probe TEXTWIDE): \
+                     text_size {ts:?} rect {:?} text {t:?}",
+                    e.rect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_long_token_switches_to_chunked_plain_path() {
+        use serde_json::json;
+        let mut r = rt();
+        start_running(&mut r);
+        r.frame(0.0);
+        let delta = |seq: u64, text: &str| {
+            json!({"type": "delta", "seq": seq, "session": "demo-launch",
+                "event": {"type": "assistant_text_delta", "turn": "live", "text": text}})
+        };
+        // Short-token stream: the Perf-UI1 single-text fast path.
+        r.update(|s, _| assert!(apply_delta(s, &delta(9501, "Live plain text "))));
+        r.frame(1.0 / 60.0);
+        assert!(
+            has_key(&r, "md-plain/msg/live"),
+            "short streaming keeps the single-text path"
+        );
+        assert!(has_key(&r, "stream-caret"), "caret present while streaming");
+        // A token growing across delta boundaries flips the scan's long
+        // flag incrementally (20 chars: still short; +280: 300-char token).
+        r.update(|s, _| {
+            assert!(apply_delta(s, &delta(9502, &"a".repeat(20))));
+        });
+        r.frame(1.0 / 60.0);
+        assert!(
+            has_key(&r, "md-plain/msg/live"),
+            "20-char token still on the fast path"
+        );
+        let tail = " and tail words here";
+        r.update(|s, _| {
+            assert!(apply_delta(s, &delta(9503, &"a".repeat(280))));
+            assert!(apply_delta(s, &delta(9504, tail)));
+        });
+        r.frame(1.0 / 60.0);
+        let full = format!("Live plain text {} and tail words here", "a".repeat(300));
+        assert!(
+            !has_key(&r, "md-plain/msg/live"),
+            "long-token stream leaves the single-text path"
+        );
+        assert!(
+            has_key(&r, "stream-caret"),
+            "caret preserved after chunked body"
+        );
+        let els = r.elements();
+        let row_texts: Vec<&str> = els
+            .iter()
+            .filter(|e| !e.exiting && e.path.contains("msg%2Flive"))
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        assert!(!row_texts.is_empty(), "chunked stream renders text");
+        assert!(
+            row_texts.iter().all(|t| t.chars().count() <= 29),
+            "no single text element wider than a 28-char chunk (+space): {row_texts:?}"
+        );
+        assert_eq!(
+            row_texts.concat(),
+            full,
+            "chunked plain path concatenates losslessly"
+        );
+        for e in els
+            .iter()
+            .filter(|e| !e.exiting && e.path.contains("msg%2Flive"))
+        {
+            if let (Some(ts), Some(t)) = (e.text_size, e.text.as_deref()) {
+                assert!(
+                    ts[0] <= e.rect[2] + 1.0,
+                    "streamed chunk shaped text fits its rect: text_size {ts:?} \
+                     rect {:?} text {t:?}",
+                    e.rect
+                );
+                assert!(
+                    e.rect[0] + e.rect[2] <= 1280.5,
+                    "streamed chunk inside window: {:?} {t:?}",
+                    e.rect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn md_list_quote_inline_rows_stay_inside_item_and_para_stretches() {
+        // Probe regression: list/quote inline rows carried width=parent
+        // from x=parent+13 (dot+gap), painting ~13pt past the item's
+        // right edge. They must now fit the row the row allots them,
+        // while a paragraph block still stretches/wraps full width.
+        let mut r = rt();
+        let list_text = "- top level item with enough words to wrap onto a second line in the transcript column please\n  - second level item also wrapping for a while here\n1. first ordered item\n2. second ordered item with more words to wrap onto a second line in the column here";
+        let quote_text = format!(
+            "> Quoted wisdom {} and then a long token {} to finish.",
+            "word ".repeat(40),
+            "q".repeat(200)
+        );
+        let para_text = "A plain paragraph with enough ordinary words to wrap over several lines in the transcript column for sure and then some more words follow here now.";
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.approvals.clear();
+                ses.secrets.clear();
+                ses.queue.clear();
+                ses.streaming_turn = None;
+                ses.status = "idle".into();
+                ses.items = vec![
+                    Item::Assistant {
+                        scan: scan_of(list_text),
+                        key: "msg/lists".into(),
+                        turn: "lists".into(),
+                        text: list_text.to_string(),
+                        worked_s: None,
+                    },
+                    Item::Assistant {
+                        scan: scan_of(&quote_text),
+                        key: "msg/quote".into(),
+                        turn: "quote".into(),
+                        text: quote_text.clone(),
+                        worked_s: None,
+                    },
+                    Item::Assistant {
+                        scan: scan_of(para_text),
+                        key: "msg/para".into(),
+                        turn: "para".into(),
+                        text: para_text.to_string(),
+                        worked_s: Some(9),
+                    },
+                ];
+                ses.rebuild_item_index();
+            }
+        });
+        r.frame(0.0);
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        let els = r.elements();
+        let idx_of = |key: &str| -> usize {
+            els.iter()
+                .position(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} mounted"))
+        };
+        // Every list item: its inline row fits inside the item row.
+        for j in 0..4 {
+            let li = format!("md-li0-{j}");
+            let li_idx = idx_of(&li);
+            let li_rect = els[li_idx].rect;
+            let inline = els
+                .iter()
+                .find(|e| {
+                    !e.exiting && e.key.as_deref() == Some("md-inline") && e.parent == Some(li_idx)
+                })
+                .unwrap_or_else(|| panic!("inline row under {li}"));
+            assert!(
+                inline.rect[0] + inline.rect[2] <= li_rect[0] + li_rect[2] + 0.5,
+                "{li} inline row inside item: inline {:?} item {li_rect:?}",
+                inline.rect
+            );
+        }
+        // Markers: bullet dot at the row edge, nested dot indented one
+        // level (16pt), ordered items carry their `1.`/`2.` text.
+        let marker_x = |li: &str| -> f32 {
+            let li_idx = idx_of(li);
+            els.iter()
+                .find(|e| {
+                    !e.exiting
+                        && e.parent == Some(li_idx)
+                        && matches!(e.key.as_deref(), Some("md-dot" | "md-marker"))
+                })
+                .unwrap_or_else(|| panic!("marker under {li}"))
+                .rect[0]
+        };
+        let top_x = marker_x("md-li0-0");
+        assert!(
+            (marker_x("md-li0-1") - top_x - 16.0).abs() < 1.0,
+            "nested item indented one level: top {top_x} nested {}",
+            marker_x("md-li0-1")
+        );
+        assert!(
+            els.iter()
+                .any(|e| !e.exiting && e.text.as_deref() == Some("1.")),
+            "ordered marker 1. rendered as text"
+        );
+        assert!(
+            els.iter()
+                .any(|e| !e.exiting && e.text.as_deref() == Some("2.")),
+            "ordered marker 2. rendered as text"
+        );
+        // Quote: inline row fits inside the quote row.
+        let q_idx = idx_of("md-quote0");
+        let q_rect = els[q_idx].rect;
+        let q_inline = els
+            .iter()
+            .find(|e| {
+                !e.exiting && e.key.as_deref() == Some("md-inline") && e.parent == Some(q_idx)
+            })
+            .expect("quote inline row");
+        assert!(
+            q_inline.rect[0] + q_inline.rect[2] <= q_rect[0] + q_rect[2] + 0.5,
+            "quote inline inside quote row: inline {:?} row {q_rect:?}",
+            q_inline.rect
+        );
+        // Paragraph (block 0 of the third message): the inline row is
+        // the `md-p0` element; dropping `w_full` must not shrink it
+        // below the markdown column width, and it wraps (>1 line).
+        let p_idx = idx_of("md-p0");
+        let p_rect = els[p_idx].rect;
+        let md_idx = els[p_idx]
+            .parent
+            .expect("para row has the md column as parent");
+        let md_rect = els[md_idx].rect;
+        assert!(
+            (p_rect[2] - md_rect[2]).abs() < 1.0,
+            "paragraph row still full width: para {p_rect:?} md {md_rect:?}"
+        );
+        assert!(
+            p_rect[3] > 23.0,
+            "paragraph wraps past one line at body size: {p_rect:?}"
         );
     }
 
