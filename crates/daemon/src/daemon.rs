@@ -2562,7 +2562,8 @@ impl Daemon {
              location, language, how they like to work); keep facts about your own tasks and projects private. \
              If the user tells you something about themselves, remember it shared. If the user asks you to \
              share or keep something private, use `memory` action=share.\n\
-             - Never store secrets (keys, passwords, tokens).",
+             - Never store secrets (keys, passwords, tokens).\n\
+             - Core-note edits apply from your next session — the copy in this prompt is frozen.",
         );
         let others: Vec<String> = self
             .bots
@@ -2572,7 +2573,8 @@ impl Daemon {
             .map(|n| format!("@{n}"))
             .collect();
         let create_hint = "If the user asks you to create a new wot, use \
-            `wots{action:\"create\", name, description}` — the user approves it with a card first.";
+            `wots{action:\"create\", name, description}` — the user approves it with a card first \
+            (in yolo mode it runs without asking).";
         if !others.is_empty() {
             body.push_str(&format!(
                 "\n\n# Other wots\n\nYou work alongside other wots, like teammates: {}.\n\
