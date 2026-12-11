@@ -555,7 +555,10 @@ impl Skills {
         self.list()
             .into_iter()
             .filter(|s| !hidden.contains(&s.name))
-            .map(|s| (s.name, s.description))
+            .map(|s| {
+                let description = indexed_description(&s);
+                (s.name, description)
+            })
             .collect()
     }
 
@@ -586,13 +589,14 @@ impl Skills {
             out.push_str("\n\nAvailable skills:");
             for s in skills.iter().take(MAX_INDEX_SKILLS) {
                 out.push_str(&format!(
-                    "\n- {}{} — {}",
+                    "\n- {}{}{} — {}",
                     s.name,
                     if s.scope == Scope::Shared {
                         " (shared)"
                     } else {
                         ""
                     },
+                    if s.pinned { " (pinned)" } else { "" },
                     s.description
                 ));
             }
@@ -900,6 +904,16 @@ pub fn stale_names(
         .collect()
 }
 
+/// The description as index entries carry it: pinned skills are marked, so
+/// both the prompt index and a mid-session pin change show in the delta.
+fn indexed_description(s: &SkillInfo) -> String {
+    if s.pinned {
+        format!("{} (pinned)", s.description)
+    } else {
+        s.description.clone()
+    }
+}
+
 /// `(stale names, index entries)` from a single listing and a single bulk
 /// stats query — where the agent used to list twice and query stats per
 /// skill. Entries keep `Skills::list` order (by name), so the prompt index
@@ -922,7 +936,7 @@ pub fn index_with_stale(
         ) {
             hidden.insert(s.name.clone());
         } else {
-            current.push((s.name.clone(), s.description.clone()));
+            current.push((s.name.clone(), indexed_description(s)));
         }
     }
     (hidden, current)
@@ -1315,6 +1329,12 @@ mod tests {
         save(&store, &skills, "ada", ns("deploy", "v1"), T0).unwrap();
         skills.set_pinned("deploy", true).unwrap();
         assert!(skills.list()[0].pinned);
+        assert!(
+            skills
+                .prompt_section()
+                .contains("- deploy (pinned) — Deploy services with Docker"),
+            "the prompt index marks pinned skills"
+        );
         let err = save(&store, &skills, "ada", ns("deploy", "v2"), T0 + 1).unwrap_err();
         assert!(err.to_string().contains("pinned"), "{err}");
         assert!(patch(&store, &skills, "ada", "deploy", "v1", "v2", "r", None, T0).is_err());
@@ -1379,7 +1399,7 @@ mod tests {
                 ("fresh".to_owned(), "Deploy services with Docker".to_owned()),
                 (
                     "pinned".to_owned(),
-                    "Deploy services with Docker".to_owned()
+                    "Deploy services with Docker (pinned)".to_owned()
                 ),
             ]
         );

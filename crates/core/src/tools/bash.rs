@@ -108,7 +108,11 @@ impl Tool for BashTool {
                 "Run a shell command in the workspace root. Returns exit status, stdout and \
                           stderr (long output is truncated in the middle). Commands time out after \
                           120s by default. For anything slow (builds, installs, long scripts, \
-                          servers) pass `background: true` instead of waiting."
+                          servers) pass `background: true` instead of waiting. \
+                          Always asked about first, never silent: deletions (`rm`), installs, \
+                          `git commit`/`git push`, writes outside the workspace, and \
+                          credential-looking paths (`.env*` except `.env.example`/`.env.sample`, \
+                          `*.pem`, `*.key`, `~/.ssh/*`, `memory.db`, the vault directory)."
                     .into(),
             parameters: json!({
                 "type": "object",
