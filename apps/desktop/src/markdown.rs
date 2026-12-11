@@ -26,12 +26,24 @@ const CODE_COLOR: &str = "#7ee0c3";
 
 const HEADING_SIZES: [f32; 6] = [20.0, 17.0, 15.0, 14.0, 13.0, 13.0];
 
+/// One list item: its text plus the marker/indent the source line carried,
+/// so nested items indent and ordered items keep their `1.`/`2.` marker
+/// instead of flattening into bullets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListItem {
+    /// Nesting level from the leading indent (2 columns per level, capped).
+    pub indent: u8,
+    /// Ordered marker as written (`"1."`, `"12."`); `None` is a bullet.
+    pub marker: Option<String>,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
     Heading(u8, String),
     Para(String),
     Code(String),
-    List(Vec<String>),
+    List(Vec<ListItem>),
     Quote(String),
     Rule,
 }
@@ -84,8 +96,24 @@ fn is_rule(line: &str) -> bool {
     count >= 3
 }
 
-/// The item text of a `- `, `* ` or `1. ` list line, marker stripped.
-fn list_item(line: &str) -> Option<String> {
+/// Nesting level of a list line: 2 indent columns per level (a tab counts
+/// as 2), capped so a pathological indent cannot push the item off-screen.
+fn list_indent(line: &str) -> u8 {
+    let mut cols = 0u32;
+    for ch in line.chars() {
+        match ch {
+            ' ' => cols += 1,
+            '\t' => cols += 2,
+            _ => break,
+        }
+    }
+    ((cols / 2).min(8)) as u8
+}
+
+/// A `- `, `* ` or `1. ` list line as a [`ListItem`] (marker/indent kept,
+/// item text trimmed).
+fn list_item(line: &str) -> Option<ListItem> {
+    let indent = list_indent(line);
     let t = line.trim_start();
     if let Some(rest) = t
         .strip_prefix("- ")
@@ -93,7 +121,11 @@ fn list_item(line: &str) -> Option<String> {
         .or_else(|| t.strip_prefix("-\t"))
         .or_else(|| t.strip_prefix("*\t"))
     {
-        return Some(rest.trim().to_string());
+        return Some(ListItem {
+            indent,
+            marker: None,
+            text: rest.trim().to_string(),
+        });
     }
     let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits > 0 {
@@ -102,7 +134,11 @@ fn list_item(line: &str) -> Option<String> {
             .strip_prefix(". ")
             .or_else(|| after.strip_prefix(".\t"))
         {
-            return Some(rest.trim().to_string());
+            return Some(ListItem {
+                indent,
+                marker: Some(format!("{}.", &t[..digits])),
+                text: rest.trim().to_string(),
+            });
         }
     }
     None
@@ -363,6 +399,40 @@ pub(crate) fn chunk_span_text(text: &str) -> Vec<String> {
     chars.chunks(28).map(|c| c.iter().collect()).collect()
 }
 
+/// Visual rows per fenced-code line: lines longer than
+/// [`CODE_CHUNK_CHARS`] chars wrap mid-line into stacked chunks (exact
+/// concatenation per line, leading spaces kept in the first chunk), so a
+/// long line paints inside the code box instead of past the window edge.
+pub(crate) fn code_line_chunks(code: &str) -> Vec<Vec<String>> {
+    if code.is_empty() {
+        return vec![vec![" ".to_string()]];
+    }
+    code.split('\n')
+        .map(|line| {
+            if line.is_empty() {
+                // Blank line keeps its height, as the old single-text
+                // code path's `" "` placeholder did for empty code.
+                return vec![" ".to_string()];
+            }
+            let chars: Vec<char> = line.chars().collect();
+            if chars.len() <= CODE_CHUNK_CHARS {
+                vec![line.to_string()]
+            } else {
+                chars
+                    .chunks(CODE_CHUNK_CHARS)
+                    .map(|c| c.iter().collect())
+                    .collect()
+            }
+        })
+        .collect()
+}
+
+/// Chars per visual code row. At the 12.5pt mono size a char advances
+/// ~7.7pt (probe: a 315-char line shaped to 2434pt), so 72 chars ≈ 556pt
+/// — inside the 567pt inner width of the narrowest (900px window) code
+/// box and the 616pt inner width at 1280px.
+pub(crate) const CODE_CHUNK_CHARS: usize = 72;
+
 #[allow(dead_code)] // kept for non-chat surfaces; chat uses the cached path
 pub fn render_inline(source: &str, base_color: Color, style: TextStyle) -> El {
     render_inline_spans(
@@ -381,7 +451,22 @@ fn render_inline_spans(
     bots: Option<&[Bot]>,
     chip_prefix: &str,
 ) -> El {
-    let mut out = row().key("md-inline").w_full().flex_wrap().gap(0.0);
+    // `w_full` + `shrink`: inside a list/quote row this row is a flex
+    // child next to the dot/bar, and a plain 100% width (no shrink)
+    // pushed its right edge past the item by dot+gap (~13pt, probe
+    // rects) because the row parent could not reclaim the overflow.
+    // `shrink()` (flex-shrink 1, min-width 0) lets that parent shrink
+    // the row to the width it allots after dot+gap. Dropping `w_full`
+    // instead was measured worse: as an auto-width row child it took
+    // its 648pt max-content width unwrapped (rect test in main.rs).
+    // In a paragraph's column, `shrink` acts on the column's main
+    // (vertical) axis only and the row still stretches full width.
+    let mut out = row()
+        .key("md-inline")
+        .w_full()
+        .flex_wrap()
+        .gap(0.0)
+        .shrink();
     if spans.is_empty() {
         // Keep an empty paragraph's line height, as rich_text's " " did.
         return out.child(text(" ".to_string()).font(style).color(base_color).shrink());
@@ -463,8 +548,8 @@ impl ParsedMd {
                 Block::List(items) => {
                     for item in items {
                         spans
-                            .entry(item.clone())
-                            .or_insert_with(|| parse_spans(item));
+                            .entry(item.text.clone())
+                            .or_insert_with(|| parse_spans(&item.text));
                     }
                 }
                 Block::Code(_) | Block::Rule => {}
@@ -517,12 +602,10 @@ pub(crate) fn render_markdown_parsed(
             )
             .key(format!("md-p{idx}")),
             Block::Code(code) => {
-                let code = if code.is_empty() {
-                    " ".to_string()
-                } else {
-                    code.clone()
-                };
-                col()
+                // One text per visual row (see `code_line_chunks`): a
+                // long line wraps mid-line inside the box instead of
+                // shaping to a single line wider than the window.
+                let mut code_box = col()
                     .key(format!("md-code{idx}"))
                     .w_full()
                     .fill(c("#101010"))
@@ -530,36 +613,58 @@ pub(crate) fn render_markdown_parsed(
                     .radius(12.0)
                     .px(12.0)
                     .py(10.0)
-                    .child(
-                        text(code)
-                            .font(body(12.5, 400.0).mono())
-                            .color(c(TEXT2))
-                            .w_full(),
-                    )
+                    .gap(0.0);
+                let mut n = 0usize;
+                for line in code_line_chunks(code) {
+                    for chunk in line {
+                        code_box = code_box.child(
+                            text(chunk)
+                                .key(format!("md-code{idx}-chunk{n}"))
+                                .font(body(12.5, 400.0).mono())
+                                .color(c(TEXT2))
+                                .w_full(),
+                        );
+                        n += 1;
+                    }
+                }
+                code_box
             }
             Block::List(items) => {
                 let mut list = col().key(format!("md-list{idx}")).w_full().gap(4.0);
                 for (j, item) in items.iter().enumerate() {
-                    list = list.child(
-                        row()
-                            .key(format!("md-li{idx}-{j}"))
-                            .w_full()
-                            .gap(8.0)
-                            .child(
-                                el().key("md-dot")
-                                    .size(5.0, 5.0)
-                                    .radius(2.5)
-                                    .fill(c(MENTION))
-                                    .mt(6.0),
-                            )
-                            .child(render_inline_spans(
-                                parsed.spans_for(item),
-                                c(TEXT),
-                                body(15.0, 400.0),
-                                bots,
-                                &format!("{key_prefix}-mention-{idx}-{j}"),
-                            )),
-                    );
+                    let mut row_el = row().key(format!("md-li{idx}-{j}")).w_full().gap(8.0);
+                    if item.indent > 0 {
+                        // 16pt per nesting level, inside the row's own
+                        // full width (padding, not margin, so the row's
+                        // right edge stays put).
+                        row_el = row_el.pl(f32::from(item.indent) * 16.0);
+                    }
+                    row_el = match &item.marker {
+                        // Ordered items keep their `1.` marker as text
+                        // (content-sized, so it can never paint wider
+                        // than its slot).
+                        Some(marker) => row_el.child(
+                            text(marker.clone())
+                                .key("md-marker")
+                                .font(body(15.0, 400.0))
+                                .color(c(TEXT2))
+                                .shrink(),
+                        ),
+                        None => row_el.child(
+                            el().key("md-dot")
+                                .size(5.0, 5.0)
+                                .radius(2.5)
+                                .fill(c(MENTION))
+                                .mt(6.0),
+                        ),
+                    };
+                    list = list.child(row_el.child(render_inline_spans(
+                        parsed.spans_for(&item.text),
+                        c(TEXT),
+                        body(15.0, 400.0),
+                        bots,
+                        &format!("{key_prefix}-mention-{idx}-{j}"),
+                    )));
                 }
                 list
             }
@@ -604,10 +709,20 @@ mod tests {
         assert_eq!(blocks.len(), 7, "{blocks:?}");
         assert_eq!(blocks[0], Block::Heading(1, "Title".into()));
         assert_eq!(blocks[1], Block::Code("let x = 1;".into()));
-        assert_eq!(blocks[2], Block::List(vec!["one".into(), "two".into()]));
+        let bullet = |text: &str| ListItem {
+            indent: 0,
+            marker: None,
+            text: text.into(),
+        };
+        let ordered = |marker: &str, text: &str| ListItem {
+            indent: 0,
+            marker: Some(marker.into()),
+            text: text.into(),
+        };
+        assert_eq!(blocks[2], Block::List(vec![bullet("one"), bullet("two")]));
         assert_eq!(
             blocks[3],
-            Block::List(vec!["first".into(), "second".into()])
+            Block::List(vec![ordered("1.", "first"), ordered("2.", "second")])
         );
         assert_eq!(blocks[4], Block::Quote("quoted more".into()));
         assert_eq!(blocks[5], Block::Rule);
@@ -678,6 +793,81 @@ mod tests {
         // A leading-space span (word after a marker) keeps its space.
         let joined = chunk_span_text(" word").concat();
         assert_eq!(joined, " word");
+    }
+
+    #[test]
+    fn blocks_nested_and_ordered_list_items_keep_indent_and_marker() {
+        let blocks = parse_blocks(
+            "- top\n  - second\n    - third\n\t- tabbed\n1. first\n12. twelfth\n- back",
+        );
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        let Block::List(items) = &blocks[0] else {
+            panic!("expected list: {blocks:?}")
+        };
+        let summary: Vec<(u8, Option<&str>, &str)> = items
+            .iter()
+            .map(|i| (i.indent, i.marker.as_deref(), i.text.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (0, None, "top"),
+                (1, None, "second"),
+                (2, None, "third"),
+                (1, None, "tabbed"), // one tab counts as one level (2 cols)
+                (0, Some("1."), "first"),
+                (0, Some("12."), "twelfth"),
+                (0, None, "back"),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_line_chunks_wrap_long_lines_losslessly() {
+        // The probe line: 315 chars, previously shaped to 2434pt in a
+        // 616pt box and painted past the window edge.
+        let long = format!(
+            "DEPLOY_PATH=/very/long/{} ./deploy.sh --region eu-west-1 --confirm-production",
+            "segment/".repeat(30)
+        );
+        assert_eq!(long.chars().count(), 315);
+        let indented = format!("    {}", "x".repeat(80));
+        let code = format!("{long}\n\n{indented}\nshort");
+        let lines = code_line_chunks(&code);
+        // 315 chars -> 5 rows of <=72; blank line -> the " " placeholder;
+        // indented 84 chars -> 2 rows (leading spaces ride chunk 0);
+        // short line -> 1 row.
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(
+            lines[0].len(),
+            long.chars().count().div_ceil(CODE_CHUNK_CHARS)
+        );
+        assert_eq!(lines[1], vec![" ".to_string()]);
+        assert_eq!(lines[2].len(), 2);
+        assert!(lines[2][0].starts_with("    "), "{lines:?}");
+        assert_eq!(lines[3], vec!["short".to_string()]);
+        for (line, chunks) in code.lines().zip(&lines) {
+            assert!(
+                chunks.iter().all(|c| c.chars().count() <= CODE_CHUNK_CHARS),
+                "{chunks:?}"
+            );
+            if line.is_empty() {
+                assert_eq!(chunks.concat(), " ", "blank line placeholder");
+            } else {
+                assert_eq!(chunks.concat(), line, "chunking preserves every char");
+            }
+        }
+        // Short / empty code keeps the old single-row behaviour.
+        assert_eq!(
+            code_line_chunks("let x = 1;"),
+            vec![vec!["let x = 1;".to_string()]]
+        );
+        assert_eq!(code_line_chunks(""), vec![vec![" ".to_string()]]);
+        // Char-boundary safe on multi-byte text (counted in chars, not bytes).
+        let uni = "é".repeat(80);
+        let chunks = code_line_chunks(&uni);
+        assert_eq!(chunks[0].len(), 2);
+        assert_eq!(chunks[0].concat(), uni);
     }
 
     #[test]
