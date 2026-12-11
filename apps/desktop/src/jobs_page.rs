@@ -2016,6 +2016,7 @@ fn table_status_cell(s: &State, job: &JobRow) -> El {
         .key(format!("jobs-row-status/{}", job.id))
         .w(if s.jobs.rail_open { 80.0 } else { 88.0 })
         .shrink()
+        .min_w(0.0)
         .gap(6.0)
         .center_y()
         .child(dot)
@@ -2029,15 +2030,23 @@ fn table_status_cell(s: &State, job: &JobRow) -> El {
         )
 }
 
-fn jobs_table(s: &State) -> El {
-    // Docked-rail squeeze: with the 300px rail in flow beside this page the
-    // fixed columns narrow (name truncates first) so Actions always stay
-    // inside the main pane instead of running under the rail.
-    let (gap_w, status_w, kind_w, sched_w, actions_w) = if s.jobs.rail_open {
+/// Table column widths `(gap, status, kind, schedule, actions)`. The
+/// docked rail (300px in flow) and narrow windows squeeze the fixed
+/// columns so the growing Name column keeps a nonzero share: at a 900pt
+/// window the pane inside the table is ~559pt, and the wide set's fixed
+/// sum (644pt) starved Name to zero width.
+fn jobs_columns(s: &State, win_w: f32) -> (f32, f32, f32, f32, f32) {
+    if s.jobs.rail_open {
         (8.0, 80.0, 68.0, 136.0, 200.0)
+    } else if win_w < 1100.0 {
+        (8.0, 76.0, 64.0, 124.0, 200.0)
     } else {
         (12.0, 88.0, 76.0, 168.0, 232.0)
-    };
+    }
+}
+
+fn jobs_table(s: &State, win_w: f32) -> El {
+    let (gap_w, status_w, kind_w, sched_w, actions_w) = jobs_columns(s, win_w);
     // F7: poll-cached filtered indices when fresh; otherwise the
     // same filter over references (indices only, never cloned rows)
     // for a view rendered before any poll.
@@ -2101,15 +2110,19 @@ fn jobs_table(s: &State) -> El {
                         .color(c(TEXT3)),
                 )
                 .child(
-                    el().key("jobs-th-kind-slot").w(kind_w).shrink().child(
-                        text("Kind".to_string())
-                            .key("jobs-th-kind")
-                            .font(body(13.0, 600.0))
-                            .color(c(TEXT3))
-                            .shrink()
-                            .min_w(0.0)
-                            .truncate(),
-                    ),
+                    el().key("jobs-th-kind-slot")
+                        .w(kind_w)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(
+                            text("Kind".to_string())
+                                .key("jobs-th-kind")
+                                .font(body(13.0, 600.0))
+                                .color(c(TEXT3))
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        ),
                 )
                 .child(
                     text("Schedule".to_string())
@@ -2126,6 +2139,7 @@ fn jobs_table(s: &State) -> El {
                         .key("jobs-th-actions")
                         .w(actions_w)
                         .shrink()
+                        .min_w(0.0)
                         .justify_end()
                         .child(
                             text("Actions".to_string())
@@ -2177,7 +2191,7 @@ fn jobs_table(s: &State) -> El {
                         .map(|j| std::borrow::Cow::Owned(format!("jobs-row/{}", j.id)))
                         .unwrap_or_else(|| std::borrow::Cow::Borrowed("jobs-row-missing"))
                 },
-                |s: &State, i| match s
+                move |s: &State, i| match s
                     .jobs
                     .filtered_idx
                     .get(i)
@@ -2188,7 +2202,7 @@ fn jobs_table(s: &State) -> El {
                         if i > 0 {
                             wrap = wrap.child(hairline_el(&format!("jobs-table-div-{i}"), BORDER));
                         }
-                        wrap.child(job_table_row(s, job, i))
+                        wrap.child(job_table_row(s, job, i, win_w))
                     }
                     None => el().key(format!("jobs-row-missing/{i}")).h(70.0),
                 },
@@ -2203,17 +2217,13 @@ fn jobs_table(s: &State) -> El {
             table = table.child(hairline_el(&format!("jobs-table-div-{i}"), BORDER));
         }
         let job = &s.jobs.jobs[ji];
-        table = table.child(job_table_row(s, job, i));
+        table = table.child(job_table_row(s, job, i, win_w));
     }
     table
 }
 
-fn job_table_row(s: &State, job: &JobRow, i: usize) -> El {
-    let (gap_w, kind_w, sched_w, actions_w) = if s.jobs.rail_open {
-        (8.0, 68.0, 136.0, 200.0)
-    } else {
-        (12.0, 76.0, 168.0, 232.0)
-    };
+fn job_table_row(s: &State, job: &JobRow, i: usize, win_w: f32) -> El {
+    let (gap_w, _, kind_w, sched_w, actions_w) = jobs_columns(s, win_w);
     let armed = s.jobs.armed_delete.contains(&job.id);
     let jid_name = job.id.clone();
     let jid_run = job.id.clone();
@@ -2314,6 +2324,7 @@ fn job_table_row(s: &State, job: &JobRow, i: usize) -> El {
             el().key(format!("jobs-row-kind-slot/{}", job.id))
                 .w(kind_w)
                 .shrink()
+                .min_w(0.0)
                 .child(kind_pill(&job.kind, format!("jobs-row-kind/{}", job.id))),
         )
         .child(
@@ -2345,6 +2356,7 @@ fn job_table_row(s: &State, job: &JobRow, i: usize) -> El {
                 .key(format!("jobs-row-actions/{}", job.id))
                 .w(actions_w)
                 .shrink()
+                .min_w(0.0)
                 .gap(8.0)
                 .center_y()
                 .justify_end()
@@ -2371,7 +2383,7 @@ fn job_table_row(s: &State, job: &JobRow, i: usize) -> El {
     row_el
 }
 
-pub fn view(s: &State) -> El {
+pub fn view(s: &State, win_w: f32) -> El {
     let j = &s.jobs;
     let bot = owner_bot(s);
     let is_script = j.form_kind == "script";
@@ -2400,6 +2412,7 @@ pub fn view(s: &State) -> El {
             .font(body(12.5, 400.0))
             .color(c(TEXT3))
             .w_full()
+            .wrap()
             .shrink()
             .min_w(0.0),
         );
@@ -2631,7 +2644,7 @@ pub fn view(s: &State) -> El {
             .font(body(16.0, 600.0))
             .color(c(TEXT)),
     );
-    page = page.child(jobs_table(s));
+    page = page.child(jobs_table(s, win_w));
 
     // ---- create-job card (below the table, as before)
     page = page.child(card);
@@ -2842,6 +2855,99 @@ mod tests {
             &mut s,
             &serde_json::json!({ "type": "jobs", "jobs": [] })
         ));
+    }
+
+    #[test]
+    fn jobs_table_name_column_visible_at_900() {
+        // UI-wave-B item 2: at 900x600 the fixed columns sum past the
+        // pane and the growing Name column vanished; the narrow column
+        // set keeps Name + header + first cell inside the table, and
+        // the intro wraps inside its box.
+        let mut s = crate::demo_state();
+        s.page = Page::Jobs;
+        s.last_page = Page::Jobs;
+        let bot = s.display_bot();
+        s.last_page_bot = bot.clone();
+        seed_demo(&mut s.jobs);
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (900.0, 600.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        let rect_of = |r: &rune::Runtime<crate::State>, key: &str| {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+        };
+        let table = rect_of(&r, "jobs-table").expect("jobs table");
+        let name_th = rect_of(&r, "jobs-th-name").expect("Name header mounted");
+        assert!(
+            name_th[2] >= 24.0,
+            "Name header has real width at 900: {name_th:?}"
+        );
+        assert!(
+            name_th[0] >= table[0] - 1.0 && name_th[0] + name_th[2] <= table[0] + table[2] + 1.0,
+            "Name header inside table: {name_th:?} vs {table:?}"
+        );
+        let first_cell = r
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("jobs-row-name-text/"))
+            })
+            .expect("first row name cell");
+        assert!(
+            first_cell.rect[2] >= 24.0,
+            "first Name cell has real width: {:?}",
+            first_cell.rect
+        );
+        assert!(
+            first_cell.rect[0] + first_cell.rect[2] <= 900.0 + 1.0,
+            "name cell inside window: {:?}",
+            first_cell.rect
+        );
+        // No table header/cell paints past the window's right edge.
+        for e in r.elements() {
+            if e.exiting
+                || !e
+                    .key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("jobs-") || k.starts_with("job-"))
+            {
+                continue;
+            }
+            let past = e.rect[0] + e.rect[2] > 901.0;
+            assert!(
+                !past,
+                "element past window right edge: key={:?} rect={:?}",
+                e.key, e.rect
+            );
+        }
+        let intro = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("jobs-intro") && !e.exiting)
+            .expect("jobs intro");
+        if let Some(ts) = intro.text_size {
+            assert!(
+                ts[0] <= intro.rect[2] + 2.0,
+                "intro wraps inside its box: text {ts:?} vs rect {:?}",
+                intro.rect
+            );
+        }
     }
 
     #[test]

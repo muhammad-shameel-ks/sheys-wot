@@ -7256,8 +7256,17 @@ fn pill_button(
         .press_scale(0.96)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
+        .shrink()
+        .min_w(0.0)
         .on_press(on_press)
-        .child(text(label).font(body(13.5, 600.0)).color(fg))
+        .child(
+            text(label)
+                .font(body(13.5, 600.0))
+                .color(fg)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
 }
 
 /// Drawn-shape 16px icon family (Sidebar winner SB14): every icon is
@@ -9174,12 +9183,12 @@ fn current_session_id(s: &State) -> String {
 
 /// Label for the "approve for session" button: plain when the daemon sent
 /// no pattern, otherwise `For session · {pattern}` with the pattern cut to
-/// ~48 chars (char-boundary safe ellipsis) so an exact interpreter command
+/// ~32 chars (char-boundary safe ellipsis) so an exact interpreter command
 /// cannot blow up the card. Display only — the daemon recomputes the key.
 fn session_button_label(pattern: Option<&str>) -> String {
     match pattern {
         Some(p) if !p.is_empty() => {
-            const MAX: usize = 48;
+            const MAX: usize = 32;
             if p.chars().count() > MAX {
                 let head: String = p.chars().take(MAX).collect();
                 format!("For session · {head}…")
@@ -9199,7 +9208,12 @@ fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
     let subtitle = lines.next().unwrap_or("").to_string();
     let primary_label = a.primary.clone().unwrap_or_else(|| "Approve once".into());
     let secondary_label = a.secondary.clone();
-    let mut buttons = row().key("approval-buttons").gap(10.0).mt(16.0);
+    let mut buttons = row()
+        .key("approval-buttons")
+        .w_full()
+        .gap(10.0)
+        .mt(16.0)
+        .flex_wrap();
     {
         let (sid1, aid1) = (sid.clone(), aid.clone());
         buttons = buttons.child(pill_button(
@@ -9549,10 +9563,15 @@ fn mini_pill(key: &str, label: &str, accent: bool, on_press: impl Fn(&mut State)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .on_press(on_press)
+        .shrink()
+        .min_w(0.0)
         .child(
             text(label.to_string())
                 .font(body(13.0, 600.0))
-                .color(if accent { c("#111111") } else { c(TEXT) }),
+                .color(if accent { c("#111111") } else { c(TEXT) })
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
         )
 }
 
@@ -11660,7 +11679,16 @@ fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// one-shot selection. Selection applies to the NEXT message only
 /// via `TurnOptions` (see `turn_options_json`); picking a model
 /// advances to step 2, picking a thinking option closes the panel.
-fn models_panel(s: &State) -> Option<El> {
+/// Height cap for the composer-anchored panels (`/models`, `/usage`):
+/// the window minus the composer zone (~88pt: bar + gaps + padding) and
+/// the chat header (~52pt), with slack. At 600pt windows the cap leaves
+/// ~436pt and the panel bodies scroll inside it; at 800pt the usage
+/// panel fits uncapped-ish and the models list still scrolls.
+fn panel_max_h(win_h: f32) -> f32 {
+    (win_h - 164.0).max(220.0)
+}
+
+fn models_panel(s: &State, win_h: f32) -> Option<El> {
     if !s.expanded.contains(MODELS_PANEL_KEY) {
         return None;
     }
@@ -11719,6 +11747,7 @@ fn models_panel(s: &State) -> Option<El> {
     let mut card = col()
         .key("models-panel")
         .w(360.0)
+        .max_h(panel_max_h(win_h))
         .px(6.0)
         .py(6.0)
         .radius(12.0)
@@ -11728,6 +11757,10 @@ fn models_panel(s: &State) -> Option<El> {
         .motion(motion::POP)
         .on_key_preview(models_preview_key)
         .child(header);
+    // Scrolling list body (step 1 rows / step 2 chips): capped by the
+    // card's max height so a long model list scrolls instead of pushing
+    // the footer summary below the window at short heights.
+    let mut list = col().key("models-list").w_full();
     if s.model_step == ModelPickerStep::Models {
         // Search field at the top of the panel (focused on open, like the
         // centre-bot menu search): typing live-filters the rows below.
@@ -11745,6 +11778,13 @@ fn models_panel(s: &State) -> Option<El> {
                 .placeholder("Search models\u{2026}", c(TEXT3))
                 .color(c(TEXT))
                 .align_y(Align::Center)
+                // Single-line field: a long query scrolls sideways under
+                // the caret (Rune `single_line`) instead of wrapping and
+                // painting past the panel; the caret stays in view.
+                .single_line()
+                .reveal_caret_on_focus(true)
+                .shrink()
+                .min_w(0.0)
                 .w_full()
                 .h(36.0)
                 .px(10.0)
@@ -11759,7 +11799,7 @@ fn models_panel(s: &State) -> Option<El> {
         let filtered = filtered_model_options(s);
         let kb_sel = s.model_sel.filter(|i| *i < filtered.len());
         if s.draft_model.is_some() && chosen != eff {
-            card = card.child(
+            list = list.child(
                 el().key("model-use-default")
                     .role("button")
                     .label("Use default".to_string())
@@ -11795,7 +11835,7 @@ fn models_panel(s: &State) -> Option<El> {
             );
         }
         if filtered.is_empty() {
-            card = card.child(
+            list = list.child(
                 text(format!("No models match \"{}\"", s.model_query.text))
                     .key("model-empty")
                     .h(36.0)
@@ -11875,7 +11915,7 @@ fn models_panel(s: &State) -> Option<El> {
                         .shrink(),
                 );
             }
-            card = card.child(r);
+            list = list.child(r);
         }
     } else {
         // Step 2: the chosen model's thinking options replace the
@@ -11941,8 +11981,29 @@ fn models_panel(s: &State) -> Option<El> {
             );
         }
         step_col = step_col.child(effort_row);
-        card = card.child(step_col);
+        list = list.child(step_col);
     }
+    // The scroll viewport carries its own max height (the auto_grow
+    // pattern): a `.grow()` viewport inside a merely max-capped card
+    // collapses to 0pt in Rune. Reserve covers header + search +
+    // footer summary + card padding so the whole card stays capped.
+    let list_cap = (panel_max_h(win_h)
+        - if s.model_step == ModelPickerStep::Models {
+            112.0
+        } else {
+            72.0
+        })
+    .max(120.0);
+    card = card.child(
+        col()
+            .key("models-list-scroll")
+            .w_full()
+            .max_h(list_cap)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list),
+    );
     card = card.child(
         text(draft_selection_summary(s))
             .key("models-selection-summary")
@@ -12229,7 +12290,7 @@ fn usage_section_header(key: &str, label: &str) -> El {
 /// open via `open_panel`). Unreported fields render honest `—`
 /// text with a blank bar column, never a fake 0% track or seeded
 /// numbers.
-fn usage_panel(s: &State) -> Option<El> {
+fn usage_panel(s: &State, win_h: f32) -> Option<El> {
     if !s.expanded.contains(USAGE_PANEL_KEY) {
         return None;
     }
@@ -12372,6 +12433,7 @@ fn usage_panel(s: &State) -> Option<El> {
     let mut card = col()
         .key("usage-panel")
         .w(560.0)
+        .max_h(panel_max_h(win_h))
         .shrink()
         .px(20.0)
         .py(16.0)
@@ -12398,7 +12460,13 @@ fn usage_panel(s: &State) -> Option<El> {
                     "usage-close-icon",
                     USAGE_PANEL_KEY,
                 )),
-        )
+        );
+    // Scrolling body under the pinned header: the card is capped at
+    // `panel_max_h`, so at short windows the Weekly/Monthly Go rows stay
+    // reachable by scrolling instead of falling below the fold.
+    let mut body = col()
+        .key("usage-body")
+        .w_full()
         .child(usage_section_header("usage-section-session", "Session").mt(12.0))
         .child(context_row)
         .child(usage_simple_row(
@@ -12457,7 +12525,7 @@ fn usage_panel(s: &State) -> Option<El> {
                 "monthly" => "Monthly",
                 other => other,
             };
-            card = card.child(usage_go_row(
+            body = body.child(usage_go_row(
                 &format!("usage-row-go-{}", w.key),
                 label,
                 Some(w.percent),
@@ -12474,10 +12542,10 @@ fn usage_panel(s: &State) -> Option<El> {
             } else {
                 format!("updated {}", hhmm_utc(s.go_fetched_at_ms))
             };
-            card = card.child(usage_go_unavailable_row(&stamp));
+            body = body.child(usage_go_unavailable_row(&stamp));
         }
     } else if s.go_loading {
-        card = card.child(usage_go_unavailable_row("Checking\u{2026}"));
+        body = body.child(usage_go_unavailable_row("Checking\u{2026}"));
     } else if let Some(kind) = s.go_error.as_deref() {
         let line = match kind {
             "invalid_key" => {
@@ -12491,10 +12559,23 @@ fn usage_panel(s: &State) -> Option<El> {
                 _ => "Go usage unavailable \u{00b7} could not reach OpenCode Go".to_string(),
             },
         };
-        card = card.child(usage_go_unavailable_row(&line));
+        body = body.child(usage_go_unavailable_row(&line));
     } else {
-        card = card.child(usage_go_unavailable_row("Go usage unavailable"));
+        body = body.child(usage_go_unavailable_row("Go usage unavailable"));
     }
+    card = card.child(
+        col()
+            .key("usage-body-scroll")
+            .w_full()
+            // Own max height (auto_grow pattern; a `.grow()` viewport
+            // inside a merely max-capped card collapses to 0pt).
+            // Reserve covers the pinned header + card padding.
+            .max_h((panel_max_h(win_h) - 72.0).max(140.0))
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(body),
+    );
     // Outside press closes both panels (non-blocking), same exempt
     // composer-model-label band below the card as `/models` (the card
     // is centred over the composer); a label press then opens `/models`
@@ -12722,12 +12803,12 @@ fn centre_bot_pill(s: &State) -> Option<El> {
     Some(wrap)
 }
 
-fn page_view(s: &State) -> El {
+fn page_view(s: &State, win_w: f32) -> El {
     match s.page {
         Page::Memory => library::memory_view(s),
         Page::Skills => library::skills_view(s),
         Page::Mcp => mcp_page::view(s),
-        Page::Jobs => jobs_page::view(s),
+        Page::Jobs => jobs_page::view(s, win_w),
         Page::Secrets => secrets_page::view(s),
         Page::Settings => settings_page::view(s),
         Page::Chat => el().key("page-chat-empty"),
@@ -12918,6 +12999,7 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
 }
 
 fn view(s: &State, _cx: &mut Cx<State>) -> El {
+    let (win_w, win_h) = _cx.window_size();
     // F11: lowered query from the poll cache (recomputed only on edit);
     // bot rows iterate the roster directly below — no `Vec<&Bot>`
     // collect per view.
@@ -13821,7 +13903,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .grow(1.0)
             .shrink()
             .min_h(0.0)
-            .child(page_view(s));
+            .child(page_view(s, win_w));
         main = main.child(header).child(page_col);
     } else {
         let page_col = col()
@@ -13840,7 +13922,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     .key("page-width")
                     .w_full()
                     .max_w(980.0)
-                    .child(page_view(s)),
+                    .child(page_view(s, win_w)),
             );
         main = main.child(header).child(page_col);
     }
@@ -13942,6 +14024,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 text(format!("wotd: {}", s.error_note))
                     .font(body(13.0, 400.0))
                     .color(c(RED))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
                     .truncate(),
             ),
         );
@@ -14020,6 +14105,16 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         slot_glyph_color,
     ));
     let placeholder = format!("Message {bot_name}");
+    // The placeholder is drawn by the multi-line field, so an over-long
+    // one wraps onto several lines when the bar is squeezed (long model
+    // label slot at a narrow window). Cap the drawn hint to one line's
+    // worth of characters; the accessible name keeps the full text.
+    let placeholder_drawn = if placeholder.chars().count() > 28 {
+        let head: String = placeholder.chars().take(27).collect();
+        format!("{head}\u{2026}")
+    } else {
+        placeholder.clone()
+    };
     // Mention pills in the draft: SURFACE2 capsule + BORDER3 ring +
     // the bot's raster face + a bold prettified-name label (no `@`;
     // weight via a per-frame span over each pill range; the marks
@@ -14038,7 +14133,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let field = text_input(&s.draft, body(15.0, 400.0))
         .key("composer")
         .label(placeholder.clone())
-        .placeholder(placeholder, c(MUTED))
+        .placeholder(placeholder_drawn, c(MUTED))
         .color(c(TEXT))
         .align_y(Align::Center)
         .w_full()
@@ -14164,6 +14259,8 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .preserve_focus_on_press(true)
+                .min_w(0.0)
+                .max_w(220.0)
                 // Toggle (not open-only): the panel's outside-press
                 // observer exempts this label band, so pressing the
                 // label while `/models` is open closes it here instead
@@ -14208,7 +14305,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .px(24.0)
             .pb(16.0)
             .pt(8.0);
-        if let Some(panel) = models_panel(s).or_else(|| usage_panel(s)) {
+        if let Some(panel) = models_panel(s, win_h).or_else(|| usage_panel(s, win_h)) {
             zone = zone
                 .child(panel)
                 .child(el().key("composer-popup-gap").h(8.0));
@@ -17185,18 +17282,207 @@ mod tests {
             session_button_label(Some("cargo test")),
             "For session · cargo test"
         );
-        // A long exact-match interpreter command is cut at ~48 chars.
+        // A long exact-match interpreter command is cut at ~32 chars.
         let long = "python3 very/long/path/to/some/script.py --with-many-flags and arguments";
         let label = session_button_label(Some(long));
         assert!(
-            label.starts_with("For session · python3 very/long/path/to/some/script"),
+            label.starts_with("For session · python3 very/long/path/to/some/s"),
             "{label}"
         );
         assert!(label.ends_with('…'), "{label}");
         assert!(
-            label.chars().count() <= "For session · ".chars().count() + 49,
+            label.chars().count() <= "For session · ".chars().count() + 33,
             "{label}"
         );
+    }
+
+    fn rt_at(w: f32, h: f32) -> Runtime<State> {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut r = Runtime::new(demo_state(), view, (w, h), env);
+        r.poll = Some(poll);
+        r
+    }
+
+    /// Rect containment: `inner` inside `outer` (1pt slack).
+    fn assert_inside(inner: [f32; 4], outer: [f32; 4], what: &str) {
+        assert!(
+            inner[0] >= outer[0] - 1.0
+                && inner[1] >= outer[1] - 1.0
+                && inner[0] + inner[2] <= outer[0] + outer[2] + 1.0
+                && inner[1] + inner[3] <= outer[1] + outer[3] + 1.0,
+            "{what} {inner:?} escapes {outer:?}"
+        );
+    }
+
+    #[test]
+    fn approval_buttons_stay_inside_card_at_900_and_1280() {
+        // UI-wave-B item 1: the buttons row wraps and the session pill
+        // truncates, so Deny can never paint outside the card (900pt
+        // probe: Deny at x933 in a 900pt window).
+        for (w, h) in [(900.0f32, 600.0f32), (1280.0, 800.0)] {
+            let mut r = rt_at(w, h);
+            r.frame(0.0);
+            r.update(|s, _| {
+                if let Some(ses) = s.session_mut("demo-launch") {
+                    if let Some(a) = ses.approvals.first_mut() {
+                        a.session_approvable = true;
+                        a.secondary = None;
+                        a.session_pattern = Some("/very/long/deploy/path/segment/".repeat(6));
+                    }
+                }
+            });
+            settle_frames(&mut r, 10);
+            let card = keyed_rect(&r, "approval/demo-approval").expect("approval card");
+            for key in ["approval-primary", "approval-session", "approval-deny"] {
+                let b = keyed_rect(&r, key).unwrap_or_else(|| panic!("{key} at {w}x{h}"));
+                assert_inside(b, card, &format!("{key} at {w}x{h}"));
+                assert!(b[0] + b[2] <= w + 1.0, "{key} past window: {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn usage_panel_scrolls_within_window_at_600() {
+        // Item 5: panel capped by window height, body scrolls — the
+        // monthly Go row is inside the window after scrolling down.
+        use serde_json::json;
+        let mut r = rt_at(900.0, 600.0);
+        seed_live_usage(&mut r.state);
+        apply_message(
+            &mut r.state,
+            &json!({"type":"go_usage","req_id":"g1","windows":[
+                {"key":"rolling","percent":23.0,"status":"ok","resets_at":"2026-12-09T10:00:00Z"},
+                {"key":"weekly","percent":61.0,"status":"ok","resets_at":"2026-12-14T00:00:00Z"},
+                {"key":"monthly","percent":74.0,"status":"ok","resets_at":null}],
+                "fetched_at_ms":1767225600000i64,"error":null,"message":null}),
+        );
+        open_panel(&mut r.state, USAGE_PANEL_KEY);
+        r.frame(0.0);
+        settle_frames(&mut r, 10);
+        let panel = keyed_rect(&r, "usage-panel").expect("usage panel");
+        assert_inside(panel, [0.0, 0.0, 900.0, 600.0], "usage panel at 900x600");
+        assert!(has_key(&r, "usage-body-scroll"), "usage body scrolls");
+        assert!(has_key(&r, "usage-row-go-monthly"), "monthly row in tree");
+        wheel_settled(&mut r, "usage-body-scroll", -800.0, 6);
+        let monthly = keyed_rect(&r, "usage-row-go-monthly").expect("monthly row");
+        assert_inside(
+            monthly,
+            [0.0, 0.0, 900.0, 600.0],
+            "monthly row after scroll",
+        );
+        assert_inside(monthly, panel, "monthly row inside panel");
+    }
+
+    #[test]
+    fn models_panel_scrolls_with_footer_pinned_at_600() {
+        // Item 6: 14 models at 600pt — the list scrolls inside a capped
+        // card and the selection-summary footer stays in the window.
+        let mut r = rt_at(900.0, 600.0);
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.models = (0..14)
+                .map(|i| ModelEntry {
+                    id: format!("model-{i}"),
+                    efforts: vec!["high".into()],
+                    reasoning: true,
+                    context: Some(1_000_000),
+                    has_metadata: true,
+                })
+                .collect();
+            open_panel(s, MODELS_PANEL_KEY);
+        });
+        settle_frames(&mut r, 10);
+        let panel = keyed_rect(&r, "models-panel").expect("models panel");
+        assert_inside(panel, [0.0, 0.0, 900.0, 600.0], "models panel at 900x600");
+        assert!(has_key(&r, "models-list-scroll"), "list scrolls");
+        let footer = keyed_rect(&r, "models-selection-summary").expect("footer summary");
+        assert_inside(footer, [0.0, 0.0, 900.0, 600.0], "footer pinned in window");
+        wheel_settled(&mut r, "models-list-scroll", -800.0, 6);
+        let last = keyed_rect(&r, "model-item/model-13").expect("last model row");
+        assert_inside(last, [0.0, 0.0, 900.0, 600.0], "last row after scroll");
+    }
+
+    #[test]
+    fn model_search_long_query_stays_inside_field() {
+        // Item 7: the single-line search field scrolls sideways under
+        // the caret (`single_line`) instead of painting past the panel.
+        let mut r = rt_at(900.0, 600.0);
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.models = vec![ModelEntry {
+                id: "kimi-k3".into(),
+                efforts: vec![],
+                reasoning: true,
+                context: Some(1_000_000),
+                has_metadata: true,
+            }];
+            open_panel(s, MODELS_PANEL_KEY);
+            s.model_query = TextEdit::new(format!("zzz-no-match-{}", "q".repeat(120)));
+        });
+        settle_frames(&mut r, 10);
+        let panel = keyed_rect(&r, "models-panel").expect("models panel");
+        let field = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("model-search") && !e.exiting)
+            .expect("search field");
+        assert_inside(field.rect, panel, "search field inside panel");
+        assert!(
+            field.visible[0] + field.visible[2] <= 900.0 + 1.0,
+            "field visible rect in window: {:?}",
+            field.visible
+        );
+        assert!(
+            field.text_size.is_none_or(|ts| ts[0] > field.rect[2]),
+            "long query overflows internally (side scroll), field rect stays"
+        );
+    }
+
+    #[test]
+    fn error_note_ellipsises_inside_banner_at_900() {
+        // Item 8: the transient banner text truncates inside its row.
+        let mut r = rt_at(900.0, 600.0);
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.error_note =
+                "connection refused while dialing the very long daemon address ".repeat(6);
+        });
+        settle_frames(&mut r, 10);
+        let banner = keyed_rect(&r, "error-note").expect("error banner");
+        assert_inside(banner, [0.0, 0.0, 900.0, 600.0], "banner in window");
+        let txt = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.starts_with("wotd:")))
+            .expect("banner text");
+        assert_inside(txt.rect, banner, "banner text inside row");
+        assert!(txt.truncate && txt.text_cut, "banner text ellipsised");
+    }
+
+    #[test]
+    fn composer_placeholder_one_line_with_long_model_label_at_900() {
+        // Item 9: with an over-long armed model label the placeholder
+        // (and the bar) stay one line tall at 900pt; the label chip
+        // truncates instead of squeezing the field to words-per-line.
+        let mut r = rt_at(900.0, 600.0);
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.draft_model = Some(format!("probe-model-{}", "m".repeat(80)));
+        });
+        settle_frames(&mut r, 10);
+        let bar = keyed_rect(&r, "composer-bar").expect("composer bar");
+        assert!(
+            bar[3] < 75.0,
+            "one-line bar at 900 (placeholder not wrapping): h={}",
+            bar[3]
+        );
+        let label = keyed_rect(&r, "composer-model-label").expect("model label chip");
+        assert_inside(label, bar, "model label inside bar");
+        let field = keyed_rect(&r, "composer").expect("composer field");
+        assert!(field[2] > 120.0, "field keeps usable width: {field:?}");
     }
 
     #[test]
