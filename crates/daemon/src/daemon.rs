@@ -939,16 +939,21 @@ impl Daemon {
                 self.run_job(&job, 0)?;
                 self.job_reply(Some(&job.bot))
             }
-            Op::ListRuns { job, bot, limit } => Ok(Reply::Runs(
-                self.journal
+            Op::ListRuns { job, bot, limit } => {
+                let mut runs = self
+                    .journal
                     .store()
                     .list_runs(
                         job.as_deref(),
                         bot.as_ref().map(|b| b.0.as_str()),
                         limit.unwrap_or(20).min(200),
                     )
-                    .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?,
-            )),
+                    .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
+                // Live context % for running runs (never persisted; a
+                // failure leaves `None`, never fails the op).
+                self.enrich_runs_context(&mut runs);
+                Ok(Reply::Runs(runs))
+            }
             Op::CancelRun { id } => {
                 if self.cancel_run(None, &id) {
                     Ok(Reply::Ack)
@@ -1506,6 +1511,42 @@ impl Daemon {
                 usage.context_tokens = Some(est);
             }
         }
+    }
+
+    /// Live context usage (percent) for one running sub-agent run, from
+    /// the targeted last-Usage read (`Store::last_context_usage`: one
+    /// indexed row, no log parse/fold per poll) over the window for the
+    /// run's own resolved model — settings window override first, else
+    /// `compact::context_window(model)`. This is the prompt size at the
+    /// last completed step (the fold's context fallback); after a
+    /// compaction with no newer Usage it reports `None` rather than a
+    /// stale pre-compaction number. Never an invented value.
+    pub(crate) fn run_context_pct(&self, run: &wot_protocol::RunInfo) -> Option<f64> {
+        let session = SessionId(run.session.clone()?);
+        let tokens = self
+            .journal
+            .store()
+            .last_context_usage(&session)
+            .ok()
+            .flatten()?;
+        let settings = (self.settings)();
+        let fallback_model = settings.model_or_fallback();
+        let model = run
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&fallback_model);
+        let window = settings
+            .compaction
+            .as_ref()
+            .and_then(|c| c.window)
+            .filter(|w| *w > 0)
+            .unwrap_or_else(|| wot_core::compact::context_window(model));
+        if window == 0 {
+            return None;
+        }
+        Some(tokens as f64 / window as f64 * 100.0)
     }
 
     /// Run one consolidation pass for `bot` (at most one at a time per wot).
@@ -2239,6 +2280,27 @@ impl Daemon {
         options: TurnOptions,
     ) -> Result<Reply, OpError> {
         self.journal.store().session_info(&session)?; // NotFound early
+        // Run-kind sessions (sub/job transcripts) never take chat messages:
+        // a running delegate is steered with `delegate message`, and a
+        // finished run's transcript is read-only. Queuing here instead
+        // stranded the text (sub spawns never drain) and, on the next
+        // send, drained it as a zombie turn in the finished session with
+        // widened tools. Rejecting closes both sequences.
+        if is_run_kind(
+            self.journal
+                .store()
+                .session_kind(&session)
+                .ok()
+                .flatten()
+                .as_deref(),
+        ) {
+            return Err(OpError::new(
+                ErrorCode::BadRequest,
+                "this session is a sub-agent run transcript and does not accept \
+                 chat messages: steer a running sub-agent with `delegate message` \
+                 from its parent agent, or start a new sub-agent to continue the work",
+            ));
+        }
         if text.trim().is_empty() {
             return Err(OpError::new(ErrorCode::BadRequest, "the message is empty"));
         }
@@ -2370,6 +2432,20 @@ impl Daemon {
 
     /// "Send immediately": run this queued message next, stopping the running turn.
     fn send_queued_now(self: &Arc<Self>, session: &SessionId, id: &str) -> Result<Reply, OpError> {
+        if is_run_kind(
+            self.journal
+                .store()
+                .session_kind(session)
+                .ok()
+                .flatten()
+                .as_deref(),
+        ) {
+            return Err(OpError::new(
+                ErrorCode::BadRequest,
+                "this session is a sub-agent run transcript and does not accept \
+                 chat messages: steer a running sub-agent with `delegate message`",
+            ));
+        }
         if !self.queued(session)?.iter().any(|q| q.id == id) {
             return Err(OpError::new(ErrorCode::NotFound, "no such queued message"));
         }
@@ -2395,6 +2471,19 @@ impl Daemon {
     /// the user asked to send immediately may start; the rest wait for the user.
     fn drain_queue(self: &Arc<Self>, session: &SessionId, only_urgent: bool) {
         if self.shutdown.is_cancelled() {
+            return;
+        }
+        // Defence in depth: never spawn a turn from a stranded queue in a
+        // run-kind session (queues written before run sessions stopped
+        // accepting chat messages stay inert in the log).
+        if is_run_kind(
+            self.journal
+                .store()
+                .session_kind(session)
+                .ok()
+                .flatten()
+                .as_deref(),
+        ) {
             return;
         }
         let Ok(queue) = self.queued(session) else {
