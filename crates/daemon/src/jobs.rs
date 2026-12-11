@@ -162,11 +162,13 @@ impl Daemon {
             "# Working as a sub-agent\n\n\
              - You run unattended: nobody can answer questions or approve anything. Do the task \
              completely on your own. Make reasonable choices and say what you assumed.\n\
-             - You work in @{bot}'s workspace. You can recall memory and load skills, not change them.\n\
+             - You work in @{bot}'s workspace. You can recall memory and list/load skills \
+             (feedback allowed), not change them.\n\
              - Reading and editing inside the workspace is free. Anything riskier (commands that \
              change things, network calls, credentials) is reviewed by a guardian. If it refuses, do \
              not look for another way around it: say so in your report.\n\
              - You cannot message other wots, schedule jobs or start sub-agents.\n\
+             - You cannot create wots or add MCP servers; those need a watching user.\n\
              - Never print or store credentials. For secrets the owner allowed, use \
              `{{{{secret:NAME}}}}` with `http`, or `secrets` with `bash` (see `secret` list).\n\
              - Finish with a short report: what you did, what you found, anything the owner should \

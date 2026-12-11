@@ -162,8 +162,8 @@ impl Tool for WotsTool {
                 vec!["list", "status", "sessions", "create"],
                 "`create` makes a new persisted wot when the user asks for one: give a \
                  lowercase-hyphenated `name` and optionally a one-line `description` or a \
-                 full `persona` (its AGENTS.md). The user approves it with a card first, \
-                 and an existing name is never overwritten. ",
+                 full `persona` (its AGENTS.md). The user approves it with a card first \
+                 (in yolo mode it runs without asking), and an existing name is never overwritten. ",
             )
         } else {
             (vec!["list", "status", "sessions"], "")
@@ -176,6 +176,9 @@ impl Tool for WotsTool {
                  have been deleted since). `list` shows every wot and whether it exists; \
                  `status` shows one wot (exists or not, running sessions, latest session); \
                  `sessions` shows recent sessions (titles only for your own sessions). \
+                 Sessions for another wot show status and times only — no titles or content; \
+                 to reach that wot, start your reply with its @name. \"Not found\" means it never \
+                 existed or was deleted and you cannot tell which — say exactly that. \
                  {create_desc}`bot` defaults to yourself."
             ),
             parameters: json!({
@@ -572,6 +575,19 @@ mod tests {
         };
         assert_eq!(unattended.approval_summary(&create), None);
         assert_eq!(unattended.risk(&create, Path::new("/")), Risk::Other);
+        // Spec wording: yolo caveat, other-wot sessions are metadata-only,
+        // and "not found" must be reported without guessing which case.
+        let desc = t.spec().description;
+        assert!(
+            desc.contains("(in yolo mode it runs without asking)"),
+            "{desc}"
+        );
+        assert!(
+            desc.contains("no titles or content")
+                && desc.contains("start your reply with its @name")
+                && desc.contains("you cannot tell which — say exactly that"),
+            "{desc}"
+        );
     }
 
     #[tokio::test]

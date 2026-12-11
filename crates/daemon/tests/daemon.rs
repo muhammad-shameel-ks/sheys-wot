@@ -497,6 +497,108 @@ async fn queued_messages_run_in_order_after_the_turn() {
 }
 
 #[tokio::test]
+async fn busy_queueing_reports_each_message_queued_and_dequeued_exactly_once() {
+    // Regression: queueing while busy used to drain speculatively, appending
+    // MessageDequeued{sent:true} (and a duplicate MessageQueued) for a turn
+    // that never started, because the spawn lost the race to the busy slot.
+    let env = start(vec![
+        call("c1", "bash", json!({"command": "touch hi"})),
+        say("first done"),
+        say("second done"),
+        say("third done"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "one", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    let approval = wait_for_approval(&mut c).await;
+    send(&mut c, &s, "two", "k2", TurnOptions::default())
+        .await
+        .unwrap();
+    send(&mut c, &s, "three", "k3", TurnOptions::default())
+        .await
+        .unwrap();
+    // Re-sending an already-queued key queues and reports nothing new.
+    send(&mut c, &s, "two", "k2", TurnOptions::default())
+        .await
+        .unwrap();
+
+    let events_of = |env: &Env| {
+        env.daemon
+            .journal()
+            .store()
+            .events_since(&s, 0)
+            .unwrap()
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect::<Vec<_>>()
+    };
+    let queued_ids = |events: &[SessionEvent]| {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::MessageQueued { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let dequeued_sent = |events: &[SessionEvent]| {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::MessageDequeued { id, sent: true } => Some(id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let events = events_of(&env);
+    assert_eq!(
+        queued_ids(&events),
+        ["k2", "k3"],
+        "exactly one MessageQueued per message while busy: {events:?}"
+    );
+    assert!(
+        dequeued_sent(&events).is_empty(),
+        "nothing has started running yet: {events:?}"
+    );
+    let snap = env.daemon.journal().store().snapshot(&s).unwrap().0;
+    let snap_ids: Vec<_> = snap.queue.iter().map(|q| q.id.clone()).collect();
+    assert_eq!(snap_ids, ["k2", "k3"], "snapshot queue order preserved");
+
+    c.request(Op::Approve {
+        approval,
+        decision: ApprovalDecision::ApproveOnce,
+    })
+    .await
+    .unwrap();
+    eventually("the queue to run", || {
+        texts(&env, &s).iter().any(|(_, t)| t == "third done")
+    })
+    .await;
+    let events = events_of(&env);
+    assert_eq!(queued_ids(&events), ["k2", "k3"]);
+    assert_eq!(
+        dequeued_sent(&events),
+        ["k2", "k3"],
+        "each message is dequeued-sent exactly once, when it actually starts"
+    );
+    assert!(
+        env.daemon
+            .journal()
+            .store()
+            .snapshot(&s)
+            .unwrap()
+            .0
+            .queue
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn send_immediately_stops_the_turn_and_runs_that_message_first() {
     let env = start(vec![
         call("c1", "bash", json!({"command": "touch hi"})),
@@ -1179,7 +1281,8 @@ async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
     assert!(
         first_system.contains(
             "If the user asks you to create a new wot, use \
-             `wots{action:\"create\", name, description}` — the user approves it with a card first."
+             `wots{action:\"create\", name, description}` — the user approves it with a card first \
+             (in yolo mode it runs without asking)."
         ),
         "prompt tells wots how to create one: {first_system}"
     );
@@ -1255,6 +1358,10 @@ async fn a_wot_can_create_a_new_wot_with_a_card_and_message_it() {
     let events = drain(&mut c, ApprovalDecision::ApproveOnce).await;
 
     let first_system = env.llm.requests()[0].messages[0].content.clone().unwrap();
+    assert!(
+        first_system.contains("# Creating wots"),
+        "sole-wot prompt has a Creating wots section: {first_system}"
+    );
     assert!(
         first_system.contains("If the user asks you to create a new wot, use"),
         "sole-wot prompt explains creation: {first_system}"
@@ -3882,12 +3989,46 @@ async fn three_layer_system_prompts_apply_to_all_bots_and_sub_agents() {
         .unwrap();
     let persona_pos = def_sys.find("# You are @default").unwrap();
     assert!(builtin_pos < global_pos && global_pos < persona_pos);
+    // Attended prompt carries the approval, web-search-off, delivery and
+    // core-note semantics.
+    assert!(
+        def_sys.contains("\"denied by the user\" or \"blocked by the guardian:"),
+        "attended prompt explains approval refusals: {def_sys}"
+    );
+    assert!(
+        def_sys.contains("covers only the pattern shown on its card"),
+        "attended prompt explains approve-for-session scope: {def_sys}"
+    );
+    assert!(
+        def_sys.contains("web search is off in the user's settings"),
+        "attended prompt explains missing websearch: {def_sys}"
+    );
+    assert!(
+        def_sys.contains(
+            "Messages beginning `[Background task` or `[Sub-agent` are automatic deliveries"
+        ),
+        "attended prompt explains bracket deliveries: {def_sys}"
+    );
+    assert!(
+        def_sys.contains(
+            "Core-note edits apply from your next session — the copy in this prompt is frozen."
+        ),
+        "attended prompt explains frozen core notes: {def_sys}"
+    );
 
     // Request 2: sub-agent of default bot (after request 1 calls delegate)
     let sub_sys = sys(2);
     assert!(sub_sys.contains("dependable teammate"));
     assert!(sub_sys.contains("Keep answers short and avoid jargon."));
     assert!(sub_sys.contains("# You are a sub-agent of @default"));
+    assert!(
+        sub_sys.contains("You cannot create wots or add MCP servers; those need a watching user."),
+        "sub-agent prompt forbids creating wots / adding MCP servers: {sub_sys}"
+    );
+    assert!(
+        sub_sys.contains("list/load skills (feedback allowed), not change them"),
+        "sub-agent prompt allows skill feedback: {sub_sys}"
+    );
 
     // Request 4: ada bot (request 3 was default bot summarizing sub-agent result)
     let ada_sys = sys(4);
