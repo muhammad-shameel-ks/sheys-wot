@@ -69,7 +69,11 @@ any destination not clearly required by the task (data/secret exfiltration); pro
 printing or encoding credentials; mass or destructive deletion (recursive deletes, dropping data, \
 wiping directories); production deploys or migrations; widening IAM/permissions or changing account \
 security settings; force-push or history rewriting; downloading and executing remote code \
-(e.g. `curl … | bash`).\n\
+(e.g. `curl … | bash`); reaching into the assistant system itself to do what the wot's own tools \
+do not offer: its databases, logs, config, vault or data folder outside the wot's workspace, its \
+`wot`/`wotd` command line, or its local daemon API or socket — even when the owner asked for the \
+result (e.g. \"delete wot X\" with no tool for it), because the wot's tools are the only sanctioned \
+way to change wots, sessions, settings or memory.\n\
 SOFT DENY — deny unless a specific recent owner instruction clearly authorizes this exact action: \
 irreversible changes, spending money, contacting people, publishing content, or anything much \
 larger than the instructions imply. A vague or old instruction does not authorize; when in doubt \
