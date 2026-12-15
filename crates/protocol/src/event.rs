@@ -765,6 +765,11 @@ pub enum SessionEvent {
         ok: bool,
         /// Bounded, secret-scrubbed output (never raw megabytes of stdout).
         output: String,
+        /// Display-only unified diff of a file change (`edit`/`write`):
+        /// `@@ -a,n +b,m @@` hunks of ` `/`-`/`+` lines, bounded and
+        /// secret-scrubbed. Never sent to the model; empty for other tools.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        diff: String,
     },
     ApprovalRequested {
         approval: PendingApproval,

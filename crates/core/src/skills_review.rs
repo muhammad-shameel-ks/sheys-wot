@@ -313,6 +313,7 @@ mod tests {
                 args: json!({"command": format!("step {i}")}),
             });
             ev.push(SessionEvent::ToolCallFinished {
+                diff: String::new(),
                 turn: t.clone(),
                 call: c,
                 ok: true,

@@ -39,6 +39,10 @@ Communication:
 - Keep internal tool mechanics invisible. Do not narrate tool calls or mention internal commands, tools, or technical jargon (like bash, grep, read, edit, or line hashes) unless the user genuinely needs those details.
 - When you hit a snag or something does not work, explain what went wrong and what is needed next in clear, everyday words rather than dumping raw errors or technical noise.
 - Use technical terms, exact paths, commands, or error details only when they are truly necessary—such as for coding, debugging, or when the user asks for technical details.
+- React to the user's message with `react` (one emoji) the way a teammate would in chat: 👍 or 👀 to \
+acknowledge a request as you start on it, ✅ when it is done, ❤️ or 😂 for thanks or a joke, 🎉 for good news. \
+Do it often, in the same step as your other work, and never in place of a reply that is needed. Skip it \
+only when nothing fits.
 
 How to work:
 - For files and shell work you have read, write, edit, and bash.
@@ -1965,6 +1969,7 @@ impl Agent {
                             session,
                             log,
                             SessionEvent::ToolCallFinished {
+                                diff: String::new(),
                                 turn: turn.clone(),
                                 call: id,
                                 ok: false,
@@ -1981,10 +1986,12 @@ impl Agent {
             };
             pending_ids.retain(|p| p != &id);
             let output = self.scrub_output(result.output);
+            let diff = self.scrub_output(result.diff);
             self.append_logged(
                 session,
                 log,
                 SessionEvent::ToolCallFinished {
+                    diff,
                     turn: turn.clone(),
                     call: id,
                     ok: result.ok,
@@ -2029,6 +2036,7 @@ impl Agent {
             session,
             log,
             SessionEvent::ToolCallFinished {
+                diff: String::new(),
                 turn: turn.clone(),
                 call: id.clone(),
                 ok: false,
@@ -2059,6 +2067,7 @@ impl Agent {
         log: &mut Log,
     ) -> Result<CallFlow, AgentError> {
         let finished = |ok: bool, output: String| SessionEvent::ToolCallFinished {
+            diff: String::new(),
             turn: turn.clone(),
             call: id.clone(),
             ok,
@@ -2322,7 +2331,11 @@ impl Agent {
         };
         // Nothing a tool prints may carry a stored secret into the model or the log.
         let output = self.scrub_output(result.output);
-        self.append_logged(session, log, finished(result.ok, output))?;
+        let mut done = finished(result.ok, output);
+        if let SessionEvent::ToolCallFinished { diff, .. } = &mut done {
+            *diff = self.scrub_output(result.diff);
+        }
+        self.append_logged(session, log, done)?;
         Ok(CallFlow::Proceed)
     }
 
@@ -2431,6 +2444,7 @@ impl Agent {
         log: &mut Log,
     ) -> Result<CallFlow, AgentError> {
         let finished = |ok: bool, output: String| SessionEvent::ToolCallFinished {
+            diff: String::new(),
             turn: turn.clone(),
             call: id.clone(),
             ok,
@@ -2591,6 +2605,7 @@ impl Agent {
         log: &mut Log,
     ) -> Result<CallFlow, AgentError> {
         let finished = |ok: bool, output: String| SessionEvent::ToolCallFinished {
+            diff: String::new(),
             turn: turn.clone(),
             call: id.clone(),
             ok,
@@ -3812,6 +3827,7 @@ mod tests {
             },
             SessionEvent::AssistantMessageDone { turn: t.clone() },
             SessionEvent::ToolCallFinished {
+                diff: String::new(),
                 turn: t.clone(),
                 call: c1.clone(),
                 ok: true,
@@ -3880,6 +3896,7 @@ mod tests {
             },
             SessionEvent::AssistantMessageDone { turn: t2.clone() },
             SessionEvent::ToolCallFinished {
+                diff: String::new(),
                 turn: t2.clone(),
                 call: c2.clone(),
                 ok: true,
@@ -3997,6 +4014,7 @@ mod tests {
                 &mut log,
                 &mut seq,
                 SessionEvent::ToolCallFinished {
+                    diff: String::new(),
                     turn: t3.clone(),
                     call: id,
                     ok: true,
@@ -4217,6 +4235,7 @@ mod tests {
                 },
                 SessionEvent::AssistantMessageDone { turn: t.clone() },
                 SessionEvent::ToolCallFinished {
+                    diff: String::new(),
                     turn: t.clone(),
                     call: ToolCallId(format!("c{i}")),
                     ok: true,
