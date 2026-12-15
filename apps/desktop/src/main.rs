@@ -5041,6 +5041,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if s.page == Page::Settings {
         settings_page::ensure_model_options(s);
     }
+    wot_admin::sync_starter(s);
     if flush_expired_chat_deletes(s, t) {
         changed = true;
     }
@@ -8095,6 +8096,33 @@ fn hairline_el(key: &str, colour: &str) -> El {
     el().key(key.to_string()).w_full().h(1.0).fill(c(colour))
 }
 
+/// Small pulsing dot marking a running turn (sidebar rows). Loops only
+/// while mounted; callers mount it only for running sessions.
+fn activity_dot(key: &str, hex: &str) -> El {
+    el().key(key.to_string())
+        .size(7.0, 7.0)
+        .ml(8.0)
+        .radius(3.5)
+        .fill(c(hex))
+        .shrink()
+        .looping(LoopSpec::opacity(1.2, 0.0, 0.3, 1.0).fps(30.0))
+}
+
+/// Three staggered dots after the thinking verb (in-chat "working").
+fn working_dots() -> El {
+    let mut r = row().key("think-dots").gap(3.0).center_y().shrink();
+    for i in 0..3 {
+        r = r.child(
+            el().key(format!("think-dot/{i}"))
+                .size(4.0, 4.0)
+                .radius(2.0)
+                .fill(c(TEXT3))
+                .looping(LoopSpec::opacity(1.2, i as f64 * 0.2, 0.25, 1.0).fps(30.0)),
+        );
+    }
+    r
+}
+
 /// Thinking row: the live verb and elapsed seconds, as data text. The
 /// latest avatar's breathing blob just above is the motion; no orbit.
 fn thinking_row(verb: &str) -> El {
@@ -8119,6 +8147,7 @@ fn thinking_row(verb: &str) -> El {
                 .color(c(TEXT3))
                 .transition(Transition::opacity().springs(motion::pair::SNAP)),
         )
+        .child(working_dots())
 }
 
 fn status_dot(status: &str) -> El {
@@ -13346,7 +13375,7 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
     let leading = match s.bot(&chat.bot) {
         Some(bot) => {
             let roster_idx = s.bot_idx(&bot.id);
-            avatar(bot, 20.0, roster_idx, bot.status == "running")
+            avatar(bot, 20.0, roster_idx, chat.status == "running")
         }
         None => el().size(20.0, 20.0).center().shrink().child(
             el().key("chat-dot")
@@ -13415,6 +13444,16 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
                 .color(c(TEXT3))
                 .shrink(),
         );
+    // Activity: a pulsing dot in the wot's accent while THIS chat's turn
+    // runs (session status, not the wot's roster status). Mounted only
+    // then, so the loop (and its frames) exist only while work does.
+    if chat.status == "running" {
+        let hex = s
+            .bot(&chat.bot)
+            .map(|b| ACCENTS[b.accent % ACCENTS.len()].0)
+            .unwrap_or(TEXT);
+        r = r.child(activity_dot(&format!("chat-activity/{}", chat.id), hex));
+    }
     if selected {
         // Two-step delete (SB-B2), deferred (SB-C2): first press
         // arms this slot ("Sure?" pill, destructive red); only a
@@ -17968,6 +18007,37 @@ mod tests {
             "dot centred in the 20 px slot: dot centre {dot_x} vs face centre {face_x}"
         );
         assert!(r.find("avatar/gone-bot/20").is_none());
+    }
+
+    #[test]
+    fn chat_row_shows_activity_dot_only_while_its_turn_runs() {
+        let mut st = demo_state();
+        let id = st
+            .sessions
+            .iter()
+            .find(|x| x.kind.as_deref() == Some("chat"))
+            .map(|x| x.id.clone())
+            .expect("demo chat");
+        let key = format!("chat-activity/{id}");
+        let set = |st: &mut State, status: &str| {
+            st.sessions.iter_mut().find(|x| x.id == id).unwrap().status = status.into();
+        };
+        set(&mut st, "idle");
+        let mut r = Runtime::new(
+            st,
+            view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(poll);
+        r.frame(0.0);
+        assert!(r.find(&key).is_none(), "idle chat has no activity dot");
+        set(&mut r.state, "running");
+        r.frame(0.1);
+        assert!(r.find(&key).is_some(), "running chat shows the dot");
     }
 
     #[test]
