@@ -4750,7 +4750,10 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // the user is looking (the Settings footer, not just chat).
             let req = get_str(msg, "req_id");
             if let Some((kind, _)) = s.pending.remove(&req) {
-                if kind == "wipe_all" {
+                if kind == "delete_bot" {
+                    let why = s.error_note.clone();
+                    settings_page::delete_wot_failed(s, &why);
+                } else if kind == "wipe_all" {
                     s.settings.wipe_busy = false;
                     s.settings.status =
                         format!("Couldn't delete everything: {}", s.error_note.clone());
@@ -4782,6 +4785,10 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             match s.pending.remove(&req) {
                 Some((kind, _)) if kind == "wipe_all" => {
                     reset_after_wipe(s);
+                    true
+                }
+                Some((kind, name)) if kind == "delete_bot" => {
+                    settings_page::after_delete_wot(s, &name);
                     true
                 }
                 _ => false,
@@ -15407,6 +15414,117 @@ mod tests {
         );
         assert!(s.settings.status_error);
         assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_wot_needs_its_typed_name_and_never_the_default() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        let mut s = demo_state();
+        let default = s.bots.iter().find(|b| b.is_default).unwrap().id.clone();
+        let other = s.bots.iter().find(|b| !b.is_default).unwrap().id.clone();
+        let (mine, peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        *s.writer.lock().unwrap() = Some(mine);
+
+        // The default wot cannot even open the confirm panel.
+        settings_page::request_delete_wot(&mut s, &default);
+        assert_eq!(s.settings.wot_delete, None);
+
+        settings_page::request_delete_wot(&mut s, &other);
+        assert_eq!(s.settings.wot_delete.as_deref(), Some(other.as_str()));
+        // Nothing is sent until the exact name is typed.
+        s.settings.wot_delete_text = TextEdit::new("nope");
+        settings_page::confirm_delete_wot(&mut s);
+        assert!(s.pending.is_empty() && !s.settings.wot_delete_busy);
+        s.settings.wot_delete_text = TextEdit::new(other.clone());
+        settings_page::confirm_delete_wot(&mut s);
+        assert!(s.settings.wot_delete_busy);
+        let req_id = s.pending.keys().next().unwrap().clone();
+        assert_eq!(s.pending[&req_id].0, "delete_bot");
+        let mut line = String::new();
+        BufReader::new(peer).read_line(&mut line).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(sent["op"]["type"], "delete_bot", "{sent}");
+        assert_eq!(sent["op"]["bot"], other.as_str(), "{sent}");
+
+        // Ack: the wot and its sessions vanish locally.
+        assert!(apply_message(
+            &mut s,
+            &serde_json::json!({ "type": "ack", "req_id": req_id })
+        ));
+        assert!(s.bots.iter().all(|b| b.id != other));
+        assert!(s.sessions.iter().all(|x| x.bot != other));
+        assert_eq!(s.settings.wot_delete, None);
+        assert!(!s.settings.wot_delete_busy);
+    }
+
+    #[test]
+    fn a_refused_wot_delete_unbusies_and_shows_why() {
+        let mut s = demo_state();
+        let other = s.bots.iter().find(|b| !b.is_default).unwrap().id.clone();
+        settings_page::request_delete_wot(&mut s, &other);
+        s.settings.wot_delete_busy = true;
+        s.pending
+            .insert("rq9".into(), ("delete_bot".to_string(), other.clone()));
+        assert!(apply_message(
+            &mut s,
+            &serde_json::json!({ "type": "error", "req_id": "rq9", "code": "bad_request", "message": "busy" })
+        ));
+        assert!(!s.settings.wot_delete_busy);
+        assert!(s.settings.wot_delete_error.contains("busy"));
+        assert_eq!(s.settings.wot_delete.as_deref(), Some(other.as_str()));
+        assert!(s.bots.iter().any(|b| b.id == other), "still listed");
+    }
+
+    #[test]
+    fn settings_general_lists_wots_with_delete_disabled_for_the_default() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        let default: String = r
+            .state
+            .bots
+            .iter()
+            .find(|b| b.is_default)
+            .unwrap()
+            .id
+            .clone();
+        let other: String = r
+            .state
+            .bots
+            .iter()
+            .find(|b| !b.is_default)
+            .unwrap()
+            .id
+            .clone();
+        for id in [&default, &other] {
+            assert!(r.find(&format!("settings-wot-{id}-row")).is_some(), "{id}");
+            assert!(r.find(&format!("settings-wot-{id}-edit")).is_some(), "{id}");
+        }
+        assert!(r.find(&format!("settings-wot-{default}-default")).is_some());
+        assert!(
+            r.find(&format!("settings-wot-{default}-default-btn"))
+                .is_none()
+        );
+        assert!(
+            r.find(&format!("settings-wot-{other}-default-btn"))
+                .is_some()
+        );
+        // Delete is a real button on other wots, truly disabled on the default.
+        assert!(r.find(&format!("settings-wot-{other}-delete")).is_some());
+        r.update(|s, _| settings_page::request_delete_wot(s, &other));
+        for _ in 0..5 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("settings-wot-delete-panel").is_some());
+        assert!(r.find("settings-wot-delete-confirm").is_some());
     }
 
     #[test]

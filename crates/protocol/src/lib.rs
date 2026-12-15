@@ -89,6 +89,19 @@ mod tests {
     }
 
     #[test]
+    fn delete_bot_roundtrips() {
+        let op = Op::DeleteBot {
+            bot: BotId("ada".into()),
+        };
+        roundtrip(&op);
+        let json = serde_json::to_value(&op).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "delete_bot", "bot": "ada" })
+        );
+    }
+
+    #[test]
     fn wipe_all_data_roundtrips() {
         roundtrip(&Op::WipeAllData);
         let json = serde_json::to_value(Op::WipeAllData).unwrap();

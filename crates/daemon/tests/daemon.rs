@@ -1278,13 +1278,17 @@ async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
         ),
         "prompt tells wots to check live state: {first_system}"
     );
+    // ada is not the default wot: the frozen prompt says who manages wots.
     assert!(
         first_system.contains(
-            "If the user asks you to create a new wot, use \
-             `wots{action:\"create\", name, description}` — the user approves it with a card first \
-             (in yolo mode it runs without asking)."
-        ),
-        "prompt tells wots how to create one: {first_system}"
+            "Managing wots (creating or deleting them) can only be done by the default wot, \
+             @default."
+        ) && first_system.contains("tell them to ask @default"),
+        "non-default prompt names the default wot: {first_system}"
+    );
+    assert!(
+        !first_system.contains("wots{action:\"create\""),
+        "{first_system}"
     );
 }
 
@@ -4957,4 +4961,128 @@ async fn wipe_all_data_sends_the_install_back_to_onboarding() {
     );
     // Even with a stored key and user wots, the explicit flag wins.
     assert!(s.needs_onboarding(true, true));
+}
+
+#[tokio::test]
+async fn delete_bot_removes_a_wot_and_its_data_but_not_the_default() {
+    let env = start(vec![say("hi")]).await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    let s = session_for(&mut c, "ada", &env.ws).await;
+    let ada_dir = env._dir.0.join("bots/ada");
+    assert!(ada_dir.is_dir());
+
+    let refuse = |e: ClientError, code: ErrorCode| {
+        assert!(
+            matches!(&e, ClientError::Server { code: c, .. } if *c == code),
+            "{e:?}"
+        );
+    };
+    let e = c
+        .request(Op::DeleteBot {
+            bot: BotId("default".into()),
+        })
+        .await
+        .unwrap_err();
+    refuse(e, ErrorCode::BadRequest);
+    let e = c
+        .request(Op::DeleteBot {
+            bot: BotId("nobody".into()),
+        })
+        .await
+        .unwrap_err();
+    refuse(e, ErrorCode::NotFound);
+
+    c.request(Op::DeleteBot {
+        bot: BotId("ada".into()),
+    })
+    .await
+    .unwrap();
+    assert!(!ada_dir.exists());
+    let left: Vec<_> = list_sessions(&mut c)
+        .await
+        .into_iter()
+        .map(|x| x.id)
+        .collect();
+    assert!(!left.contains(&s), "ada's sessions are gone");
+    match c.request(Op::ListBots).await.unwrap() {
+        ServerMessage::Bots { bots, .. } => {
+            assert!(bots.iter().all(|b| b.id.0 != "ada"), "{bots:?}");
+            assert!(bots.iter().any(|b| b.id.0 == "default"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn only_the_default_wot_gets_delete_and_it_always_asks_even_in_yolo() {
+    let env = start(vec![
+        call("c1", "wots", json!({"action": "delete", "name": "nova"})),
+        call("c2", "wots", json!({"action": "delete", "name": "default"})),
+        say("done"),
+        say("nova's turn"),
+    ])
+    .await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "nova", "# nova").await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    let opts = TurnOptions {
+        mode: Some(ApprovalMode::Yolo),
+        ..Default::default()
+    };
+    send(&mut c, &s, "delete nova", "k1", opts).await.unwrap();
+    let events = drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    let cards: Vec<_> = events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            SessionEvent::ApprovalRequested { approval } => Some(approval.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cards.len(),
+        2,
+        "yolo still asks for every delete: {events:?}"
+    );
+    assert!(cards[0].summary.contains("@nova"), "{}", cards[0].summary);
+    assert!(!cards[0].session_approvable);
+    assert!(!env._dir.0.join("bots/nova").exists(), "nova deleted");
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            SessionEvent::ToolCallFinished { ok, output, .. } => Some((*ok, output.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(results[0].0, "{results:?}");
+    assert!(
+        !results[1].0 && results[1].1.contains("default wot cannot be deleted"),
+        "{results:?}"
+    );
+    assert!(
+        env.llm.requests()[0]
+            .tools
+            .iter()
+            .any(|t| t.name == "wots" && t.parameters.to_string().contains("\"delete\"")),
+        "default wot is offered delete"
+    );
+
+    // A non-default wot is not offered the action.
+    create_bot(&mut c, "ada", "# ada").await;
+    let a = session_for(&mut c, "ada", &env.ws).await;
+    subscribe(&mut c, &a, None).await;
+    send(&mut c, &a, "hi", "k2", TurnOptions::default())
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::Deny).await;
+    let reqs = env.llm.requests();
+    let last = reqs.last().unwrap();
+    assert!(
+        !last
+            .tools
+            .iter()
+            .any(|t| t.name == "wots" && t.parameters.to_string().contains("\"delete\"")),
+        "non-default wot must not get delete"
+    );
 }
