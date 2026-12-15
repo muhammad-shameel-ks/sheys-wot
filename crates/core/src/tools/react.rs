@@ -75,9 +75,10 @@ impl Tool for ReactTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "react".into(),
-            description: "React to the user's latest message with a single emoji when it \
-                fits — acknowledgement, humour, agreement. Use sparingly; not every \
-                message needs one. Pass exactly one emoji."
+            description: "React to the user's latest message with a single emoji, like a \
+                teammate in chat: 👍/👀 to acknowledge a request, ✅ when it's done, ❤️/😂 \
+                for thanks or humour, 🎉 for good news. Cheap and encouraged; call it alongside \
+                your other work. It never replaces a needed reply. Pass exactly one emoji."
                 .into(),
             parameters: json!({
                 "type": "object",

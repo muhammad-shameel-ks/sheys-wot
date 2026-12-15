@@ -64,6 +64,8 @@ pub struct Applied {
     pub content: String,
     /// Fresh anchors for the changed regions (with a little context).
     pub fresh: String,
+    /// Display-only unified diff of the change (see [`Diff`]).
+    pub diff: String,
 }
 
 struct Anchor {
@@ -217,10 +219,133 @@ pub fn apply(content: &str, ops: &[EditOp]) -> Result<Applied, EditError> {
         out.push('\n');
     }
     let fresh = fresh_anchors(&lines, &regions);
+    let diff = splice_diff(&orig, &splices);
     Ok(Applied {
         content: out,
         fresh,
+        diff,
     })
+}
+
+/// Context lines around each diff hunk.
+const DIFF_CONTEXT: usize = 2;
+/// Diff body caps: a huge rewrite must not bloat the event log.
+const DIFF_MAX_LINES: usize = 400;
+const DIFF_MAX_BYTES: usize = 32 * 1024;
+
+/// Bounded unified-diff builder: `@@ -a,n +b,m @@` headers, then
+/// ` `/`-`/`+` lines. Past the caps it stops and ends with
+/// `\ diff truncated`.
+struct Diff {
+    out: String,
+    lines: usize,
+    full: bool,
+}
+
+impl Diff {
+    fn new() -> Self {
+        Self {
+            out: String::new(),
+            lines: 0,
+            full: false,
+        }
+    }
+    fn push(&mut self, mark: char, line: &str) {
+        if self.full {
+            return;
+        }
+        if self.lines >= DIFF_MAX_LINES || self.out.len() + line.len() > DIFF_MAX_BYTES {
+            self.out.push_str("\\ diff truncated\n");
+            self.full = true;
+            return;
+        }
+        self.out.push(mark);
+        self.out.push_str(line);
+        self.out.push('\n');
+        self.lines += 1;
+    }
+    fn hunk(&mut self, old_start: usize, old_n: usize, new_start: usize, new_n: usize) {
+        if !self.full {
+            self.out.push_str(&format!(
+                "@@ -{},{old_n} +{},{new_n} @@\n",
+                old_start + 1,
+                new_start + 1
+            ));
+        }
+    }
+}
+
+/// Unified diff of sorted, non-overlapping splices over `orig`; nearby
+/// splices share one hunk.
+fn splice_diff(orig: &[&str], splices: &[Splice]) -> String {
+    let mut d = Diff::new();
+    let mut delta: isize = 0;
+    let mut i = 0;
+    while i < splices.len() && !d.full {
+        // Group splices whose context windows touch.
+        let mut j = i;
+        while j + 1 < splices.len()
+            && splices[j + 1].at <= splices[j].at + splices[j].remove + 2 * DIFF_CONTEXT
+        {
+            j += 1;
+        }
+        let group = &splices[i..=j];
+        let lo = group[0].at.saturating_sub(DIFF_CONTEXT);
+        let last = &group[group.len() - 1];
+        let hi = (last.at + last.remove + DIFF_CONTEXT).min(orig.len());
+        let removed: usize = group.iter().map(|s| s.remove).sum();
+        let inserted: usize = group.iter().map(|s| s.insert.len()).sum();
+        let old_n = hi - lo;
+        let new_n = old_n - removed + inserted;
+        d.hunk(lo, old_n, (lo as isize + delta).max(0) as usize, new_n);
+        let mut pos = lo;
+        for s in group {
+            for l in &orig[pos..s.at] {
+                d.push(' ', l);
+            }
+            for l in &orig[s.at..s.at + s.remove] {
+                d.push('-', l);
+            }
+            for l in &s.insert {
+                d.push('+', l);
+            }
+            pos = s.at + s.remove;
+        }
+        for l in &orig[pos..hi] {
+            d.push(' ', l);
+        }
+        delta += inserted as isize - removed as isize;
+        i = j + 1;
+    }
+    d.out
+}
+
+/// Unified diff of a whole-file rewrite (`write`): common leading and
+/// trailing lines are trimmed, the rest is one `-`/`+` hunk. Cheap (no
+/// LCS) and exact for the usual single-region change; a new file is all
+/// `+`. Empty when nothing changed.
+pub fn text_diff(old: &str, new: &str) -> String {
+    let (a, _) = split_lines(old);
+    let (b, _) = split_lines(new);
+    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suf = a[pre..]
+        .iter()
+        .rev()
+        .zip(b[pre..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    if pre == a.len() && pre == b.len() {
+        return String::new();
+    }
+    let splice = Splice {
+        at: pre,
+        remove: a.len() - pre - suf,
+        insert: b[pre..b.len() - suf]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+    };
+    splice_diff(&a, &[splice])
 }
 
 fn fresh_anchors(lines: &[String], regions: &[(usize, usize)]) -> String {
@@ -283,6 +408,40 @@ mod tests {
         let r = apply(SRC, &[replace(&anchor(SRC, 2), None, "TWO")]).unwrap();
         assert_eq!(r.content, "one\nTWO\nthree\nfour\n");
         assert!(r.fresh.contains("2:") && r.fresh.contains("|TWO"));
+    }
+
+    #[test]
+    fn edit_diff_shows_removed_and_added_lines_with_context() {
+        let r = apply(SRC, &[replace(&anchor(SRC, 2), None, "TWO")]).unwrap();
+        assert_eq!(r.diff, "@@ -1,4 +1,4 @@\n one\n-two\n+TWO\n three\n four\n");
+        let ops = [
+            replace(&anchor(SRC, 1), None, "ONE"),
+            EditOp::InsertAfter {
+                anchor: anchor(SRC, 4),
+                text: "five".into(),
+            },
+        ];
+        let r = apply(SRC, &ops).unwrap();
+        assert_eq!(
+            r.diff,
+            "@@ -1,4 +1,5 @@\n-one\n+ONE\n two\n three\n four\n+five\n"
+        );
+    }
+
+    #[test]
+    fn text_diff_trims_common_lines_and_handles_new_files() {
+        assert_eq!(text_diff("", "a\nb\n"), "@@ -1,0 +1,2 @@\n+a\n+b\n");
+        assert_eq!(text_diff("a\nb\n", "a\nb\n"), "");
+        let long_a = "1\n2\n3\n4\n5\n6\n7\n";
+        let long_b = "1\n2\n3\nX\n5\n6\n7\n";
+        assert_eq!(
+            text_diff(long_a, long_b),
+            "@@ -2,5 +2,5 @@\n 2\n 3\n-4\n+X\n 5\n 6\n"
+        );
+        let big: String = (0..1000).map(|i| format!("{i}\n")).collect();
+        let d = text_diff("", &big);
+        assert!(d.ends_with("\\ diff truncated\n"));
+        assert!(d.lines().count() <= DIFF_MAX_LINES + 2);
     }
 
     #[test]
