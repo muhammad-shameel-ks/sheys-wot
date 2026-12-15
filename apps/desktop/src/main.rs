@@ -45,6 +45,7 @@ mod secrets_page;
 mod settings_page;
 mod tool_detail;
 mod wot_admin;
+mod wots_page;
 
 // ---------------------------------------------------------------- tokens
 
@@ -4968,6 +4969,9 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                 if kind == "delete_bot" {
                     let why = s.error_note.clone();
                     settings_page::delete_wot_failed(s, &why);
+                } else if kind == "update_bot" {
+                    let why = s.error_note.clone();
+                    wots_page::persona_failed(s, &why);
                 } else if kind == "wipe_all" {
                     s.settings.wipe_busy = false;
                     s.settings.status =
@@ -5004,6 +5008,10 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                 }
                 Some((kind, name)) if kind == "delete_bot" => {
                     settings_page::after_delete_wot(s, &name);
+                    true
+                }
+                Some((kind, name)) if kind == "update_bot" => {
+                    wots_page::persona_saved(s, &name);
                     true
                 }
                 _ => false,
@@ -5278,6 +5286,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         settings_page::ensure_model_options(s);
     }
     wot_admin::sync_starter(s);
+    if s.page == Page::Settings {
+        wots_page::sync(s);
+    }
     if flush_expired_chat_deletes(s, t) {
         changed = true;
     }
@@ -15513,6 +15524,20 @@ fn main() {
                 s.last_page = Page::Settings;
                 s.last_page_bot = s.display_bot();
             }),
+            // Settings > Wots: roster with the second wot selected and an
+            // unsaved persona edit (bar shows Revert + its own-colour Save).
+            ("settings-wots", |s: &mut State| {
+                s.page = Page::Settings;
+                s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+                s.expanded.insert("settings-rail/sel/Wots".to_string());
+                s.last_page = Page::Settings;
+                s.last_page_bot = s.display_bot();
+                if let Some(id) = s.bots.iter().find(|b| !b.is_default).map(|b| b.id.clone()) {
+                    wots_page::select(s, &id);
+                    let text = format!("{}\nAlways cite sources.", s.settings.persona_draft.text);
+                    s.settings.persona_draft = TextEdit::new(text);
+                }
+            }),
             ("memory", |s: &mut State| s.page = Page::Memory),
             // Memory variant M3 (master-detail) proof frames
             // (docs/built-memory/m3-*.png): main = first fact selected,
@@ -16070,12 +16095,13 @@ mod tests {
     }
 
     #[test]
-    fn settings_general_lists_wots_with_delete_disabled_for_the_default() {
+    fn settings_wots_page_lists_wots_and_guards_the_default() {
         let mut r = rt();
         r.frame(0.0);
         r.update(|s, _| {
             s.page = Page::Settings;
             s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+            s.expanded.insert("settings-rail/sel/Wots".to_string());
         });
         for _ in 0..10 {
             r.frame(1.0 / 60.0);
@@ -16097,20 +16123,21 @@ mod tests {
             .id
             .clone();
         for id in [&default, &other] {
-            assert!(r.find(&format!("settings-wot-{id}-row")).is_some(), "{id}");
-            assert!(r.find(&format!("settings-wot-{id}-edit")).is_some(), "{id}");
+            assert!(r.find(&format!("wots-row-{id}")).is_some(), "{id}");
         }
-        assert!(r.find(&format!("settings-wot-{default}-default")).is_some());
-        assert!(
-            r.find(&format!("settings-wot-{default}-default-btn"))
-                .is_none()
-        );
-        assert!(
-            r.find(&format!("settings-wot-{other}-default-btn"))
-                .is_some()
-        );
-        // Delete is a real button on other wots, truly disabled on the default.
-        assert!(r.find(&format!("settings-wot-{other}-delete")).is_some());
+        assert!(r.find("wots-new").is_some());
+        // The default wot is shown first: its persona editor, no Make default,
+        // and its delete opener is disabled.
+        assert!(r.find("wots-persona-editor").is_some());
+        assert!(r.find("wots-default-current").is_some());
+        assert!(r.find("wots-make-default").is_none());
+        // Picking another wot shows its own detail with delete armed.
+        r.update(|s, _| wots_page::select(s, &other));
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find(&format!("wots-detail-{other}")).is_some());
+        assert!(r.find("wots-make-default").is_some());
         r.update(|s, _| settings_page::request_delete_wot(s, &other));
         for _ in 0..5 {
             r.frame(1.0 / 60.0);
