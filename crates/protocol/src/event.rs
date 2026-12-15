@@ -220,6 +220,149 @@ pub struct BotInfo {
     /// The wot quick chats open with (see `Op::SetDefaultBot`).
     #[serde(default)]
     pub is_default: bool,
+    /// The wot's face as the user drew it (`Op::SetBotAppearance`). `None` = the
+    /// client's own default face for this name.
+    #[serde(default)]
+    pub appearance: Option<BotAppearance>,
+}
+
+/// How a wot's avatar face ("blob") looks. Purely presentational: the daemon only
+/// stores it. Every field is optional: an absent field keeps the client's own default
+/// for that wot (derived from its name), so a wot can change just its mood or colour.
+/// [`BotAppearance::sanitized`] clamps numbers and drops unknown names/bad colours.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct BotAppearance {
+    /// Index into [`BotAppearance::SHAPES`] (0 circle … 13 burst).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<u8>,
+    /// Gradient top colour, `#rrggbb`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light: Option<String>,
+    /// Gradient bottom colour, `#rrggbb`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Corner radii as fractions of the face size (top-left, top-right,
+    /// bottom-right, bottom-left), 0.0–0.65. Used by the blob shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corners: Option<[f32; 4]>,
+    /// Extra tilt in degrees, −45–45.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<f32>,
+    /// Body size as a fraction of the avatar box, 0.55–1.0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+    /// Eye width / height / spacing multipliers, 0.4–2.0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eye_width: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eye_height: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eye_spacing: Option<f32>,
+    /// Eye vertical offset as a fraction of the face size, −0.2–0.2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eye_y: Option<f32>,
+    /// Eye corner roundness, 0 (square) – 1 (pill).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eye_round: Option<f32>,
+    /// Resting expression while idle: one of [`BotAppearance::MOODS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mood: Option<String>,
+    /// Something the face wears: one of [`BotAppearance::ACCESSORIES`]. The
+    /// default wot also always wears a crown (drawn by clients, not stored).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accessory: Option<String>,
+}
+
+impl BotAppearance {
+    pub const SHAPES: [&'static str; 14] = [
+        "circle", "squircle", "blob", "sparkle", "capsule", "diamond", "egg", "pebble", "heart",
+        "ghost", "cloud", "hexagon", "clover", "burst",
+    ];
+    pub const MOODS: [&'static str; 9] = [
+        "neutral",
+        "happy",
+        "sad",
+        "angry",
+        "surprised",
+        "sleepy",
+        "wink",
+        "love",
+        "smug",
+    ];
+    pub const ACCESSORIES: [&'static str; 8] = [
+        "none",
+        "crown",
+        "halo",
+        "glasses",
+        "bow",
+        "party_hat",
+        "antenna",
+        "flower",
+    ];
+
+    /// The same look with every value in range: numbers clamped, non-finite
+    /// numbers, bad colours and unknown mood/accessory names dropped.
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        fn clamp(v: Option<f32>, lo: f32, hi: f32) -> Option<f32> {
+            v.filter(|v| v.is_finite()).map(|v| v.clamp(lo, hi))
+        }
+        fn hex(v: Option<String>) -> Option<String> {
+            let v = v?;
+            let v = v.trim();
+            (v.len() == 7 && v.starts_with('#') && v[1..].chars().all(|c| c.is_ascii_hexdigit()))
+                .then(|| v.to_ascii_lowercase())
+        }
+        fn named(v: Option<String>, names: &[&str]) -> Option<String> {
+            let v = v?.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+            names.contains(&v.as_str()).then_some(v)
+        }
+        self.shape = self.shape.map(|s| s.min(Self::SHAPES.len() as u8 - 1));
+        self.light = hex(self.light);
+        self.base = hex(self.base);
+        self.corners = self.corners.and_then(|cs| {
+            cs.iter()
+                .all(|c| c.is_finite())
+                .then(|| cs.map(|c| c.clamp(0.0, 0.65)))
+        });
+        self.rotation = clamp(self.rotation, -45.0, 45.0);
+        self.scale = clamp(self.scale, 0.55, 1.0);
+        self.eye_width = clamp(self.eye_width, 0.4, 2.0);
+        self.eye_height = clamp(self.eye_height, 0.4, 2.0);
+        self.eye_spacing = clamp(self.eye_spacing, 0.4, 2.0);
+        self.eye_y = clamp(self.eye_y, -0.2, 0.2);
+        self.eye_round = clamp(self.eye_round, 0.0, 1.0);
+        self.mood = named(self.mood, &Self::MOODS);
+        self.accessory = named(self.accessory, &Self::ACCESSORIES);
+        self
+    }
+
+    /// `self` with every field `patch` sets replaced (a partial edit).
+    #[must_use]
+    pub fn merged(self, patch: Self) -> Self {
+        Self {
+            shape: patch.shape.or(self.shape),
+            light: patch.light.or(self.light),
+            base: patch.base.or(self.base),
+            corners: patch.corners.or(self.corners),
+            rotation: patch.rotation.or(self.rotation),
+            scale: patch.scale.or(self.scale),
+            eye_width: patch.eye_width.or(self.eye_width),
+            eye_height: patch.eye_height.or(self.eye_height),
+            eye_spacing: patch.eye_spacing.or(self.eye_spacing),
+            eye_y: patch.eye_y.or(self.eye_y),
+            eye_round: patch.eye_round.or(self.eye_round),
+            mood: patch.mood.or(self.mood),
+            accessory: patch.accessory.or(self.accessory),
+        }
+    }
+
+    /// Nothing set: the client default face.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// An active skill.

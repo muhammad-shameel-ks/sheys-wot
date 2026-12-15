@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use wot_protocol::BotAppearance;
+
 /// Upper bound for one bot's persona; it is part of every request's system prompt.
 pub const MAX_AGENTS_MD_BYTES: usize = 64 * 1024;
 const AGENTS_FILE: &str = "AGENTS.md";
@@ -126,6 +128,56 @@ impl Bots {
         Ok(())
     }
 
+    /// Where a wot's avatar face is kept: `<data>/appearance/<name>.json`, beside
+    /// (not inside) the bots root, so the wot's own workspace tools never see it.
+    pub fn appearance_dir(&self) -> PathBuf {
+        self.root.with_file_name("appearance")
+    }
+
+    fn appearance_path(&self, name: &str) -> PathBuf {
+        self.appearance_dir().join(format!("{name}.json"))
+    }
+
+    /// The saved face, clamped. `None` when never set or unreadable.
+    pub fn appearance(&self, name: &str) -> Option<BotAppearance> {
+        let text = std::fs::read_to_string(self.appearance_path(name)).ok()?;
+        serde_json::from_str::<BotAppearance>(&text)
+            .ok()
+            .map(BotAppearance::sanitized)
+    }
+
+    /// Save (or with `None`, forget) a wot's face.
+    pub fn set_appearance(
+        &self,
+        name: &str,
+        appearance: Option<BotAppearance>,
+    ) -> Result<(), BotError> {
+        if !self.exists(name) {
+            return Err(BotError::Missing(name.to_owned()));
+        }
+        let path = self.appearance_path(name);
+        match appearance
+            .map(BotAppearance::sanitized)
+            .filter(|a| !a.is_empty())
+        {
+            Some(a) => {
+                std::fs::create_dir_all(self.appearance_dir())?;
+                let json = serde_json::to_string(&a).map_err(std::io::Error::other)?;
+                write_atomic(&path, &json)?;
+            }
+            None => self.forget_appearance(name)?,
+        }
+        Ok(())
+    }
+
+    /// Delete a wot's saved face (missing is fine).
+    pub fn forget_appearance(&self, name: &str) -> std::io::Result<()> {
+        match std::fs::remove_file(self.appearance_path(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// Make sure the built-in `default` wot exists. Best effort.
     pub fn ensure_default(&self) {
         if !self.exists(DEFAULT_BOT)
@@ -137,7 +189,7 @@ impl Bots {
 }
 
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("md.tmp");
+    let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
 }
@@ -167,6 +219,48 @@ pub fn leading_mention(text: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_round_trips_clamped_and_resets() {
+        let tmp = std::env::temp_dir().join(format!("wot-appearance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bots = Bots::new(tmp.join("bots"));
+        bots.create("ada", "# ada").unwrap();
+        assert_eq!(bots.appearance("ada"), None);
+        let look = BotAppearance {
+            shape: Some(99),
+            light: Some("#ABCDEF".into()),
+            base: Some("nope".into()),
+            scale: Some(7.0),
+            eye_y: Some(f32::NAN),
+            mood: Some("Happy".into()),
+            accessory: Some("jetpack".into()),
+            ..BotAppearance::default()
+        };
+        bots.set_appearance("ada", Some(look)).unwrap();
+        let got = bots.appearance("ada").unwrap();
+        assert_eq!(got.shape, Some(13));
+        assert_eq!(got.light.as_deref(), Some("#abcdef"));
+        assert_eq!(got.base, None, "bad colour dropped");
+        assert_eq!(got.scale, Some(1.0));
+        assert_eq!(got.eye_y, None);
+        assert_eq!(got.mood.as_deref(), Some("happy"));
+        assert_eq!(got.accessory, None, "unknown accessory dropped");
+        assert!(
+            !bots.dir("ada").join("ada.json").exists(),
+            "kept outside the workspace"
+        );
+        bots.set_appearance("ada", None).unwrap();
+        assert_eq!(bots.appearance("ada"), None);
+        bots.set_appearance("ada", Some(BotAppearance::default()))
+            .unwrap();
+        assert_eq!(bots.appearance("ada"), None, "an empty face is no face");
+        assert!(matches!(
+            bots.set_appearance("ghost", Some(BotAppearance::default())),
+            Err(BotError::Missing(_))
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn names_are_validated() {
