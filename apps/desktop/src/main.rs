@@ -40,6 +40,7 @@ mod jobs_page;
 mod library;
 mod markdown;
 mod mcp_page;
+mod onboarding;
 mod secrets_page;
 mod settings_page;
 mod wot_admin;
@@ -1110,6 +1111,7 @@ struct State {
     jobs: jobs_page::JobsState,
     secrets_admin: secrets_page::SecretsState,
     wot_admin: wot_admin::WotAdminState,
+    onboarding: onboarding::OnboardState,
 }
 
 impl State {
@@ -1442,7 +1444,7 @@ fn blink_anim(delay: f64) -> Sequence {
 /// plain static faces — identical shape/eyes, no loops — so an idle
 /// app can sleep instead of waking at 30fps forever.
 fn avatar_animated(size: f32, running: bool, expr: Expr) -> bool {
-    size >= 28.0 && (running || expr != Expr::Idle)
+    size >= 20.0 && (running || expr != Expr::Idle)
 }
 
 /// A bot face: one filled shape + two pill eyes (the identity constant).
@@ -1906,6 +1908,13 @@ fn bot_activity_fingerprint(s: &State) -> u64 {
 /// last build. Grouping is one O(S) pass; per-bot derivation then runs
 /// exactly as the old per-view code did, but once per change, not per
 /// view per bot.
+/// Whether a session feeds its wot's roster row (status, activity,
+/// expression). Quick chats animate only on their own Chats row, so the
+/// Wots section ignores them (running, approval and error alike).
+fn feeds_wot_row(ses: &Session) -> bool {
+    ses.kind.as_deref() != Some("chat")
+}
+
 fn ensure_bot_activity(s: &mut State) {
     let fp = bot_activity_fingerprint(s);
     if fp == s.bot_activity_fp && !s.bot_activity_map.is_empty() {
@@ -1915,7 +1924,7 @@ fn ensure_bot_activity(s: &mut State) {
         return;
     }
     let mut grouped: HashMap<String, Vec<&Session>> = HashMap::new();
-    for ses in &s.sessions {
+    for ses in s.sessions.iter().filter(|x| feeds_wot_row(x)) {
         grouped.entry(ses.bot.clone()).or_default().push(ses);
     }
     let mut map: HashMap<String, BotPrecomp> = HashMap::new();
@@ -3280,6 +3289,7 @@ fn demo_state() -> State {
         jobs: jobs_page::JobsState::default(),
         secrets_admin: secrets_page::SecretsState::default(),
         wot_admin: wot_admin::WotAdminState::default(),
+        onboarding: onboarding::OnboardState::default(),
     };
     // Perf-UI1: seed the per-item scans + fold indexes for the demo
     // transcript so its first rebuild doesn't fall back to full scans.
@@ -3711,7 +3721,9 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
     }
     s.bots_reply_fp = fp;
     s.bots_reply_seen = true;
-    changed
+    let was_onboarding = s.onboarding.active;
+    onboarding::on_roster(s);
+    changed || s.onboarding.active != was_onboarding
 }
 
 /// Fold a `sessions` reply; returns whether anything visible
@@ -3822,6 +3834,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
             },
         };
         let (r, st) = match ses.status.as_str() {
+            _ if !feeds_wot_row(ses) => (0, "idle"),
             "awaiting_approval" => (3, "awaiting_approval"),
             "paused" => (2, "paused"),
             "running" => (1, "running"),
@@ -4722,6 +4735,7 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.sub_strip_delegate_call = None;
     s.demo = false;
     set_error_note(s, "Everything deleted. Fresh start.");
+    onboarding::after_wipe(s);
     list_all(s);
 }
 
@@ -4937,7 +4951,10 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // the user is looking (the Settings footer, not just chat).
             let req = get_str(msg, "req_id");
             if let Some((kind, _)) = s.pending.remove(&req) {
-                if kind == "wipe_all" {
+                if kind == "delete_bot" {
+                    let why = s.error_note.clone();
+                    settings_page::delete_wot_failed(s, &why);
+                } else if kind == "wipe_all" {
                     s.settings.wipe_busy = false;
                     s.settings.status =
                         format!("Couldn't delete everything: {}", s.error_note.clone());
@@ -4969,6 +4986,10 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             match s.pending.remove(&req) {
                 Some((kind, _)) if kind == "wipe_all" => {
                     reset_after_wipe(s);
+                    true
+                }
+                Some((kind, name)) if kind == "delete_bot" => {
+                    settings_page::after_delete_wot(s, &name);
                     true
                 }
                 _ => false,
@@ -5242,6 +5263,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if s.page == Page::Settings {
         settings_page::ensure_model_options(s);
     }
+    wot_admin::sync_starter(s);
     if flush_expired_chat_deletes(s, t) {
         changed = true;
     }
@@ -5329,6 +5351,7 @@ fn awaiting_approval_session(s: &State, bot_id: &str) -> Option<String> {
         .filter(|x| {
             x.bot == bot_id
                 && !matches!(x.kind.as_deref(), Some("sub" | "job"))
+                && feeds_wot_row(x)
                 && session_needs_approval(x)
         })
         .max_by(|a, b| {
@@ -7752,6 +7775,21 @@ fn hairline_el(key: &str, colour: &str) -> El {
     el().key(key.to_string()).w_full().h(1.0).fill(c(colour))
 }
 
+/// Three staggered dots after the thinking verb (in-chat "working").
+fn working_dots(hex: &str) -> El {
+    let mut r = row().key("think-dots").gap(3.0).center_y().shrink();
+    for i in 0..3 {
+        r = r.child(
+            el().key(format!("think-dot/{i}"))
+                .size(4.0, 4.0)
+                .radius(2.0)
+                .fill(c(hex))
+                .looping(LoopSpec::opacity(1.2, i as f64 * 0.2, 0.45, 1.0).fps(30.0)),
+        );
+    }
+    r
+}
+
 /// Thinking row: the live verb and elapsed seconds, as data text. The
 /// latest avatar's breathing blob just above is the motion; no orbit.
 fn thinking_row(verb: &str) -> El {
@@ -7776,6 +7814,7 @@ fn thinking_row(verb: &str) -> El {
                 .color(c(TEXT3))
                 .transition(Transition::opacity().springs(motion::pair::SNAP)),
         )
+        .child(working_dots(TEXT3))
 }
 
 fn status_dot(status: &str) -> El {
@@ -9306,8 +9345,11 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
     let (activity, expr, settle_gen) = match s.bot_activity_map.get(&bot.id) {
         Some(p) => (p.activity.clone(), p.expr, p.settle_gen),
         None => {
-            let bot_sessions: Vec<&Session> =
-                s.sessions.iter().filter(|x| x.bot == bot.id).collect();
+            let bot_sessions: Vec<&Session> = s
+                .sessions
+                .iter()
+                .filter(|x| x.bot == bot.id && feeds_wot_row(x))
+                .collect();
             (
                 bot_activity(&bot.status, &bot_sessions),
                 activity_expr(&bot.status, &bot_sessions),
@@ -13600,7 +13642,13 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
     let leading = match s.bot(&chat.bot) {
         Some(bot) => {
             let roster_idx = s.bot_idx(&bot.id);
-            avatar(bot, 20.0, roster_idx, bot.status == "running")
+            let running = chat.status == "running";
+            let expr = if running {
+                session_expr(chat)
+            } else {
+                Expr::Idle
+            };
+            avatar_with(bot, 20.0, roster_idx, running, expr, 0)
         }
         None => el().size(20.0, 20.0).center().shrink().child(
             el().key("chat-dot")
@@ -13650,25 +13698,49 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
     // slot is absorbed by right padding only, never by the
     // icon-to-label gap.
     let inner_gap = 8.0;
-    r = r
-        .child(leading)
-        .child(
-            text(title)
+    r = r.child(leading).child(
+        text(title)
+            .ml(inner_gap)
+            .font(body(13.0, if selected { 600.0 } else { 500.0 }))
+            .color(if selected { c(TEXT) } else { c(TEXT2) })
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
+    );
+    // Activity: while THIS chat's turn runs (session status, not the
+    // wot's roster status) the `@wot` tag becomes an accent "Working"
+    // with pulsing dots; the tag returns when idle. Mounted only then, so
+    // the loops (and frames) exist only while work does.
+    if chat.status == "running" {
+        let hex = s
+            .bot(&chat.bot)
+            .map(|b| ACCENTS[b.accent % ACCENTS.len()].0)
+            .unwrap_or(TEXT);
+        r = r.child(
+            row()
+                .key(format!("chat-activity/{}", chat.id))
                 .ml(inner_gap)
-                .font(body(13.0, if selected { 600.0 } else { 500.0 }))
-                .color(if selected { c(TEXT) } else { c(TEXT2) })
-                .grow(1.0)
+                .gap(4.0)
+                .center_y()
                 .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(
+                .child(
+                    text("Working".to_string())
+                        .font(body(13.0, 500.0))
+                        .color(c(hex))
+                        .shrink(),
+                )
+                .child(working_dots(hex)),
+        );
+    } else {
+        r = r.child(
             text(tag)
                 .ml(inner_gap)
                 .font(body(13.0, 400.0))
                 .color(c(TEXT3))
                 .shrink(),
         );
+    }
     if selected {
         // Two-step delete (SB-B2), deferred (SB-C2): first press
         // arms this slot ("Sure?" pill, destructive red); only a
@@ -13708,6 +13780,9 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
 }
 
 fn view(s: &State, _cx: &mut Cx<State>) -> El {
+    if s.onboarding.active {
+        return onboarding::view(s);
+    }
     let (win_w, win_h) = _cx.window_size();
     // F11: lowered query from the poll cache (recomputed only on edit);
     // bot rows iterate the roster directly below — no `Vec<&Bot>`
@@ -15108,10 +15183,20 @@ fn main() {
     rune::App::new(AppSpec::<State> {
         scenes: &[
             ("launch", |_s: &mut State| {}),
+            ("onboarding", |s: &mut State| onboarding::open(s)),
+            ("onboarding-wot", |s: &mut State| onboarding::open_at(s, 1)),
             ("thinking", |s: &mut State| {
                 if let Some(x) = s.cur_mut() {
                     x.approvals.clear();
                     x.status = "running".into();
+                }
+            }),
+            // A background quick chat mid-turn: its sidebar row pulses.
+            ("chat-running", |s: &mut State| {
+                for x in s.sessions.iter_mut() {
+                    if x.kind.as_deref() == Some("chat") {
+                        x.status = "running".into();
+                    }
                 }
             }),
             ("editing", |s: &mut State| {
@@ -15823,6 +15908,117 @@ mod tests {
         );
         assert!(s.settings.status_error);
         assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_wot_needs_its_typed_name_and_never_the_default() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        let mut s = demo_state();
+        let default = s.bots.iter().find(|b| b.is_default).unwrap().id.clone();
+        let other = s.bots.iter().find(|b| !b.is_default).unwrap().id.clone();
+        let (mine, peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        *s.writer.lock().unwrap() = Some(mine);
+
+        // The default wot cannot even open the confirm panel.
+        settings_page::request_delete_wot(&mut s, &default);
+        assert_eq!(s.settings.wot_delete, None);
+
+        settings_page::request_delete_wot(&mut s, &other);
+        assert_eq!(s.settings.wot_delete.as_deref(), Some(other.as_str()));
+        // Nothing is sent until the exact name is typed.
+        s.settings.wot_delete_text = TextEdit::new("nope");
+        settings_page::confirm_delete_wot(&mut s);
+        assert!(s.pending.is_empty() && !s.settings.wot_delete_busy);
+        s.settings.wot_delete_text = TextEdit::new(other.clone());
+        settings_page::confirm_delete_wot(&mut s);
+        assert!(s.settings.wot_delete_busy);
+        let req_id = s.pending.keys().next().unwrap().clone();
+        assert_eq!(s.pending[&req_id].0, "delete_bot");
+        let mut line = String::new();
+        BufReader::new(peer).read_line(&mut line).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(sent["op"]["type"], "delete_bot", "{sent}");
+        assert_eq!(sent["op"]["bot"], other.as_str(), "{sent}");
+
+        // Ack: the wot and its sessions vanish locally.
+        assert!(apply_message(
+            &mut s,
+            &serde_json::json!({ "type": "ack", "req_id": req_id })
+        ));
+        assert!(s.bots.iter().all(|b| b.id != other));
+        assert!(s.sessions.iter().all(|x| x.bot != other));
+        assert_eq!(s.settings.wot_delete, None);
+        assert!(!s.settings.wot_delete_busy);
+    }
+
+    #[test]
+    fn a_refused_wot_delete_unbusies_and_shows_why() {
+        let mut s = demo_state();
+        let other = s.bots.iter().find(|b| !b.is_default).unwrap().id.clone();
+        settings_page::request_delete_wot(&mut s, &other);
+        s.settings.wot_delete_busy = true;
+        s.pending
+            .insert("rq9".into(), ("delete_bot".to_string(), other.clone()));
+        assert!(apply_message(
+            &mut s,
+            &serde_json::json!({ "type": "error", "req_id": "rq9", "code": "bad_request", "message": "busy" })
+        ));
+        assert!(!s.settings.wot_delete_busy);
+        assert!(s.settings.wot_delete_error.contains("busy"));
+        assert_eq!(s.settings.wot_delete.as_deref(), Some(other.as_str()));
+        assert!(s.bots.iter().any(|b| b.id == other), "still listed");
+    }
+
+    #[test]
+    fn settings_general_lists_wots_with_delete_disabled_for_the_default() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        let default: String = r
+            .state
+            .bots
+            .iter()
+            .find(|b| b.is_default)
+            .unwrap()
+            .id
+            .clone();
+        let other: String = r
+            .state
+            .bots
+            .iter()
+            .find(|b| !b.is_default)
+            .unwrap()
+            .id
+            .clone();
+        for id in [&default, &other] {
+            assert!(r.find(&format!("settings-wot-{id}-row")).is_some(), "{id}");
+            assert!(r.find(&format!("settings-wot-{id}-edit")).is_some(), "{id}");
+        }
+        assert!(r.find(&format!("settings-wot-{default}-default")).is_some());
+        assert!(
+            r.find(&format!("settings-wot-{default}-default-btn"))
+                .is_none()
+        );
+        assert!(
+            r.find(&format!("settings-wot-{other}-default-btn"))
+                .is_some()
+        );
+        // Delete is a real button on other wots, truly disabled on the default.
+        assert!(r.find(&format!("settings-wot-{other}-delete")).is_some());
+        r.update(|s, _| settings_page::request_delete_wot(s, &other));
+        for _ in 0..5 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("settings-wot-delete-panel").is_some());
+        assert!(r.find("settings-wot-delete-confirm").is_some());
     }
 
     #[test]
@@ -18628,6 +18824,71 @@ mod tests {
             "dot centred in the 20 px slot: dot centre {dot_x} vs face centre {face_x}"
         );
         assert!(r.find("avatar/gone-bot/20").is_none());
+    }
+
+    #[test]
+    fn chat_row_shows_activity_dot_only_while_its_turn_runs() {
+        let mut st = demo_state();
+        let id = st
+            .sessions
+            .iter()
+            .find(|x| x.kind.as_deref() == Some("chat"))
+            .map(|x| x.id.clone())
+            .expect("demo chat");
+        let key = format!("chat-activity/{id}");
+        let set = |st: &mut State, status: &str| {
+            st.sessions.iter_mut().find(|x| x.id == id).unwrap().status = status.into();
+        };
+        set(&mut st, "idle");
+        let mut r = Runtime::new(
+            st,
+            view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(poll);
+        r.frame(0.0);
+        assert!(r.find(&key).is_none(), "idle chat has no activity dot");
+        set(&mut r.state, "running");
+        r.frame(0.1);
+        assert!(r.find(&key).is_some(), "running chat shows the dot");
+    }
+
+    #[test]
+    fn chat_activity_animates_chat_row_not_wot_row() {
+        let mut st = demo_state();
+        st.sessions.clear();
+        let mk = |id: &str, kind: Option<&str>, status: &str| {
+            let mut x = Session::default();
+            x.id = id.into();
+            x.bot = "launch-bot".into();
+            x.kind = kind.map(Into::into);
+            x.status = status.into();
+            x
+        };
+        st.sessions.push(mk("c1", Some("chat"), "running"));
+        st.sessions
+            .push(mk("c2", Some("chat"), "awaiting_approval"));
+        let wot_status = |st: &mut State| {
+            ensure_bot_activity(st);
+            st.bot_activity_map["launch-bot"].activity.clone()
+        };
+        // Chat-only activity: wot row stays idle, chat row is active.
+        let mut sync_state = st;
+        sync_state.bot_activity_fp = 0;
+        assert_eq!(wot_status(&mut sync_state), None);
+        assert_eq!(sync_state.bot_activity_map["launch-bot"].expr, Expr::Idle);
+        assert_eq!(awaiting_approval_session(&sync_state, "launch-bot"), None);
+        assert_eq!(session_expr(&sync_state.sessions[0]), Expr::Thinking);
+        // A wot-session run animates the wot row.
+        sync_state.sessions.push(mk("w1", None, "running"));
+        assert!(matches!(
+            wot_status(&mut sync_state),
+            Some((BotActivity::Thinking, _))
+        ));
     }
 
     #[test]

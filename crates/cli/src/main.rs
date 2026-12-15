@@ -11,8 +11,10 @@ mod prompt;
 mod run;
 mod secret;
 mod sessions;
+mod setup;
 mod skills;
 mod web;
+mod wots;
 
 use std::process::ExitCode;
 
@@ -31,6 +33,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// First-run wizard: sign in, name your default wot, optional model and preferences
+    #[command(alias = "onboard")]
+    Setup,
     /// Sign in: store and verify your OpenCode Go API key
     Login(auth::LoginArgs),
     /// Remove the stored API key
@@ -67,6 +72,8 @@ enum Cmd {
     Web(web::WebArgs),
     /// Start a quick chat with the default wot (or --bot): a new session, a scratch directory
     Chat(chat::ChatArgs),
+    /// List wots, or delete one (list, rm)
+    Wots(wots::WotsArgs),
     /// Choose the wot quick chats open with
     DefaultBot(chat::DefaultBotArgs),
     /// Choose the model backend: api (OpenCode Go key) or an installed agent (claude-code, opencode, omp); `wot provider list` discovers them
@@ -82,7 +89,15 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    if matches!(cli.cmd, Cmd::Chat(_) | Cmd::Run(_) | Cmd::Web(_)) {
+        // Fresh install on a terminal: offer the wizard first (never when scripted).
+        if let Err(e) = setup::offer().await {
+            eprintln!("{} {e:#}", ui::red("error:"));
+            return ExitCode::FAILURE;
+        }
+    }
     let result = match cli.cmd {
+        Cmd::Setup => setup::setup().await.map(|_| ExitCode::SUCCESS),
         Cmd::Login(a) => auth::login(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Logout => auth::logout().map(|_| ExitCode::SUCCESS),
         Cmd::Status => auth::status().await.map(|_| ExitCode::SUCCESS),
@@ -101,6 +116,7 @@ async fn main() -> ExitCode {
         Cmd::Skills(a) => skills::skills(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Web(a) => web::web(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Chat(a) => chat::chat(a).await,
+        Cmd::Wots(a) => wots::wots(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::DefaultBot(a) => chat::default_bot(a).map(|_| ExitCode::SUCCESS),
         Cmd::Provider(a) => auth::provider(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Run(a) => run::run(a).await,

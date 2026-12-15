@@ -541,6 +541,17 @@ impl WotsProvider for WotsHandle {
             BotError::Io(e) => format!("could not create @{name}: {e}"),
         })
     }
+
+    fn delete(&self, caller: &str, name: &str) -> Result<(), String> {
+        let Some(d) = self.0.upgrade() else {
+            return Err("wot deletion is not available here".into());
+        };
+        // Re-checked live: only the current default wot manages wots.
+        if caller != d.default_bot() {
+            return Err("only the default wot can delete wots".into());
+        }
+        d.delete_bot(name).map(|_| ()).map_err(|e| e.message)
+    }
 }
 
 impl Daemon {
@@ -908,6 +919,7 @@ impl Daemon {
                 self.bots.create(&name, &agents_md)?;
                 Ok(Reply::Ack)
             }
+            Op::DeleteBot { bot } => self.delete_bot(&bot.0),
             Op::UpdateBot { bot, agents_md } => {
                 self.bots.update(&bot.0, &agents_md)?;
                 Ok(Reply::Ack)
@@ -2130,6 +2142,94 @@ impl Daemon {
         }
     }
 
+    /// Delete a wot (`Op::DeleteBot`, and the default wot's `wots delete`
+    /// action). Refuses the default wot and any wot with a live session.
+    /// The persona directory goes first (that is what makes the wot stop
+    /// existing); the rest is cleaned up and any failure reported, so a
+    /// retry finishes the job. Shared memory/skills and vault secrets stay.
+    pub(crate) fn delete_bot(&self, bot: &str) -> Result<Reply, OpError> {
+        let id = BotId(bot.to_owned());
+        self.require_bot(&id)?;
+        if bot == self.default_bot() {
+            return Err(OpError::new(
+                ErrorCode::BadRequest,
+                "the default wot cannot be deleted; make another wot the default first",
+            ));
+        }
+        let store = self.journal.store();
+        let busy = {
+            let running = self.running.lock().expect("running map poisoned");
+            store.list_sessions_for(&id, None, 500)?.iter().any(|s| {
+                !matches!(s.status, SessionStatus::Idle | SessionStatus::Paused)
+                    || running.contains_key(&s.id)
+            })
+        };
+        if busy {
+            return Err(OpError::new(
+                ErrorCode::BadRequest,
+                format!("@{bot} is busy; stop its running sessions before deleting it"),
+            ));
+        }
+        let mut errors: Vec<String> = Vec::new();
+        let root = self
+            .bots
+            .root()
+            .canonicalize()
+            .map_err(|e| OpError::new(ErrorCode::Internal, format!("wots directory: {e}")))?;
+        if let Err(e) = remove_tree_no_follow(&self.bots.dir(bot), &root) {
+            return Err(OpError::new(
+                ErrorCode::Internal,
+                format!("could not delete @{bot}: {e}"),
+            ));
+        }
+        match store.delete_bot_data(&id) {
+            Ok(chats) => {
+                for ws in chats {
+                    self.remove_chat_dir(Some(&ws));
+                }
+            }
+            Err(e) => errors.push(e.to_string()),
+        }
+        if let Err(e) = self.memory.delete_bot(bot) {
+            errors.push(e.to_string());
+        }
+        if let Err(e) = self.jobs.delete_bot(bot) {
+            errors.push(e.to_string());
+        }
+        self.mcp.forget(bot);
+        let mcp_file = self.mcp.layout().wot_path(bot);
+        if let Err(e) = std::fs::remove_file(&mcp_file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            errors.push(format!("{}: {e}", mcp_file.display()));
+        }
+        self.reviewing
+            .lock()
+            .expect("reviewing poisoned")
+            .remove(bot);
+        self.dreaming.lock().expect("dreaming poisoned").remove(bot);
+        self.last_dream
+            .lock()
+            .expect("last_dream poisoned")
+            .remove(bot);
+        self.last_tidy
+            .lock()
+            .expect("last_tidy poisoned")
+            .remove(bot);
+        tracing::warn!(bot, "deleted wot");
+        if errors.is_empty() {
+            Ok(Reply::Ack)
+        } else {
+            Err(OpError::new(
+                ErrorCode::Internal,
+                format!(
+                    "@{bot} was deleted but cleanup had errors: {}",
+                    errors.join("; ")
+                ),
+            ))
+        }
+    }
+
     fn delete_chat(&self, session: &SessionId) -> Result<Reply, OpError> {
         let store = self.journal.store();
         store.session_info(session)?; // NotFound early
@@ -2282,6 +2382,15 @@ impl Daemon {
             && let Err(e) = store.set_default_bot(None)
         {
             tracing::warn!(error = %e, "wipe: could not clear the stale default wot setting");
+        }
+
+        // Back to first-run: clients show onboarding again (the kept API key
+        // would otherwise mark the install as already set up).
+        if let Some(store) = self.settings_store.get() {
+            collect(
+                store.set_onboarded(false).map_err(|e| e.to_string()),
+                &mut errors,
+            );
         }
 
         tracing::warn!("wipe_all_data: deleted all bots, sessions and data (debug reset)");
@@ -2446,6 +2555,7 @@ impl Daemon {
         cfg.wots = Some(wot_core::tools::wots::WotsCtx {
             provider: Arc::new(WotsHandle(self.me.clone())),
             bot: bot.0.clone(),
+            is_default: bot.0 == self.default_bot(),
         });
         cfg.vault = Some(wot_core::vault::VaultCtx {
             vault: self.vault.clone(),
@@ -2940,9 +3050,22 @@ impl Daemon {
             .filter(|n| *n != bot.0)
             .map(|n| format!("@{n}"))
             .collect();
-        let create_hint = "If the user asks you to create a new wot, use \
+        // Frozen with the rest of the prompt at session start: only the
+        // default wot manages wots; everyone else is told whom to ask.
+        let default = self.default_bot();
+        let create_hint = if default == bot.0 {
+            "If the user asks you to create a new wot, use \
             `wots{action:\"create\", name, description}` — the user approves it with a card first \
-            (in yolo mode it runs without asking).";
+            (in yolo mode it runs without asking). To delete another wot, use \
+            `wots{action:\"delete\", name}` — only when the user asks; they approve every delete \
+            with a card, in any mode."
+                .to_owned()
+        } else {
+            format!(
+                "Managing wots (creating or deleting them) can only be done by the default wot, \
+                 @{default}. If the user asks you to, don't try: tell them to ask @{default}."
+            )
+        };
         if !others.is_empty() {
             body.push_str(&format!(
                 "\n\n# Other wots\n\nYou work alongside other wots, like teammates: {}.\n\
