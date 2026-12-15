@@ -1247,7 +1247,7 @@ fn blink_anim(delay: f64) -> Sequence {
 /// plain static faces — identical shape/eyes, no loops — so an idle
 /// app can sleep instead of waking at 30fps forever.
 fn avatar_animated(size: f32, running: bool, expr: Expr) -> bool {
-    size >= 28.0 && (running || expr != Expr::Idle)
+    size >= 20.0 && (running || expr != Expr::Idle)
 }
 
 /// A bot face: one filled shape + two pill eyes (the identity constant).
@@ -1711,6 +1711,13 @@ fn bot_activity_fingerprint(s: &State) -> u64 {
 /// last build. Grouping is one O(S) pass; per-bot derivation then runs
 /// exactly as the old per-view code did, but once per change, not per
 /// view per bot.
+/// Whether a session feeds its wot's roster row (status, activity,
+/// expression). Quick chats animate only on their own Chats row, so the
+/// Wots section ignores them (running, approval and error alike).
+fn feeds_wot_row(ses: &Session) -> bool {
+    ses.kind.as_deref() != Some("chat")
+}
+
 fn ensure_bot_activity(s: &mut State) {
     let fp = bot_activity_fingerprint(s);
     if fp == s.bot_activity_fp && !s.bot_activity_map.is_empty() {
@@ -1720,7 +1727,7 @@ fn ensure_bot_activity(s: &mut State) {
         return;
     }
     let mut grouped: HashMap<String, Vec<&Session>> = HashMap::new();
-    for ses in &s.sessions {
+    for ses in s.sessions.iter().filter(|x| feeds_wot_row(x)) {
         grouped.entry(ses.bot.clone()).or_default().push(ses);
     }
     let mut map: HashMap<String, BotPrecomp> = HashMap::new();
@@ -3611,6 +3618,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
             },
         };
         let (r, st) = match ses.status.as_str() {
+            _ if !feeds_wot_row(ses) => (0, "idle"),
             "awaiting_approval" => (3, "awaiting_approval"),
             "paused" => (2, "paused"),
             "running" => (1, "running"),
@@ -5129,6 +5137,7 @@ fn awaiting_approval_session(s: &State, bot_id: &str) -> Option<String> {
         .filter(|x| {
             x.bot == bot_id
                 && !matches!(x.kind.as_deref(), Some("sub" | "job"))
+                && feeds_wot_row(x)
                 && session_needs_approval(x)
         })
         .max_by(|a, b| {
@@ -8096,28 +8105,16 @@ fn hairline_el(key: &str, colour: &str) -> El {
     el().key(key.to_string()).w_full().h(1.0).fill(c(colour))
 }
 
-/// Small pulsing dot marking a running turn (sidebar rows). Loops only
-/// while mounted; callers mount it only for running sessions.
-fn activity_dot(key: &str, hex: &str) -> El {
-    el().key(key.to_string())
-        .size(7.0, 7.0)
-        .ml(8.0)
-        .radius(3.5)
-        .fill(c(hex))
-        .shrink()
-        .looping(LoopSpec::opacity(1.2, 0.0, 0.3, 1.0).fps(30.0))
-}
-
 /// Three staggered dots after the thinking verb (in-chat "working").
-fn working_dots() -> El {
+fn working_dots(hex: &str) -> El {
     let mut r = row().key("think-dots").gap(3.0).center_y().shrink();
     for i in 0..3 {
         r = r.child(
             el().key(format!("think-dot/{i}"))
                 .size(4.0, 4.0)
                 .radius(2.0)
-                .fill(c(TEXT3))
-                .looping(LoopSpec::opacity(1.2, i as f64 * 0.2, 0.25, 1.0).fps(30.0)),
+                .fill(c(hex))
+                .looping(LoopSpec::opacity(1.2, i as f64 * 0.2, 0.45, 1.0).fps(30.0)),
         );
     }
     r
@@ -8147,7 +8144,7 @@ fn thinking_row(verb: &str) -> El {
                 .color(c(TEXT3))
                 .transition(Transition::opacity().springs(motion::pair::SNAP)),
         )
-        .child(working_dots())
+        .child(working_dots(TEXT3))
 }
 
 fn status_dot(status: &str) -> El {
@@ -9720,8 +9717,11 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
     let (activity, expr, settle_gen) = match s.bot_activity_map.get(&bot.id) {
         Some(p) => (p.activity.clone(), p.expr, p.settle_gen),
         None => {
-            let bot_sessions: Vec<&Session> =
-                s.sessions.iter().filter(|x| x.bot == bot.id).collect();
+            let bot_sessions: Vec<&Session> = s
+                .sessions
+                .iter()
+                .filter(|x| x.bot == bot.id && feeds_wot_row(x))
+                .collect();
             (
                 bot_activity(&bot.status, &bot_sessions),
                 activity_expr(&bot.status, &bot_sessions),
@@ -13375,7 +13375,13 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
     let leading = match s.bot(&chat.bot) {
         Some(bot) => {
             let roster_idx = s.bot_idx(&bot.id);
-            avatar(bot, 20.0, roster_idx, chat.status == "running")
+            let running = chat.status == "running";
+            let expr = if running {
+                session_expr(chat)
+            } else {
+                Expr::Idle
+            };
+            avatar_with(bot, 20.0, roster_idx, running, expr, 0)
         }
         None => el().size(20.0, 20.0).center().shrink().child(
             el().key("chat-dot")
@@ -13425,34 +13431,48 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
     // slot is absorbed by right padding only, never by the
     // icon-to-label gap.
     let inner_gap = 8.0;
-    r = r
-        .child(leading)
-        .child(
-            text(title)
+    r = r.child(leading).child(
+        text(title)
+            .ml(inner_gap)
+            .font(body(13.0, if selected { 600.0 } else { 500.0 }))
+            .color(if selected { c(TEXT) } else { c(TEXT2) })
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
+    );
+    // Activity: while THIS chat's turn runs (session status, not the
+    // wot's roster status) the `@wot` tag becomes an accent "Working"
+    // with pulsing dots; the tag returns when idle. Mounted only then, so
+    // the loops (and frames) exist only while work does.
+    if chat.status == "running" {
+        let hex = s
+            .bot(&chat.bot)
+            .map(|b| ACCENTS[b.accent % ACCENTS.len()].0)
+            .unwrap_or(TEXT);
+        r = r.child(
+            row()
+                .key(format!("chat-activity/{}", chat.id))
                 .ml(inner_gap)
-                .font(body(13.0, if selected { 600.0 } else { 500.0 }))
-                .color(if selected { c(TEXT) } else { c(TEXT2) })
-                .grow(1.0)
+                .gap(4.0)
+                .center_y()
                 .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(
+                .child(
+                    text("Working".to_string())
+                        .font(body(13.0, 500.0))
+                        .color(c(hex))
+                        .shrink(),
+                )
+                .child(working_dots(hex)),
+        );
+    } else {
+        r = r.child(
             text(tag)
                 .ml(inner_gap)
                 .font(body(13.0, 400.0))
                 .color(c(TEXT3))
                 .shrink(),
         );
-    // Activity: a pulsing dot in the wot's accent while THIS chat's turn
-    // runs (session status, not the wot's roster status). Mounted only
-    // then, so the loop (and its frames) exist only while work does.
-    if chat.status == "running" {
-        let hex = s
-            .bot(&chat.bot)
-            .map(|b| ACCENTS[b.accent % ACCENTS.len()].0)
-            .unwrap_or(TEXT);
-        r = r.child(activity_dot(&format!("chat-activity/{}", chat.id), hex));
     }
     if selected {
         // Two-step delete (SB-B2), deferred (SB-C2): first press
@@ -14933,6 +14953,14 @@ fn main() {
                 if let Some(x) = s.cur_mut() {
                     x.approvals.clear();
                     x.status = "running".into();
+                }
+            }),
+            // A background quick chat mid-turn: its sidebar row pulses.
+            ("chat-running", |s: &mut State| {
+                for x in s.sessions.iter_mut() {
+                    if x.kind.as_deref() == Some("chat") {
+                        x.status = "running".into();
+                    }
                 }
             }),
             ("editing", |s: &mut State| {
@@ -18038,6 +18066,40 @@ mod tests {
         set(&mut r.state, "running");
         r.frame(0.1);
         assert!(r.find(&key).is_some(), "running chat shows the dot");
+    }
+
+    #[test]
+    fn chat_activity_animates_chat_row_not_wot_row() {
+        let mut st = demo_state();
+        st.sessions.clear();
+        let mk = |id: &str, kind: Option<&str>, status: &str| {
+            let mut x = Session::default();
+            x.id = id.into();
+            x.bot = "launch-bot".into();
+            x.kind = kind.map(Into::into);
+            x.status = status.into();
+            x
+        };
+        st.sessions.push(mk("c1", Some("chat"), "running"));
+        st.sessions
+            .push(mk("c2", Some("chat"), "awaiting_approval"));
+        let wot_status = |st: &mut State| {
+            ensure_bot_activity(st);
+            st.bot_activity_map["launch-bot"].activity.clone()
+        };
+        // Chat-only activity: wot row stays idle, chat row is active.
+        let mut sync_state = st;
+        sync_state.bot_activity_fp = 0;
+        assert_eq!(wot_status(&mut sync_state), None);
+        assert_eq!(sync_state.bot_activity_map["launch-bot"].expr, Expr::Idle);
+        assert_eq!(awaiting_approval_session(&sync_state, "launch-bot"), None);
+        assert_eq!(session_expr(&sync_state.sessions[0]), Expr::Thinking);
+        // A wot-session run animates the wot row.
+        sync_state.sessions.push(mk("w1", None, "running"));
+        assert!(matches!(
+            wot_status(&mut sync_state),
+            Some((BotActivity::Thinking, _))
+        ));
     }
 
     #[test]
