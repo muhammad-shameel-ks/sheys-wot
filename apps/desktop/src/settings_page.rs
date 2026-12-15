@@ -1062,19 +1062,19 @@ fn chevron_icon(key: &str, open: bool, colour: &str) -> El {
         .motion(motion::SNAP)
         .child(
             el().key(format!("{key}/arm-l"))
-                .absolute(0.0, 5.0)
-                .size(9.0, 2.0)
+                .absolute(1.88, 6.88)
+                .size(8.0, 2.0)
                 .radius(1.0)
                 .fill(c(colour))
-                .rotate(0.785),
+                .rotate(std::f32::consts::FRAC_PI_4),
         )
         .child(
             el().key(format!("{key}/arm-r"))
-                .absolute(7.0, 5.0)
-                .size(9.0, 2.0)
+                .absolute(6.12, 6.88)
+                .size(8.0, 2.0)
                 .radius(1.0)
                 .fill(c(colour))
-                .rotate(-0.785),
+                .rotate(-std::f32::consts::FRAC_PI_4),
         )
 }
 
@@ -1355,7 +1355,7 @@ fn segmented(key: &str, options: &[(&str, &str, bool)], setter: fn(&mut State, &
 /// Neutral switch: ON track `super::SWITCH_ON_TRACK` (+hover), OFF
 /// `SURFACE2`, white thumb both states, MORPH absolute-x thumb slide.
 fn switch(key: &str, label: &str, on: bool, setter: fn(&mut State, bool)) -> El {
-    let mut track = el()
+    let track = el()
         .key(key.to_string())
         .role("button")
         .label(format!("{label}, {}", if on { "on" } else { "off" }))
@@ -1374,15 +1374,6 @@ fn switch(key: &str, label: &str, on: bool, setter: fn(&mut State, bool)) -> El 
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::MORPH)
         .on_press(move |st: &mut State| setter(st, !on));
-    if on {
-        track = track.child(
-            el().key(format!("{key}/rim"))
-                .absolute(6.0, 1.0)
-                .size(34.0, 1.0)
-                .radius(0.5)
-                .fill(c(TEXT2)),
-        );
-    }
     track.child(
         el().key(format!("{key}/thumb"))
             .absolute(if on { 23.0 } else { 3.0 }, 3.0)
