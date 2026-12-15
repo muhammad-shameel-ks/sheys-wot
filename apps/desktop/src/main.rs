@@ -8503,8 +8503,20 @@ fn tool_group_view(s: &State, ses: &Session, start: usize, end: usize, accent_he
         group = group.child(summary);
     }
     if show_steps {
-        for idx in start..end {
-            group = group.child(tool_step_view(s, ses, &ses.items[idx], idx, accent_hex));
+        if n >= 2 {
+            let mut steps = col()
+                .key(format!("tool-group-steps/{first_key}"))
+                .w_full()
+                .pl(24.0)
+                .gap(4.0);
+            for idx in start..end {
+                steps = steps.child(tool_step_view(s, ses, &ses.items[idx], idx, accent_hex));
+            }
+            group = group.child(steps);
+        } else {
+            for idx in start..end {
+                group = group.child(tool_step_view(s, ses, &ses.items[idx], idx, accent_hex));
+            }
         }
     }
     row()
@@ -9711,16 +9723,21 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         settle_gen,
     ));
     let preview = match &activity {
-        Some((_, Some(verb))) => text(verb.clone())
-            .key(format!("bot-activity/{verb}"))
-            .font(body(13.0, 400.0))
-            .color(c(TEXT3))
-            .truncate(),
-        _ => text(bot.preview.clone())
-            .key("bot-preview")
-            .font(body(13.0, 400.0))
-            .color(c(TEXT3))
-            .truncate(),
+        Some((_, Some(verb))) => Some(
+            text(verb.clone())
+                .key(format!("bot-activity/{verb}"))
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .truncate(),
+        ),
+        _ if !bot.preview.trim().is_empty() => Some(
+            text(bot.preview.clone())
+                .key("bot-preview")
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .truncate(),
+        ),
+        _ => None,
     };
     let dot_fill = match activity {
         Some((kind, _)) => activity_dot_fill(kind, accent_hex),
@@ -9733,24 +9750,17 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         .fill(dot_fill)
         .ml(8.0)
         .shrink();
-    row_el
-        .child(face)
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .ml(10.0)
-                .child(
-                    text(pretty)
-                        .key("bot-name")
-                        .font(body(14.0, 600.0))
-                        .color(c(TEXT))
-                        .truncate(),
-                )
-                .child(preview),
-        )
-        .child(trailing)
+    let mut name_col = col().grow(1.0).shrink().min_w(0.0).ml(10.0).child(
+        text(pretty)
+            .key("bot-name")
+            .font(body(14.0, 600.0))
+            .color(c(TEXT))
+            .truncate(),
+    );
+    if let Some(p) = preview {
+        name_col = name_col.child(p);
+    }
+    row_el.child(face).child(name_col).child(trailing)
 }
 
 fn mini_pill(key: &str, label: &str, accent: bool, on_press: impl Fn(&mut State) + 'static) -> El {
@@ -10202,19 +10212,19 @@ fn centre_chevron(key: &str, open: bool) -> El {
         .motion(motion::SNAP)
         .child(
             el().key(format!("{key}/arm-l"))
-                .absolute(0.0, 5.0)
-                .size(9.0, 2.0)
+                .absolute(1.88, 6.88)
+                .size(8.0, 2.0)
                 .radius(1.0)
                 .fill(c(TEXT3))
-                .rotate(0.785),
+                .rotate(std::f32::consts::FRAC_PI_4),
         )
         .child(
             el().key(format!("{key}/arm-r"))
-                .absolute(7.0, 5.0)
-                .size(9.0, 2.0)
+                .absolute(6.12, 6.88)
+                .size(8.0, 2.0)
                 .radius(1.0)
                 .fill(c(TEXT3))
-                .rotate(-0.785),
+                .rotate(-std::f32::consts::FRAC_PI_4),
         )
 }
 
@@ -14802,7 +14812,18 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             )
             .child(jobs_page::rail_panel(s));
     }
-    if s.wot_admin.open {
+    let modal = if s.wot_admin.open {
+        Some(wot_admin::modal_view(s))
+    } else if s.page == Page::Mcp && (s.mcp.show_form || s.mcp.editing.is_some()) {
+        Some(mcp_page::modal_view(s))
+    } else if s.page == Page::Jobs && s.jobs.show_create {
+        Some(jobs_page::modal_view(s))
+    } else if s.page == Page::Secrets && s.secrets_admin.show_form {
+        Some(secrets_page::modal_view(s))
+    } else {
+        None
+    };
+    if let Some(modal_card) = modal {
         root = root.child(
             el().key("modal-overlay")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -14810,7 +14831,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .h_full()
                 .fill(c("#000000b3"))
                 .center()
-                .child(wot_admin::modal_view(s)),
+                .child(modal_card),
         );
     }
     root

@@ -35,6 +35,13 @@ pub struct McpState {
     pub callback_url: TextEdit,
     /// Live table filter (toolbar search field).
     pub query: TextEdit,
+    /// Optional status filter (`None` = all, or `"connected"`,
+    /// `"needs_auth"`, `"off"`, `"failed"`).
+    pub filter_status: Option<String>,
+    /// Optional scope filter (`None` = all, or `"wot"`, `"global"`).
+    pub filter_scope: Option<String>,
+    /// Whether the add/edit server drawer card is open.
+    pub show_form: bool,
     /// `(scope, name)` of the server loaded into the add form for
     /// editing, if any. The daemon's `set_mcp` is an add-or-replace
     /// upsert by (scope, name), so editing needs no new op: same
@@ -60,6 +67,9 @@ impl Default for McpState {
             form_oauth: false,
             callback_url: TextEdit::new(""),
             query: TextEdit::new(""),
+            filter_status: None,
+            filter_scope: None,
+            show_form: false,
             editing: None,
         }
     }
@@ -193,6 +203,7 @@ fn start_edit(s: &mut State, name: &str, scope: &str, target: &str, oauth: bool)
     s.mcp.form_args = TextEdit::new(&args_text);
     s.mcp.form_global = scope == "global";
     s.mcp.form_oauth = oauth;
+    s.mcp.show_form = true;
     s.mcp.editing = Some((scope.to_string(), name.to_string()));
     s.mcp.status = format!("Editing {name} — change the target or scope, then save.");
     s.mcp.status_error = false;
@@ -254,6 +265,7 @@ fn add_server(s: &mut State) {
         }),
     );
     reset_form_texts(s);
+    s.mcp.show_form = false;
     s.mcp.status = if editing.is_some() {
         s.mcp.editing = None;
         format!("Updated {name}.")
@@ -372,10 +384,34 @@ fn mcp_visible_indices(servers: &[McpServer], query: &str) -> Vec<usize> {
     prefix
 }
 
+/// Apply search query plus optional status and scope filters.
+fn mcp_filtered_indices(
+    servers: &[McpServer],
+    query: &str,
+    status_filter: Option<&str>,
+    scope_filter: Option<&str>,
+) -> Vec<usize> {
+    mcp_visible_indices(servers, query)
+        .into_iter()
+        .filter(|&i| {
+            let srv = &servers[i];
+            let status_ok = status_filter.is_none_or(|f| srv.status == f);
+            let scope_ok = scope_filter.is_none_or(|f| srv.scope == f);
+            status_ok && scope_ok
+        })
+        .collect()
+}
+
+const COL_NAME_W: f32 = 148.0;
+const COL_SCOPE_W: f32 = 92.0;
+const COL_STATUS_W: f32 = 112.0;
+const COL_TOOLS_W: f32 = 84.0;
+const COL_ACTIONS_W: f32 = 250.0;
+
 fn th_label(key: &str, label: &str) -> El {
     text(label.to_string())
         .key(key.to_string())
-        .font(body(13.0, 500.0))
+        .font(body(12.5, 500.0))
         .color(c(TEXT3))
         .shrink()
 }
@@ -384,26 +420,54 @@ fn table_header() -> El {
     row()
         .key("mcp-table-head")
         .w_full()
-        .h(36.0)
-        .px(12.0)
-        .gap(8.0)
+        .h(38.0)
+        .px(14.0)
+        .gap(10.0)
         .center_y()
         .child(
-            th_label("mcp-th-name", "Name")
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
+            row()
+                .w(COL_NAME_W)
+                .shrink()
+                .center_y()
+                .child(th_label("mcp-th-name", "Name").truncate()),
         )
-        .child(th_label("mcp-th-scope", "Scope"))
-        .child(th_label("mcp-th-status", "Status"))
-        .child(th_label("mcp-th-tools", "Tools"))
         .child(
-            th_label("mcp-th-target", "Target")
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
+            row()
+                .w(COL_SCOPE_W)
+                .shrink()
+                .center_y()
+                .child(th_label("mcp-th-scope", "Scope")),
         )
-        .child(th_label("mcp-th-actions", "Actions"))
+        .child(
+            row()
+                .w(COL_STATUS_W)
+                .shrink()
+                .center_y()
+                .child(th_label("mcp-th-status", "Status")),
+        )
+        .child(
+            row()
+                .w(COL_TOOLS_W)
+                .shrink()
+                .center_y()
+                .child(th_label("mcp-th-tools", "Tools")),
+        )
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .child(th_label("mcp-th-target", "Target").truncate()),
+        )
+        .child(
+            row()
+                .w(COL_ACTIONS_W)
+                .shrink()
+                .justify_end()
+                .center_y()
+                .child(th_label("mcp-th-actions", "Actions")),
+        )
 }
 
 fn server_row(s: &State, srv: &McpServer, idx: usize) -> El {
@@ -423,28 +487,41 @@ fn server_row(s: &State, srv: &McpServer, idx: usize) -> El {
     let mut head = row()
         .key(format!("mcp-server-head/{}", srv.name))
         .w_full()
-        .min_h(44.0)
-        .px(12.0)
-        .gap(8.0)
+        .min_h(48.0)
+        .px(14.0)
+        .py(6.0)
+        .gap(10.0)
         .center_y()
         .child(
-            text(srv.name.clone())
-                .key(format!("mcp-server-name/{}", srv.name))
-                .font(body(14.5, 600.0))
-                .color(c(TEXT))
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
+            row().w(COL_NAME_W).shrink().center_y().child(
+                text(srv.name.clone())
+                    .key(format!("mcp-server-name/{}", srv.name))
+                    .font(body(14.0, 600.0))
+                    .color(c(TEXT))
+                    .min_w(0.0)
+                    .truncate(),
+            ),
         )
-        .child(scope_pill(srv))
-        .child(status_pill(srv));
-    if srv.tools.is_empty() {
-        head = head.child(count_text);
+        .child(
+            row()
+                .w(COL_SCOPE_W)
+                .shrink()
+                .center_y()
+                .child(scope_pill(srv)),
+        )
+        .child(
+            row()
+                .w(COL_STATUS_W)
+                .shrink()
+                .center_y()
+                .child(status_pill(srv)),
+        );
+    let tools_cell = if srv.tools.is_empty() {
+        row().w(COL_TOOLS_W).shrink().center_y().child(count_text)
     } else {
         let toggle_name = srv.name.clone();
         let chevron_key = format!("mcp-tools-chevron/{toggle_name}");
-        head = head.child(
+        row().w(COL_TOOLS_W).shrink().center_y().child(
             row()
                 .key(format!("mcp-tools-toggle/{toggle_name}"))
                 .role("button")
@@ -460,24 +537,28 @@ fn server_row(s: &State, srv: &McpServer, idx: usize) -> El {
                 })
                 .child(count_text)
                 .child(centre_chevron(&chevron_key, expanded)),
-        );
-    }
+        )
+    };
+    head = head.child(tools_cell);
     head = head.child(
-        text(srv.target.clone())
-            .key(format!("mcp-server-target/{}", srv.name))
-            .font(body(12.0, 400.0).mono())
-            .color(c(TEXT3))
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .truncate(),
+        row().grow(1.0).shrink().min_w(0.0).center_y().child(
+            text(srv.target.clone())
+                .key(format!("mcp-server-target/{}", srv.name))
+                .font(body(12.0, 400.0).mono())
+                .color(c(TEXT3))
+                .min_w(0.0)
+                .truncate(),
+        ),
     );
 
     let mut actions = row()
         .key(format!("mcp-actions/{}", srv.name))
+        .w(COL_ACTIONS_W)
+        .shrink()
+        .flex_wrap()
+        .justify_end()
         .gap(6.0)
-        .center_y()
-        .shrink();
+        .center_y();
 
     // Edit loads the server into the add form below; saving reuses
     // the daemon's `set_mcp` upsert (remove + set on a scope change).
@@ -506,9 +587,8 @@ fn server_row(s: &State, srv: &McpServer, idx: usize) -> El {
                 .press_scale(0.96)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
-                .on_press(move |st: &mut State, tx: &mut Tx| {
+                .on_press(move |st: &mut State| {
                     start_edit(st, &edit_name, &edit_scope, &edit_target, edit_oauth);
-                    tx.scroll_key_to("mcp-add", 16.0);
                 })
                 .child(text("Edit".to_string()).font(body(13.0, 600.0)).color(fg))
                 .transition(enter_snap())
@@ -800,7 +880,7 @@ fn server_row(s: &State, srv: &McpServer, idx: usize) -> El {
     row_col
 }
 
-fn add_card(s: &State) -> El {
+pub fn modal_view(s: &State) -> El {
     let editing_name = s.mcp.editing.as_ref().map(|(_, n)| n.clone());
     let name_field = text_input(&s.mcp.form_name, body(13.5, 400.0))
         .key("mcp-form-name")
@@ -912,7 +992,26 @@ fn add_card(s: &State) -> El {
     } else {
         "Add server"
     };
-    let mut add_row = row()
+    let cancel_key = if editing_name.is_some() {
+        "mcp-edit-cancel"
+    } else {
+        "mcp-form-cancel"
+    };
+    let cancel_btn = pill_button(
+        cancel_key.into(),
+        "Cancel".into(),
+        false,
+        |st: &mut State| {
+            st.mcp.editing = None;
+            st.mcp.show_form = false;
+            reset_form_texts(st);
+            st.mcp.form_global = false;
+            st.mcp.form_oauth = false;
+            st.mcp.status.clear();
+            st.mcp.status_error = false;
+        },
+    );
+    let add_row = row()
         .key("mcp-add-row")
         .w_full()
         .gap(8.0)
@@ -923,39 +1022,35 @@ fn add_card(s: &State) -> El {
             true,
             |st: &mut State| add_server(st),
         ));
-    if editing_name.is_some() {
-        add_row = add_row.child(pill_button(
-            "mcp-edit-cancel".into(),
-            "Cancel".into(),
-            false,
-            |st: &mut State| {
-                st.mcp.editing = None;
-                reset_form_texts(st);
-                st.mcp.form_global = false;
-                st.mcp.form_oauth = false;
-                st.mcp.status.clear();
-                st.mcp.status_error = false;
-            },
-        ));
-    }
 
     col()
         .key("mcp-add")
-        .w_full()
-        .radius(18.0)
-        .fill(c(SURFACE))
+        .w(560.0)
+        .max_w(560.0)
+        .radius(20.0)
+        .fill(c("#171717"))
         .border(1.0, c(BORDER2))
-        .px(18.0)
-        .py(14.0)
-        .gap(10.0)
-        .transition(enter_snap())
+        .px(22.0)
+        .py(20.0)
+        .gap(8.0)
+        .shadow(12.0, 40.0, c("#00000088"))
+        .motion(motion::MORPH)
+        .transition(enter_card())
         .enter_in_instant()
-        .enter_delay(0.12)
         .child(
-            text(title_text)
-                .key("mcp-add-title")
-                .font(body(15.0, 600.0))
-                .color(c(TEXT)),
+            row()
+                .key("mcp-add-head")
+                .w_full()
+                .center_y()
+                .child(
+                    text(title_text)
+                        .key("mcp-add-title")
+                        .font(body(15.0, 600.0))
+                        .color(c(TEXT))
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(cancel_btn),
         )
         .child(field_label("mcp-form-name-label", "Name"))
         .child(name_el)
@@ -1125,7 +1220,7 @@ pub fn view(s: &State) -> El {
         ))
         .child(pill_button(
             "mcp-restart".into(),
-            "Restart servers".into(),
+            "Restart".into(),
             false,
             |st: &mut State| {
                 let bot = st.mcp.loaded_bot.clone();
@@ -1136,8 +1231,93 @@ pub fn view(s: &State) -> El {
                 st.mcp.status = "Restarting servers…".into();
                 st.mcp.status_error = false;
             },
+        ))
+        .child(pill_button(
+            "mcp-open-add".into(),
+            if s.mcp.show_form && s.mcp.editing.is_none() {
+                "Close"
+            } else {
+                "+ Add server"
+            }
+            .into(),
+            !(s.mcp.show_form && s.mcp.editing.is_none()),
+            |st: &mut State| {
+                if st.mcp.show_form && st.mcp.editing.is_none() {
+                    st.mcp.show_form = false;
+                } else {
+                    st.mcp.editing = None;
+                    reset_form_texts(st);
+                    st.mcp.form_global = false;
+                    st.mcp.form_oauth = false;
+                    st.mcp.show_form = true;
+                }
+            },
         ));
     root = root.child(toolbar);
+
+    let mut filters = row()
+        .key("mcp-filters")
+        .w_full()
+        .flex_wrap()
+        .gap(6.0)
+        .center_y()
+        .transition(enter_snap())
+        .enter_in_instant()
+        .enter_delay(0.035)
+        .child(mini_pill(
+            "mcp-filter-all",
+            "All",
+            s.mcp.filter_status.is_none() && s.mcp.filter_scope.is_none(),
+            |st: &mut State| {
+                st.mcp.filter_status = None;
+                st.mcp.filter_scope = None;
+            },
+        ));
+    for (status_val, label) in [
+        ("connected", "Connected"),
+        ("needs_auth", "Needs sign-in"),
+        ("off", "Off"),
+        ("failed", "Failed"),
+    ] {
+        let active = s.mcp.filter_status.as_deref() == Some(status_val);
+        let val = status_val.to_string();
+        filters = filters.child(mini_pill(
+            &format!("mcp-filter-status-{status_val}"),
+            label,
+            active,
+            move |st: &mut State| {
+                if st.mcp.filter_status.as_deref() == Some(val.as_str()) {
+                    st.mcp.filter_status = None;
+                } else {
+                    st.mcp.filter_status = Some(val.clone());
+                }
+            },
+        ));
+    }
+    filters = filters.child(
+        el().key("mcp-filter-sep")
+            .w(1.0)
+            .h(16.0)
+            .mx(4.0)
+            .fill(c(BORDER2)),
+    );
+    for (scope_val, label) in [("wot", "This wot"), ("global", "Every wot")] {
+        let active = s.mcp.filter_scope.as_deref() == Some(scope_val);
+        let val = scope_val.to_string();
+        filters = filters.child(mini_pill(
+            &format!("mcp-filter-scope-{scope_val}"),
+            label,
+            active,
+            move |st: &mut State| {
+                if st.mcp.filter_scope.as_deref() == Some(val.as_str()) {
+                    st.mcp.filter_scope = None;
+                } else {
+                    st.mcp.filter_scope = Some(val.clone());
+                }
+            },
+        ));
+    }
+    root = root.child(filters);
 
     if !s.mcp.status.is_empty() {
         root = root.child(
@@ -1153,7 +1333,12 @@ pub fn view(s: &State) -> El {
 
     // One grouped table: header, hairline-separated rows, and the
     // empty / no-match states as rows inside the same card.
-    let visible = mcp_visible_indices(&s.mcp.servers, &s.mcp.query.text);
+    let visible = mcp_filtered_indices(
+        &s.mcp.servers,
+        &s.mcp.query.text,
+        s.mcp.filter_status.as_deref(),
+        s.mcp.filter_scope.as_deref(),
+    );
     let mut table = col()
         .key("mcp-table")
         .w_full()
@@ -1168,24 +1353,49 @@ pub fn view(s: &State) -> El {
         table = table
             .child(hairline_el("mcp-table-div-empty", BORDER))
             .child(
-                col().key("mcp-empty").w_full().px(12.0).py(14.0).child(
-                    text("No MCP servers yet.".to_string())
-                        .key("mcp-empty-text")
-                        .font(body(13.0, 400.0))
-                        .color(c(MUTED)),
+                col().key("mcp-empty").w_full().px(14.0).py(16.0).child(
+                    text(
+                        "No MCP servers yet. Click + Add server above to connect one.".to_string(),
+                    )
+                    .key("mcp-empty-text")
+                    .font(body(13.0, 400.0))
+                    .color(c(MUTED)),
                 ),
             );
     } else if visible.is_empty() {
+        let msg = if s.mcp.query.text.trim().is_empty() {
+            "No servers match the active filters.".to_string()
+        } else {
+            format!("No servers match \"{}\".", s.mcp.query.text)
+        };
         table = table
             .child(hairline_el("mcp-table-div-nomatch", BORDER))
             .child(
-                text(format!("No servers match \"{}\"", s.mcp.query.text))
-                    .key("mcp-no-match")
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT3))
+                row()
+                    .key("mcp-no-match-row")
                     .w_full()
-                    .px(12.0)
-                    .py(12.0),
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(
+                        text(msg)
+                            .key("mcp-no-match")
+                            .font(body(13.0, 400.0))
+                            .color(c(TEXT3))
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(mini_pill(
+                        "mcp-clear-filters",
+                        "Clear filters",
+                        false,
+                        |st: &mut State| {
+                            st.mcp.query.clear();
+                            st.mcp.filter_status = None;
+                            st.mcp.filter_scope = None;
+                        },
+                    )),
             );
     } else {
         for (pos, &si) in visible.iter().enumerate() {
@@ -1199,8 +1409,13 @@ pub fn view(s: &State) -> El {
     }
     root = root.child(table);
 
-    root = root.child(add_card(s));
-    root = root.child(callback_card(s));
+    let show_callback = !s.mcp.auth_url.is_empty()
+        || !s.mcp.auth_name.is_empty()
+        || !s.mcp.callback_url.text.is_empty()
+        || s.mcp.servers.iter().any(|srv| srv.status == "needs_auth");
+    if show_callback {
+        root = root.child(callback_card(s));
+    }
     root
 }
 
@@ -1415,6 +1630,30 @@ mod tests {
         }
         assert!(r.find("mcp-no-match").is_some(), "no-match row shown");
         assert!(r.find("mcp-table-head").is_some(), "header stays");
+        assert!(r.find("mcp-clear-filters").is_some(), "clear filters shown");
+
+        // Clear filters resets query and brings all rows back.
+        press_key(&mut r, "mcp-clear-filters");
+        assert!(r.state.mcp.query.text.is_empty());
+        assert!(r.find("mcp-server-name/filesystem").is_some());
+
+        // Filter pills narrow by status and scope.
+        press_key(&mut r, "mcp-filter-status-needs_auth");
+        assert!(r.find("mcp-server-name/github").is_some());
+        assert!(r.find("mcp-server-name/filesystem").is_none());
+        press_key(&mut r, "mcp-filter-all");
+        assert!(r.find("mcp-server-name/filesystem").is_some());
+        press_key(&mut r, "mcp-filter-scope-global");
+        assert!(r.find("mcp-server-name/filesystem").is_some());
+        assert!(r.find("mcp-server-name/github").is_none());
+        press_key(&mut r, "mcp-filter-all");
+
+        // Add server button toggles the form drawer.
+        assert!(r.find("mcp-add").is_none(), "add form hidden by default");
+        press_key(&mut r, "mcp-open-add");
+        assert!(r.find("mcp-add").is_some(), "add form opens");
+        press_key(&mut r, "mcp-form-cancel");
+        assert!(r.find("mcp-add").is_none(), "cancel closes add form");
     }
 
     /// Capture the ops `add_server` sends through a socket pair, in
