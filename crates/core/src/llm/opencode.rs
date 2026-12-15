@@ -107,6 +107,8 @@ pub fn classify_usage(status: u16, body: &str) -> Result<UsageReport, KeyCheckEr
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ModelInfo {
     pub id: String,
+    /// Friendly name advertised by the API, when present.
+    pub display_name: Option<String>,
     pub efforts: Vec<String>,
     pub reasoning: bool,
     pub context: Option<u64>,
@@ -183,8 +185,16 @@ pub fn parse_models_detailed(body: &str) -> Vec<ModelInfo> {
                     .get("limit")
                     .and_then(|l| l.get("context"))
                     .and_then(Value::as_u64);
+                let display_name = other
+                    .get("name")
+                    .or_else(|| other.get("display_name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 Some(ModelInfo {
                     id: id.to_owned(),
+                    display_name,
                     efforts,
                     reasoning,
                     context,

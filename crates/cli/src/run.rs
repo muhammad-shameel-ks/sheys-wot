@@ -408,6 +408,7 @@ pub async fn run(args: RunArgs) -> Result<ExitCode> {
         effort: args.effort.map(auth::EffortArg::into_choice),
         max_steps: args.max_steps,
         mode: args.mode.map(auth::ModeArg::into_mode),
+        ..Default::default()
     };
     let key = SessionId::new().0; // idempotency key: one per invocation
     match client

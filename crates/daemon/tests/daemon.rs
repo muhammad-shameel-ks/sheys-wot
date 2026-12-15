@@ -872,6 +872,7 @@ async fn model_and_effort_come_from_options_then_saved_settings() {
         effort: Some(EffortChoice::High),
         max_steps: None,
         mode: None,
+        ..Default::default()
     };
     send(&mut c, &s, "b", "k2", opts).await.unwrap();
     drain(&mut c, ApprovalDecision::Deny).await;
@@ -881,6 +882,7 @@ async fn model_and_effort_come_from_options_then_saved_settings() {
         effort: Some(EffortChoice::Auto),
         max_steps: None,
         mode: None,
+        ..Default::default()
     };
     send(&mut c, &s, "c", "k3", opts).await.unwrap();
     drain(&mut c, ApprovalDecision::Deny).await;
