@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to sheys-wot (`wot`, `wotd`, `wot-desktop`) are recorded here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version is `0.x`, a minor
+bump may break the wire protocol, settings or on-disk data; patch releases never do.
+
+Every user-visible change adds a line under **[Unreleased]** in the same PR (sections: Added,
+Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md).
+
+## [Unreleased]
+
+First tagged release. Everything built so far:
+
+### Added
+
+- `wotd` daemon: Unix-socket NDJSON server, loopback web UI, append-only SQLite (WAL) event log per
+  session, approvals hub (`ask | auto | yolo`), turn recovery.
+- `wot` CLI: login, models, chat/run, sessions, daemon control, onboarding wizard (`wot setup`).
+- Wots: named agents with their own `AGENTS.md`, workspace, memory and skills; `@name` messaging
+  between wots; quick chats with a default wot; wot management (create, persona edit, delete).
+- Memory (FTS5, superseding facts, recency decay, dreaming), autonomous skills with versioned
+  revert and passive learning.
+- Context compaction (shake, remote, snap, summary), stuck/spend guard, message queue.
+- Secret vault with guardian review, sub-agents (`delegate`), cron jobs, background shell tasks.
+- MCP servers (stdio and streamable HTTP, OAuth), free web search tool, parallel tool waves.
+- Native desktop app (`wot-desktop`, Anomaly Rune) with full web-UI parity.
+- CI (fmt, clippy, tests, bindings drift, changelog check) and tag-based releases with prebuilt
+  binaries for Linux and macOS.
+
+[Unreleased]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0...HEAD
