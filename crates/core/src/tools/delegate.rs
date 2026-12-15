@@ -251,6 +251,7 @@ impl Tool for DelegateTool {
                         Some(r) => ToolResult {
                             ok: r.status == RunStatus::Succeeded,
                             output: render_run(&r, true),
+                            diff: String::new(),
                         },
                         None => ToolResult::err("the sub-agent run disappeared"),
                     }

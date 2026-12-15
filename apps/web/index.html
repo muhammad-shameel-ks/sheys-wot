@@ -93,6 +93,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .tool summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool.err summary { color: var(--err); } .tool.ok summary .mark { color: var(--ok); }
 .tool .guardian { font-size: 12px; color: var(--dim); margin: 2px 0; }
+.tool pre .add { color: var(--ok); } .tool pre .del { color: var(--err); } .tool pre .hunk { color: var(--idle); }
 .tool pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; max-height: 240px; overflow: auto; background: var(--code); padding: 6px; border-radius: 6px; }
 .card { align-self: flex-start; max-width: min(720px, 92%); border: 1px solid var(--warn); background: var(--panel); border-radius: 12px; padding: 10px 12px; }
 .card pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 8px; font: 13px ui-monospace, monospace; }
@@ -425,7 +426,7 @@ function onDelta(m) {
     case "tool_call_started": items.push({ kind: "tool", call: ev.call, tool: ev.tool, args: ev.args, done: false }); break;
     case "tool_call_finished": {
       const t = items.find((i) => i.kind === "tool" && i.call === ev.call);
-      if (t) { t.done = true; t.ok = ev.ok; t.output = ev.output; }
+      if (t) { t.done = true; t.ok = ev.ok; t.output = ev.output; t.diff = ev.diff || ""; }
       break;
     }
     case "approval_requested": ses.approvals.push(ev.approval); ses.status = "awaiting_approval"; break;
@@ -789,6 +790,17 @@ function renderToolGroup(ses, group) {
       g.className = "guardian";
       g.textContent = "Guardian " + it.guardian.verdict + ": " + it.guardian.reason;
       td.append(g);
+    }
+    if (it.diff) {
+      const dp = document.createElement("pre");
+      for (const line of it.diff.split("\n")) {
+        if (!line) continue;
+        const sp = document.createElement("div");
+        sp.className = line[0] === "+" ? "add" : line[0] === "-" ? "del" : line[0] === "@" ? "hunk" : "";
+        sp.textContent = line;
+        dp.append(sp);
+      }
+      td.append(dp);
     }
     const pre = document.createElement("pre");
     pre.textContent = (it.done ? it.output : "running…").slice(0, 4000);
