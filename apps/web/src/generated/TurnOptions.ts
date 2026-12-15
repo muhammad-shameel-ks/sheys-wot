@@ -9,4 +9,8 @@ export type TurnOptions = {
 /**
  * Model fallback chain; empty means the saved default model.
  */
-models: Array<string>, effort: EffortChoice | null, max_steps: number | null, mode: ApprovalMode | null, };
+models: Array<string>, effort: EffortChoice | null, max_steps: number | null, mode: ApprovalMode | null, 
+/**
+ * Provider override (`"api"`, `"claude-code"`, `"opencode"`); `None` uses saved settings.
+ */
+provider: string | null, };

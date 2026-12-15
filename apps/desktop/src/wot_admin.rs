@@ -236,14 +236,30 @@ pub fn modal_view(s: &State) -> El {
                         .grow(1.0)
                         .shrink(),
                 )
-                .child(mini_pill(
-                    "wot-admin-close",
-                    "\u{00d7}",
-                    false,
-                    |st: &mut State| {
-                        st.wot_admin.open = false;
-                    },
-                )),
+                .child(
+                    el().key("wot-admin-close")
+                        .role("button")
+                        .label("Close".to_string())
+                        .size(30.0, 30.0)
+                        .center()
+                        .radius(15.0)
+                        .fill(c("#1a1a1a"))
+                        .border(1.0, c(BORDER3))
+                        .hover_fill(c("#2a2a2a"))
+                        .press_scale(0.96)
+                        .token_press_motion(motion::INSTANT, motion::SNAP)
+                        .motion(motion::SNAP)
+                        .on_press(|st: &mut State| {
+                            st.wot_admin.open = false;
+                        })
+                        .shrink()
+                        .child(icons::icon(
+                            "wot-admin-close-icon",
+                            icons::Icon::X,
+                            14.0,
+                            c(TEXT2),
+                        )),
+                ),
         )
         .child(
             text(explainer.to_string())

@@ -44,6 +44,7 @@ pub async fn chat(args: ChatArgs) -> Result<ExitCode> {
         effort: args.effort.map(auth::EffortArg::into_choice),
         max_steps: None,
         mode: args.mode.map(auth::ModeArg::into_mode),
+        ..Default::default()
     };
     let session = start(&mut client, args.bot, prompt, options).await?;
     outln!("{}", ui::dim(&format!("quick chat {session}")));

@@ -20,7 +20,7 @@ use wot_core::llm::openai::OpenAiCompat;
 use wot_core::llm::{Effort, LlmBackend, opencode};
 use wot_core::memory::blocks::{Block, Blocks};
 use wot_core::memory::{self, MemoryCtx, MemoryStore, SearchOpts};
-use wot_core::settings::{Settings, SettingsStore};
+use wot_core::settings::{ModelProvider, Settings, SettingsStore};
 use wot_core::skills::{self, Skills};
 use wot_core::skills_review;
 use wot_core::store::StoreError;
@@ -43,6 +43,60 @@ pub const MAX_HOPS: u32 = 8;
 /// Supplies the model backend for each turn (so credentials are re-read every time).
 pub trait LlmProvider: Send + Sync {
     fn backend(&self) -> Result<Arc<dyn LlmBackend>, String>;
+    fn backend_for(&self, _provider: Option<ModelProvider>) -> Result<Arc<dyn LlmBackend>, String> {
+        self.backend()
+    }
+}
+
+/// Picks the backend from `settings.json` on every call: the existing API flow
+/// (OpenCode Go / compatible endpoint) or an installed agent CLI (`claude-code`,
+/// `opencode`, `omp`) using its own sign-in/plan.
+pub struct ConfiguredProvider {
+    settings: SettingsStore,
+}
+
+impl ConfiguredProvider {
+    pub fn new(settings: SettingsStore) -> Self {
+        Self { settings }
+    }
+}
+
+impl LlmProvider for ConfiguredProvider {
+    fn backend(&self) -> Result<Arc<dyn LlmBackend>, String> {
+        let settings = self.settings.load().unwrap_or_default();
+        self.backend_for(Some(settings.provider_kind()))
+    }
+
+    fn backend_for(&self, provider: Option<ModelProvider>) -> Result<Arc<dyn LlmBackend>, String> {
+        let kind = match provider {
+            Some(p) => p,
+            None => self.settings.load().unwrap_or_default().provider_kind(),
+        };
+        match kind {
+            ModelProvider::Api => OpenCodeProvider.backend(),
+            ModelProvider::ClaudeCode => Ok(Arc::new(
+                wot_core::llm::claude_code::ClaudeCodeBackend::new(),
+            )),
+            ModelProvider::OpenCode => {
+                Ok(Arc::new(wot_core::llm::opencode_cli::OpenCodeBackend::new()))
+            }
+            ModelProvider::Omp => Ok(Arc::new(wot_core::llm::omp_cli::OmpBackend::new())),
+        }
+    }
+}
+
+fn agent_model_info(
+    provider: Option<&str>,
+    m: wot_core::llm::agents::AgentModel,
+) -> wot_protocol::ModelInfo {
+    wot_protocol::ModelInfo {
+        id: m.id,
+        display_name: m.display_name,
+        efforts: m.efforts,
+        reasoning: m.reasoning,
+        context: m.context,
+        provider: provider.map(str::to_owned),
+    }
 }
 
 /// OpenCode Go with the key from `OPENCODE_API_KEY` or the stored credentials.
@@ -579,11 +633,12 @@ impl Daemon {
         let _ = self.settings_store.set(store);
     }
 
-    /// Production wiring: OpenCode Go, settings from disk, bot workspaces under the data dir.
+    /// Production wiring: provider from settings (API or an installed agent CLI),
+    /// settings from disk, bot workspaces under the data dir.
     pub fn with_defaults(journal: Arc<Journal>, memory: Arc<MemoryStore>) -> Arc<Self> {
         let daemon = Self::new(
             journal,
-            Arc::new(OpenCodeProvider),
+            Arc::new(ConfiguredProvider::new(SettingsStore::default_location())),
             cached_settings(SettingsStore::default_location()),
             wot_core::paths::bots_dir(),
             memory,
@@ -1108,6 +1163,7 @@ impl Daemon {
             | Op::McpAuthCallback { .. }
             | Op::McpSignOut { .. }
             | Op::ListModels
+            | Op::ListProviders
             | Op::GetGoUsage
             | Op::Dream { .. } => Err(OpError::new(ErrorCode::BadRequest, "not valid here")),
         }
@@ -1307,10 +1363,67 @@ impl Daemon {
     }
 
     /// The provider's model list with per-model effort ladders, for
-    /// `Op::ListModels`. Resolves Go credentials exactly as the chat
-    /// backend does; on a missing key or any fetch error it logs (never the
-    /// key) and returns an empty list so clients fall back gracefully.
+    /// `Op::ListModels`. Installed-agent providers pull their models from the
+    /// CLI automatically; API resolves Go credentials exactly as the chat
+    /// backend does and returns an empty list on a missing key/fetch error so
+    /// clients fall back gracefully.
     pub async fn list_model_infos(&self) -> Vec<wot_protocol::ModelInfo> {
+        match (self.settings)().provider_kind() {
+            ModelProvider::ClaudeCode => {
+                return match wot_core::llm::agents::list_models("claude-code").await {
+                    Ok(models) => models
+                        .into_iter()
+                        .map(|m| agent_model_info(Some("claude-code"), m))
+                        .collect(),
+                    Err(e) => {
+                        eprintln!("wotd: list_models: {e}");
+                        wot_core::llm::claude_code::MODELS
+                            .iter()
+                            .map(|id| wot_protocol::ModelInfo {
+                                id: (*id).to_owned(),
+                                display_name: None,
+                                efforts: Vec::new(),
+                                reasoning: true,
+                                context: Some(200_000),
+                                provider: Some("claude-code".to_owned()),
+                            })
+                            .collect()
+                    }
+                };
+            }
+            ModelProvider::OpenCode => {
+                return match wot_core::llm::opencode_cli::list_models().await {
+                    Ok(models) => models
+                        .into_iter()
+                        .map(|id| wot_protocol::ModelInfo {
+                            id,
+                            display_name: None,
+                            efforts: Vec::new(),
+                            reasoning: false,
+                            context: Some(128_000),
+                            provider: Some("opencode".to_owned()),
+                        })
+                        .collect(),
+                    Err(e) => {
+                        eprintln!("wotd: list_models: {e}");
+                        Vec::new()
+                    }
+                };
+            }
+            ModelProvider::Omp => {
+                return match wot_core::llm::agents::list_models("omp").await {
+                    Ok(models) => models
+                        .into_iter()
+                        .map(|m| agent_model_info(Some("omp"), m))
+                        .collect(),
+                    Err(e) => {
+                        eprintln!("wotd: list_models: {e}");
+                        Vec::new()
+                    }
+                };
+            }
+            ModelProvider::Api => {}
+        }
         let store = CredentialStore::default_location();
         let key = match credentials::resolve(&store, OPENCODE_GO, OPENCODE_KEY_ENV) {
             Ok(Some(k)) => k,
@@ -1323,30 +1436,116 @@ impl Daemon {
                 return Vec::new();
             }
         };
-        let fetched = tokio::time::timeout(
-            Duration::from_secs(10),
-            opencode::list_models_detailed(&opencode::go_root(), &key.key),
-        )
-        .await;
-        match fetched {
-            Ok(Ok(models)) => models
-                .into_iter()
-                .map(|m| wot_protocol::ModelInfo {
-                    id: m.id,
-                    efforts: m.efforts,
-                    reasoning: m.reasoning,
-                    context: m.context,
-                })
-                .collect(),
-            Ok(Err(e)) => {
-                eprintln!("wotd: list_models: fetch failed: {e}");
-                Vec::new()
-            }
-            Err(_) => {
-                eprintln!("wotd: list_models: fetch timed out after 10s");
+        match self.fetch_api_models(&key.key).await {
+            Ok(models) => models,
+            Err(e) => {
+                eprintln!("wotd: list_models: {e}");
                 Vec::new()
             }
         }
+    }
+
+    async fn fetch_api_models(&self, key: &str) -> Result<Vec<wot_protocol::ModelInfo>, String> {
+        let fetched = tokio::time::timeout(
+            Duration::from_secs(10),
+            opencode::list_models_detailed(&opencode::go_root(), key),
+        )
+        .await;
+        match fetched {
+            Ok(Ok(models)) => Ok(models
+                .into_iter()
+                .map(|m| wot_protocol::ModelInfo {
+                    id: m.id,
+                    display_name: m.display_name,
+                    efforts: m.efforts,
+                    reasoning: m.reasoning,
+                    context: m.context,
+                    provider: Some("api".to_owned()),
+                })
+                .collect()),
+            Ok(Err(e)) => Err(format!("fetch failed: {e}")),
+            Err(_) => Err("fetch timed out after 10s".to_owned()),
+        }
+    }
+
+    /// Every provider row for `Op::ListProviders`: the API flow plus all
+    /// installed agent CLIs, with versions, sign-in/plan status and all
+    /// advertised models pulled automatically. Probes run concurrently.
+    pub async fn list_providers(&self) -> Vec<wot_protocol::ProviderInfo> {
+        let current = (self.settings)().provider_kind();
+        let (key, key_error) = match credentials::resolve(
+            &CredentialStore::default_location(),
+            OPENCODE_GO,
+            OPENCODE_KEY_ENV,
+        ) {
+            Ok(Some(k)) => (Some(k.key), None),
+            Ok(None) => (None, None),
+            Err(e) => (None, Some(format!("reading credentials: {e}"))),
+        };
+        let api = async {
+            match key {
+                Some(key) => match self.fetch_api_models(&key).await {
+                    Ok(models) => (
+                        true,
+                        true,
+                        "authenticated".to_owned(),
+                        "OpenCode Go API key".to_owned(),
+                        models,
+                    ),
+                    Err(e) => {
+                        eprintln!("wotd: list_providers: {e}");
+                        (
+                            true,
+                            true,
+                            "authenticated".to_owned(),
+                            "API key stored · model list unavailable".to_owned(),
+                            Vec::new(),
+                        )
+                    }
+                },
+                None => (
+                    false,
+                    false,
+                    "missing_key".to_owned(),
+                    key_error.unwrap_or_else(|| "Run `wot login`".to_owned()),
+                    Vec::new(),
+                ),
+            }
+        };
+        let (api, agents) = tokio::join!(api, wot_core::llm::agents::probe_all());
+        let (installed_api, ready_api, status_api, detail_api, models_api) = api;
+        let mut providers = vec![wot_protocol::ProviderInfo {
+            id: "api".to_owned(),
+            name: "OpenCode Go API".to_owned(),
+            kind: "api".to_owned(),
+            installed: installed_api,
+            ready: ready_api,
+            selected: matches!(current, ModelProvider::Api),
+            version: None,
+            status: status_api,
+            detail: detail_api,
+            models: models_api,
+        }];
+        for a in agents {
+            let pid = a.id;
+            providers.push(wot_protocol::ProviderInfo {
+                id: pid.to_owned(),
+                name: a.name.to_owned(),
+                kind: "agent".to_owned(),
+                installed: a.installed,
+                ready: a.ready,
+                selected: current.as_str() == pid,
+                version: a.version,
+                status: a.status.to_owned(),
+                detail: a.detail,
+                models: a
+                    .models
+                    .into_iter()
+                    .map(|m| agent_model_info(Some(pid), m))
+                    .collect(),
+            });
+        }
+        providers
     }
 
     /// The account's OpenCode Go rate-limit windows for
@@ -2170,8 +2369,16 @@ impl Daemon {
                 ),
             ));
         }
+        let provider_override = options
+            .provider
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ModelProvider::parse);
         let models = if options.models.is_empty() {
-            vec![settings.model_or_fallback()]
+            match provider_override {
+                Some(p) if p != settings.provider_kind() => vec![settings.model_for_provider(p)],
+                _ => vec![settings.model_or_fallback()],
+            }
         } else {
             options.models.clone()
         };
@@ -2316,9 +2523,14 @@ impl Daemon {
                 "idempotency_key is required",
             ));
         }
+        let provider_override = options
+            .provider
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ModelProvider::parse);
         let backend = self
             .llm
-            .backend()
+            .backend_for(provider_override)
             .map_err(|m| OpError::new(ErrorCode::Unauthorized, m))?;
         let cfg = self.turn_config(&session, &options)?;
         // A turn is running (or messages are still waiting): queue it behind them.
@@ -2516,9 +2728,14 @@ impl Daemon {
             .lock()
             .expect("queue hops poisoned")
             .remove(&queued_key);
+        let provider_override = options
+            .provider
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ModelProvider::parse);
         let prepared = self
             .llm
-            .backend()
+            .backend_for(provider_override)
             .map_err(|m| OpError::new(ErrorCode::Unauthorized, m))
             .and_then(|b| Ok((b, self.turn_config(session, &options)?)));
         let (backend, cfg) = match prepared {
@@ -3664,6 +3881,51 @@ mod perf_tests {
             !bob_info.exists && bob_info.workspace.is_none(),
             "orphan wot: {bob_info:?}"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn turn_config_uses_provider_override_fallback_when_models_empty() {
+        let root = temp_root("provider-override");
+        let settings = Settings {
+            default_model: Some("kimi-k3".into()),
+            claude_code_model: Some("opus".into()),
+            opencode_model: Some("opencode/big-pickle".into()),
+            omp_model: Some("anthropic/claude-sonnet-5-5".into()),
+            ..Default::default()
+        };
+        let (daemon, _journal) = test_daemon(&root, settings);
+        let sid = daemon
+            .journal
+            .store()
+            .create_session(&BotId("default".into()), None)
+            .unwrap();
+
+        let default_cfg = daemon.turn_config(&sid, &TurnOptions::default()).unwrap();
+        assert_eq!(default_cfg.models, ["kimi-k3"]);
+
+        let claude_cfg = daemon
+            .turn_config(
+                &sid,
+                &TurnOptions {
+                    provider: Some("claude-code".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(claude_cfg.models, ["opus"]);
+
+        let explicit_cfg = daemon
+            .turn_config(
+                &sid,
+                &TurnOptions {
+                    provider: Some("omp".into()),
+                    models: vec!["openai/gpt-5".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(explicit_cfg.models, ["openai/gpt-5"]);
         let _ = std::fs::remove_dir_all(root);
     }
 }

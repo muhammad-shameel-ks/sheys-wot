@@ -7,6 +7,10 @@
  */
 export type ModelInfo = { id: string, 
 /**
+ * Friendly label from the provider (e.g. `Opus 5.5`), when advertised.
+ */
+display_name: string | null, 
+/**
  * Advertised reasoning efforts, in the provider's order. Empty for
  * toggle-only reasoning models and non-reasoning models.
  */
@@ -18,4 +22,9 @@ reasoning: boolean,
 /**
  * Context window, when the provider reports one.
  */
-context: number | null, };
+context: number | null, 
+/**
+ * Backend provider serving this model (`"api"`, `"claude-code"`, `"opencode"`).
+ * `None` from older daemons means the daemon's active configured provider.
+ */
+provider: string | null, };

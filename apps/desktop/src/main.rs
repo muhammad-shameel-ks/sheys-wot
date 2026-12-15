@@ -35,6 +35,7 @@ use rune::{
     TextStyle, Transition, Tx, Waker, auto_grow, col, color, el, memo, row, text, text_input,
 };
 
+mod icons;
 mod jobs_page;
 mod library;
 mod markdown;
@@ -166,10 +167,113 @@ fn enter_snap() -> Transition {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ModelEntry {
     id: String,
+    /// Friendly provider label (Claude Code: `Opus 5.5`, OMP: `Claude Fable 5.2`).
+    display_name: Option<String>,
     efforts: Vec<String>,
     reasoning: bool,
     context: Option<u64>,
     has_metadata: bool,
+    /// Backend provider serving this model (`"api"`, `"claude-code"`, ...).
+    provider: Option<String>,
+}
+
+/// One row from a `providers` reply: API flow or installed agent CLI, with
+/// its discovered version, sign-in/plan status and full model list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ProviderEntry {
+    id: String,
+    name: String,
+    kind: String,
+    installed: bool,
+    ready: bool,
+    selected: bool,
+    version: Option<String>,
+    status: String,
+    detail: String,
+    models: Vec<ModelEntry>,
+}
+
+fn parse_model_entry(v: &serde_json::Value) -> Option<ModelEntry> {
+    if let Some(id) = v.as_str() {
+        return Some(ModelEntry {
+            id: id.to_string(),
+            display_name: None,
+            ..Default::default()
+        });
+    }
+    let id = get_str(v, "id");
+    let id = if !id.is_empty() {
+        id
+    } else {
+        get_str(v, "name")
+    };
+    if id.is_empty() {
+        return None;
+    }
+    let efforts: Vec<String> = get(v, "efforts")
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let provider = get_str(v, "provider");
+    let display_name = {
+        let mut name = get_str(v, "display_name");
+        if name.is_empty() {
+            name = get_str(v, "displayName");
+        }
+        if name.is_empty() && v.get("id").is_some() {
+            name = get_str(v, "name");
+        }
+        (!name.trim().is_empty()).then(|| name.trim().to_string())
+    };
+    Some(ModelEntry {
+        id,
+        display_name,
+        efforts,
+        reasoning: get(v, "reasoning").as_bool().unwrap_or(false),
+        context: get(v, "context").as_u64(),
+        has_metadata: v.get("reasoning").is_some()
+            || v.get("efforts").is_some()
+            || v.get("context").is_some(),
+        provider: (!provider.is_empty()).then_some(provider),
+    })
+}
+
+fn parse_provider_entry(v: &serde_json::Value) -> Option<ProviderEntry> {
+    let id = get_str(v, "id");
+    if id.is_empty() {
+        return None;
+    }
+    let version = get_str(v, "version");
+    let models = get(v, "models")
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(parse_model_entry)
+                .map(|mut m| {
+                    if m.provider.is_none() {
+                        m.provider = Some(id.clone());
+                    }
+                    m
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ProviderEntry {
+        id,
+        name: get_str(v, "name"),
+        kind: get_str(v, "kind"),
+        installed: get(v, "installed").as_bool().unwrap_or(false),
+        ready: get(v, "ready").as_bool().unwrap_or(false),
+        selected: get(v, "selected").as_bool().unwrap_or(false),
+        version: (!version.is_empty()).then_some(version),
+        status: get_str(v, "status"),
+        detail: get_str(v, "detail"),
+        models,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -582,14 +686,88 @@ enum Page {
     Settings,
 }
 
-/// `/models` picker step: pick a model first, then its thinking
-/// effort; picking an effort closes the picker (see
-/// `select_draft_model` / `select_draft_effort`).
+/// Left-rail destination inside the `/model` (and `/models`) 3-pane picker.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-enum ModelPickerStep {
+enum ModelRailTab {
+    Favorites,
+    #[default]
+    Api,
+    ClaudeCode,
+    OpenCode,
+    Omp,
+}
+
+impl ModelRailTab {
+    fn from_provider(p: &str) -> Self {
+        match p {
+            "claude-code" => Self::ClaudeCode,
+            "opencode" => Self::OpenCode,
+            "omp" => Self::Omp,
+            _ => Self::Api,
+        }
+    }
+
+    fn provider_id(self) -> Option<&'static str> {
+        match self {
+            Self::Favorites => None,
+            Self::Api => Some("api"),
+            Self::ClaudeCode => Some("claude-code"),
+            Self::OpenCode => Some("opencode"),
+            Self::Omp => Some("omp"),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Favorites => "Favorites",
+            Self::Api => "OpenCode Go",
+            Self::ClaudeCode => "Claude Code",
+            Self::OpenCode => "OpenCode CLI",
+            Self::Omp => "Oh My Pi",
+        }
+    }
+
+    fn rail_key(self) -> &'static str {
+        match self {
+            Self::Favorites => "model-rail/favorites",
+            Self::Api => "model-rail/api",
+            Self::ClaudeCode => "model-rail/claude-code",
+            Self::OpenCode => "model-rail/opencode",
+            Self::Omp => "model-rail/omp",
+        }
+    }
+}
+
+/// Which pane owns Up/Down/Enter keyboard navigation inside `/model`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum ModelPickerFocus {
     #[default]
     Models,
-    Thinking,
+    Reasoning,
+}
+
+/// Starred model pinned to the top ★ rail tab (`desktop.json`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FavoriteModel {
+    provider: Option<String>,
+    id: String,
+}
+
+/// Concrete `(provider, model_id)` row in the `/model` picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelChoice {
+    provider: String,
+    id: String,
+    /// Provider-advertised label (`Opus 5.5`), when the backend reports one.
+    display_name: Option<String>,
+}
+
+/// Per-session sticky model/provider/effort override kept across sends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SessionModelState {
+    provider: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
 }
 
 impl Page {
@@ -667,6 +845,12 @@ struct State {
     /// non-empty list): don't re-ask. An empty/error reply (or a failed
     /// send) clears it so the next panel/Basics open retries.
     pub models_requested: bool,
+    /// Discovered providers from `list_providers`: API flow + installed agents.
+    pub providers: Vec<ProviderEntry>,
+    /// A `list_providers` request is in flight (or already answered).
+    pub providers_requested: bool,
+    pub providers_loading: bool,
+    pub providers_gen: u64,
     /// OpenCode Go usage (`Op::GetGoUsage` reply, folded in the
     /// `go_usage` arm): last successful windows + fetch stamp, the
     /// last error kind/message (windows stay as the stale value), and
@@ -732,25 +916,36 @@ struct State {
     /// Both reset on every menu close (`close_centre_menu`).
     centre_query: TextEdit,
     centre_sel: Option<usize>,
-    /// One-shot model chosen in the `/models` picker; attached as
-    /// `TurnOptions.models` to the next send only, then cleared.
+    /// Provider chosen for the active session/draft (`None` = saved
+    /// default provider). Sticky within the session across sends.
+    draft_provider: Option<String>,
+    /// Model chosen for the active session/draft (`None` = saved
+    /// default model). Sticky within the session across sends.
     draft_model: Option<String>,
     /// `/models` panel search: the query edit (focused while the panel
     /// is open so typing filters at once) and the keyboard highlight
-    /// (index into the filtered rows; `None` until arrows move, then
-    /// wrapping). Both reset on every panel close (`close_panels`).
+    /// (index into the visible model rows; `None` until arrows move,
+    /// then wrapping). Search and focus reset on panel close.
     model_query: TextEdit,
     model_sel: Option<usize>,
-    /// Current `/models` picker step (Models list, then Thinking for
-    /// the picked model). Reused `model_sel` indexes the filtered
-    /// model rows in step 1 and the thinking options in step 2.
-    /// Reset to `Models` on every panel open/close
-    /// (`reset_model_search`).
-    model_step: ModelPickerStep,
-    /// One-shot thinking effort (wire string) chosen in the `/models`
-    /// panel; attached as `TurnOptions.effort` to the next send only,
-    /// then cleared. `None` = Auto, represented by absence on the wire
-    /// (the daemon maps Auto to the saved default effort).
+    /// Highlighted row inside the Reasoning column when focused there.
+    effort_sel: Option<usize>,
+    /// Active left-rail tab in the 3-pane `/model` popover.
+    model_rail: ModelRailTab,
+    /// Keyboard focus column (`Models` search/list vs `Reasoning`).
+    model_focus: ModelPickerFocus,
+    /// Expanded state for lists > 4 items ("Show more") when search is empty.
+    model_show_all: bool,
+    /// User-starred models persisted in `<config_dir>/desktop.json`.
+    model_favorites: Vec<FavoriteModel>,
+    /// Sticky per-session `(provider, model, effort)` selections.
+    session_models: HashMap<String, SessionModelState>,
+    /// In-flight `(req_id, state)` for a newly started draft chat until
+    /// `session_created` supplies its real session id.
+    pending_chat_models: Option<(String, SessionModelState)>,
+    /// Thinking effort (wire string) chosen for the active session.
+    /// `None` = inherit Settings default effort; `Some("auto")` = explicitly
+    /// Auto (override any saved non-Auto default).
     draft_effort: Option<String>,
     /// `/undo` / Up-arrow recall walk: `Some(back)` = how many user
     /// messages back from the most recent (0 = last). Reset on send,
@@ -2987,6 +3182,10 @@ fn demo_state() -> State {
         popup_cache: None,
         models: Vec::new(),
         models_requested: false,
+        providers: Vec::new(),
+        providers_requested: false,
+        providers_loading: false,
+        providers_gen: 0,
         models_gen: 0,
         go_windows: Vec::new(),
         go_fetched_at_ms: 0,
@@ -3015,10 +3214,17 @@ fn demo_state() -> State {
         popup_dismissed: None,
         centre_query: TextEdit::new(""),
         centre_sel: None,
+        draft_provider: None,
         draft_model: None,
         model_query: TextEdit::new(""),
         model_sel: None,
-        model_step: ModelPickerStep::Models,
+        effort_sel: None,
+        model_rail: ModelRailTab::Api,
+        model_focus: ModelPickerFocus::Models,
+        model_show_all: false,
+        model_favorites: Vec::new(),
+        session_models: HashMap::new(),
+        pending_chat_models: None,
         draft_effort: None,
         recall_back: None,
         edit_draft: TextEdit::new(""),
@@ -3155,6 +3361,30 @@ fn request_models(s: &mut State) {
     s.models_requested = true;
     if !send_op(s, serde_json::json!({ "type": "list_models" })) {
         s.models_requested = false;
+    }
+}
+
+/// Ask the daemon to discover providers (API + installed agents + models).
+/// Lazy: once per connection/settings open until a reply lands.
+fn request_providers(s: &mut State) {
+    if s.providers_requested || !s.providers.is_empty() {
+        return;
+    }
+    s.providers_requested = true;
+    s.providers_loading = true;
+    if !send_op(s, serde_json::json!({ "type": "list_providers" })) {
+        s.providers_requested = false;
+        s.providers_loading = false;
+    }
+}
+
+/// Force a fresh discovery scan (the Providers panel Rescan action).
+fn refresh_providers(s: &mut State) {
+    s.providers_requested = true;
+    s.providers_loading = true;
+    if !send_op(s, serde_json::json!({ "type": "list_providers" })) {
+        s.providers_requested = false;
+        s.providers_loading = false;
     }
 }
 
@@ -3353,28 +3583,7 @@ fn io_loop_at(
     }
 }
 
-/// Daemon status sublabel word for the profile row (the only place
-/// daemon status reads; there is no footer banner box). Connected
-/// names the live wotd version when known, falling back to the
-/// hello `conn_label` tail, then the bare word — never faked.
-fn daemon_status_line(connected: bool, daemon_version: &str, conn_label: &str) -> String {
-    if !connected {
-        return "Daemon not reachable".to_string();
-    }
-    let version = daemon_version.trim();
-    if !version.is_empty() {
-        return format!("Daemon connected \u{00b7} wotd {version}");
-    }
-    if let Some(rest) = conn_label.strip_prefix("Connected \u{00b7} ") {
-        let rest = rest.trim();
-        if !rest.is_empty() && rest != "wotd" {
-            return format!("Daemon connected \u{00b7} {rest}");
-        }
-    }
-    "Daemon connected".to_string()
-}
-
-/// Ask the io thread to re-dial now (profile-row Retry, SB-B1): sets
+/// Ask the io thread to re-dial now (footer Retry): sets
 /// the flag its backoff sleeps poll, and reflects the attempt in the
 /// status label. In demo/no-thread states the flag simply stays set
 /// until the next `io_loop` attempt consumes it.
@@ -3393,6 +3602,8 @@ fn setup(s: &mut State, waker: Waker) {
     if rune::is_headless() || std::env::var_os("WOT_DESKTOP_NO_DAEMON").is_some() {
         return;
     }
+    load_model_favorites(s);
+    settings_page::reload_saved_defaults(s);
     let inbox = s.inbox.clone();
     let writer = s.writer.clone();
     let reconnect = s.reconnect.clone();
@@ -4478,8 +4689,11 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
+    s.draft_provider = None;
     s.draft_model = None;
     s.draft_effort = None;
+    s.session_models.clear();
+    s.pending_chat_models = None;
     s.demo_reply = None;
     let (accent, shape) = appearance("default");
     s.bots = vec![Bot {
@@ -4529,6 +4743,8 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     s.bots_reply_seen = false;
                     s.sessions_reply_seen = false;
                     list_all(s);
+                    request_models(s);
+                    request_providers(s);
                     s.last_list_t = 0.0;
                 }
                 "connecting" => {
@@ -4564,45 +4780,20 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
         // requested flag so the next open retries.
         "models" => {
             if let Some(a) = get(msg, "models").as_array() {
-                s.models = a
-                    .iter()
-                    .filter_map(|v| {
-                        if let Some(id) = v.as_str() {
-                            return Some(ModelEntry {
-                                id: id.to_string(),
-                                ..Default::default()
-                            });
-                        }
-                        let id = get_str(v, "id");
-                        let id = if !id.is_empty() {
-                            id
-                        } else {
-                            get_str(v, "name")
-                        };
-                        if id.is_empty() {
-                            return None;
-                        }
-                        let efforts: Vec<String> = get(v, "efforts")
-                            .as_array()
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|e| e.as_str().map(str::to_string))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        Some(ModelEntry {
-                            id,
-                            efforts,
-                            reasoning: get(v, "reasoning").as_bool().unwrap_or(false),
-                            context: get(v, "context").as_u64(),
-                            has_metadata: v.get("reasoning").is_some()
-                                || v.get("efforts").is_some()
-                                || v.get("context").is_some(),
-                        })
-                    })
-                    .collect();
+                s.models = a.iter().filter_map(parse_model_entry).collect();
                 s.models_requested = !s.models.is_empty();
                 s.models_gen = s.models_gen.wrapping_add(1);
+            }
+            true
+        }
+        // Reply to `list_providers`: API row + installed agent rows with
+        // version, sign-in/plan status and auto-pulled models.
+        "providers" => {
+            if let Some(a) = get(msg, "providers").as_array() {
+                s.providers = a.iter().filter_map(parse_provider_entry).collect();
+                s.providers_requested = true;
+                s.providers_loading = false;
+                s.providers_gen = s.providers_gen.wrapping_add(1);
             }
             true
         }
@@ -4686,6 +4877,16 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     );
                 }
                 s.sel = Sel::Session(sid.clone());
+                if let Some((pending_req, saved)) = s.pending_chat_models.take() {
+                    if pending_req == req {
+                        if s.sel == Sel::Session(sid.clone()) {
+                            apply_session_model_state(s, &saved);
+                        }
+                        s.session_models.insert(sid.clone(), saved);
+                    } else {
+                        s.pending_chat_models = Some((pending_req, saved));
+                    }
+                }
                 if !botarg.is_empty() {
                     s.selected_bot = botarg;
                 }
@@ -5146,9 +5347,6 @@ fn open_bot(s: &mut State, bot_id: &str) {
     s.page = Page::Chat;
     close_centre_menu(s);
     close_panels(s);
-    // Session switch: a one-shot model/effort never carries over.
-    s.draft_model = None;
-    s.draft_effort = None;
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
@@ -5187,6 +5385,10 @@ fn open_bot(s: &mut State, bot_id: &str) {
         Some(id) => Sel::Session(id),
         None => Sel::Draft,
     };
+    match &s.sel.clone() {
+        Sel::Session(id) => restore_session_model(s, id),
+        Sel::Draft => clear_session_model_override(s),
+    }
     // No persistent session yet: this draft's first send creates the
     // wot's main session (see send_current) instead of a quick chat,
     // so the next click on this wot reopens the same conversation.
@@ -5211,9 +5413,7 @@ fn new_chat(s: &mut State) {
     s.page = Page::Chat;
     close_centre_menu(s);
     close_panels(s);
-    // Session switch: a one-shot model/effort never carries over.
-    s.draft_model = None;
-    s.draft_effort = None;
+    clear_session_model_override(s);
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
@@ -5246,9 +5446,7 @@ fn open_session_by_id(s: &mut State, id: &str) {
     s.editing = None;
     close_centre_menu(s);
     close_panels(s);
-    // Session switch: a one-shot model/effort never carries over.
-    s.draft_model = None;
-    s.draft_effort = None;
+    restore_session_model(s, id);
     s.popup_sel = None;
     s.popup_dismissed = None;
     s.recall_back = None;
@@ -5336,7 +5534,7 @@ fn send_current(s: &mut State, tx: &mut Tx) {
     // empty composer); /undo recall replaces it with the recalled
     // text (or errors honestly and keeps it).
     match text.as_str() {
-        "/models" => {
+        "/models" | "/model" => {
             s.draft.clear();
             open_panel(s, MODELS_PANEL_KEY);
             return;
@@ -5402,6 +5600,7 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                     reactions: Vec::new(),
                 });
                 s.sessions.push(ses);
+                save_session_model(s, &sid);
                 s.sel = Sel::Session(sid);
                 schedule_demo_reply(s);
             } else if s.draft_persistent && s.pending_persistent_send.is_none() {
@@ -5412,6 +5611,7 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                 // create is in flight falls through to start_chat below
                 // rather than overwriting the stash.
                 let req = s.next_req();
+                s.pending_chat_models = Some((req.clone(), current_session_model_state(s)));
                 s.pending.insert(
                     req.clone(),
                     ("create_persistent".into(), s.draft_bot.clone()),
@@ -5424,6 +5624,7 @@ fn send_current(s: &mut State, tx: &mut Tx) {
                 );
             } else {
                 let req = s.next_req();
+                s.pending_chat_models = Some((req.clone(), current_session_model_state(s)));
                 s.pending
                     .insert(req.clone(), ("start_chat".into(), s.draft_bot.clone()));
                 let _ = send_op_with_id(
@@ -5437,6 +5638,7 @@ fn send_current(s: &mut State, tx: &mut Tx) {
             }
         }
         Sel::Session(sid) => {
+            save_session_model(s, &sid);
             if s.demo {
                 s.demo_turn += 1;
                 let turn = format!("demo-{}", s.demo_turn);
@@ -5467,10 +5669,9 @@ fn send_current(s: &mut State, tx: &mut Tx) {
             }
         }
     }
-    // One-shot model + effort are consumed by this send;
-    // panels/popup/recall state never survives a send.
-    s.draft_model = None;
-    s.draft_effort = None;
+    // Sticky model/provider/effort stays armed for the active session
+    // (`session_models` / `pending_chat_models`); panels/popup/recall
+    // reset on send.
     close_panels(s);
     s.popup_sel = None;
     s.popup_dismissed = None;
@@ -6534,54 +6735,25 @@ fn latest_avatar_view(
         .child(slot)
 }
 
-/// Drawn copy icon: two overlapping outlined rounded squares (16 px).
+/// Copy icon (Lucide `copy`, 16 px).
 fn copy_icon(key: &str, colour: &str) -> El {
-    el().key(key.to_string())
-        .size(16.0, 16.0)
-        .shrink()
-        .child(
-            el().key(format!("{key}-back"))
-                .absolute(1.0, 1.0)
-                .size(9.0, 10.0)
-                .radius(2.5)
-                .border(1.5, c(colour)),
-        )
-        .child(
-            el().key(format!("{key}-front"))
-                .absolute(5.5, 5.0)
-                .size(9.0, 10.0)
-                .radius(2.5)
-                .fill(c(APP_BG))
-                .border(1.5, c(colour)),
-        )
+    icons::icon(key, icons::Icon::Copy, 16.0, c(colour))
 }
 
-/// Drawn thumb (16 px): cuff + palm + raised thumb; `down` turns it
-/// over. Active is filled ("expressed"), resting is outlined.
+/// Thumb icon (Lucide `thumbs-up` / `thumbs-down`, 16 px). The active
+/// (expressed) state brightens the tint; the glyph itself stays Lucide.
 fn thumb_icon(key: &str, colour: &str, active: bool, down: bool) -> El {
-    let part = |k: &str, x: f32, y: f32, w: f32, h: f32, r: f32| {
-        let e = el()
-            .key(format!("{key}-{k}"))
-            .absolute(x, y)
-            .size(w, h)
-            .radius(r);
-        if active {
-            e.fill(c(colour))
-        } else {
-            e.border(1.5, c(colour))
-        }
+    let kind = if down {
+        icons::Icon::ThumbsDown
+    } else {
+        icons::Icon::ThumbsUp
     };
-    let mut icon = el()
-        .key(key.to_string())
-        .size(16.0, 16.0)
-        .shrink()
-        .child(part("cuff", 0.5, 7.0, 3.5, 8.0, 1.0))
-        .child(part("thumb", 6.0, 0.5, 4.0, 7.5, 2.0).rotate(0.3))
-        .child(part("palm", 5.0, 6.5, 10.0, 8.5, 2.5));
-    if down {
-        icon = icon.rotate(std::f32::consts::PI);
-    }
-    icon
+    let tint = if active {
+        c(colour)
+    } else {
+        c(colour).alpha(0.72)
+    };
+    icons::icon(key, kind, 16.0, tint)
 }
 
 fn action_button(
@@ -7456,8 +7628,7 @@ fn pill_button(
         )
 }
 
-/// Drawn-shape 16px icon family (Sidebar winner SB14): every icon is
-/// `el()` bars/rings in a fixed 16×16 slot, one colour, no text glyphs.
+/// The 16 px navigation glyph family, drawn from the bundled Lucide set.
 #[derive(Clone, Copy)]
 enum NavIcon {
     Memory,
@@ -7474,536 +7645,50 @@ enum NavIcon {
     Gear,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ni_bar(key: &str, x: f32, y: f32, w: f32, h: f32, r: f32, angle: f32, colour: &str) -> El {
-    el().key(key.to_string())
-        .absolute(x, y)
-        .size(w, h)
-        .radius(r)
-        .fill(c(colour))
-        .rotate(angle)
-}
-
-fn ni_ring(key: &str, x: f32, y: f32, size: f32, colour: &str) -> El {
-    el().key(key.to_string())
-        .absolute(x, y)
-        .size(size, size)
-        .radius(size / 2.0)
-        .border(2.0, c(colour))
+impl NavIcon {
+    fn lucide(self) -> icons::Icon {
+        match self {
+            Self::Memory => icons::Icon::Brain,
+            Self::Skills => icons::Icon::Sparkles,
+            Self::Mcp => icons::Icon::Plug,
+            Self::Jobs => icons::Icon::Clock,
+            Self::Secrets => icons::Icon::KeyRound,
+            Self::Persona => icons::Icon::UserRound,
+            Self::Search => icons::Icon::Search,
+            Self::Plus => icons::Icon::Plus,
+            Self::Overflow => icons::Icon::Ellipsis,
+            Self::Monitor => icons::Icon::Monitor,
+            Self::Gear => icons::Icon::Settings,
+        }
+    }
 }
 
 fn nav_icon(kind: NavIcon, key: &str, colour: &str) -> El {
-    let mut s = el().key(key.to_string()).size(16.0, 16.0).shrink();
-    match kind {
-        // Memory: layered diamond sheets (top diamond over two wider Vs).
-        NavIcon::Memory => {
-            let a = 0.46365_f32; // atan(3/6)
-            s = s
-                .child(ni_bar(
-                    &format!("{key}-t1"),
-                    7.45,
-                    1.7,
-                    7.1,
-                    2.0,
-                    1.0,
-                    a,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-t2"),
-                    7.45,
-                    4.7,
-                    7.1,
-                    2.0,
-                    1.0,
-                    -a,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-t3"),
-                    1.45,
-                    4.7,
-                    7.1,
-                    2.0,
-                    1.0,
-                    a,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-t4"),
-                    1.45,
-                    1.7,
-                    7.1,
-                    2.0,
-                    1.0,
-                    -a,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-m1"),
-                    1.15,
-                    8.7,
-                    7.3,
-                    2.0,
-                    1.0,
-                    a,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-m2"),
-                    7.55,
-                    8.7,
-                    7.3,
-                    2.0,
-                    1.0,
-                    -a,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-b1"),
-                    1.15,
-                    12.1,
-                    7.3,
-                    2.0,
-                    1.0,
-                    a,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-b2"),
-                    7.55,
-                    12.1,
-                    7.3,
-                    2.0,
-                    1.0,
-                    -a,
-                    colour,
-                ));
-        }
-        // Skills: star badge — upright square over a 45°-rotated square.
-        NavIcon::Skills => {
-            s = s
-                .child(ni_bar(
-                    &format!("{key}-dia"),
-                    2.5,
-                    2.5,
-                    11.0,
-                    11.0,
-                    0.6,
-                    std::f32::consts::FRAC_PI_4,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-sq"),
-                    2.5,
-                    2.5,
-                    11.0,
-                    11.0,
-                    0.6,
-                    0.0,
-                    colour,
-                ));
-        }
-        // MCP: plug — two prongs, body, centred cable.
-        NavIcon::Mcp => {
-            s = s
-                .child(ni_bar(
-                    &format!("{key}-p1"),
-                    4.0,
-                    1.0,
-                    2.0,
-                    4.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-p2"),
-                    10.0,
-                    1.0,
-                    2.0,
-                    4.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-body"),
-                    2.0,
-                    5.0,
-                    12.0,
-                    7.0,
-                    2.0,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-cable"),
-                    7.0,
-                    12.0,
-                    2.0,
-                    4.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ));
-        }
-        // Jobs: clock — ring, hands up + right.
-        NavIcon::Jobs => {
-            s = s
-                .child(ni_ring(&format!("{key}-ring"), 1.5, 1.5, 13.0, colour))
-                .child(ni_bar(
-                    &format!("{key}-hup"),
-                    7.0,
-                    3.0,
-                    2.0,
-                    5.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-hright"),
-                    8.0,
-                    7.0,
-                    4.0,
-                    2.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ));
-        }
-        // Secrets: key — ring bow, shaft, one tooth.
-        NavIcon::Secrets => {
-            s = s
-                .child(ni_ring(&format!("{key}-bow"), 1.0, 4.5, 7.0, colour))
-                .child(ni_bar(
-                    &format!("{key}-shaft"),
-                    7.0,
-                    7.0,
-                    8.0,
-                    2.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-tooth"),
-                    12.0,
-                    8.0,
-                    2.0,
-                    4.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ));
-        }
-        // Persona: head circle + shoulders bar.
-        NavIcon::Persona => {
-            s = s
-                .child(ni_bar(
-                    &format!("{key}-head"),
-                    5.0,
-                    1.0,
-                    6.0,
-                    6.0,
-                    3.0,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-shoulders"),
-                    2.0,
-                    10.0,
-                    12.0,
-                    3.0,
-                    1.5,
-                    0.0,
-                    colour,
-                ));
-        }
-        // Search: magnifier — ring + diagonal handle.
-        NavIcon::Search => {
-            s = s
-                .child(ni_ring(&format!("{key}-lens"), 1.0, 1.0, 9.0, colour))
-                .child(ni_bar(
-                    &format!("{key}-handle"),
-                    10.0,
-                    8.0,
-                    2.0,
-                    6.0,
-                    1.0,
-                    -std::f32::consts::FRAC_PI_4,
-                    colour,
-                ));
-        }
-        NavIcon::Plus => {
-            s = s
-                .child(ni_bar(
-                    &format!("{key}-h"),
-                    2.0,
-                    7.0,
-                    12.0,
-                    2.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-v"),
-                    7.0,
-                    2.0,
-                    2.0,
-                    12.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ));
-        }
-        NavIcon::Overflow => {
-            s = s
-                .child(ni_bar(
-                    &format!("{key}-d1"),
-                    2.5,
-                    6.5,
-                    3.0,
-                    3.0,
-                    1.5,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-d2"),
-                    6.5,
-                    6.5,
-                    3.0,
-                    3.0,
-                    1.5,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-d3"),
-                    10.5,
-                    6.5,
-                    3.0,
-                    3.0,
-                    1.5,
-                    0.0,
-                    colour,
-                ));
-        }
-        // Monitor: screen outline (top/left/right/bottom bars), stand neck
-        // and base — the reference's "{Bot}'s computer" affordance.
-        NavIcon::Monitor => {
-            s = s
-                .child(ni_bar(
-                    &format!("{key}-top"),
-                    1.0,
-                    1.5,
-                    14.0,
-                    2.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-left"),
-                    1.0,
-                    1.5,
-                    2.0,
-                    10.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-right"),
-                    13.0,
-                    1.5,
-                    2.0,
-                    10.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-bottom"),
-                    1.0,
-                    9.5,
-                    14.0,
-                    2.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-neck"),
-                    7.0,
-                    11.5,
-                    2.0,
-                    2.0,
-                    0.5,
-                    0.0,
-                    colour,
-                ))
-                .child(ni_bar(
-                    &format!("{key}-base"),
-                    4.0,
-                    13.5,
-                    8.0,
-                    2.0,
-                    1.0,
-                    0.0,
-                    colour,
-                ));
-        }
-        // Gear: the `settings_gear` teeth/disc drawing on its native
-        // 16 px grid (scale 1, centred in the 16 px slot), so menu
-        // rows keep the 16 px icon slot the other nav icons use.
-        NavIcon::Gear => {
-            for k in 0..8 {
-                let a = k as f32 * std::f32::consts::FRAC_PI_4;
-                let cx = 8.0 + 5.25 * a.sin();
-                let cy = 8.0 - 5.25 * a.cos();
-                s = s.child(ni_bar(
-                    &format!("{key}-tooth{k}"),
-                    cx - 1.75,
-                    cy - 2.25,
-                    3.5,
-                    4.5,
-                    0.8,
-                    a,
-                    colour,
-                ));
-            }
-            s = s.child(ni_bar(
-                &format!("{key}-disc"),
-                2.5,
-                2.5,
-                11.0,
-                11.0,
-                5.5,
-                0.0,
-                colour,
-            ));
-        }
-    }
-    s
+    icons::icon(key, kind.lucide(), 16.0, c(colour))
 }
 
-/// Chat-row delete ×: two 10×2 bars rotated ±45° in a 24px slot.
+/// Chat-row delete icon (Lucide `x` in a 24 px hit slot).
 fn delete_icon(key: &str, colour: &str) -> El {
     el().key(key.to_string())
         .size(24.0, 24.0)
+        .center()
         .shrink()
-        .child(ni_bar(
-            &format!("{key}-a"),
-            7.0,
-            11.0,
-            10.0,
-            2.0,
-            1.0,
-            std::f32::consts::FRAC_PI_4,
-            colour,
-        ))
-        .child(ni_bar(
-            &format!("{key}-b"),
-            7.0,
-            11.0,
-            10.0,
-            2.0,
-            1.0,
-            -std::f32::consts::FRAC_PI_4,
-            colour,
+        .child(icons::icon(
+            &format!("{key}-x"),
+            icons::Icon::X,
+            14.0,
+            c(colour),
         ))
 }
 
-/// Queued-row send-now glyph: drawn paper plane (send-icon outline:
-/// tip / tail / notch / leading edge plus the centre crease) in a
-/// 16px slot, five `ni_bar` strokes, no text glyph.
+/// Queued-row send-now glyph (Lucide `send`, 16 px).
 fn queue_send_icon(key: &str, colour: &str) -> El {
-    el().key(key.to_string())
-        .size(16.0, 16.0)
-        .shrink()
-        .child(ni_bar(
-            &format!("{key}-top"),
-            0.9,
-            2.65,
-            14.2,
-            2.0,
-            1.0,
-            -0.337,
-            colour,
-        ))
-        .child(ni_bar(
-            &format!("{key}-lead"),
-            1.0,
-            6.35,
-            6.6,
-            2.0,
-            1.0,
-            0.422,
-            colour,
-        ))
-        .child(ni_bar(
-            &format!("{key}-tail",),
-            5.35,
-            10.7,
-            6.6,
-            2.0,
-            1.0,
-            1.149,
-            colour,
-        ))
-        .child(ni_bar(
-            &format!("{key}-edge"),
-            5.25,
-            7.0,
-            14.2,
-            2.0,
-            1.0,
-            -1.234,
-            colour,
-        ))
-        .child(ni_bar(
-            &format!("{key}-crease"),
-            5.75,
-            4.0,
-            10.5,
-            2.0,
-            1.0,
-            -0.785,
-            colour,
-        ))
+    icons::icon(key, icons::Icon::Send, 16.0, c(colour))
 }
 
-/// Queued-row remove glyph: drawn × (two 11×2 bars at ±45°) in a
-/// 16px slot, the 16px-family scalemate of `delete_icon`.
+/// Queued-row remove glyph (Lucide `x`, 16 px).
 fn queue_remove_icon(key: &str, colour: &str) -> El {
-    el().key(key.to_string())
-        .size(16.0, 16.0)
-        .shrink()
-        .child(ni_bar(
-            &format!("{key}-a"),
-            2.5,
-            7.0,
-            11.0,
-            2.0,
-            1.0,
-            std::f32::consts::FRAC_PI_4,
-            colour,
-        ))
-        .child(ni_bar(
-            &format!("{key}-b"),
-            2.5,
-            7.0,
-            11.0,
-            2.0,
-            1.0,
-            -std::f32::consts::FRAC_PI_4,
-            colour,
-        ))
+    icons::icon(key, icons::Icon::X, 16.0, c(colour))
 }
 
 /// One queued-row icon-only action (28px square, radius = half):
@@ -8033,45 +7718,17 @@ fn queue_icon_button(
         .child(glyph)
 }
 
-/// Drawn composer-slot glyphs (Messages A): arrow-up bars and the stop
-/// square — all `el()` shapes, never text. No mic glyph (M-C1): there
-/// is no voice-input path to draw a control for.
+/// Composer-slot glyphs: Lucide `arrow-up` (send) and a solid square
+/// (stop), both tinted with the slot glyph colour.
 fn slot_glyph(key: &str, kind: &str, color: Color) -> El {
     match kind {
-        "stop" => el()
-            .key(format!("{key}-stop"))
-            .size(11.0, 11.0)
-            .radius(3.0)
-            .fill(color)
-            .motion(motion::MORPH),
-        _ => el()
-            .key(key.to_string())
-            .size(20.0, 20.0)
-            .shrink()
-            .motion(motion::MORPH)
-            .child(
-                el().key(format!("{key}-shaft"))
-                    .absolute(9.0, 3.0)
-                    .size(2.0, 13.0)
-                    .radius(1.0)
-                    .fill(color),
-            )
-            .child(
-                el().key(format!("{key}-head-l"))
-                    .absolute(2.0, 4.0)
-                    .size(9.0, 2.0)
-                    .radius(1.0)
-                    .fill(color)
-                    .rotate(-0.785),
-            )
-            .child(
-                el().key(format!("{key}-head-r"))
-                    .absolute(9.0, 4.0)
-                    .size(9.0, 2.0)
-                    .radius(1.0)
-                    .fill(color)
-                    .rotate(0.785),
-            ),
+        "stop" => icons::icon(
+            &format!("{key}-stop"),
+            icons::Icon::SquareFilled,
+            11.0,
+            color,
+        ),
+        _ => icons::icon(key, icons::Icon::ArrowUp, 20.0, color),
     }
 }
 
@@ -8149,85 +7806,43 @@ fn session_accent_hex(s: &State, ses: &Session) -> &'static str {
         .unwrap_or(TEXT3)
 }
 
-/// Drawn running asterisk: four 14x2 bars through the centre of a 16px
-/// slot (8 spokes), in the chat wot's accent. Static: the running step
-/// is marked by its accent glyph and bold label, not by motion.
+/// Running-step glyph: Lucide `asterisk` in the chat wot's accent. The
+/// child key stays `-spin` because the transcript tests and motion code
+/// use it to tell running from finished.
 fn tool_asterisk(key: &str, accent_hex: &str) -> El {
-    let mut rot = el()
-        .key(format!("{key}-spin"))
-        .absolute(0.0, 0.0)
-        .size(16.0, 16.0);
-    for i in 0..4 {
-        rot = rot.child(ni_bar(
-            &format!("{key}-spoke{i}"),
-            1.0,
-            7.0,
-            14.0,
-            2.0,
-            1.0,
-            i as f32 * std::f32::consts::FRAC_PI_4,
-            accent_hex,
-        ));
-    }
-    el().key(key.to_string())
-        .size(16.0, 16.0)
-        .shrink()
-        .child(rot)
+    let mut slot = el().key(key.to_string()).size(16.0, 16.0).shrink();
+    slot = slot.child(icons::icon(
+        &format!("{key}-spin"),
+        icons::Icon::Asterisk,
+        16.0,
+        c(accent_hex),
+    ));
+    slot
 }
 
-/// Drawn completed check: a short bar down to the vertex and a long bar
-/// up from it (two rotated `ni_bar` bars) in a 16px slot.
+/// Completed-step glyph: Lucide `check` (child key `-short` kept for the
+/// existing transcript tests).
 fn tool_check_icon(key: &str, colour: &str) -> El {
-    el().key(key.to_string())
-        .size(16.0, 16.0)
-        .shrink()
-        .child(ni_bar(
-            &format!("{key}-short"),
-            1.25,
-            6.75,
-            7.0,
-            2.0,
-            1.0,
-            std::f32::consts::FRAC_PI_4,
-            colour,
-        ))
-        .child(ni_bar(
-            &format!("{key}-long"),
-            5.0,
-            6.0,
-            10.0,
-            2.0,
-            1.0,
-            -std::f32::consts::FRAC_PI_4,
-            colour,
-        ))
+    let mut slot = el().key(key.to_string()).size(16.0, 16.0).shrink();
+    slot = slot.child(icons::icon(
+        &format!("{key}-short"),
+        icons::Icon::Check,
+        16.0,
+        c(colour),
+    ));
+    slot
 }
 
-/// Drawn failed cross: two 10x2 bars rotated ±45° in a 16px slot.
+/// Failed-step glyph: Lucide `x`.
 fn tool_cross_icon(key: &str, colour: &str) -> El {
-    el().key(key.to_string())
-        .size(16.0, 16.0)
-        .shrink()
-        .child(ni_bar(
-            &format!("{key}-a"),
-            3.0,
-            7.0,
-            10.0,
-            2.0,
-            1.0,
-            std::f32::consts::FRAC_PI_4,
-            colour,
-        ))
-        .child(ni_bar(
-            &format!("{key}-b"),
-            3.0,
-            7.0,
-            10.0,
-            2.0,
-            1.0,
-            -std::f32::consts::FRAC_PI_4,
-            colour,
-        ))
+    let mut slot = el().key(key.to_string()).size(16.0, 16.0).shrink();
+    slot = slot.child(icons::icon(
+        &format!("{key}-mark"),
+        icons::Icon::X,
+        16.0,
+        c(colour),
+    ));
+    slot
 }
 
 /// One grouped tool-activity step. Collapsed it is a single borderless
@@ -9792,103 +9407,29 @@ fn section_label(key: &str, label: &str) -> El {
         .color(c(TEXT3))
 }
 
-/// Pinned Library icon row (Sidebar winner): five equal cells, each a
-/// drawn 16px icon centred over its 13px label; press navigates to the
-/// existing page. Active cell is the neutral raised state (icon + label
-/// brightest text) — no accent dot anywhere. The nav word is "MCP".
-fn library_icon_row(s: &State) -> El {
-    let items: [(&str, NavIcon, Page); 5] = [
-        ("Memory", NavIcon::Memory, Page::Memory),
-        ("Skills", NavIcon::Skills, Page::Skills),
-        ("MCP", NavIcon::Mcp, Page::Mcp),
-        ("Jobs", NavIcon::Jobs, Page::Jobs),
-        ("Secrets", NavIcon::Secrets, Page::Secrets),
-    ];
-    let mut r = row().key("library-icons").w_full().mt(2.0).px(2.0).gap(2.0);
-    for &(label, icon, page) in items.iter() {
-        let active = s.page == page;
-        let colour = if active { TEXT } else { TEXT3 };
-        r = r.child(
-            el().key(format!("library-cell-{label}"))
-                .role("button")
-                .label(label.to_string())
-                .grow(1.0)
-                .h(52.0)
-                .center()
-                .radius(8.0)
-                .hover_fill(c(SURFACE))
-                .press_scale(0.97)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .on_press(move |st: &mut State| {
-                    st.page = page;
-                })
-                .child(
-                    col()
-                        .key(format!("library-cell-inner-{label}"))
-                        .child(
-                            row()
-                                .key(format!("library-cell-icon-{label}"))
-                                .center()
-                                .child(nav_icon(icon, &format!("library-icon-{label}"), colour)),
-                        )
-                        .child(
-                            row()
-                                .key(format!("library-cell-label-{label}"))
-                                .mt(2.0)
-                                .center()
-                                .child(
-                                    text(label.to_string())
-                                        .font(body(13.0, 500.0))
-                                        .color(c(colour)),
-                                ),
-                        ),
-                ),
-        );
-    }
-    r
-}
-
-/// Rail gear (Jobs rail): a 28 px box with a 20 px gear centred in
-/// it. Tooth/disc gear drawn on a 16 px grid, scaled by 20/16. The
-/// 16 px menu-slot version is `NavIcon::Gear`.
+/// Rail gear (Jobs rail): Lucide `settings` at 20 px in a 28 px box.
 fn settings_gear(key: &str, colour: &str) -> El {
-    const BOX: f32 = 28.0;
-    const K: f32 = 20.0 / 16.0;
-    let mid = BOX / 2.0;
-    let mut s = el().key(key.to_string()).size(BOX, BOX).shrink();
-    for k in 0..8 {
-        let a = k as f32 * std::f32::consts::FRAC_PI_4;
-        let cx = mid + 5.25 * K * a.sin();
-        let cy = mid - 5.25 * K * a.cos();
-        s = s.child(ni_bar(
-            &format!("{key}-tooth{k}"),
-            cx - 1.75 * K,
-            cy - 2.25 * K,
-            3.5 * K,
-            4.5 * K,
-            0.8 * K,
-            a,
-            colour,
-        ));
-    }
-    let d = 11.0 * K;
-    s.child(ni_bar(
-        &format!("{key}-disc"),
-        mid - d / 2.0,
-        mid - d / 2.0,
-        d,
-        d,
-        d / 2.0,
-        0.0,
-        colour,
-    ))
+    el().key(key.to_string())
+        .size(28.0, 28.0)
+        .center()
+        .shrink()
+        .child(icons::icon(
+            &format!("{key}-glyph"),
+            icons::Icon::Settings,
+            20.0,
+            c(colour),
+        ))
 }
 
 /// Expanded-set key for the chat-header overflow (`…`) menu. The
 /// relocated profile menu reuses this key (and `dismiss_keys_outside`
 /// below) rather than open-coding another literal.
 pub(crate) const HEADER_MENU_KEY: &str = "header-menu-open";
+
+/// Expanded-set key once used by the footer profile popup. The popup is
+/// gone (Settings now lives in the header menu), but Escape still clears
+/// the key so old persisted state and tests stay quiet.
+const PROFILE_MENU_KEY: &str = "profile-menu-open";
 
 /// Non-blocking outside-press dismissal for a popup card, on the
 /// kit's `El::on_any_press` observer (runs before the press's target
@@ -9934,10 +9475,12 @@ where
 /// the menu and acts: pages navigate, Persona opens the existing
 /// wot-admin modal flow.
 fn overflow_menu(persona_bot: &str) -> El {
-    let items: [(&str, NavIcon, Option<Page>); 5] = [
+    let items: [(&str, NavIcon, Option<Page>); 7] = [
         ("Memory", NavIcon::Memory, Some(Page::Memory)),
         ("Skills", NavIcon::Skills, Some(Page::Skills)),
         ("MCP", NavIcon::Mcp, Some(Page::Mcp)),
+        ("Jobs", NavIcon::Jobs, Some(Page::Jobs)),
+        ("Secrets", NavIcon::Secrets, Some(Page::Secrets)),
         ("Persona", NavIcon::Persona, None),
         ("Settings", NavIcon::Gear, Some(Page::Settings)),
     ];
@@ -10001,68 +9544,6 @@ fn overflow_menu(persona_bot: &str) -> El {
         vec![HEADER_MENU_KEY.to_string()],
     )
 }
-
-/// Profile popup: the overflow card's styling with a single Settings
-/// row, POP-entering above the profile row when the row toggles it.
-/// Pressing Settings closes both header menus (the profile menu and
-/// the overflow menu, mutually exclusive with this one) and navigates.
-fn profile_menu() -> El {
-    let card = col()
-        .key("profile-menu")
-        .w(220.0)
-        .px(6.0)
-        .py(6.0)
-        .radius(12.0)
-        .fill(c(SURFACE2))
-        .border(1.0, c(BORDER2))
-        .transition(enter_snap())
-        .motion(motion::POP)
-        .enter_in_instant()
-        .child(
-            el().key("profile-menu-Settings")
-                .role("button")
-                .label("Settings".to_string())
-                .w_full()
-                .h(32.0)
-                .px(8.0)
-                .radius(8.0)
-                .center_y()
-                .hover_fill(c(BUBBLE_BOT))
-                .press_scale(0.97)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .on_press(move |st: &mut State| {
-                    st.expanded.remove(PROFILE_MENU_KEY);
-                    st.expanded.remove(HEADER_MENU_KEY);
-                    st.page = Page::Settings;
-                })
-                .child(nav_icon(NavIcon::Gear, "profile-menu-icon-Settings", TEXT3))
-                .child(
-                    text("Settings".to_string())
-                        .ml(8.0)
-                        .font(body(13.0, 500.0))
-                        .color(c(TEXT2))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        );
-    // Outside press closes (non-blocking). The trigger — the profile
-    // row — sits BELOW the card (the card floats above it), so exempt
-    // the row band under the card; the row's own toggle stays the only
-    // closer there.
-    dismiss_keys_outside(
-        card,
-        |p: PointerEvent| p.y > p.h && p.y < p.h + 64.0 && p.x >= 0.0 && p.x <= p.w + 16.0,
-        vec![PROFILE_MENU_KEY.to_string()],
-    )
-}
-
-/// Expanded-set keys for the header overflow menu and the profile
-/// popup. The two menus are mutually exclusive: opening either one
-/// removes the other's key (and a menu item press removes its own).
-const PROFILE_MENU_KEY: &str = "profile-menu-open";
 
 /// Expanded-set key for the floating centre-pill bot menu (closed by
 /// default; cleared on every draft/session switch — `open_bot`,
@@ -10192,30 +9673,20 @@ fn toggle_expanded_key(s: &mut State, key: &str) -> bool {
     }
 }
 
-/// Small drawn down-chevron in a 16px slot (settings-dropdown
-/// geometry); the slot rotates PI on SNAP when open.
+/// Down-chevron in a 16 px slot (Lucide `chevron-down`); the slot rotates
+/// PI on SNAP when open.
 fn centre_chevron(key: &str, open: bool) -> El {
     el().key(key.to_string())
         .size(16.0, 16.0)
         .shrink()
         .rotate(if open { std::f32::consts::PI } else { 0.0 })
         .motion(motion::SNAP)
-        .child(
-            el().key(format!("{key}/arm-l"))
-                .absolute(0.0, 5.0)
-                .size(9.0, 2.0)
-                .radius(1.0)
-                .fill(c(TEXT3))
-                .rotate(0.785),
-        )
-        .child(
-            el().key(format!("{key}/arm-r"))
-                .absolute(7.0, 5.0)
-                .size(9.0, 2.0)
-                .radius(1.0)
-                .fill(c(TEXT3))
-                .rotate(-0.785),
-        )
+        .child(icons::icon(
+            &format!("{key}/chevron"),
+            icons::Icon::ChevronDown,
+            16.0,
+            c(TEXT3),
+        ))
 }
 
 /// Which composer trigger the final token opened.
@@ -10422,20 +9893,140 @@ const SLASH_COMMANDS: &[SlashCommand] = &[
 const MODELS_PANEL_KEY: &str = "models-panel-open";
 const USAGE_PANEL_KEY: &str = "usage-panel-open";
 
-/// Reset the `/models` search state (query, highlight, field focus)
-/// and the picker step. Every panel close goes through
-/// `close_panels` (and every open through `open_panel`), so neither
-/// the query nor step 2 survives a close/reopen.
+/// Path to per-desktop UI state (`desktop.json`), kept next to `settings.json`
+/// outside any wot workspace.
+fn desktop_config_path() -> std::path::PathBuf {
+    settings_page::config_dir().join("desktop.json")
+}
+
+fn parse_favorite_entry(v: &serde_json::Value) -> Option<FavoriteModel> {
+    if let Some(id) = v.as_str() {
+        let t = id.trim();
+        return (!t.is_empty()).then(|| FavoriteModel {
+            provider: None,
+            id: t.to_string(),
+        });
+    }
+    let id = get_str(v, "id");
+    let t = id.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let prov = get_str(v, "provider");
+    let p = prov.trim();
+    Some(FavoriteModel {
+        provider: (!p.is_empty()).then(|| p.to_string()),
+        id: t.to_string(),
+    })
+}
+
+fn load_favorites_at(path: &std::path::Path) -> Vec<FavoriteModel> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(arr) = v.get("favorite_models").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().filter_map(parse_favorite_entry) {
+        if !out
+            .iter()
+            .any(|e: &FavoriteModel| e.id == item.id && e.provider == item.provider)
+        {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn save_favorites_at(path: &std::path::Path, favs: &[FavoriteModel]) -> std::io::Result<()> {
+    let mut map = match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
+            .unwrap_or_default(),
+        Err(_) => serde_json::Map::new(),
+    };
+    let arr: Vec<serde_json::Value> = favs
+        .iter()
+        .map(|f| match &f.provider {
+            Some(p) => serde_json::json!({ "id": f.id, "provider": p }),
+            None => serde_json::json!({ "id": f.id }),
+        })
+        .collect();
+    map.insert("favorite_models".to_string(), serde_json::Value::Array(arr));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(&serde_json::Value::Object(map))
+        .unwrap_or_else(|_| "{}".to_string());
+    std::fs::write(path, json)
+}
+
+fn load_model_favorites(s: &mut State) {
+    if cfg!(test) || rune::is_headless() || std::env::var_os("WOT_DESKTOP_NO_DAEMON").is_some() {
+        return;
+    }
+    s.model_favorites = load_favorites_at(&desktop_config_path());
+}
+
+fn save_model_favorites(s: &State) {
+    if cfg!(test) || rune::is_headless() || std::env::var_os("WOT_DESKTOP_NO_DAEMON").is_some() {
+        return;
+    }
+    let _ = save_favorites_at(&desktop_config_path(), &s.model_favorites);
+}
+
+fn apply_session_model_state(s: &mut State, st: &SessionModelState) {
+    s.draft_provider = st.provider.clone();
+    s.draft_model = st.model.clone();
+    s.draft_effort = st.effort.clone();
+}
+
+fn clear_session_model_override(s: &mut State) {
+    s.draft_provider = None;
+    s.draft_model = None;
+    s.draft_effort = None;
+}
+
+fn current_session_model_state(s: &State) -> SessionModelState {
+    SessionModelState {
+        provider: s.draft_provider.clone(),
+        model: s.draft_model.clone(),
+        effort: s.draft_effort.clone(),
+    }
+}
+
+fn save_session_model(s: &mut State, sid: &str) {
+    let st = current_session_model_state(s);
+    if st.provider.is_none() && st.model.is_none() && st.effort.is_none() {
+        s.session_models.remove(sid);
+    } else {
+        s.session_models.insert(sid.to_string(), st);
+    }
+}
+
+fn restore_session_model(s: &mut State, sid: &str) {
+    if let Some(st) = s.session_models.get(sid).cloned() {
+        apply_session_model_state(s, &st);
+    } else {
+        clear_session_model_override(s);
+    }
+}
+
+/// Reset the `/models` search/focus state on panel close/open.
 fn reset_model_search(s: &mut State) {
     s.model_query.clear();
     s.model_query.focused = false;
     s.model_sel = None;
-    s.model_step = ModelPickerStep::Models;
+    s.effort_sel = None;
+    s.model_focus = ModelPickerFocus::Models;
+    s.model_show_all = false;
 }
 
-/// Open exactly one composer panel (models/usage), reset popup state.
-/// Opening `/models` focuses its search field (model-driven
-/// `TextEdit.focused`, the centre-menu path) so typing filters at once.
+/// Open one composer panel (models/usage), reset popup state, and fetch
+/// models/providers when `/model` opens.
 fn open_panel(s: &mut State, key: &str) {
     s.expanded.remove(MODELS_PANEL_KEY);
     s.expanded.remove(USAGE_PANEL_KEY);
@@ -10445,11 +10036,13 @@ fn open_panel(s: &mut State, key: &str) {
     if key == MODELS_PANEL_KEY {
         reset_model_search(s);
         s.model_query.focused = true;
-        // Load the saved defaults first (the picker must not depend on
-        // Settings having been opened), sanitizing the saved/one-shot
-        // effort for the effective model.
+        // Load saved defaults first so the Reasoning "Default" badge and
+        // active provider are accurate even before Settings was visited.
         settings_page::reload_saved_defaults(s);
+        let cur_prov = active_provider(s);
+        s.model_rail = ModelRailTab::from_provider(&cur_prov);
         request_models(s);
+        request_providers(s);
     }
     if key == USAGE_PANEL_KEY {
         request_go_usage(s);
@@ -10483,6 +10076,53 @@ fn daemon_default_model(s: &State) -> Option<String> {
         .or_else(|| s.bots.iter().find_map(pick))
 }
 
+/// Saved default provider id (`"api"` when unset) for effort metadata lookups.
+pub(crate) fn effective_default_provider(s: &State) -> String {
+    s.providers
+        .iter()
+        .find(|p| p.selected)
+        .map(|p| p.id.clone())
+        .or_else(|| {
+            s.settings
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "api".to_string())
+}
+
+pub(crate) fn active_provider(s: &State) -> String {
+    s.draft_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| effective_default_provider(s))
+}
+
+/// Combined model catalog across `s.providers` (provider-tagged) and `s.models`.
+pub(crate) fn all_model_entries(s: &State) -> Vec<ModelEntry> {
+    let mut out = Vec::new();
+    for p in &s.providers {
+        for m in &p.models {
+            let mut e = m.clone();
+            if e.provider.is_none() {
+                e.provider = Some(p.id.clone());
+            }
+            out.push(e);
+        }
+    }
+    for m in &s.models {
+        let already = out.iter().any(|e| e.id == m.id && e.provider == m.provider);
+        if !already {
+            out.push(m.clone());
+        }
+    }
+    out
+}
+
 /// Effective saved-default model, in precedence order: the daemon's
 /// `BotInfo.model_role_default` (always the saved truth, refreshed on
 /// every `list_bots` poll), then the locally loaded settings text,
@@ -10490,155 +10130,602 @@ fn daemon_default_model(s: &State) -> Option<String> {
 /// Picker chosen/first/Default-badge all derive from this, so a chat
 /// opened before Settings ever was shows the saved model, not the
 /// fallback.
+fn default_model_for_provider(s: &State, provider: &str) -> String {
+    match provider {
+        "claude-code" => {
+            let t = s.settings.claude_code_model.text.trim();
+            if t.is_empty() {
+                "sonnet".to_string()
+            } else {
+                t.to_string()
+            }
+        }
+        "opencode" => {
+            let t = s.settings.opencode_model.text.trim();
+            if t.is_empty() {
+                "opencode/big-pickle".to_string()
+            } else {
+                t.to_string()
+            }
+        }
+        "omp" => {
+            let t = s.settings.omp_model.text.trim();
+            if t.is_empty() {
+                "anthropic/claude-sonnet-5-5".to_string()
+            } else {
+                t.to_string()
+            }
+        }
+        _ => {
+            let t = s.settings.default_model.text.trim();
+            if t.is_empty() {
+                "kimi-k3".to_string()
+            } else {
+                t.to_string()
+            }
+        }
+    }
+}
+
+/// Effective saved-default model, in precedence order: the daemon's
+/// `BotInfo.model_role_default` (always the saved truth, refreshed on
+/// every `list_bots` poll), then the locally loaded settings text for
+/// the default provider, else its built-in fallback.
 fn effective_default_model(s: &State) -> String {
     if let Some(m) = daemon_default_model(s) {
         return m;
     }
-    let t = s.settings.default_model.text.trim();
-    if t.is_empty() {
-        "kimi-k3".to_string()
-    } else {
-        t.to_string()
-    }
+    default_model_for_provider(s, &effective_default_provider(s))
 }
 
-/// Picker rows: the effective default first, then the daemon model
-/// list (`State.models`) when it ever arrives, else the settings
-/// page's two known fallbacks. Deduped, trimmed.
-fn model_picker_options(s: &State) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let push = |m: &str, out: &mut Vec<String>| {
-        let m = m.trim();
-        if !m.is_empty() && !out.iter().any(|x| x == m) {
-            out.push(m.to_string());
+/// Left-rail tabs visible in `/model`: `★` Favorites and OpenCode Go/API
+/// are always available, plus any CLI provider reported installed/active
+/// or pre-populated with models.
+fn provider_tabs_for(s: &State) -> Vec<ModelRailTab> {
+    let mut tabs = vec![ModelRailTab::Favorites, ModelRailTab::Api];
+    let eff_prov = effective_default_provider(s);
+    let cur_prov = active_provider(s);
+    for (id, tab) in [
+        ("claude-code", ModelRailTab::ClaudeCode),
+        ("opencode", ModelRailTab::OpenCode),
+        ("omp", ModelRailTab::Omp),
+    ] {
+        let active = eff_prov == id || cur_prov == id;
+        let present = s
+            .providers
+            .iter()
+            .any(|p| p.id == id && (p.installed || p.ready || p.selected || !p.models.is_empty()));
+        let has_global_models = s.models.iter().any(|m| m.provider.as_deref() == Some(id));
+        if active || present || has_global_models {
+            tabs.push(tab);
         }
+    }
+    tabs
+}
+
+fn resolve_model_provider(s: &State, id: &str) -> String {
+    if let Some(p) = s
+        .providers
+        .iter()
+        .find(|p| p.models.iter().any(|m| m.id == id))
+    {
+        return p.id.clone();
+    }
+    if let Some(m) = s.models.iter().find(|m| m.id == id) {
+        if let Some(p) = &m.provider {
+            return p.clone();
+        }
+    }
+    effective_default_provider(s)
+}
+
+fn models_for_provider(s: &State, provider: &str) -> Vec<ModelChoice> {
+    let mut out: Vec<ModelChoice> = Vec::new();
+    let push = |id: &str, name: Option<&str>, out: &mut Vec<ModelChoice>| {
+        let t = id.trim();
+        if t.is_empty() {
+            return;
+        }
+        if let Some(existing) = out.iter_mut().find(|c| c.provider == provider && c.id == t) {
+            if existing.display_name.is_none() {
+                existing.display_name = name.map(str::to_string);
+            }
+            return;
+        }
+        out.push(ModelChoice {
+            provider: provider.to_string(),
+            id: t.to_string(),
+            display_name: name.map(str::to_string),
+        });
     };
-    push(&effective_default_model(s), &mut out);
-    if s.models.is_empty() {
-        for m in ["kimi-k3", "deepseek-v4.1-flash"] {
-            push(m, &mut out);
+    if provider == effective_default_provider(s) {
+        let id = effective_default_model(s);
+        let name = model_raw_display_name(s, provider, &id);
+        push(&id, name.as_deref(), &mut out);
+    }
+    if provider == active_provider(s) {
+        if let Some(m) = &s.draft_model {
+            let name = model_raw_display_name(s, provider, m);
+            push(m, name.as_deref(), &mut out);
         }
-    } else {
-        for m in &s.models {
-            push(&m.id, &mut out);
+    }
+    if let Some(p) = s.providers.iter().find(|p| p.id == provider) {
+        for m in &p.models {
+            push(&m.id, m.display_name.as_deref(), &mut out);
+        }
+    }
+    let mut saw_global_for_provider = false;
+    for m in &s.models {
+        let matches = match m.provider.as_deref() {
+            Some(p) => p == provider,
+            None => provider == "api",
+        };
+        if matches {
+            saw_global_for_provider = true;
+            push(&m.id, m.display_name.as_deref(), &mut out);
+        }
+    }
+    let has_provider_models = s
+        .providers
+        .iter()
+        .any(|p| p.id == provider && !p.models.is_empty());
+    if !has_provider_models && !saw_global_for_provider {
+        let fallbacks: &[&str] = match provider {
+            "claude-code" => &["sonnet", "opus", "haiku"],
+            "opencode" => &["opencode/big-pickle"],
+            "omp" => &["anthropic/claude-sonnet-5-5"],
+            _ => &["kimi-k3", "deepseek-v4.1-flash"],
+        };
+        for m in fallbacks {
+            push(m, None, &mut out);
         }
     }
     out
 }
 
-/// Models matching the panel query, in picker order: case-insensitive
-/// substring of the id; an empty/whitespace query matches all (pure,
-/// unit-testable).
-fn filter_model_options(options: &[String], query: &str) -> Vec<String> {
+fn models_for_tab(s: &State, tab: ModelRailTab) -> Vec<ModelChoice> {
+    match tab.provider_id() {
+        Some(p) => models_for_provider(s, p),
+        None => {
+            let mut out: Vec<ModelChoice> = Vec::new();
+            for fav in &s.model_favorites {
+                let prov = fav
+                    .provider
+                    .clone()
+                    .unwrap_or_else(|| resolve_model_provider(s, &fav.id));
+                if !out.iter().any(|c| c.provider == prov && c.id == fav.id) {
+                    out.push(ModelChoice {
+                        provider: prov.clone(),
+                        id: fav.id.clone(),
+                        display_name: model_raw_display_name(s, &prov, &fav.id),
+                    });
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Raw provider-advertised label for `(provider, id)`, if any.
+fn model_raw_display_name(s: &State, provider: &str, id: &str) -> Option<String> {
+    let from_provider = s
+        .providers
+        .iter()
+        .find(|p| p.id == provider)
+        .and_then(|p| p.models.iter().find(|m| m.id == id))
+        .and_then(|m| m.display_name.clone());
+    from_provider.or_else(|| {
+        s.models
+            .iter()
+            .find(|m| {
+                m.id == id
+                    && m.provider
+                        .as_deref()
+                        .is_none_or(|p| p == provider || provider == "api")
+            })
+            .and_then(|m| m.display_name.clone())
+    })
+}
+
+/// Provider labels are terse (`Opus 5.5`); Claude rows keep the family word
+/// the rest of the UI uses. Default aliases already carry a resolved version.
+fn friendly_model_label(name: &str, provider: &str) -> String {
+    let name = name.trim();
+    let lower = name.to_ascii_lowercase();
+    if provider == "claude-code" && !lower.starts_with("claude") && !lower.starts_with("default") {
+        format!("Claude {name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Friendly label for one picker row.
+fn choice_label(choice: &ModelChoice) -> String {
+    choice
+        .display_name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .map(|n| friendly_model_label(n, &choice.provider))
+        .unwrap_or_else(|| model_display_name(&choice.id, Some(&choice.provider)))
+}
+
+/// Friendly label for the active model of a provider (composer pill, header).
+fn model_label(s: &State, provider: &str, id: &str) -> String {
+    model_raw_display_name(s, provider, id)
+        .map(|n| friendly_model_label(&n, provider))
+        .unwrap_or_else(|| model_display_name(id, Some(provider)))
+}
+
+/// Short label for the composer/Reasoning header (`Claude Opus 5.5` -> `Opus 5.5`).
+fn short_model_label(label: &str) -> String {
+    label.strip_prefix("Claude ").unwrap_or(label).to_string()
+}
+
+/// Which brand mark a model row should wear: upstream provider when the model
+/// id names one (`anthropic/claude-…`), else the backend that serves it.
+fn model_icon_provider(provider: &str, id: &str) -> &'static str {
+    let lower = id.to_ascii_lowercase();
+    let head = lower.split('/').next().unwrap_or("");
+    let tail = lower.rsplit('/').next().unwrap_or("");
+    let head_brand = match head {
+        "anthropic" | "claude-agent" | "console-anthropic" => Some("claude-code"),
+        "openai" | "console-openai" | "codex" => Some("codex"),
+        "google" | "console-google" => Some("google"),
+        "xai" | "console-xai" => Some("xai"),
+        "deepseek" => Some("deepseek"),
+        "qwen" => Some("qwen"),
+        "alibaba" | "alibabacloud" => Some("alibaba"),
+        "moonshot" | "moonshotai" => Some("moonshot"),
+        "minimax" => Some("minimax"),
+        "meta" => Some("meta"),
+        "mistral" | "mistralai" => Some("mistral"),
+        "nvidia" => Some("nvidia"),
+        _ => None,
+    };
+    if let Some(brand) = head_brand {
+        return brand;
+    }
+    if tail.starts_with("claude")
+        || matches!(tail, "sonnet" | "opus" | "haiku" | "fable" | "default")
+    {
+        return "claude-code";
+    }
+    if tail.starts_with("gpt")
+        || matches!(tail, "o1" | "o3" | "o4" | "o1-mini" | "o3-mini" | "o4-mini" | "codex")
+    {
+        return "codex";
+    }
+    if tail.starts_with("gemini") {
+        return "google";
+    }
+    if tail.starts_with("grok") {
+        return "xai";
+    }
+    if tail.starts_with("deepseek") {
+        return "deepseek";
+    }
+    if tail.starts_with("qwen") {
+        return "qwen";
+    }
+    if tail.starts_with("kimi") || tail.starts_with("moonshot") {
+        return "moonshot";
+    }
+    if tail.starts_with("minimax") {
+        return "minimax";
+    }
+    if tail.starts_with("llama") {
+        return "meta";
+    }
+    if tail.starts_with("mistral") {
+        return "mistral";
+    }
+    if tail.starts_with("nemotron") {
+        return "nvidia";
+    }
+    match provider {
+        "claude-code" => "claude-code",
+        "opencode" | "opencode-cli" => "opencode",
+        "omp" | "oh-my-pi" | "oh-my-pi-cli" => "omp",
+        _ => "api",
+    }
+}
+
+/// Friendly full row label in the `/model` list (e.g. `"claude-sonnet-5-5"`
+/// -> `"Claude Sonnet 5.5"`, `"kimi-k3"` -> `"Kimi K3"`).
+fn model_display_name(id: &str, provider: Option<&str>) -> String {
+    let t = id.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    match t {
+        "sonnet" => return "Claude Sonnet".to_string(),
+        "opus" => return "Claude Opus".to_string(),
+        "haiku" => return "Claude Haiku".to_string(),
+        "kimi-k3" => return "Kimi K3".to_string(),
+        "kimi-k2.5" => return "Kimi K2.5".to_string(),
+        "deepseek-v4.1-flash" => return "DeepSeek V4.1 Flash".to_string(),
+        "deepseek-v4-pro" => return "DeepSeek V4 Pro".to_string(),
+        "glm-5" => return "GLM 5".to_string(),
+        "glm-5.4" => return "GLM 5.4".to_string(),
+        "minimax-m2.5" => return "MiniMax M2.5".to_string(),
+        "qwen3-coder" => return "Qwen3 Coder".to_string(),
+        _ => {}
+    }
+    let tail = t.rsplit('/').next().unwrap_or(t);
+    let raw_parts: Vec<&str> = tail.split(['-', '_']).filter(|p| !p.is_empty()).collect();
+    if raw_parts.is_empty() {
+        return t.to_string();
+    }
+    // If bare versioned digits follow a numeric token ("claude-sonnet-5-5"),
+    // join adjacent digits as `5.5` while keeping explicit named tags like
+    // `model-13` readable.
+    let mut formatted: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < raw_parts.len() {
+        let tok = raw_parts[i];
+        let is_num = tok.chars().all(|c| c.is_ascii_digit());
+        if is_num && i + 1 < raw_parts.len() && raw_parts[i + 1].chars().all(|c| c.is_ascii_digit())
+        {
+            let mut merged = tok.to_string();
+            while i + 1 < raw_parts.len() && raw_parts[i + 1].chars().all(|c| c.is_ascii_digit()) {
+                i += 1;
+                merged.push('.');
+                merged.push_str(raw_parts[i]);
+            }
+            formatted.push(merged);
+            i += 1;
+            continue;
+        }
+        let nice = match tok.to_ascii_lowercase().as_str() {
+            "claude" => "Claude".to_string(),
+            "deepseek" => "DeepSeek".to_string(),
+            "glm" => "GLM".to_string(),
+            "gpt" => "GPT".to_string(),
+            "minimax" => "MiniMax".to_string(),
+            "kimi" => "Kimi".to_string(),
+            "qwen" => "Qwen".to_string(),
+            "sonnet" => "Sonnet".to_string(),
+            "opus" => "Opus".to_string(),
+            "haiku" => "Haiku".to_string(),
+            "o1" | "o3" | "o4" => tok.to_ascii_lowercase(),
+            lower => {
+                let mut chars = lower.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            }
+        };
+        formatted.push(nice);
+        i += 1;
+    }
+    let joined = formatted.join(" ");
+    let _ = provider;
+    joined
+}
+
+/// Compact model label used inside the Reasoning header and composer pill
+/// (`"Claude Sonnet 5.5"` -> `"Sonnet 5.5"`).
+#[cfg(test)]
+fn model_short_name(id: &str, provider: Option<&str>) -> String {
+    let full = model_display_name(id, provider);
+    full.strip_prefix("Claude ")
+        .map(str::to_string)
+        .unwrap_or(full)
+}
+
+/// Effort label in the Reasoning column and composer pill (`"xhigh"` -> `"Extra High"`).
+fn reasoning_wire_label(wire: &str) -> String {
+    match wire {
+        "auto" => "Auto".to_string(),
+        "none" => "Off".to_string(),
+        "minimal" => "Minimal".to_string(),
+        "low" => "Low".to_string(),
+        "medium" => "Medium".to_string(),
+        "high" => "High".to_string(),
+        "xhigh" => "Extra High".to_string(),
+        "max" => "Max".to_string(),
+        other => settings_page::effort_wire_label(other),
+    }
+}
+
+/// Filter `choices` by substring match against raw id or display name.
+fn filter_model_choices(choices: &[ModelChoice], query: &str) -> Vec<ModelChoice> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
-        return options.to_vec();
+        return choices.to_vec();
     }
-    options
+    choices
         .iter()
-        .filter(|m| m.to_lowercase().contains(&q))
+        .filter(|c| {
+            c.id.to_lowercase().contains(&q)
+                || choice_label(c).to_lowercase().contains(&q)
+        })
         .cloned()
         .collect()
 }
 
-/// The filtered rows the `/models` panel renders (and its keyboard
-/// navigation indexes).
-fn filtered_model_options(s: &State) -> Vec<String> {
-    filter_model_options(&model_picker_options(s), &s.model_query.text)
+/// Visible rows for the active rail tab plus count hidden behind `"Show more"`.
+/// Search queries always bypass collapsing so every match stays reachable.
+fn visible_model_choices(s: &State) -> (Vec<ModelChoice>, usize) {
+    const COLLAPSED_LIMIT: usize = 4;
+    let tab_choices = models_for_tab(s, s.model_rail);
+    let filtered = filter_model_choices(&tab_choices, &s.model_query.text);
+    let searching = !s.model_query.text.trim().is_empty();
+    if searching || s.model_show_all || filtered.len() <= COLLAPSED_LIMIT {
+        return (filtered, 0);
+    }
+    let cur_prov = active_provider(s);
+    let cur_model = picker_chosen_model(s);
+    let mut visible: Vec<ModelChoice> = filtered.iter().take(COLLAPSED_LIMIT).cloned().collect();
+    if let Some(pos) = filtered
+        .iter()
+        .position(|c| c.provider == cur_prov && c.id == cur_model)
+    {
+        if pos >= COLLAPSED_LIMIT {
+            visible.pop();
+            visible.push(filtered[pos].clone());
+        }
+    }
+    let hidden = filtered.len().saturating_sub(visible.len());
+    (visible, hidden)
 }
 
-/// The model the picker is showing/selecting: the one-shot draft
-/// model when picked, else the saved default.
-fn picker_chosen_model(s: &State) -> String {
-    s.draft_model
-        .clone()
-        .unwrap_or_else(|| effective_default_model(s))
+fn is_favorite(s: &State, provider: &str, id: &str) -> bool {
+    s.model_favorites
+        .iter()
+        .any(|f| f.id == id && f.provider.as_deref().is_none_or(|p| p == provider))
 }
 
-/// Step-2 thinking options for `model` (Auto + its ladder from the
-/// settings-page helpers), excluding any stale unsupported entry.
-fn thinking_options_for(s: &State, model: &str) -> Vec<settings_page::EffortOption> {
-    settings_page::effort_options(model, &s.models, s.draft_effort.as_deref())
+fn toggle_favorite(s: &mut State, provider: &str, id: &str) {
+    if let Some(pos) = s
+        .model_favorites
+        .iter()
+        .position(|f| f.id == id && f.provider.as_deref().is_none_or(|p| p == provider))
+    {
+        s.model_favorites.remove(pos);
+    } else {
+        s.model_favorites.push(FavoriteModel {
+            provider: Some(provider.to_string()),
+            id: id.to_string(),
+        });
+    }
+    save_model_favorites(s);
+}
+
+/// The active model for the current draft/session (override or saved default).
+pub(crate) fn picker_chosen_model(s: &State) -> String {
+    if let Some(m) = &s.draft_model {
+        return m.clone();
+    }
+    let prov = active_provider(s);
+    if prov == effective_default_provider(s) {
+        effective_default_model(s)
+    } else {
+        default_model_for_provider(s, &prov)
+    }
+}
+
+/// Effective wire effort (`None` = Auto), inheriting `settings.default_effort`
+/// when `draft_effort` is unset unless overridden by `"auto"` or unsupported.
+fn active_effort_wire(s: &State) -> Option<String> {
+    let prov = active_provider(s);
+    let model = picker_chosen_model(s);
+    let all = all_model_entries(s);
+    let opts = settings_page::effort_options_for_provider(Some(&prov), &model, &all, None);
+    let has_wire = |w: &str| opts.iter().any(|o| !o.unsupported && o.value == w);
+    match s.draft_effort.as_deref() {
+        Some("auto") => None,
+        Some(w) if has_wire(w) => Some(w.to_string()),
+        _ => s
+            .settings
+            .default_effort
+            .as_deref()
+            .filter(|w| has_wire(w))
+            .map(str::to_string),
+    }
+}
+
+/// Reasoning column options for `(provider, model)` using `active_effort_wire`.
+fn thinking_options_for_choice(
+    s: &State,
+    provider: &str,
+    model: &str,
+) -> Vec<settings_page::EffortOption> {
+    let all = all_model_entries(s);
+    let active = active_effort_wire(s);
+    settings_page::effort_options_for_provider(Some(provider), model, &all, active.as_deref())
         .into_iter()
         .filter(|o| !o.unsupported)
         .collect()
 }
 
-/// Step 1 → step 2 transition: set/clear the one-shot draft model
-/// (the wire attach happens in `send_current`) and advance the panel
-/// to that model's thinking options, replacing the model list. The
-/// model is provisional from here on: Back/Esc return to the list
-/// with it kept, × keeps it as-is (effort Auto unless one was
-/// already carried over), and picking a thinking option closes the
-/// panel (`select_draft_effort`). An effort the new model doesn't
-/// offer resets to Auto (the settings ladder rule), a supported one
-/// carries over. The search clears; the step-2 highlight starts on
-/// the active thinking option.
-fn select_draft_model(s: &mut State, model: Option<String>) {
-    let target = model.clone().unwrap_or_else(|| effective_default_model(s));
-    s.draft_effort =
-        settings_page::effort_after_model_change(&target, &s.models, s.draft_effort.take());
-    s.draft_model = model;
-    s.model_step = ModelPickerStep::Thinking;
-    s.model_query.clear();
-    s.model_query.focused = false;
-    let options = thinking_options_for(s, &target);
-    s.model_sel = options.iter().position(|o| o.active);
+/// Pick a `(provider, model)` in the middle column: updates `draft_provider` +
+/// `draft_model`, sanitizes `draft_effort`, persists into `session_models` when
+/// viewing a live session, and leaves the popover open (clicking keeps the
+/// Reasoning column live; Enter moves focus to Reasoning; ⌘1..⌘9 closes).
+fn select_draft_model_choice(s: &mut State, choice: ModelChoice) {
+    let all = all_model_entries(s);
+    let prev = s.draft_effort.take();
+    s.draft_effort = if prev.as_deref() == Some("auto") {
+        Some("auto".to_string())
+    } else {
+        settings_page::effort_after_model_change_for(Some(&choice.provider), &choice.id, &all, prev)
+    };
+    let eff_prov = effective_default_provider(s);
+    let eff_model = effective_default_model(s);
+    if choice.provider == eff_prov && choice.id == eff_model {
+        s.draft_provider = None;
+        s.draft_model = None;
+    } else {
+        s.draft_provider = if choice.provider == eff_prov {
+            None
+        } else {
+            Some(choice.provider.clone())
+        };
+        s.draft_model = Some(choice.id.clone());
+    }
+    if let Sel::Session(sid) = s.sel.clone() {
+        save_session_model(s, &sid);
+    }
+    s.effort_sel = None;
 }
 
-/// Step 2 → step 1 transition (Back affordance / Esc): the model
-/// stays the draft model and is highlighted in the full list; the
-/// search field is empty again and regains focus.
-fn back_to_models(s: &mut State) {
-    s.model_step = ModelPickerStep::Models;
-    s.model_query.clear();
-    s.model_query.focused = true;
-    let target = picker_chosen_model(s);
-    let options = model_picker_options(s);
-    s.model_sel = options.iter().position(|m| m == &target);
-}
-
-/// Thinking-option selection transition (step 2): set the one-shot draft effort
-/// (wire string; `None` = Auto, which clears it — Auto is represented
-/// by absence in `TurnOptions`, never an `"auto"` wire value), close
-/// the panel and hand typing back to the composer.
+/// Set reasoning effort (`"auto"` or explicit wire value, or `None` to clear
+/// back to the saved default), save for the current session, close `/model`,
+/// and return focus to the composer.
 fn select_draft_effort(s: &mut State, effort: Option<String>) {
-    s.draft_effort = effort.filter(|w| w != "auto");
+    s.draft_effort = match effort.as_deref() {
+        None => None,
+        Some("auto") => s
+            .settings
+            .default_effort
+            .as_ref()
+            .map(|_| "auto".to_string()),
+        Some(w) => Some(w.to_string()),
+    };
+    if let Sel::Session(sid) = s.sel.clone() {
+        save_session_model(s, &sid);
+    }
     close_panels(s);
     s.draft.focused = true;
 }
 
-/// `/models` panel footer line: the current one-shot selection
-/// (chosen model + effort label, Auto when unset) and its scope.
-fn draft_selection_summary(s: &State) -> String {
-    let chosen = s
-        .draft_model
-        .clone()
-        .unwrap_or_else(|| effective_default_model(s));
-    match &s.draft_effort {
-        Some(w) => format!(
-            "{} \u{00b7} {} \u{00b7} Applies to your next message",
-            chosen,
-            settings_page::effort_wire_label(w)
-        ),
-        None => format!("{chosen} \u{00b7} Auto \u{00b7} Applies to your next message"),
-    }
+/// Switch left-rail tab in `/model`: resets search query/selection/collapsed view
+/// and focuses the search bar again.
+fn select_model_rail_tab(s: &mut State, tab: ModelRailTab) {
+    s.model_rail = tab;
+    s.model_focus = ModelPickerFocus::Models;
+    s.model_query.clear();
+    s.model_query.focused = true;
+    s.model_sel = None;
+    s.effort_sel = None;
+    s.model_show_all = false;
 }
 
-/// `TurnOptions` for the next send: `{models:[chosen]}` when an
-/// explicit one-shot model is picked and/or `{effort:"<wire>"}` when
-/// a one-shot effort is picked, else `{}` (saved defaults). Auto is
-/// absence: no effort key is sent, matching the daemon's
-/// `EffortChoice::Auto -> None` (saved default effort) mapping.
+/// `TurnOptions` for sends in the current session: includes `provider` when
+/// overriding the default provider, `models` when overriding the default
+/// model, and `effort` when explicitly set (or `"auto"` when explicitly
+/// overriding a non-Auto `settings.default_effort`).
 fn turn_options_json(s: &State) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
+    let eff_prov = effective_default_provider(s);
+    if let Some(p) = &s.draft_provider {
+        if p != &eff_prov {
+            obj.insert("provider".to_string(), serde_json::json!(p));
+        }
+    }
     if let Some(m) = &s.draft_model {
         obj.insert("models".to_string(), serde_json::json!([m]));
     }
-    if let Some(w) = &s.draft_effort {
-        if w != "auto" {
+    match s.draft_effort.as_deref() {
+        Some("auto") if s.settings.default_effort.is_some() => {
+            obj.insert("effort".to_string(), serde_json::json!("auto"));
+        }
+        Some(w) if w != "auto" => {
             obj.insert("effort".to_string(), serde_json::json!(w));
         }
+        _ => {}
     }
     serde_json::Value::Object(obj)
 }
@@ -11470,41 +11557,9 @@ fn accept_popup_item(s: &mut State, item: PopupItem) {
     s.popup_dismissed = None;
 }
 
-/// Tiny drawn undo arrow (shaft + head bars) for the `/undo` row.
+/// Undo arrow for the `/undo` row (Lucide `undo-2`, 16 px).
 fn undo_icon(key: &str) -> El {
-    el().key(key.to_string())
-        .size(16.0, 16.0)
-        .shrink()
-        .child(ni_bar(
-            &format!("{key}-shaft"),
-            4.0,
-            7.0,
-            9.0,
-            2.0,
-            1.0,
-            0.0,
-            TEXT3,
-        ))
-        .child(ni_bar(
-            &format!("{key}-head-a"),
-            0.0,
-            4.0,
-            7.0,
-            2.0,
-            1.0,
-            -0.785,
-            TEXT3,
-        ))
-        .child(ni_bar(
-            &format!("{key}-head-b"),
-            0.0,
-            9.0,
-            7.0,
-            2.0,
-            1.0,
-            0.785,
-            TEXT3,
-        ))
+    icons::icon(key, icons::Icon::Undo2, 16.0, c(TEXT3))
 }
 
 /// Slash mode needs this bot's skills: once per bot switch, point the
@@ -12004,91 +12059,155 @@ fn panel_close_btn(key: &str, icon_key: &str, panel_key: &'static str) -> El {
         .child(delete_icon(icon_key, TEXT3))
 }
 
-/// `/models` panel keys, on `on_key_preview` (the earliest kit
-/// hook, outermost capture) on the panel card, scoped by step:
-/// Down/Up move the highlight among the current step's rows
-/// (wrapping). Step 1 (Models): Enter picks the highlighted row
-/// (else the first filtered row) and advances to step 2, edit keys
-/// reset the highlight and type through to the search field, and
-/// Esc first clears the query (and highlight) and stays open, then
-/// closes the panel and returns focus to the composer. Step 2
-/// (Thinking): Enter picks the highlighted option (else the active
-/// one) and closes the panel (`select_draft_effort`), Esc is Back
-/// to step 1, and text keys are swallowed (there is no field).
-/// Returns true = consumed.
+/// Key handling for the 3-pane `/model` popover (search/models list + Reasoning).
+/// Supports `⌘1..⌘9` quick select, `Up/Down` row wrapping in the focused pane,
+/// `Tab` / `Right` / `Left` between Models and Reasoning, `Enter` to confirm
+/// (models -> focus Reasoning; reasoning -> close and refocus composer), and `Esc`.
 fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.expanded.contains(MODELS_PANEL_KEY) {
         return false;
     }
-    let filtered = filtered_model_options(s);
-    let chosen = picker_chosen_model(s);
-    let thinking = thinking_options_for(s, &chosen);
-    let n = match s.model_step {
-        ModelPickerStep::Models => filtered.len(),
-        ModelPickerStep::Thinking => thinking.len(),
-    };
+    if s.model_query.focused {
+        s.model_focus = ModelPickerFocus::Models;
+    }
+    let (visible, _) = visible_model_choices(s);
+    let cur_prov = active_provider(s);
+    let cur_model = picker_chosen_model(s);
+    let thinking = thinking_options_for_choice(s, &cur_prov, &cur_model);
     match &ev.key {
+        Key::Command(ch)
+            if ('1'..='9').contains(ch) && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt =>
+        {
+            let idx = (*ch as usize) - ('1' as usize);
+            if let Some(choice) = visible.get(idx).cloned() {
+                select_draft_model_choice(s, choice);
+                close_panels(s);
+                s.draft.focused = true;
+                tx.focus("composer", false);
+                return true;
+            }
+            false
+        }
+        Key::Tab => {
+            if s.model_focus == ModelPickerFocus::Models {
+                s.model_focus = ModelPickerFocus::Reasoning;
+                s.model_query.focused = false;
+                s.effort_sel = thinking.iter().position(|o| o.active).or(Some(0));
+                tx.focus("models-reasoning-col", false);
+            } else {
+                s.model_focus = ModelPickerFocus::Models;
+                s.model_query.focused = true;
+                tx.focus("model-search", false);
+            }
+            true
+        }
+        Key::Right
+            if s.model_focus == ModelPickerFocus::Models
+                && s.model_query.focus == s.model_query.text.len() =>
+        {
+            s.model_focus = ModelPickerFocus::Reasoning;
+            s.model_query.focused = false;
+            s.effort_sel = thinking.iter().position(|o| o.active).or(Some(0));
+            tx.focus("models-reasoning-col", false);
+            true
+        }
+        Key::Left if s.model_focus == ModelPickerFocus::Reasoning => {
+            s.model_focus = ModelPickerFocus::Models;
+            s.model_query.focused = true;
+            tx.focus("model-search", false);
+            true
+        }
         Key::Down => {
-            if n > 0 {
-                let next = match s.model_sel.filter(|i| *i < n) {
-                    None => 0,
-                    Some(i) => (i + 1) % n,
-                };
-                s.model_sel = Some(next);
+            match s.model_focus {
+                ModelPickerFocus::Models => {
+                    let n = visible.len();
+                    if n > 0 {
+                        let next = match s.model_sel.filter(|i| *i < n) {
+                            None => 0,
+                            Some(i) => (i + 1) % n,
+                        };
+                        s.model_sel = Some(next);
+                    }
+                }
+                ModelPickerFocus::Reasoning => {
+                    let n = thinking.len();
+                    if n > 0 {
+                        let next = match s.effort_sel.filter(|i| *i < n) {
+                            None => 0,
+                            Some(i) => (i + 1) % n,
+                        };
+                        s.effort_sel = Some(next);
+                    }
+                }
             }
             true
         }
         Key::Up => {
-            if n > 0 {
-                let next = match s.model_sel.filter(|i| *i < n) {
-                    None => n - 1,
-                    Some(i) => (i + n - 1) % n,
-                };
-                s.model_sel = Some(next);
+            match s.model_focus {
+                ModelPickerFocus::Models => {
+                    let n = visible.len();
+                    if n > 0 {
+                        let next = match s.model_sel.filter(|i| *i < n) {
+                            None => n - 1,
+                            Some(i) => (i + n - 1) % n,
+                        };
+                        s.model_sel = Some(next);
+                    }
+                }
+                ModelPickerFocus::Reasoning => {
+                    let n = thinking.len();
+                    if n > 0 {
+                        let next = match s.effort_sel.filter(|i| *i < n) {
+                            None => n - 1,
+                            Some(i) => (i + n - 1) % n,
+                        };
+                        s.effort_sel = Some(next);
+                    }
+                }
             }
             true
         }
-        Key::Enter => match s.model_step {
-            ModelPickerStep::Models => {
-                if n == 0 {
+        Key::Enter => match s.model_focus {
+            ModelPickerFocus::Models => {
+                if visible.is_empty() {
                     return true;
                 }
-                let i = s.model_sel.filter(|&i| i < n).unwrap_or(0);
-                let picked = filtered[i].clone();
-                select_draft_model(s, Some(picked));
-                // The search field unmounts in step 2; move kit focus
-                // to the step container (autofocus alone loses to the
-                // composer's focus fallback).
-                tx.focus("models-thinking-step", false);
+                let i = s.model_sel.filter(|&i| i < visible.len()).unwrap_or(0);
+                let picked = visible[i].clone();
+                select_draft_model_choice(s, picked.clone());
+                let next_thinking = thinking_options_for_choice(s, &picked.provider, &picked.id);
+                s.model_focus = ModelPickerFocus::Reasoning;
+                s.model_query.focused = false;
+                s.effort_sel = next_thinking.iter().position(|o| o.active).or(Some(0));
+                tx.focus("models-reasoning-col", false);
                 true
             }
-            ModelPickerStep::Thinking => {
-                if n == 0 {
+            ModelPickerFocus::Reasoning => {
+                if thinking.is_empty() {
+                    close_panels(s);
+                    s.draft.focused = true;
+                    tx.focus("composer", false);
                     return true;
                 }
                 let i = s
-                    .model_sel
-                    .filter(|&i| i < n)
+                    .effort_sel
+                    .filter(|&i| i < thinking.len())
                     .or_else(|| thinking.iter().position(|o| o.active))
                     .unwrap_or(0);
-                let wire = if thinking[i].value == "auto" {
-                    None
-                } else {
-                    Some(thinking[i].value.clone())
-                };
-                select_draft_effort(s, wire);
+                select_draft_effort(s, Some(thinking[i].value.clone()));
+                tx.focus("composer", false);
                 true
             }
         },
-        Key::Escape => match s.model_step {
-            ModelPickerStep::Thinking => {
-                back_to_models(s);
+        Key::Escape => match s.model_focus {
+            ModelPickerFocus::Reasoning => {
+                s.model_focus = ModelPickerFocus::Models;
+                s.model_query.focused = true;
                 tx.focus("model-search", false);
                 true
             }
-            ModelPickerStep::Models => {
+            ModelPickerFocus::Models => {
                 if !s.model_query.text.is_empty() {
-                    // Clear query+highlight+step, keep the field focused.
                     s.model_query.clear();
                     s.model_sel = None;
                     s.model_query.focused = true;
@@ -12101,34 +12220,20 @@ fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 }
             }
         },
-        Key::Text(_) | Key::Backspace | Key::Delete => match s.model_step {
-            ModelPickerStep::Models => {
+        Key::Text(_) | Key::Backspace | Key::Delete => match s.model_focus {
+            ModelPickerFocus::Models => {
                 s.model_sel = None;
                 false
             }
-            ModelPickerStep::Thinking => true,
+            ModelPickerFocus::Reasoning => true,
         },
         _ => false,
     }
 }
 
-/// `/models` picker panel (w360 above the composer), two steps:
-/// step 1 (Models) is a focused search field (live substring filter)
-/// plus model rows (selected = raised + check, settings default
-/// carries a Default badge, keyboard highlight ringed; optional
-/// "Use default" row); picking a model advances to step 2. Step 2
-/// (Thinking) replaces the list with the chosen model's thinking
-/// options as chips (Auto + ladder, active/keyboard-highlight
-/// raised), its header showing the model name and a "← Models"
-/// Back affordance. Both steps end with the footer summary of the
-/// one-shot selection. Selection applies to the NEXT message only
-/// via `TurnOptions` (see `turn_options_json`); picking a model
-/// advances to step 2, picking a thinking option closes the panel.
 /// Height cap for the composer-anchored panels (`/models`, `/usage`):
 /// the window minus the composer zone (~88pt: bar + gaps + padding) and
-/// the chat header (~52pt), with slack. At 600pt windows the cap leaves
-/// ~436pt and the panel bodies scroll inside it; at 800pt the usage
-/// panel fits uncapped-ish and the models list still scrolls.
+/// the chat header (~52pt), with slack.
 fn panel_max_h(win_h: f32) -> f32 {
     (win_h - 164.0).max(220.0)
 }
@@ -12137,340 +12242,486 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
     if !s.expanded.contains(MODELS_PANEL_KEY) {
         return None;
     }
-    let eff = effective_default_model(s);
-    let chosen = picker_chosen_model(s);
-    let mut header = row().key("models-header").w_full().px(8.0).center_y();
-    header = match s.model_step {
-        ModelPickerStep::Models => header.child(
-            text("Model".to_string())
-                .font(body(13.0, 600.0))
-                .color(c(TEXT))
-                .grow(1.0),
-        ),
-        ModelPickerStep::Thinking => header
-            .child(
-                el().key("model-back")
-                    .role("button")
-                    .label("Back to models".to_string())
-                    .h(28.0)
-                    .px(8.0)
-                    .center()
-                    .radius(8.0)
-                    .hover_fill(c(BUBBLE_BOT))
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .preserve_focus_on_press(true)
-                    .on_press(|st: &mut State, tx: &mut Tx| {
-                        back_to_models(st);
-                        tx.focus("model-search", false);
-                    })
-                    .shrink()
-                    .child(
-                        text("\u{2190} Models".to_string())
-                            .font(body(13.0, 600.0))
-                            .color(c(TEXT)),
-                    ),
-            )
-            .child(
-                text(chosen.clone())
-                    .key("model-thinking-model")
-                    .ml(4.0)
-                    .font(body(13.0, 600.0))
-                    .color(c(TEXT))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
+    const RAIL_BLUE: &str = "#3b82f6";
+    let cur_prov = active_provider(s);
+    let cur_model = picker_chosen_model(s);
+    let body_cap = (panel_max_h(win_h) - 64.0).max(120.0);
+
+    // ---- 1. Left provider rail (★ + configured/installed providers + '+' Settings)
+    let mut rail = col().key("models-rail").w(48.0).py(8.0).gap(4.0).shrink();
+    for tab in provider_tabs_for(s) {
+        let active = s.model_rail == tab;
+        let icon = match tab {
+            ModelRailTab::Favorites => el()
+                .key("model-rail/favorites-icon")
+                .size(18.0, 18.0)
+                .center()
+                .child(icons::icon(
+                    "model-rail/favorites-star",
+                    icons::Icon::StarFilled,
+                    16.0,
+                    c(if active { TEXT } else { TEXT2 }),
+                )),
+            _ => settings_page::provider_icon(
+                tab.provider_id(),
+                &format!("{}-icon", tab.rail_key()),
+                active,
             ),
-    };
-    header = header.child(panel_close_btn(
-        "models-close",
-        "models-close-icon",
-        MODELS_PANEL_KEY,
-    ));
-    let mut card = col()
-        .key("models-panel")
-        .w(360.0)
-        .max_h(panel_max_h(win_h))
-        .px(6.0)
-        .py(6.0)
-        .radius(12.0)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
-        .transition(enter_snap())
-        .motion(motion::POP)
-        .on_key_preview(models_preview_key)
-        .child(header);
-    // Scrolling list body (step 1 rows / step 2 chips): capped by the
-    // card's max height so a long model list scrolls instead of pushing
-    // the footer summary below the window at short heights.
-    let mut list = col().key("models-list").w_full();
-    if s.model_step == ModelPickerStep::Models {
-        // Search field at the top of the panel (focused on open, like the
-        // centre-bot menu search): typing live-filters the rows below.
-        // Its focus ring mirrors that pill: 1.5px brightest while
-        // focused, 1px hairline otherwise.
-        let (search_bw, search_bc) = if s.model_query.focused {
-            (1.5, TEXT)
-        } else {
-            (1.0, BORDER2)
         };
-        card = card.child(
-            text_input(&s.model_query, body(13.0, 400.0))
+        let mut btn = el()
+            .key(tab.rail_key().to_string())
+            .role("button")
+            .label(tab.label().to_string())
+            .w(48.0)
+            .h(36.0)
+            .center()
+            .hover_fill(c(SURFACE2))
+            .press_scale(0.96)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .preserve_focus_on_press(true)
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                select_model_rail_tab(st, tab);
+                tx.focus("model-search", false);
+            })
+            .child(icon);
+        if active {
+            btn = btn.child(
+                el().key(format!("{}-indicator", tab.rail_key()))
+                    .absolute(45.0, 7.0)
+                    .size(3.0, 22.0)
+                    .radius(1.5)
+                    .fill(c(RAIL_BLUE)),
+            );
+        }
+        rail = rail.child(btn);
+    }
+    rail = rail
+        .child(el().key("models-rail-spacer").grow(1.0).min_h(12.0))
+        .child(
+            el().key("model-rail/add-provider")
+                .role("button")
+                .label("Configure providers".to_string())
+                .w(48.0)
+                .h(34.0)
+                .center()
+                .hover_fill(c(SURFACE2))
+                .press_scale(0.96)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(|st: &mut State| {
+                    close_panels(st);
+                    st.page = Page::Settings;
+                    st.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+                    st.expanded.insert("settings-rail/sel/Basics".to_string());
+                })
+                .child(icons::icon(
+                    "model-rail/add-provider-icon",
+                    icons::Icon::Plus,
+                    18.0,
+                    c(TEXT2),
+                )),
+        );
+
+    // ---- 2. Middle column: search input + blue underline + scrollable model rows
+    let (visible, hidden_count) = visible_model_choices(s);
+    let duplicate_ids = {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for ch in &visible {
+            *counts.entry(ch.id.as_str()).or_insert(0) += 1;
+        }
+        counts
+    };
+    let kb_model_sel = if s.model_focus == ModelPickerFocus::Models {
+        s.model_sel.filter(|i| *i < visible.len())
+    } else {
+        None
+    };
+
+    let search_bar = row()
+        .key("models-search-bar")
+        .w_full()
+        .h(38.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(library::mem_search_icon("models-search-icon"))
+        .child(
+            text_input(&s.model_query, body(13.5, 400.0))
                 .key("model-search")
                 .label("Search models")
                 .placeholder("Search models\u{2026}", c(TEXT3))
                 .color(c(TEXT))
                 .align_y(Align::Center)
-                // Single-line field: a long query scrolls sideways under
-                // the caret (Rune `single_line`) instead of wrapping and
-                // painting past the panel; the caret stays in view.
                 .single_line()
                 .reveal_caret_on_focus(true)
                 .shrink()
                 .min_w(0.0)
-                .w_full()
-                .h(36.0)
-                .px(10.0)
-                .mb(6.0)
-                .radius(8.0)
-                .fill(c(SURFACE2))
-                .border(search_bw, c(search_bc))
-                .motion(motion::SNAP)
+                .grow(1.0)
+                .h(34.0)
                 .autofocus()
                 .on_edit(|st: &mut State| &mut st.model_query),
         );
-        let filtered = filtered_model_options(s);
-        let kb_sel = s.model_sel.filter(|i| *i < filtered.len());
-        if s.draft_model.is_some() && chosen != eff {
-            list = list.child(
-                el().key("model-use-default")
-                    .role("button")
-                    .label("Use default".to_string())
-                    .w_full()
-                    .h(36.0)
-                    .px(8.0)
-                    .center_y()
-                    .radius(8.0)
-                    .hover_fill(c(BUBBLE_BOT))
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .preserve_focus_on_press(true)
-                    .on_press(|st: &mut State, tx: &mut Tx| {
-                        select_draft_model(st, None);
-                        tx.focus("models-thinking-step", false);
-                    })
-                    .child(
-                        text("Use default".to_string())
-                            .font(body(13.0, 600.0))
-                            .color(c(TEXT))
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .child(
-                        text(eff.clone())
-                            .font(body(13.0, 400.0))
-                            .color(c(TEXT3))
-                            .shrink(),
-                    ),
-            );
-        }
-        if filtered.is_empty() {
-            list = list.child(
-                text(format!("No models match \"{}\"", s.model_query.text))
-                    .key("model-empty")
-                    .h(36.0)
-                    .px(8.0)
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT3))
+
+    let mid_focused = s.model_focus == ModelPickerFocus::Models || s.model_query.focused;
+    let (line_h, line_color) = if mid_focused {
+        (1.5, RAIL_BLUE)
+    } else {
+        (1.0, BORDER)
+    };
+    let search_underline = el()
+        .key("models-search-underline")
+        .w_full()
+        .px(12.0)
+        .mb(6.0)
+        .child(el().w_full().h(line_h).fill(c(line_color)));
+
+    let mut list = col().key("models-list").w_full().pb(6.0);
+    if visible.is_empty() {
+        let empty_msg = if !s.model_query.text.trim().is_empty() {
+            format!("No models match \"{}\"", s.model_query.text)
+        } else if s.model_rail == ModelRailTab::Favorites {
+            "No starred models yet \u{2014} click the star on any model".to_string()
+        } else {
+            "No models available".to_string()
+        };
+        let empty_key =
+            if s.model_rail == ModelRailTab::Favorites && s.model_query.text.trim().is_empty() {
+                "model-favorites-empty"
+            } else {
+                "model-empty"
+            };
+        list = list.child(
+            row()
+                .key(empty_key.to_string())
+                .w_full()
+                .h(40.0)
+                .px(14.0)
+                .center_y()
+                .child(
+                    text(empty_msg)
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3))
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
+    }
+    for (pos, choice) in visible.iter().enumerate() {
+        let selected = choice.id == cur_model && choice.provider == cur_prov;
+        let kb_highlighted = kb_model_sel == Some(pos);
+        let fav = is_favorite(s, &choice.provider, &choice.id);
+        let multi = duplicate_ids
+            .get(choice.id.as_str())
+            .is_some_and(|n| *n > 1);
+        let item_key = if multi {
+            format!("model-item/{}/{}", choice.provider, choice.id)
+        } else {
+            format!("model-item/{}", choice.id)
+        };
+        let star_key = if multi {
+            format!("model-star/{}/{}", choice.provider, choice.id)
+        } else {
+            format!("model-star/{}", choice.id)
+        };
+        let row_key = if multi {
+            format!("model-row/{}/{}", choice.provider, choice.id)
+        } else {
+            format!("model-row/{}", choice.id)
+        };
+        let display = choice_label(choice);
+        let click_choice = choice.clone();
+        let mut pick_btn = row()
+            .key(item_key.clone())
+            .role("button")
+            .label(display.clone())
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(34.0)
+            .pl(8.0)
+            .pr(4.0)
+            .gap(8.0)
+            .center_y()
+            .radius(7.0)
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.98)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .preserve_focus_on_press(true)
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                select_draft_model_choice(st, click_choice.clone());
+                st.model_focus = ModelPickerFocus::Models;
+                st.model_query.focused = true;
+                tx.focus("model-search", false);
+            })
+            .child(settings_page::provider_icon(
+                Some(model_icon_provider(&choice.provider, &choice.id)),
+                &format!("{item_key}/icon"),
+                true,
+            ))
+            .child(
+                text(display)
+                    .font(body(13.0, if selected { 600.0 } else { 500.0 }))
+                    .color(c(if selected { TEXT } else { TEXT2 }))
                     .shrink()
                     .min_w(0.0)
                     .truncate(),
             );
+        if selected {
+            pick_btn = pick_btn.child(icons::icon(
+                &format!("{item_key}/check"),
+                icons::Icon::Check,
+                14.0,
+                c(TEXT2),
+            ));
         }
-        for (pos, m) in filtered.iter().enumerate() {
-            let selected = *m == chosen;
-            let kb_highlighted = kb_sel == Some(pos);
-            let mc = m.clone();
-            let mut r = el()
-                .key(format!("model-item/{m}"))
+        let star_prov = choice.provider.clone();
+        let star_id = choice.id.clone();
+        let star_btn = el()
+            .key(star_key.clone())
+            .role("button")
+            .label(if fav {
+                format!("Unstar {}", choice.id)
+            } else {
+                format!("Star {}", choice.id)
+            })
+            .size(24.0, 24.0)
+            .center()
+            .radius(6.0)
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.92)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .preserve_focus_on_press(true)
+            .on_press(move |st: &mut State| {
+                toggle_favorite(st, &star_prov, &star_id);
+            })
+            .shrink()
+            .child(icons::icon(
+                &format!("{star_key}/glyph"),
+                if fav {
+                    icons::Icon::StarFilled
+                } else {
+                    icons::Icon::Star
+                },
+                14.0,
+                c(if fav { AMBER } else { MUTED }),
+            ));
+
+        let mut outer_row = row()
+            .key(row_key)
+            .w_full()
+            .h(36.0)
+            .px(6.0)
+            .gap(4.0)
+            .center_y()
+            .radius(8.0);
+        if kb_highlighted {
+            outer_row = outer_row.fill(c(SURFACE2)).border(1.0, c(BORDER3));
+        }
+        outer_row = outer_row.child(pick_btn).child(star_btn);
+        if pos < 9 {
+            outer_row = outer_row.child(
+                el().key(format!("model-shortcut/{}", pos + 1))
+                    .h(20.0)
+                    .px(5.0)
+                    .mr(6.0)
+                    .center()
+                    .radius(5.0)
+                    .fill(c(SURFACE2))
+                    .border(1.0, c(BORDER2))
+                    .shrink()
+                    .child(
+                        text(format!("\u{2318}{}", pos + 1))
+                            .font(body(11.0, 500.0))
+                            .color(c(TEXT3)),
+                    ),
+            );
+        } else {
+            outer_row = outer_row.pr(6.0);
+        }
+        list = list.child(outer_row);
+    }
+    if hidden_count > 0 {
+        list = list.child(
+            row()
+                .key("models-show-more")
                 .role("button")
-                .label(m.clone())
+                .label("Show more".to_string())
                 .w_full()
-                .h(36.0)
-                .px(8.0)
+                .h(34.0)
+                .px(14.0)
                 .center_y()
                 .radius(8.0)
-                .hover_fill(c(BUBBLE_BOT))
-                .press_scale(0.97)
+                .hover_fill(c(SURFACE2))
+                .press_scale(0.98)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .preserve_focus_on_press(true)
-                .on_press(move |st: &mut State, tx: &mut Tx| {
-                    select_draft_model(st, Some(mc.clone()));
-                    tx.focus("models-thinking-step", false);
+                .on_press(|st: &mut State| {
+                    st.model_show_all = true;
                 })
                 .child(
-                    text(m.clone())
-                        .font(body(13.0, 600.0))
-                        .color(c(TEXT))
+                    text("Show more".to_string())
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3)),
+                ),
+        );
+    }
+
+    let mid_col = col()
+        .key("models-mid-col")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .py(8.0)
+        .child(search_bar)
+        .child(search_underline)
+        .child(
+            col()
+                .key("models-list-scroll")
+                .w_full()
+                .max_h(body_cap)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        );
+
+    // ---- 3. Right column: Reasoning header + vertical effort rows
+    let thinking = thinking_options_for_choice(s, &cur_prov, &cur_model);
+    let def_wire = s.settings.default_effort.as_deref().unwrap_or("auto");
+    let kb_effort_sel = if s.model_focus == ModelPickerFocus::Reasoning {
+        s.effort_sel.filter(|i| *i < thinking.len())
+    } else {
+        None
+    };
+    let mut effort_list = col().key("models-effort-list").w_full().px(6.0).pb(6.0);
+    for (pos, opt) in thinking.into_iter().enumerate() {
+        let label = reasoning_wire_label(&opt.value);
+        let is_default = opt.value == def_wire;
+        let kb_highlighted = kb_effort_sel == Some(pos);
+        let wire_val = opt.value.clone();
+        let mut erow = row()
+            .key(format!("model-effort/{}", opt.value))
+            .role("button")
+            .label(label.clone())
+            .w_full()
+            .h(34.0)
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .radius(8.0)
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.98)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .preserve_focus_on_press(true)
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                select_draft_effort(st, Some(wire_val.clone()));
+                tx.focus("composer", false);
+            })
+            .child(
+                text(label)
+                    .font(body(13.0, if opt.active { 600.0 } else { 500.0 }))
+                    .color(c(if opt.active { TEXT } else { TEXT2 }))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        if is_default {
+            erow = erow.child(
+                text("Default".to_string())
+                    .key(format!("model-effort-default/{}", opt.value))
+                    .font(body(12.0, 400.0))
+                    .color(c(MUTED))
+                    .shrink(),
+            );
+        }
+        if opt.active {
+            erow = erow.child(icons::icon(
+                &format!("model-effort-check/{}", opt.value),
+                icons::Icon::Check,
+                13.0,
+                c(TEXT2),
+            ));
+        }
+        if kb_highlighted {
+            erow = erow.fill(c(SURFACE2)).border(1.0, c(BORDER3));
+        }
+        effort_list = effort_list.child(erow);
+    }
+
+    let short_name = short_model_label(&model_label(s, &cur_prov, &cur_model));
+    let reasoning_col = col()
+        .key("models-reasoning-col")
+        .w(196.0)
+        .shrink()
+        .py(8.0)
+        .focusable(true)
+        .child(
+            row()
+                .key("models-reasoning-header")
+                .w_full()
+                .h(38.0)
+                .px(14.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Reasoning".to_string())
+                        .font(body(13.0, 500.0))
+                        .color(c(TEXT3))
+                        .shrink(),
+                )
+                .child(
+                    text(short_name)
+                        .key("models-reasoning-model")
+                        .font(body(12.5, 400.0))
+                        .color(c(TEXT3))
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
+                        .align(Align::End)
                         .truncate(),
-                );
-            if *m == eff {
-                r = r.child(
-                    el().key(format!("model-default-badge/{m}"))
-                        .h(20.0)
-                        .px(6.0)
-                        .center()
-                        .radius(10.0)
-                        .fill(c(SURFACE2))
-                        .border(1.0, c(BORDER2))
-                        .shrink()
-                        .child(
-                            text("Default".to_string())
-                                .font(body(13.0, 400.0))
-                                .color(c(TEXT2)),
-                        ),
-                );
-            }
-            // The chosen model stays raised SURFACE2 (its check below);
-            // the keyboard-highlighted row gets the hover-step fill and a
-            // BORDER3 ring, so the two never fight (centre-menu rows).
-            if selected {
-                r = r.fill(c(SURFACE2));
-            } else if kb_highlighted {
-                r = r.fill(c(BUBBLE_BOT));
-            }
-            if kb_highlighted {
-                r = r.border(1.0, c(BORDER3));
-            }
-            if selected {
-                r = r.child(
-                    text("\u{2713}".to_string())
-                        .ml(8.0)
-                        .font(body(13.0, 700.0))
-                        .color(c(TEXT))
-                        .shrink(),
-                );
-            }
-            list = list.child(r);
-        }
-    } else {
-        // Step 2: the chosen model's thinking options replace the
-        // model list — Auto plus its ladder from the daemon metadata
-        // (settings fallback until it arrives), as neutral chips:
-        // active or keyboard-highlighted = raised step, never a wot
-        // colour. A stale unsupported stored effort offers no chip
-        // (switching models already resets it to Auto). The step
-        // container is focusable + autofocused on mount so panel
-        // keys keep working after the search field unmounts (the
-        // card's preview handler receives them as an ancestor).
-        let thinking = thinking_options_for(s, &chosen);
-        let kb_sel = s.model_sel.filter(|i| *i < thinking.len());
-        let mut step_col = col()
-            .key("models-thinking-step")
-            .w_full()
-            .focusable(true)
-            .autofocus()
-            .child(
-                text("Thinking".to_string())
-                    .key("model-effort-title")
-                    .ml(8.0)
-                    .mt(8.0)
-                    .mb(4.0)
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT3)),
-            );
-        let mut effort_row = row()
-            .key("model-effort-row")
-            .w_full()
-            .px(8.0)
-            .gap(4.0)
-            .flex_wrap();
-        for (pos, opt) in thinking.into_iter().enumerate() {
-            let wire = if opt.value == "auto" {
-                None
-            } else {
-                Some(opt.value.clone())
-            };
-            let raised = opt.active || kb_sel == Some(pos);
-            effort_row = effort_row.child(
-                el().key(format!("model-effort/{}", opt.value))
-                    .role("button")
-                    .label(opt.label.clone())
-                    .h(28.0)
-                    .px(10.0)
-                    .center()
-                    .radius(14.0)
-                    .fill(c(if raised { BUBBLE_BOT } else { SURFACE2 }))
-                    .border(1.0, c(if raised { BORDER3 } else { BORDER2 }))
-                    .hover_fill(c(BUBBLE_BOT))
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .preserve_focus_on_press(true)
-                    .on_press(move |st: &mut State| select_draft_effort(st, wire.clone()))
-                    .shrink()
-                    .child(
-                        text(opt.label.clone())
-                            .font(body(13.0, if raised { 600.0 } else { 400.0 }))
-                            .color(c(if raised { TEXT } else { TEXT2 })),
-                    ),
-            );
-        }
-        step_col = step_col.child(effort_row);
-        list = list.child(step_col);
-    }
-    // The scroll viewport carries its own max height (the auto_grow
-    // pattern): a `.grow()` viewport inside a merely max-capped card
-    // collapses to 0pt in Rune. Reserve covers header + search +
-    // footer summary + card padding so the whole card stays capped.
-    let list_cap = (panel_max_h(win_h)
-        - if s.model_step == ModelPickerStep::Models {
-            112.0
-        } else {
-            72.0
-        })
-    .max(120.0);
-    card = card.child(
-        col()
-            .key("models-list-scroll")
-            .w_full()
-            .max_h(list_cap)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(list),
-    );
-    card = card.child(
-        text(draft_selection_summary(s))
-            .key("models-selection-summary")
-            .ml(8.0)
-            .mt(8.0)
-            .font(body(13.0, 400.0))
-            .color(c(TEXT3))
-            .shrink()
-            .min_w(0.0)
-            .truncate(),
-    );
-    // Outside press closes both panels (non-blocking). The composer
-    // model label below the card is the trigger: the card is centred
-    // over the 720px composer, and the label's band is the composer's
-    // right portion (centre+60..centre+360, 8px gap + bar centre) —
-    // exempt so the label's own toggle press closes (see its
-    // `on_press`); presses on the field/left of the bar still close.
+                ),
+        )
+        .child(
+            col()
+                .key("models-reasoning-scroll")
+                .w_full()
+                .max_h(body_cap)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(effort_list),
+        );
+
+    let card = row()
+        .key("models-panel")
+        .w_full()
+        .max_w(560.0)
+        .max_h(panel_max_h(win_h))
+        .radius(14.0)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .motion(motion::POP)
+        .on_key_preview(models_preview_key)
+        .child(rail)
+        .child(el().key("models-div-1").w(1.0).fill(c(BORDER)))
+        .child(mid_col)
+        .child(el().key("models-div-2").w(1.0).fill(c(BORDER)))
+        .child(reasoning_col);
+
+    // Outside press closes both panels; exempt the composer model selector
+    // band directly underneath so its own toggle closes cleanly instead of
+    // close-then-reopen.
     let card = dismiss_outside(
         card,
-        |p: PointerEvent| {
-            p.y > p.h && p.y <= p.h + 56.0 && p.x >= p.w / 2.0 + 60.0 && p.x <= p.w / 2.0 + 360.0
-        },
+        |p: PointerEvent| p.y > p.h && p.y <= p.h + 68.0 && p.x >= p.w * 0.35 && p.x <= p.w + 90.0,
         close_panels,
     );
     Some(row().key("models-panel-row").w_full().center().child(card))
@@ -13669,40 +13920,37 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .scroll_anchor()
             .child(middle),
     );
-    // Pinned footer (solid fill, painted after the scroller): hairline,
-    // Library icon row, then the user/profile row. Daemon status lives
-    // only as the profile row's sublabel (dot + word, with a tiny
-    // Retry only while disconnected) — there is no banner box.
-    // It can never scroll away.
+    // Minimal pinned footer: identity + a circular Settings button. The
+    // library pages live in the chat-header overflow menu; no daemon
+    // status strip or nav row takes up space here.
     let mut footer = col()
         .key("sidebar-footer")
         .w_full()
         .fill(c(SIDEBAR_BG))
         .shrink()
-        .pb(6.0)
-        .child(hairline_el("footer-hairline", BORDER2))
-        .child(library_icon_row(s));
-    // User/profile row (identity from the environment; the demo seed
-    // keeps the screenshot's). Alignment law: sidebar px16 + row px10
-    // puts the avatar's left edge on the wot reference x26, and
-    // + 28 avatar + 10 gap lands the name column on x64.
+        .pb(10.0)
+        .child(hairline_el("footer-hairline", BORDER2));
     let (user_name, initial_str) = if s.demo {
         ("Armand Segall".to_string(), "AS".to_string())
     } else {
         cached_user_identity()
     };
-    let daemon_line = daemon_status_line(s.connected, &s.daemon_version, &s.conn_label);
-    let daemon_dot = if s.connected { GREEN_OK } else { AMBER };
-    let profile_open = s.expanded.contains(PROFILE_MENU_KEY);
-    let user_name_label = user_name.clone();
-    // Name line carries the tiny Retry at its right end (only while
-    // disconnected): keeping it off the status line lets the full
-    // "Daemon not reachable" word fit under the name at this width.
-    let mut user_name_row = row()
-        .key("user-name-row")
+    let mut footer_row = row()
+        .key("sidebar-footer-row")
         .w_full()
+        .mt(8.0)
+        .px(10.0)
         .gap(8.0)
         .center_y()
+        .child(
+            el().key("user-avatar")
+                .size(28.0, 28.0)
+                .radius(14.0)
+                .fill(c(SURFACE2))
+                .center()
+                .shrink()
+                .child(text(initial_str).font(body(13.0, 700.0)).color(c(TEXT2))),
+        )
         .child(
             text(user_name)
                 .key("user-name")
@@ -13714,14 +13962,12 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .truncate(),
         );
     if !s.connected {
-        // h24 outline pill, same reconnect-flag press the old banner
-        // wired (no duplicated logic).
-        user_name_row = user_name_row.child(
+        footer_row = footer_row.child(
             el().key("daemon-retry")
                 .role("button")
                 .label("Retry daemon connection".to_string())
                 .h(24.0)
-                .px(10.0)
+                .px(8.0)
                 .center()
                 .radius(12.0)
                 .fill(c(SURFACE))
@@ -13739,71 +13985,27 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 ),
         );
     }
-    // Whole profile row is the button: toggling its popup. Opening
-    // removes the overflow menu's key (the two menus are mutually
-    // exclusive). The nested daemon Retry keeps its own press — a
-    // nested button inside a row button wins, as chat-delete does.
-    let mut user_row = row()
-        .key("user-row")
-        .role("button")
-        .label(user_name_label)
-        .w_full()
-        .mt(6.0)
-        .px(10.0)
-        .center_y()
-        .on_press(move |st: &mut State| {
-            if toggle_expanded_key(st, PROFILE_MENU_KEY) {
+    footer_row = footer_row.child(
+        el().key("settings-btn")
+            .role("button")
+            .label("Settings".to_string())
+            .size(30.0, 30.0)
+            .center()
+            .radius(15.0)
+            .fill(c(SURFACE2))
+            .border(1.0, c(BORDER2))
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .on_press(|st: &mut State| {
                 st.expanded.remove(HEADER_MENU_KEY);
-            }
-        })
-        .child(
-            el().key("user-avatar")
-                .size(28.0, 28.0)
-                .radius(14.0)
-                .fill(c(SURFACE2))
-                .center()
-                .shrink()
-                .child(text(initial_str).font(body(13.0, 700.0)).color(c(TEXT2))),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .ml(10.0)
-                .child(user_name_row)
-                .child(
-                    row()
-                        .key("daemon-status")
-                        .mt(2.0)
-                        .gap(6.0)
-                        .center_y()
-                        .shrink()
-                        .min_w(0.0)
-                        .child(
-                            el().key("daemon-status-dot")
-                                .size(6.0, 6.0)
-                                .radius(3.0)
-                                .fill(c(daemon_dot))
-                                .shrink(),
-                        )
-                        .child(
-                            text(daemon_line)
-                                .key("daemon-status-line")
-                                .font(body(12.0, 400.0))
-                                .color(c(TEXT3))
-                                .shrink()
-                                .min_w(0.0)
-                                .truncate(),
-                        ),
-                ),
-        );
-    if profile_open {
-        // Out-of-flow above the profile row: the popup never pushes
-        // footer (or any other) layout.
-        user_row = user_row.child(profile_menu().absolute(0.0, -50.0));
-    }
-    footer = footer.child(user_row);
+                st.page = Page::Settings;
+            })
+            .shrink()
+            .child(nav_icon(NavIcon::Gear, "settings-btn-icon", TEXT2)),
+    );
+    footer = footer.child(footer_row);
     side = side.child(footer);
 
     // ---- main
@@ -13926,8 +14128,6 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     .motion(motion::SNAP)
                     .on_press(move |st: &mut State| {
                         if !st.expanded.remove(&menu_toggle) {
-                            // Opening the ⋯ menu closes the profile popup.
-                            st.expanded.remove(PROFILE_MENU_KEY);
                             st.expanded.insert(menu_toggle.clone());
                         }
                     })
@@ -14687,57 +14887,72 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             &COMPOSER_REST_BEATS
         }));
     }
-    // Visible whenever a one-shot model OR effort is armed (effort
-    // alone rides the saved default model), showing `model` plus
-    // `\u{00b7} <effort label>` when an effort is armed; pressing it
-    // reopens the picker on the same selection.
-    let label_model = s
-        .draft_model
-        .clone()
-        .or_else(|| s.draft_effort.as_ref().map(|_| effective_default_model(s)));
-    if let Some(m) = &label_model {
-        let label_text = match &s.draft_effort {
-            Some(w) => format!("{m} \u{00b7} {}", settings_page::effort_wire_label(w)),
-            None => m.clone(),
-        };
-        composer = composer.child(
-            el().key("composer-model-label")
-                .role("button")
-                .label(label_text.clone())
-                .h(28.0)
-                .px(8.0)
-                .center()
-                .radius(14.0)
-                .hover_fill(c(SURFACE2))
-                .press_scale(0.97)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .preserve_focus_on_press(true)
-                .min_w(0.0)
-                .max_w(220.0)
-                // Toggle (not open-only): the panel's outside-press
-                // observer exempts this label band, so pressing the
-                // label while `/models` is open closes it here instead
-                // of close-then-reopen; while `/usage` is open this
-                // opens `/models` (`open_panel` closes usage).
-                .on_press(|st: &mut State| {
-                    if st.expanded.contains(MODELS_PANEL_KEY) {
-                        close_panels(st);
-                    } else {
-                        open_panel(st, MODELS_PANEL_KEY);
-                    }
-                })
-                .shrink()
-                .child(
-                    text(label_text)
-                        .font(body(13.0, 400.0))
-                        .color(c(TEXT3))
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        );
-    }
+    // Always render the active model + reasoning pill right before the
+    // Send/Stop slot; pressing toggles the 3-pane `/model` popover above.
+    let active_prov = active_provider(s);
+    let active_model = picker_chosen_model(s);
+    let active_effort = active_effort_wire(s);
+    let short_name = short_model_label(&model_label(s, &active_prov, &active_model));
+    let all_models = all_model_entries(s);
+    let (toggle_only, non_reasoning) =
+        settings_page::model_reasoning_flags(Some(&active_prov), &active_model, &all_models);
+    let effort_label = if let Some(w) = &active_effort {
+        Some(reasoning_wire_label(w))
+    } else if toggle_only || non_reasoning {
+        None
+    } else {
+        Some("Auto".to_string())
+    };
+    let label_text = match &effort_label {
+        Some(e) => format!("{short_name} {e}"),
+        None => short_name,
+    };
+    let pill_open = s.expanded.contains(MODELS_PANEL_KEY);
+    composer = composer.child(
+        row()
+            .key("composer-model-label")
+            .role("button")
+            .label(label_text.clone())
+            .h(28.0)
+            .px(10.0)
+            .center_y()
+            .gap(6.0)
+            .radius(14.0)
+            .fill(c(if pill_open { BUBBLE_BOT } else { SURFACE2 }))
+            .border(1.0, c(if pill_open { BORDER3 } else { BORDER }))
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .preserve_focus_on_press(true)
+            .min_w(0.0)
+            .max_w(210.0)
+            // Toggle (not open-only): the panel's outside-press
+            // observer exempts this label band so clicking it while open
+            // closes cleanly instead of close-then-reopen.
+            .on_press(|st: &mut State| {
+                if st.expanded.contains(MODELS_PANEL_KEY) {
+                    close_panels(st);
+                } else {
+                    open_panel(st, MODELS_PANEL_KEY);
+                }
+            })
+            .shrink()
+            .child(settings_page::provider_icon(
+                Some(model_icon_provider(&active_prov, &active_model)),
+                "composer-model-icon",
+                true,
+            ))
+            .child(
+                text(label_text)
+                    .key("composer-model-text")
+                    .font(body(13.0, 500.0))
+                    .color(c(TEXT2))
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+    );
     let mut composer = composer.child(slot);
     if composer_focused {
         let mut ring = el()
@@ -15072,10 +15287,223 @@ fn main() {
                 s.sel = Sel::Session("demo-launch".into());
                 s.expanded.insert(HEADER_MENU_KEY.into());
             }),
-            // Profile popup open above the footer profile row
-            // (docs/built-settings-relocation/): Settings inside it.
-            ("profile-menu", |s: &mut State| {
-                s.expanded.insert(PROFILE_MENU_KEY.into());
+            // 3-pane `/model` popover open with multi-provider rail, starred
+            // favorite, shortcut badges, Show more, and Reasoning column.
+            ("models", |s: &mut State| {
+                s.providers = vec![
+                    ProviderEntry {
+                        id: "api".into(),
+                        name: "OpenCode Go API".into(),
+                        kind: "api".into(),
+                        installed: true,
+                        ready: true,
+                        models: vec![
+                            ModelEntry {
+                                id: "kimi-k3".into(),
+                                display_name: None,
+                                efforts: vec![
+                                    "low".into(),
+                                    "medium".into(),
+                                    "high".into(),
+                                    "xhigh".into(),
+                                ],
+                                reasoning: true,
+                                has_metadata: true,
+                                provider: Some("api".into()),
+                                ..Default::default()
+                            },
+                            ModelEntry {
+                                id: "glm-5.4".into(),
+                                display_name: None,
+                                efforts: vec!["low".into(), "high".into(), "max".into()],
+                                reasoning: true,
+                                has_metadata: true,
+                                provider: Some("api".into()),
+                                ..Default::default()
+                            },
+                            ModelEntry {
+                                id: "deepseek-v4.1-flash".into(),
+                                display_name: None,
+                                efforts: vec!["low".into(), "high".into(), "max".into()],
+                                reasoning: true,
+                                has_metadata: true,
+                                provider: Some("api".into()),
+                                ..Default::default()
+                            },
+                            ModelEntry {
+                                id: "minimax-m2.5".into(),
+                                display_name: None,
+                                efforts: vec!["medium".into(), "high".into()],
+                                reasoning: true,
+                                has_metadata: true,
+                                provider: Some("api".into()),
+                                ..Default::default()
+                            },
+                            ModelEntry {
+                                id: "qwen3-coder".into(),
+                                display_name: None,
+                                efforts: vec!["low".into(), "high".into()],
+                                reasoning: true,
+                                has_metadata: true,
+                                provider: Some("api".into()),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    ProviderEntry {
+                        id: "claude-code".into(),
+                        name: "Claude Code".into(),
+                        kind: "agent".into(),
+                        installed: true,
+                        ready: true,
+                        models: vec![
+                            ModelEntry {
+                                id: "claude-sonnet-5-5".into(),
+                                display_name: None,
+                                efforts: vec![
+                                    "low".into(),
+                                    "medium".into(),
+                                    "high".into(),
+                                    "xhigh".into(),
+                                    "max".into(),
+                                ],
+                                reasoning: true,
+                                has_metadata: true,
+                                provider: Some("claude-code".into()),
+                                ..Default::default()
+                            },
+                            ModelEntry {
+                                id: "claude-opus-5-5".into(),
+                                display_name: None,
+                                efforts: vec![
+                                    "low".into(),
+                                    "medium".into(),
+                                    "high".into(),
+                                    "xhigh".into(),
+                                    "max".into(),
+                                ],
+                                reasoning: true,
+                                has_metadata: true,
+                                provider: Some("claude-code".into()),
+                                ..Default::default()
+                            },
+                            ModelEntry {
+                                id: "claude-fable-5-2".into(),
+                                display_name: None,
+                                efforts: vec![
+                                    "low".into(),
+                                    "medium".into(),
+                                    "high".into(),
+                                    "xhigh".into(),
+                                    "max".into(),
+                                ],
+                                reasoning: true,
+                                has_metadata: true,
+                                provider: Some("claude-code".into()),
+                                ..Default::default()
+                            },
+                            ModelEntry {
+                                id: "claude-haiku-5-5".into(),
+                                display_name: None,
+                                efforts: vec!["low".into(), "medium".into(), "high".into()],
+                                reasoning: true,
+                                has_metadata: true,
+                                provider: Some("claude-code".into()),
+                                ..Default::default()
+                            },
+                            ModelEntry {
+                                id: "sonnet".into(),
+                                display_name: Some("Sonnet 5.5".into()),
+                                efforts: vec![
+                                    "low".into(),
+                                    "medium".into(),
+                                    "high".into(),
+                                    "xhigh".into(),
+                                    "max".into(),
+                                ],
+                                reasoning: true,
+                                has_metadata: true,
+                                provider: Some("claude-code".into()),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    ProviderEntry {
+                        id: "opencode".into(),
+                        name: "OpenCode".into(),
+                        kind: "agent".into(),
+                        installed: true,
+                        ready: true,
+                        models: vec![
+                            ModelEntry {
+                                id: "anthropic/claude-fable-5-2-fast".into(),
+                                display_name: None,
+                                efforts: vec!["low".into(), "high".into(), "max".into()],
+                                reasoning: true,
+                                has_metadata: true,
+                                provider: Some("opencode".into()),
+                                ..Default::default()
+                            },
+                            ModelEntry {
+                                id: "openai/gpt-6-luna".into(),
+                                display_name: None,
+                                efforts: vec!["low".into(), "high".into()],
+                                reasoning: true,
+                                has_metadata: true,
+                                provider: Some("opencode".into()),
+                                ..Default::default()
+                            },
+                            ModelEntry {
+                                id: "google/gemini-4-argon".into(),
+                                display_name: None,
+                                efforts: vec!["low".into(), "high".into()],
+                                reasoning: true,
+                                has_metadata: true,
+                                provider: Some("opencode".into()),
+                                ..Default::default()
+                            },
+                            ModelEntry {
+                                id: "opencode/big-pickle".into(),
+                                display_name: None,
+                                reasoning: false,
+                                provider: Some("opencode".into()),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    ProviderEntry {
+                        id: "omp".into(),
+                        name: "Oh My Pi".into(),
+                        kind: "agent".into(),
+                        installed: true,
+                        ready: true,
+                        models: vec![ModelEntry {
+                            id: "anthropic/claude-sonnet-5-5".into(),
+                            display_name: None,
+                            efforts: vec!["low".into(), "medium".into(), "high".into()],
+                            reasoning: true,
+                            has_metadata: true,
+                            provider: Some("omp".into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ];
+                s.model_favorites = vec![FavoriteModel {
+                    provider: Some("claude-code".into()),
+                    id: "claude-sonnet-5-5".into(),
+                }];
+                s.settings.default_effort = Some("high".into());
+                s.draft_provider = Some("claude-code".into());
+                s.draft_model = Some("claude-sonnet-5-5".into());
+                s.draft_effort = Some("medium".into());
+                s.expanded.insert(MODELS_PANEL_KEY.into());
+                s.model_rail = ModelRailTab::ClaudeCode;
+                s.model_focus = ModelPickerFocus::Models;
+                s.model_query.focused = true;
             }),
         ],
         setup: Some(setup),
@@ -15213,6 +15641,7 @@ mod tests {
         // With a list in hand it never re-asks.
         s.models.push(ModelEntry {
             id: "kimi-k3".into(),
+            display_name: None,
             ..Default::default()
         });
         request_models(&mut s);
@@ -15383,10 +15812,12 @@ mod tests {
         fn entry(id: &str, efforts: &[&str]) -> ModelEntry {
             ModelEntry {
                 id: id.to_string(),
+                display_name: None,
                 efforts: efforts.iter().map(|s| s.to_string()).collect(),
                 reasoning: true,
                 context: Some(1_000_000),
                 has_metadata: true,
+                provider: None,
             }
         }
         let mut r = rt();
@@ -15456,10 +15887,12 @@ mod tests {
         fn entry(id: &str, efforts: &[&str]) -> ModelEntry {
             ModelEntry {
                 id: id.to_string(),
+                display_name: None,
                 efforts: efforts.iter().map(|s| s.to_string()).collect(),
                 reasoning: true,
                 context: Some(1_000_000),
                 has_metadata: true,
+                provider: None,
             }
         }
         fn settle(r: &mut Runtime<State>) {
@@ -15532,6 +15965,170 @@ mod tests {
     }
 
     #[test]
+    fn settings_provider_tiers_show_agent_icons_and_model_field() {
+        fn settle(r: &mut Runtime<State>) {
+            for _ in 0..30 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        fn tap(r: &mut Runtime<State>, key: &str) {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} present"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+            r.frame(1.0 / 60.0);
+        }
+        fn model(id: &str, provider: &str) -> ModelEntry {
+            ModelEntry {
+                id: id.to_string(),
+                display_name: None,
+                provider: Some(provider.to_string()),
+                has_metadata: true,
+                ..Default::default()
+            }
+        }
+        fn provider(
+            id: &str,
+            kind: &str,
+            ready: bool,
+            status: &str,
+            detail: &str,
+            models: Vec<ModelEntry>,
+        ) -> ProviderEntry {
+            ProviderEntry {
+                id: id.to_string(),
+                name: id.to_string(),
+                kind: kind.to_string(),
+                installed: ready,
+                ready,
+                selected: false,
+                version: (kind == "agent").then(|| "1.0.0".to_string()),
+                status: status.to_string(),
+                detail: detail.to_string(),
+                models,
+            }
+        }
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.page = Page::Settings;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+            s.expanded.insert("settings-rail/sel/General".to_string());
+        });
+        settle(&mut r);
+        r.update(|s, _| {
+            s.providers = vec![
+                provider(
+                    "api",
+                    "api",
+                    true,
+                    "authenticated",
+                    "OpenCode Go API key",
+                    vec![model("kimi-k3", "api")],
+                ),
+                provider(
+                    "claude-code",
+                    "agent",
+                    true,
+                    "authenticated",
+                    "Claude Team Subscription",
+                    vec![model("sonnet", "claude-code"), model("opus", "claude-code")],
+                ),
+                provider(
+                    "opencode",
+                    "agent",
+                    true,
+                    "authenticated",
+                    "",
+                    vec![
+                        model("opencode/big-pickle", "opencode"),
+                        model("opencode-go/kimi-k3", "opencode"),
+                    ],
+                ),
+                provider(
+                    "omp",
+                    "agent",
+                    true,
+                    "available",
+                    "",
+                    vec![model("anthropic/claude-sonnet-5-5", "omp")],
+                ),
+                provider("codex", "agent", false, "not_installed", "", Vec::new()),
+            ];
+            s.providers_loading = false;
+        });
+        settle(&mut r);
+        // API bucket: two top-level segments; only the API row renders.
+        assert!(r.find("settings/provider/seg-0").is_some());
+        assert!(r.find("settings/provider/seg-1").is_some());
+        assert!(r.find("settings-provider-row-api").is_some());
+        assert!(r.find("settings-provider-row-claude-code").is_none());
+        assert!(r.find("settings-val-model").is_some());
+
+        // Installed agents: auto-discovered rows with icons/version/status,
+        // selecting the first ready agent (Claude) and its model dropdown.
+        tap(&mut r, "settings/provider/seg-1");
+        settle(&mut r);
+        assert_eq!(r.state.settings.provider.as_deref(), Some("claude-code"));
+        for (id, icon) in [
+            ("claude-code", "settings-provider-claude-code-icon"),
+            ("opencode", "settings-provider-opencode-icon"),
+            ("omp", "settings-provider-omp-icon"),
+            ("codex", "settings-provider-codex-icon"),
+        ] {
+            assert!(r.find(&format!("settings-provider-row-{id}")).is_some());
+            assert!(r.find(icon).is_some(), "{icon} present");
+            assert!(r.find(&format!("settings-provider-toggle-{id}")).is_some());
+        }
+        assert!(r.find("settings-provider-claude-code-status").is_some());
+        assert!(r.find("settings-val-claude-code-model").is_some());
+        // Auto-pulled Claude models feed the dropdown (sonnet, opus).
+        tap(&mut r, "settings-val-claude-code-model");
+        settle(&mut r);
+        assert!(r.find("settings-claude-code-model-menu/opt-0").is_some());
+        // The open model menu extends below the fold at this window size.
+        let (cx, cy) = r.find("settings-scroll").expect("settings scroller");
+        r.wheel(cx, cy, -500.0);
+        settle(&mut r);
+        tap(&mut r, "settings-claude-code-model-menu/opt-1");
+        settle(&mut r);
+        assert_eq!(r.state.settings.claude_code_model.text, "opus");
+        // Back to the top so the provider rows are on screen again.
+        let (cx, cy) = r.find("settings-scroll").expect("settings scroller");
+        r.wheel(cx, cy, 900.0);
+        settle(&mut r);
+
+        // Switching the agent swaps the model field and auto-fills the
+        // provider's first/preferred model from discovery.
+        tap(&mut r, "settings-provider-row-opencode");
+        settle(&mut r);
+        assert_eq!(r.state.settings.provider.as_deref(), Some("opencode"));
+        assert_eq!(r.state.settings.opencode_model.text, "opencode/big-pickle");
+        assert!(r.find("settings-val-opencode-model").is_some());
+        assert!(r.find("settings-val-claude-code-model").is_none());
+        tap(&mut r, "settings-val-opencode-model");
+        settle(&mut r);
+        assert!(r.find("settings-opencode-model-menu/opt-1").is_some());
+
+        // Oh My Pi has its own row/model and icon.
+        tap(&mut r, "settings-provider-row-omp");
+        settle(&mut r);
+        assert_eq!(r.state.settings.provider.as_deref(), Some("omp"));
+        assert_eq!(
+            r.state.settings.omp_model.text,
+            "anthropic/claude-sonnet-5-5"
+        );
+        assert!(r.find("settings-val-omp-model").is_some());
+
+        // Toggling the active provider off falls back to API.
+        tap(&mut r, "settings-provider-toggle-omp");
+        settle(&mut r);
+        assert_eq!(r.state.settings.provider, None);
+        assert!(r.find("settings-provider-row-api").is_some());
+        assert!(r.find("settings-val-model").is_some());
+    }
+
+    #[test]
     fn open_settings_dropdown_pushes_following_fields_down_no_overlap() {
         // Regression (screenshot reports on the Web-search and
         // Default-wot dropdowns): the open menu floated absolutely
@@ -15566,6 +16163,13 @@ mod tests {
             s.expanded.insert("settings-rail/sel/Basics".to_string());
         });
         settle(&mut r);
+        // The new Model provider block pushes Web search below the fold on
+        // Basics at this window size; scroll the settings pane down first.
+        let (cx, cy) = r.find("settings-scroll").expect("settings scroller");
+        for _ in 0..4 {
+            r.wheel(cx, cy, -600.0);
+            settle(&mut r);
+        }
         tap(&mut r, "settings-val-web-search");
         settle(&mut r);
         let pill = rect_of(&r, "settings-val-web-search");
@@ -17840,38 +18444,24 @@ mod tests {
     }
 
     #[test]
-    fn daemon_status_line_reads_version_or_absence() {
-        assert_eq!(
-            daemon_status_line(true, "0.1.0", "Connected · wotd 0.1.0"),
-            "Daemon connected \u{00b7} wotd 0.1.0"
-        );
-        assert_eq!(
-            daemon_status_line(true, "", "Connected · wotd 0.2.0"),
-            "Daemon connected \u{00b7} wotd 0.2.0"
-        );
-        assert_eq!(daemon_status_line(true, "", ""), "Daemon connected");
-        assert_eq!(
-            daemon_status_line(false, "0.1.0", "Offline"),
-            "Daemon not reachable"
-        );
-    }
-
-    #[test]
-    fn sidebar_footer_leading_edges_align_and_status_sits_in_profile_row() {
+    fn sidebar_footer_is_minimal_user_and_circle_settings_button() {
         let mut r = rt();
         r.frame(0.0);
-        // No banner box in either state; status is the profile sublabel.
+        // The old five-icon nav row and daemon status strip are gone.
+        assert!(r.find("library-icons").is_none());
+        assert!(r.find("daemon-status-line").is_none());
+        assert!(r.find("daemon-status-dot").is_none());
         assert!(r.find("daemon-banner").is_none());
         assert!(r.find("daemon-connected").is_none());
-        assert!(r.find("daemon-status-line").is_some());
-        assert!(r.find("daemon-status-dot").is_some());
+        // Minimal identity row: avatar + name + circular settings button.
+        assert!(r.find("user-avatar").is_some());
+        assert!(r.find("user-name").is_some());
+        assert!(r.find("settings-btn").is_some());
+        assert!(r.find("settings-btn-icon").is_some());
         assert!(
             r.find("daemon-retry").is_some(),
-            "disconnected demo shows the tiny profile-row Retry"
+            "disconnected demo shows the tiny footer Retry"
         );
-        // Settings is no longer a pinned footer row (it lives in the
-        // profile popup and the header overflow menu now).
-        assert!(r.find("settings-row").is_none(), "no Settings footer row");
         // Leading edges (centre minus half the element): wot avatar 28
         // and profile avatar 28 both sit on x26.
         let (wx, _) = r.find("avatar/launch-bot/28").expect("wot avatar");
@@ -17882,8 +18472,14 @@ mod tests {
             (profile_left - wot_left).abs() < 3.0,
             "profile avatar left {profile_left} vs wot avatar left {wot_left}"
         );
-        // Connected (fresh runtime: a direct state poke does not dirty
-        // the live tree): still no banner, and no Retry button at all.
+        // Pressing the circle settings button navigates to Settings.
+        let (x, y) = r.find("settings-btn").expect("settings button");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.page, Page::Settings);
+
+        // Connected has no Retry clutter.
         let mut st = demo_state();
         st.connected = true;
         st.daemon_version = "0.1.0".into();
@@ -17898,10 +18494,9 @@ mod tests {
         );
         r.poll = Some(poll);
         r.frame(0.0);
-        assert!(r.find("daemon-status-line").is_some());
         assert!(r.find("daemon-retry").is_none());
-        assert!(r.find("daemon-banner").is_none());
-        assert!(r.find("daemon-connected").is_none());
+        assert!(r.find("settings-btn").is_some());
+        assert!(r.find("library-icons").is_none());
     }
 
     #[test]
@@ -18195,18 +18790,20 @@ mod tests {
 
     #[test]
     fn models_panel_scrolls_with_footer_pinned_at_600() {
-        // Item 6: 14 models at 600pt — the list scrolls inside a capped
-        // card and the selection-summary footer stays in the window.
+        // 14 models at 900x600: collapses to 4 + "Show more", expands cleanly,
+        // and the list scrolls inside the 3-pane card while staying inside 900x600.
         let mut r = rt_at(900.0, 600.0);
         r.frame(0.0);
         r.update(|s, _| {
             s.models = (0..14)
                 .map(|i| ModelEntry {
                     id: format!("model-{i}"),
+                    display_name: None,
                     efforts: vec!["high".into()],
                     reasoning: true,
                     context: Some(1_000_000),
                     has_metadata: true,
+                    provider: None,
                 })
                 .collect();
             open_panel(s, MODELS_PANEL_KEY);
@@ -18215,8 +18812,16 @@ mod tests {
         let panel = keyed_rect(&r, "models-panel").expect("models panel");
         assert_inside(panel, [0.0, 0.0, 900.0, 600.0], "models panel at 900x600");
         assert!(has_key(&r, "models-list-scroll"), "list scrolls");
-        let footer = keyed_rect(&r, "models-selection-summary").expect("footer summary");
-        assert_inside(footer, [0.0, 0.0, 900.0, 600.0], "footer pinned in window");
+        let reasoning_col = keyed_rect(&r, "models-reasoning-col").expect("reasoning col");
+        assert_inside(
+            reasoning_col,
+            [0.0, 0.0, 900.0, 600.0],
+            "reasoning column inside window",
+        );
+        let (mx, my) = r.find("models-show-more").expect("Show more row");
+        r.pointer_down(mx, my);
+        r.pointer_up(mx, my);
+        settle_frames(&mut r, 10);
         wheel_settled(&mut r, "models-list-scroll", -800.0, 6);
         let last = keyed_rect(&r, "model-item/model-13").expect("last model row");
         assert_inside(last, [0.0, 0.0, 900.0, 600.0], "last row after scroll");
@@ -18231,10 +18836,12 @@ mod tests {
         r.update(|s, _| {
             s.models = vec![ModelEntry {
                 id: "kimi-k3".into(),
+                display_name: None,
                 efforts: vec![],
                 reasoning: true,
                 context: Some(1_000_000),
                 has_metadata: true,
+                provider: None,
             }];
             open_panel(s, MODELS_PANEL_KEY);
             s.model_query = TextEdit::new(format!("zzz-no-match-{}", "q".repeat(120)));
@@ -19406,185 +20013,6 @@ mod tests {
             "Settings press closes the menu"
         );
         assert!(r.find("header-menu").is_none(), "menu card gone");
-    }
-
-    #[test]
-    fn profile_menu_opens_above_profile_row_and_navigates_to_settings() {
-        fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
-            r.elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
-                .map(|e| e.rect)
-                .unwrap_or_else(|| panic!("element {key} present"))
-        }
-        fn press(r: &mut Runtime<State>, key: &str) {
-            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
-            r.pointer_down(x, y);
-            r.pointer_up(x, y);
-            r.frame(1.0 / 60.0);
-        }
-        let mut r = rt();
-        r.frame(0.0);
-        for _ in 0..4 {
-            r.frame(1.0 / 60.0);
-        }
-        assert!(
-            !r.state.expanded.contains(PROFILE_MENU_KEY),
-            "profile menu closed at rest"
-        );
-        assert!(r.find("profile-menu").is_none(), "no popup card at rest");
-        assert!(r.find("settings-row").is_none(), "no Settings footer row");
-        let footer_before = rect_of(&r, "sidebar-footer");
-        let library_before = rect_of(&r, "library-icons");
-        let user_before = rect_of(&r, "user-row");
-
-        // The nested Retry keeps its own press (chat-delete precedent
-        // for a button inside a row button): it reconnects, and does
-        // not toggle the profile popup around it.
-        press(&mut r, "daemon-retry");
-        assert!(
-            r.state.reconnect.load(std::sync::atomic::Ordering::SeqCst),
-            "Retry press ran request_reconnect"
-        );
-        assert!(
-            !r.state.expanded.contains(PROFILE_MENU_KEY),
-            "Retry press does not toggle the profile menu"
-        );
-        assert!(r.find("profile-menu").is_none(), "no popup after Retry");
-
-        // Profile press opens the popup; a second press toggles it shut.
-        press(&mut r, "user-row");
-        assert!(
-            r.state.expanded.contains(PROFILE_MENU_KEY),
-            "profile press opens the popup"
-        );
-        assert!(r.find("profile-menu").is_some(), "popup card mounted");
-        assert!(
-            r.find("profile-menu-Settings").is_some(),
-            "Settings item mounted in the popup"
-        );
-        assert!(
-            r.find("profile-menu-icon-Settings").is_some(),
-            "Settings item carries the 16px gear icon"
-        );
-        press(&mut r, "user-row");
-        assert!(
-            !r.state.expanded.contains(PROFILE_MENU_KEY),
-            "second profile press toggles the popup shut"
-        );
-        assert!(r.find("profile-menu").is_none(), "popup card gone");
-
-        // Reopen and settle: the card sits above the profile row with
-        // the footer rows exactly where they were (zero layout shift).
-        press(&mut r, "user-row");
-        for _ in 0..90 {
-            r.frame(1.0 / 60.0);
-        }
-        let card = rect_of(&r, "profile-menu");
-        assert!(
-            card[1] < user_before[1],
-            "popup card above the profile row: {card:?} vs {user_before:?}"
-        );
-        assert!(
-            card[1] + card[3] <= user_before[1] + 1.0,
-            "popup card bottom clears the profile row top: {card:?}"
-        );
-        assert!((card[2] - 220.0).abs() < 1.0, "popup width 220: {card:?}");
-        assert_eq!(
-            rect_of(&r, "sidebar-footer"),
-            footer_before,
-            "footer unmoved with the popup open"
-        );
-        assert_eq!(
-            rect_of(&r, "library-icons"),
-            library_before,
-            "Library row unmoved with the popup open"
-        );
-        assert_eq!(
-            rect_of(&r, "user-row"),
-            user_before,
-            "profile row unmoved with the popup open"
-        );
-
-        // Mutual exclusion, both directions: opening the ⋯ menu
-        // closes the profile popup, and vice versa.
-        press(&mut r, "overflow-btn");
-        assert!(
-            r.state.expanded.contains("header-menu-open"),
-            "overflow press opens its menu"
-        );
-        assert!(
-            !r.state.expanded.contains(PROFILE_MENU_KEY),
-            "opening the overflow menu closes the profile popup"
-        );
-        assert!(r.find("profile-menu").is_none(), "profile card gone");
-        press(&mut r, "user-row");
-        assert!(
-            r.state.expanded.contains(PROFILE_MENU_KEY),
-            "profile press reopens the popup"
-        );
-        assert!(
-            !r.state.expanded.contains("header-menu-open"),
-            "opening the profile popup closes the overflow menu"
-        );
-        assert!(r.find("header-menu").is_none(), "overflow card gone");
-
-        // The Settings item navigates and closes both menu keys.
-        for _ in 0..90 {
-            r.frame(1.0 / 60.0);
-        }
-        press(&mut r, "profile-menu-Settings");
-        assert_eq!(r.state.page, Page::Settings, "Settings item navigates");
-        assert!(
-            !r.state.expanded.contains(PROFILE_MENU_KEY),
-            "Settings press closes the profile popup"
-        );
-        assert!(
-            !r.state.expanded.contains("header-menu-open"),
-            "Settings press leaves the overflow menu closed"
-        );
-        assert!(r.find("profile-menu").is_none(), "popup card gone");
-    }
-
-    #[test]
-    fn profile_menu_closes_on_outside_press_and_root_escape() {
-        fn tap(r: &mut Runtime<State>, key: &str) {
-            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
-            r.pointer_down(x, y);
-            r.pointer_up(x, y);
-            r.frame(1.0 / 60.0);
-        }
-        let mut r = rt();
-        r.frame(0.0);
-        tap(&mut r, "user-row");
-        assert!(
-            r.state.expanded.contains(PROFILE_MENU_KEY),
-            "profile press opens the popup"
-        );
-        // Outside press on a sidebar bot row: the popup dismisses AND
-        // the row's own action still runs (non-blocking observer).
-        tap(&mut r, "botrow/data-bot");
-        assert!(
-            !r.state.expanded.contains(PROFILE_MENU_KEY),
-            "outside press dismisses the profile popup"
-        );
-        assert!(r.find("profile-menu").is_none(), "popup card gone");
-        assert_eq!(r.state.draft_bot, "data-bot", "target below still acted");
-        // Root Escape fallback closes it too (composer focused, so the
-        // key reaches the root preview hook).
-        tap(&mut r, "user-row");
-        assert!(
-            r.state.expanded.contains(PROFILE_MENU_KEY),
-            "profile press reopens the popup"
-        );
-        r.update(|_s, tx| tx.focus("composer", false));
-        r.frame(1.0 / 60.0);
-        composer_key(&mut r, Key::Escape);
-        assert!(
-            !r.state.expanded.contains(PROFILE_MENU_KEY),
-            "root Escape closes the profile popup"
-        );
-        assert!(r.find("profile-menu").is_none(), "popup card gone");
     }
 
     #[test]
@@ -21050,175 +21478,223 @@ mod tests {
         let mut s = demo_state();
         assert_eq!(effective_default_model(&s), "kimi-k3");
         assert_eq!(
-            model_picker_options(&s),
-            vec!["kimi-k3".to_string(), "deepseek-v4.1-flash".to_string()]
+            models_for_tab(&s, ModelRailTab::Api),
+            vec![
+                ModelChoice {
+                    provider: "api".into(),
+                    id: "kimi-k3".into(),
+                    display_name: None,
+                },
+                ModelChoice {
+                    provider: "api".into(),
+                    id: "deepseek-v4.1-flash".into(),
+                    display_name: None,
+                },
+            ]
         );
         assert_eq!(s.draft_model, None);
         s.expanded.insert(MODELS_PANEL_KEY.to_string());
-        s.model_query.replace_text("deep");
-        select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
+        select_draft_model_choice(
+            &mut s,
+            ModelChoice {
+                provider: "api".into(),
+                id: "deepseek-v4.1-flash".into(),
+                display_name: None,
+            },
+        );
         assert_eq!(s.draft_model.as_deref(), Some("deepseek-v4.1-flash"));
         assert!(
             s.expanded.contains(MODELS_PANEL_KEY),
-            "select keeps the picker open for the thinking step"
+            "picking a model keeps the 3-pane picker open"
         );
-        assert_eq!(
-            s.model_step,
-            ModelPickerStep::Thinking,
-            "picking a model advances to its thinking options"
-        );
-        assert!(s.model_query.text.is_empty(), "search cleared on pick");
-        assert_eq!(
-            s.model_sel,
-            Some(0),
-            "step-2 highlight starts on the active option (Auto)"
-        );
-        // Back returns to the model list with the model kept + highlighted.
-        back_to_models(&mut s);
-        assert_eq!(s.model_step, ModelPickerStep::Models);
-        assert_eq!(
-            s.draft_model.as_deref(),
-            Some("deepseek-v4.1-flash"),
-            "Back keeps the provisional model"
-        );
-        assert_eq!(s.model_sel, Some(1), "Back highlights the picked row");
-        select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
-        assert_eq!(s.model_step, ModelPickerStep::Thinking);
         assert_eq!(
             turn_options_json(&s),
             serde_json::json!({ "models": ["deepseek-v4.1-flash"] }),
-            "one-shot model rides TurnOptions"
+            "picked model rides TurnOptions"
         );
-        // Thinking option: rides alongside the model; Auto clears it
-        // back to absence (no `effort` key).
+        // Effort selection closes the panel and updates TurnOptions.
         select_draft_effort(&mut s, Some("high".to_string()));
         assert_eq!(s.draft_effort.as_deref(), Some("high"));
         assert!(
             !s.expanded.contains(MODELS_PANEL_KEY),
-            "thinking pick closes the panel"
-        );
-        assert_eq!(
-            s.model_step,
-            ModelPickerStep::Models,
-            "close resets the picker to step 1"
+            "picking a reasoning effort closes the panel"
         );
         assert_eq!(
             turn_options_json(&s),
             serde_json::json!({ "models": ["deepseek-v4.1-flash"], "effort": "high" }),
-            "one-shot effort rides TurnOptions"
         );
-        s.expanded.insert(MODELS_PANEL_KEY.to_string());
-        assert_eq!(
-            s.model_step,
-            ModelPickerStep::Models,
-            "reopen starts at step 1"
-        );
-        select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
-        assert_eq!(s.model_step, ModelPickerStep::Thinking);
-        select_draft_effort(&mut s, None);
-        assert_eq!(s.draft_effort, None, "Auto option clears the effort");
+        // Auto when settings.default_effort is None sends no effort key.
+        select_draft_effort(&mut s, Some("auto".to_string()));
+        assert_eq!(s.draft_effort, None);
         assert_eq!(
             turn_options_json(&s),
             serde_json::json!({ "models": ["deepseek-v4.1-flash"] }),
-            "Auto sends no effort key"
         );
-        // Effort alone (saved default model) still rides the wire.
-        select_draft_model(&mut s, None);
+        // Auto when settings.default_effort is non-Auto overrides explicitly.
+        s.settings.default_effort = Some("high".to_string());
+        select_draft_effort(&mut s, Some("auto".to_string()));
+        assert_eq!(s.draft_effort.as_deref(), Some("auto"));
+        assert_eq!(
+            turn_options_json(&s),
+            serde_json::json!({ "models": ["deepseek-v4.1-flash"], "effort": "auto" }),
+        );
+        // Returning to default clears model + provider override.
+        s.settings.default_effort = None;
+        select_draft_model_choice(
+            &mut s,
+            ModelChoice {
+                provider: "api".into(),
+                id: "kimi-k3".into(),
+                display_name: None,
+            },
+        );
         assert_eq!(s.draft_model, None);
         select_draft_effort(&mut s, Some("none".to_string()));
         assert_eq!(
             turn_options_json(&s),
             serde_json::json!({ "effort": "none" }),
-            "explicit Off is a real wire value, unlike Auto"
         );
         select_draft_effort(&mut s, None);
         assert_eq!(turn_options_json(&s), serde_json::json!({}));
+
+        // Display names, short names, and reasoning effort labels.
+        assert_eq!(
+            model_display_name("claude-sonnet-5-5", Some("claude-code")),
+            "Claude Sonnet 5.5"
+        );
+        assert_eq!(
+            model_short_name("claude-sonnet-5-5", Some("claude-code")),
+            "Sonnet 5.5"
+        );
+        assert_eq!(reasoning_wire_label("xhigh"), "Extra High");
+        assert_eq!(reasoning_wire_label("none"), "Off");
+    }
+
+    #[test]
+    fn model_brands_follow_upstream_ids_and_labels_keep_versions() {
+        assert_eq!(
+            model_icon_provider("opencode", "anthropic/claude-fable-5-2-fast"),
+            "claude-code"
+        );
+        assert_eq!(
+            model_icon_provider("opencode", "openai/gpt-6-luna"),
+            "codex"
+        );
+        assert_eq!(
+            model_icon_provider("opencode", "google/gemini-4-argon"),
+            "google"
+        );
+        assert_eq!(
+            model_icon_provider("opencode", "xai/grok-4.7"),
+            "xai"
+        );
+        assert_eq!(
+            model_icon_provider("opencode", "opencode/big-pickle"),
+            "opencode"
+        );
+        assert_eq!(
+            model_icon_provider("opencode-go", "opencode-go/claude-opus-5-5"),
+            "claude-code"
+        );
+        let choice = ModelChoice {
+            provider: "claude-code".into(),
+            id: "opus".into(),
+            display_name: Some("Opus 5.5".into()),
+        };
+        assert_eq!(choice_label(&choice), "Claude Opus 5.5");
+        assert_eq!(short_model_label(&choice_label(&choice)), "Opus 5.5");
     }
 
     #[test]
     fn filter_model_options_is_case_insensitive_substring() {
-        let options: Vec<String> = [
-            "kimi-k3",
-            "deepseek-v4.1-flash",
-            "deepseek-v4-pro",
-            "glm-5.4",
+        let choices: Vec<ModelChoice> = [
+            ("api", "kimi-k3"),
+            ("api", "deepseek-v4.1-flash"),
+            ("api", "deepseek-v4-pro"),
+            ("claude-code", "claude-sonnet-5-5"),
         ]
         .iter()
-        .map(|s| s.to_string())
+        .map(|(p, id)| ModelChoice {
+            provider: (*p).to_string(),
+            id: (*id).to_string(),
+            display_name: None,
+        })
         .collect();
-        assert_eq!(filter_model_options(&options, ""), options, "empty = all");
+        assert_eq!(filter_model_choices(&choices, ""), choices, "empty = all");
         assert_eq!(
-            filter_model_options(&options, "  "),
-            options,
+            filter_model_choices(&choices, "  "),
+            choices,
             "whitespace-only = all"
         );
+        let deep = filter_model_choices(&choices, "deep");
         assert_eq!(
-            filter_model_options(&options, "deep"),
-            vec![
-                "deepseek-v4.1-flash".to_string(),
-                "deepseek-v4-pro".to_string()
-            ],
-            "substring keeps picker order"
+            deep.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["deepseek-v4.1-flash", "deepseek-v4-pro"],
         );
+        assert_eq!(filter_model_choices(&choices, "DEEP"), deep);
         assert_eq!(
-            filter_model_options(&options, "DEEP"),
-            filter_model_options(&options, "deep"),
-            "case-insensitive"
+            filter_model_choices(&choices, "Sonnet 5.5")
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude-sonnet-5-5"],
+            "matches display name as well as raw id"
         );
-        assert_eq!(
-            filter_model_options(&options, "seek-v4-p"),
-            vec!["deepseek-v4-pro".to_string()],
-            "mid-id substring"
-        );
-        assert_eq!(
-            filter_model_options(&options, "zzz"),
-            Vec::<String>::new(),
-            "no match = empty"
-        );
+        assert!(filter_model_choices(&choices, "zzz").is_empty());
     }
 
     #[test]
     fn model_switch_resets_unsupported_effort_and_keeps_supported() {
         let mut s = demo_state();
         s.expanded.insert(MODELS_PANEL_KEY.to_string());
-        // No daemon metadata yet: the fallback ladders apply (flash =
-        // low/high/max, everything else the broad generic ladder).
         s.draft_effort = Some("medium".to_string());
-        select_draft_model(&mut s, Some("deepseek-v4.1-flash".to_string()));
-        assert_eq!(s.draft_effort, None, "unsupported effort resets to Auto");
-        assert_eq!(
-            s.model_step,
-            ModelPickerStep::Thinking,
-            "model pick advances to step 2"
+        select_draft_model_choice(
+            &mut s,
+            ModelChoice {
+                provider: "api".into(),
+                id: "deepseek-v4.1-flash".into(),
+                display_name: None,
+            },
         );
+        assert_eq!(s.draft_effort, None, "unsupported effort resets to Auto");
         s.draft_effort = Some("high".to_string());
-        select_draft_model(&mut s, Some("kimi-k3".to_string()));
+        select_draft_model_choice(
+            &mut s,
+            ModelChoice {
+                provider: "api".into(),
+                id: "kimi-k3".into(),
+                display_name: None,
+            },
+        );
+        assert_eq!(s.draft_model, None);
         assert_eq!(
             s.draft_effort.as_deref(),
             Some("high"),
             "supported effort carries over"
         );
-        // Switching to the saved default applies the same rule.
-        s.draft_effort = Some("xhigh".to_string());
-        select_draft_model(&mut s, None);
-        assert_eq!(s.draft_model, None);
+        // Switching providers carries cross-provider options cleanly.
+        select_draft_model_choice(
+            &mut s,
+            ModelChoice {
+                provider: "claude-code".into(),
+                id: "sonnet".into(),
+                display_name: None,
+            },
+        );
+        assert_eq!(s.draft_provider.as_deref(), Some("claude-code"));
+        assert_eq!(s.draft_model.as_deref(), Some("sonnet"));
         assert_eq!(
-            s.draft_effort.as_deref(),
-            Some("xhigh"),
-            "generic ladder of the default supports xhigh"
+            turn_options_json(&s),
+            serde_json::json!({
+                "provider": "claude-code",
+                "models": ["sonnet"],
+                "effort": "high"
+            })
         );
     }
 
     #[test]
     fn picker_default_comes_from_botinfo_when_settings_never_loaded() {
-        // Regression ("New chat → /models shows Kimi K3 as default even
-        // though Settings shows DeepSeek"): the daemon broadcasts the
-        // saved model in BotInfo.model_role_default on every list_bots,
-        // but the desktop Bot used to discard it, so the picker fell
-        // back to kimi-k3 until Settings was opened. With EMPTY local
-        // settings text, the BotInfo value must drive effective/chosen/
-        // first (and thereby the Default badge, which compares to
-        // effective in `models_panel`).
         let mut s = demo_state();
         assert!(s.settings.default_model.text.is_empty());
         apply_bots(
@@ -21230,37 +21706,24 @@ mod tests {
                 "is_default": true
             })],
         );
-        assert_eq!(
-            effective_default_model(&s),
-            "deepseek-v4.1-flash",
-            "BotInfo wins over empty settings text"
-        );
+        assert_eq!(effective_default_model(&s), "deepseek-v4.1-flash");
         assert_eq!(picker_chosen_model(&s), "deepseek-v4.1-flash");
         assert_eq!(
-            model_picker_options(&s)[0],
+            models_for_tab(&s, ModelRailTab::Api)[0].id,
             "deepseek-v4.1-flash",
             "picker lists the effective default first"
         );
-        // BotInfo still wins over a (stale/unloaded) settings text.
         s.settings.default_model.text = "kimi-k3".to_string();
         assert_eq!(effective_default_model(&s), "deepseek-v4.1-flash");
-        // Without a BotInfo value, the settings text is the fallback…
         let mut s2 = demo_state();
         s2.settings.default_model.text = "glm-5.4".to_string();
         assert_eq!(effective_default_model(&s2), "glm-5.4");
-        // …and with neither, the built-in kimi-k3.
         let s3 = demo_state();
         assert_eq!(effective_default_model(&s3), "kimi-k3");
     }
 
     #[test]
     fn opening_picker_before_settings_reloads_and_sanitizes_effort() {
-        // `open_panel` reloads the saved defaults before asking for
-        // models, so the armed picker effort is sanitized against the
-        // effective (Flash, via BotInfo) model even though Settings was
-        // never opened: xhigh drops to Auto, high is kept. BotInfo
-        // precedence makes this independent of the on-disk file the
-        // reload reads.
         let mut s = demo_state();
         apply_bots(
             &mut s,
@@ -21273,10 +21736,12 @@ mod tests {
         );
         s.models = vec![ModelEntry {
             id: "deepseek-v4.1-flash".to_string(),
+            display_name: None,
             efforts: vec!["low".to_string(), "high".to_string(), "max".to_string()],
             reasoning: true,
             context: Some(1_000_000),
             has_metadata: true,
+            provider: None,
         }];
         s.draft_effort = Some("xhigh".to_string());
         open_panel(&mut s, MODELS_PANEL_KEY);
@@ -21294,47 +21759,77 @@ mod tests {
     }
 
     #[test]
-    fn send_clears_one_shot_model_and_effort() {
+    fn session_retains_model_and_effort_across_sends_and_switches() {
+        // Sending inside a session (and starting a draft chat) retains the
+        // session's chosen provider/model/effort across sends, while `+ New chat`
+        // resets to defaults and switching sessions restores per-session state.
         let mut s = demo_state();
+        s.sel = Sel::Draft;
         s.draft = TextEdit::new("hello there");
-        s.draft_model = Some("deepseek-v4.1-flash".to_string());
+        s.draft_provider = Some("claude-code".to_string());
+        s.draft_model = Some("sonnet".to_string());
         s.draft_effort = Some("high".to_string());
         let mut tx = Tx::default();
         send_current(&mut s, &mut tx);
-        assert_eq!(s.draft_model, None, "model consumed by the send");
-        assert_eq!(s.draft_effort, None, "effort consumed by the send");
-    }
+        let first_sid = match s.sel.clone() {
+            Sel::Session(id) => id,
+            Sel::Draft => panic!("demo send created a session"),
+        };
+        assert_eq!(s.draft_provider.as_deref(), Some("claude-code"));
+        assert_eq!(s.draft_model.as_deref(), Some("sonnet"));
+        assert_eq!(s.draft_effort.as_deref(), Some("high"));
 
-    #[test]
-    fn session_switches_clear_one_shot_model_and_effort() {
-        fn dirty(s: &mut State) {
-            s.draft_model = Some("deepseek-v4.1-flash".to_string());
-            s.draft_effort = Some("high".to_string());
-            s.model_query.replace_text("deep");
-            s.model_sel = Some(0);
-            s.model_step = ModelPickerStep::Thinking;
-        }
-        fn assert_cleared(s: &State, what: &str) {
-            assert_eq!(s.draft_model, None, "{what}: model cleared");
-            assert_eq!(s.draft_effort, None, "{what}: effort cleared");
-            assert!(s.model_query.text.is_empty(), "{what}: query cleared");
-            assert_eq!(s.model_sel, None, "{what}: highlight cleared");
-            assert_eq!(
-                s.model_step,
-                ModelPickerStep::Models,
-                "{what}: step reset to 1"
-            );
-        }
-        let mut s = demo_state();
-        dirty(&mut s);
+        // Second send in the same session keeps the selection too.
+        s.draft = TextEdit::new("follow up");
+        send_current(&mut s, &mut tx);
+        assert_eq!(s.draft_model.as_deref(), Some("sonnet"));
+        assert_eq!(s.draft_effort.as_deref(), Some("high"));
+
+        // New chat resets the composer to saved defaults; the first session's
+        // selection returns when switching back to it.
         new_chat(&mut s);
-        assert_cleared(&s, "new_chat");
-        dirty(&mut s);
-        open_bot(&mut s, "data-bot");
-        assert_cleared(&s, "open_bot");
-        dirty(&mut s);
-        open_session_by_id(&mut s, "demo-launch");
-        assert_cleared(&s, "open_session_by_id");
+        assert_eq!(s.draft_provider, None);
+        assert_eq!(s.draft_model, None);
+        assert_eq!(s.draft_effort, None);
+
+        open_session_by_id(&mut s, &first_sid);
+        assert_eq!(s.draft_provider.as_deref(), Some("claude-code"));
+        assert_eq!(s.draft_model.as_deref(), Some("sonnet"));
+        assert_eq!(s.draft_effort.as_deref(), Some("high"));
+
+        // Live pending draft chat carries over across `session_created`.
+        let mut live = demo_state();
+        live.demo = false;
+        live.connected = true;
+        live.sel = Sel::Draft;
+        live.draft = TextEdit::new("start live chat");
+        live.draft_provider = Some("claude-code".into());
+        live.draft_model = Some("opus".into());
+        live.draft_effort = Some("max".into());
+        send_current(&mut live, &mut tx);
+        let req_id = live
+            .pending_chat_models
+            .as_ref()
+            .expect("pending draft model tracked")
+            .0
+            .clone();
+        apply_message(
+            &mut live,
+            &serde_json::json!({
+                "type": "session_created",
+                "req_id": req_id,
+                "session": "live-chat-1"
+            }),
+        );
+        assert_eq!(live.draft_provider.as_deref(), Some("claude-code"));
+        assert_eq!(live.draft_model.as_deref(), Some("opus"));
+        assert_eq!(live.draft_effort.as_deref(), Some("max"));
+
+        // `/model` alias opens the popover just like `/models`.
+        live.draft = TextEdit::new("/model");
+        send_current(&mut live, &mut tx);
+        assert!(live.expanded.contains(MODELS_PANEL_KEY));
+        assert!(live.draft.text.is_empty());
     }
 
     #[test]
@@ -21359,25 +21854,19 @@ mod tests {
 
     #[test]
     fn popup_and_panel_taps_keep_composer_focus() {
-        // Opening the `/models` panel moves typing to its focused
-        // search field; picking a model advances to step 2 (its
-        // thinking options replace the model list), and picking an
-        // option closes the panel and hands focus back to the
-        // composer — so keys typed afterwards (scripted or real)
-        // reach the text field and the next `/…`/`@…` popup can open
-        // without re-clicking it.
         let mut r = rt();
         r.frame(0.0);
+        // Composer always shows the active model pill at rest.
+        assert!(
+            r.find("composer-model-label").is_some(),
+            "composer model selector pill is always visible"
+        );
         r.update(|s, _| {
             s.draft = TextEdit::new("/mo");
             s.draft.focused = true;
         });
         r.frame(1.0 / 60.0);
-        assert!(
-            popup_open(&r.state).is_some(),
-            "slash popup open in the session composer"
-        );
-        // Let the popup's enter transition settle so its tap point is final.
+        assert!(popup_open(&r.state).is_some());
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
@@ -21394,30 +21883,28 @@ mod tests {
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
+        assert!(r.find("models-rail").is_some(), "rail mounted");
+        assert!(
+            r.find("models-reasoning-col").is_some(),
+            "reasoning mounted"
+        );
         let (x, y) = r.find("model-item/kimi-k3").expect("kimi-k3 row");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
         r.frame(1.0 / 60.0);
-        assert_eq!(r.state.draft_model.as_deref(), Some("kimi-k3"));
         assert!(
             r.state.expanded.contains(MODELS_PANEL_KEY),
-            "selecting a model keeps the panel open for thinking"
+            "selecting a model keeps the 3-pane popover open for reasoning"
         );
-        assert_eq!(
-            r.state.model_step,
-            ModelPickerStep::Thinking,
-            "model tap advances to step 2"
+        assert!(
+            r.find("model-item/deepseek-v4.1-flash").is_some(),
+            "model list remains visible alongside Reasoning"
         );
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
-        assert!(
-            r.find("model-item/deepseek-v4.1-flash").is_none(),
-            "step 2 replaces the model list"
-        );
-        assert!(r.find("model-back").is_some(), "step 2 shows Back");
-        let (x, y) = r.find("model-effort/high").expect("high effort chip");
+        let (x, y) = r.find("model-effort/high").expect("high effort row");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
@@ -21425,16 +21912,11 @@ mod tests {
         assert_eq!(r.state.draft_effort.as_deref(), Some("high"));
         assert!(
             !r.state.expanded.contains(MODELS_PANEL_KEY),
-            "picking a thinking option closes the panel"
-        );
-        assert_eq!(
-            r.state.model_step,
-            ModelPickerStep::Models,
-            "close resets the picker to step 1"
+            "picking a reasoning effort closes the panel"
         );
         assert!(
             r.state.draft.focused,
-            "option tap returns focus to the composer"
+            "effort tap returns focus to the composer"
         );
         for ch in ["/", "u", "s", "a", "g", "e"] {
             r.key(rune::KeyEvent {
@@ -21452,10 +21934,12 @@ mod tests {
         fn entry(id: &str, efforts: &[&str], reasoning: bool) -> ModelEntry {
             ModelEntry {
                 id: id.to_string(),
+                display_name: None,
                 efforts: efforts.iter().map(|s| s.to_string()).collect(),
                 reasoning,
                 context: Some(1_000_000),
                 has_metadata: true,
+                ..Default::default()
             }
         }
         fn settle(r: &mut Runtime<State>) {
@@ -21479,145 +21963,81 @@ mod tests {
             r.state.model_query.focused,
             "search focused the moment the panel opens"
         );
-        // No match: honest empty line, Enter is a no-op.
+        // No match: empty state shown, Enter is a no-op.
         composer_type(&mut r, "zzz");
         assert_eq!(r.state.model_query.text, "zzz");
         assert!(r.find("model-empty").is_some(), "no-match line shown");
         assert!(r.find("model-item/kimi-k3").is_none(), "no rows remain");
         composer_key(&mut r, Key::Enter);
-        assert_eq!(
-            r.state.draft_model, None,
-            "Enter with no matches picks nothing"
-        );
-        assert!(
-            r.state.expanded.contains(MODELS_PANEL_KEY),
-            "panel stays open"
-        );
+        assert_eq!(r.state.draft_model, None);
+        assert!(r.state.expanded.contains(MODELS_PANEL_KEY));
         for _ in 0..3 {
             composer_key(&mut r, Key::Backspace);
         }
-        assert!(r.state.model_query.text.is_empty(), "query backspaced away");
         // Live filter: only matching rows render.
         composer_type(&mut r, "deep");
-        assert_eq!(r.state.model_query.text, "deep");
-        assert!(
-            r.find("model-item/deepseek-v4.1-flash").is_some(),
-            "matching row stays"
-        );
-        assert!(
-            r.find("model-item/deepseek-v4-pro").is_some(),
-            "matching row stays"
-        );
-        assert!(
-            r.find("model-item/kimi-k3").is_none(),
-            "non-matching row filtered out"
-        );
-        assert_eq!(r.state.model_sel, None, "typing resets the highlight");
-        // Arrows wrap among the filtered rows; Enter picks the
-        // highlighted model and advances to its thinking step.
+        assert!(r.find("model-item/deepseek-v4.1-flash").is_some());
+        assert!(r.find("model-item/deepseek-v4-pro").is_some());
+        assert!(r.find("model-item/kimi-k3").is_none());
+        assert_eq!(r.state.model_sel, None);
+        // Arrows wrap among filtered rows; Enter picks model and moves focus to Reasoning.
         composer_key(&mut r, Key::Down);
-        assert_eq!(r.state.model_sel, Some(0), "first Down highlights row 0");
+        assert_eq!(r.state.model_sel, Some(0));
         composer_key(&mut r, Key::Down);
-        assert_eq!(r.state.model_sel, Some(1), "second Down highlights row 1");
+        assert_eq!(r.state.model_sel, Some(1));
         composer_key(&mut r, Key::Down);
-        assert_eq!(r.state.model_sel, Some(0), "Down wraps to the first row");
+        assert_eq!(r.state.model_sel, Some(0));
         composer_key(&mut r, Key::Up);
-        assert_eq!(r.state.model_sel, Some(1), "Up wraps to the last row");
+        assert_eq!(r.state.model_sel, Some(1));
         composer_key(&mut r, Key::Enter);
+        assert_eq!(r.state.draft_model.as_deref(), Some("deepseek-v4-pro"));
+        assert!(r.state.expanded.contains(MODELS_PANEL_KEY));
         assert_eq!(
-            r.state.draft_model.as_deref(),
-            Some("deepseek-v4-pro"),
-            "Enter picks the highlighted model"
+            r.state.model_focus,
+            ModelPickerFocus::Reasoning,
+            "Enter moves keyboard focus to Reasoning"
         );
-        assert!(
-            r.state.expanded.contains(MODELS_PANEL_KEY),
-            "panel stays open for thinking"
-        );
-        assert_eq!(
-            r.state.model_step,
-            ModelPickerStep::Thinking,
-            "Enter on a model advances to step 2"
-        );
-        assert!(r.state.model_query.text.is_empty(), "query cleared on pick");
         settle(&mut r);
-        assert!(
-            r.find("model-item/kimi-k3").is_none(),
-            "step 2 replaces the model list"
-        );
         assert!(
             r.find("model-effort/max").is_some(),
-            "picked model's thinking options shown"
+            "picked model's reasoning options shown"
         );
-        assert!(r.find("model-back").is_some(), "step 2 shows Back");
-        assert_eq!(
-            draft_selection_summary(&r.state),
-            "deepseek-v4-pro \u{00b7} Auto \u{00b7} Applies to your next message",
-            "footer summary shows the one-shot selection"
-        );
-        // Thinking option for the picked model: sets the one-shot
-        // effort, closes the panel, refocuses the composer.
-        settle(&mut r);
-        let (x, y) = r.find("model-effort/max").expect("max effort chip");
+        // Clicking a reasoning option closes the panel and refocuses composer.
+        let (x, y) = r.find("model-effort/max").expect("max effort row");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
         r.frame(1.0 / 60.0);
         assert_eq!(r.state.draft_effort.as_deref(), Some("max"));
-        assert!(
-            !r.state.expanded.contains(MODELS_PANEL_KEY),
-            "thinking pick closes the panel"
-        );
-        assert_eq!(
-            r.state.model_step,
-            ModelPickerStep::Models,
-            "close resets the picker to step 1"
-        );
-        assert!(r.state.draft.focused, "composer regains focus");
+        assert!(!r.state.expanded.contains(MODELS_PANEL_KEY));
+        assert!(r.state.draft.focused);
         assert_eq!(
             turn_options_json(&r.state),
             serde_json::json!({ "models": ["deepseek-v4-pro"], "effort": "max" }),
-            "model + effort ride the next send"
         );
-        // Reopen via the composer label: always step 1 (the model
-        // list), never straight back to step 2. Picking the model
-        // again advances; Auto then clears the effort to absence.
+        // Reopen via composer pill: clears query and picks Auto from Reasoning.
         settle(&mut r);
         let (x, y) = r.find("composer-model-label").expect("model label");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         settle(&mut r);
-        assert!(
-            r.state.expanded.contains(MODELS_PANEL_KEY),
-            "label reopens the panel"
-        );
-        assert_eq!(
-            r.state.model_step,
-            ModelPickerStep::Models,
-            "reopen starts at step 1"
-        );
+        assert!(r.state.expanded.contains(MODELS_PANEL_KEY));
+        assert_eq!(r.state.model_focus, ModelPickerFocus::Models);
         let (x, y) = r
             .find("model-item/deepseek-v4-pro")
             .expect("deepseek-v4-pro row");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
-        r.frame(1.0 / 60.0);
-        r.frame(1.0 / 60.0);
-        assert_eq!(
-            r.state.model_step,
-            ModelPickerStep::Thinking,
-            "model tap advances to step 2"
-        );
         settle(&mut r);
-        let (x, y) = r.find("model-effort/auto").expect("auto effort chip");
+        let (x, y) = r.find("model-effort/auto").expect("auto effort row");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
         r.frame(1.0 / 60.0);
-        assert_eq!(r.state.draft_effort, None, "Auto option clears the effort");
+        assert_eq!(r.state.draft_effort, None);
         assert_eq!(
             turn_options_json(&r.state),
             serde_json::json!({ "models": ["deepseek-v4-pro"] }),
-            "no effort key after Auto"
         );
     }
 
@@ -21640,25 +22060,12 @@ mod tests {
             !r.state.expanded.contains(MODELS_PANEL_KEY),
             "second Esc closes the panel"
         );
-        assert_eq!(
-            r.state.model_step,
-            ModelPickerStep::Models,
-            "close resets the picker to step 1"
-        );
+        assert_eq!(r.state.model_focus, ModelPickerFocus::Models);
         assert!(r.state.draft.focused, "composer regains focus");
     }
 
     #[test]
-    fn models_panel_two_step_back_escape_and_enter_effort() {
-        fn entry(id: &str, efforts: &[&str], reasoning: bool) -> ModelEntry {
-            ModelEntry {
-                id: id.to_string(),
-                efforts: efforts.iter().map(|s| s.to_string()).collect(),
-                reasoning,
-                context: Some(1_000_000),
-                has_metadata: true,
-            }
-        }
+    fn models_panel_three_pane_rail_favorites_shortcuts_and_reasoning() {
         fn settle(r: &mut Runtime<State>) {
             for _ in 0..30 {
                 r.frame(1.0 / 60.0);
@@ -21671,158 +22078,175 @@ mod tests {
             r.frame(1.0 / 60.0);
             r.frame(1.0 / 60.0);
         }
-        // Picker order: effective default first, then the daemon list
-        // deduped (the effective default is the saved/BotInfo model,
-        // so Flash's index varies — assertions compute it); flash
-        // thinking = [Auto, Low, High, Max].
+        // Persistence roundtrip preserves other desktop.json fields.
+        let tmp =
+            std::env::temp_dir().join(format!("wot-desktop-favs-test-{}.json", std::process::id()));
+        let _ = std::fs::write(&tmp, r#"{"window_theme":"dark"}"#);
+        let favs = vec![FavoriteModel {
+            provider: Some("claude-code".into()),
+            id: "claude-sonnet-5-5".into(),
+        }];
+        save_favorites_at(&tmp, &favs).expect("save favorites");
+        assert_eq!(load_favorites_at(&tmp), favs);
+        let raw = std::fs::read_to_string(&tmp).unwrap();
+        assert!(raw.contains("\"window_theme\": \"dark\""));
+        let _ = std::fs::remove_file(&tmp);
+
         let mut r = rt();
         r.frame(0.0);
         r.update(|s, _| {
-            s.models = vec![
-                entry("deepseek-v4.1-flash", &["low", "high", "max"], true),
-                entry("deepseek-v4-pro", &["high", "max"], true),
-                entry("kimi-k3", &[], false),
+            s.providers = vec![
+                ProviderEntry {
+                    id: "api".into(),
+                    name: "OpenCode Go".into(),
+                    kind: "api".into(),
+                    installed: true,
+                    ready: true,
+                    models: vec![
+                        ModelEntry {
+                            id: "kimi-k3".into(),
+                            display_name: None,
+                            efforts: vec!["low".into(), "medium".into(), "high".into()],
+                            reasoning: true,
+                            has_metadata: true,
+                            provider: Some("api".into()),
+                            ..Default::default()
+                        },
+                        ModelEntry {
+                            id: "glm-5.4".into(),
+                            display_name: None,
+                            efforts: vec!["low".into(), "high".into()],
+                            reasoning: true,
+                            has_metadata: true,
+                            provider: Some("api".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                ProviderEntry {
+                    id: "claude-code".into(),
+                    name: "Claude Code".into(),
+                    kind: "agent".into(),
+                    installed: true,
+                    ready: true,
+                    models: vec![
+                        ModelEntry {
+                            id: "claude-sonnet-5-5".into(),
+                            display_name: None,
+                            efforts: vec![
+                                "low".into(),
+                                "medium".into(),
+                                "high".into(),
+                                "max".into(),
+                            ],
+                            reasoning: true,
+                            has_metadata: true,
+                            provider: Some("claude-code".into()),
+                            ..Default::default()
+                        },
+                        ModelEntry {
+                            id: "claude-opus-5-5".into(),
+                            display_name: None,
+                            efforts: vec!["low".into(), "medium".into(), "high".into()],
+                            reasoning: true,
+                            has_metadata: true,
+                            provider: Some("claude-code".into()),
+                            ..Default::default()
+                        },
+                        ModelEntry {
+                            id: "claude-fable-5-2".into(),
+                            display_name: None,
+                            efforts: vec!["medium".into(), "high".into()],
+                            reasoning: true,
+                            has_metadata: true,
+                            provider: Some("claude-code".into()),
+                            ..Default::default()
+                        },
+                        ModelEntry {
+                            id: "claude-haiku-5-5".into(),
+                            display_name: None,
+                            efforts: vec!["low".into(), "medium".into()],
+                            reasoning: true,
+                            has_metadata: true,
+                            provider: Some("claude-code".into()),
+                            ..Default::default()
+                        },
+                        ModelEntry {
+                            id: "sonnet".into(),
+                            display_name: None,
+                            efforts: vec!["low".into(), "medium".into(), "high".into()],
+                            reasoning: true,
+                            has_metadata: true,
+                            provider: Some("claude-code".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
             ];
+            s.settings.default_effort = Some("high".into());
             open_panel(s, MODELS_PANEL_KEY);
         });
         settle(&mut r);
-        assert_eq!(r.state.model_step, ModelPickerStep::Models);
-        // Step 1: Enter on the first filtered model advances to step 2.
-        composer_type(&mut r, "deep");
-        composer_key(&mut r, Key::Enter);
+
+        // Reasoning col shows "Default" badge on saved high effort.
         assert_eq!(
-            r.state.draft_model.as_deref(),
-            Some("deepseek-v4.1-flash"),
-            "Enter picks the first filtered model"
+            element_text(&r, "model-effort-default/high").as_deref(),
+            Some("Default")
         );
-        assert_eq!(r.state.model_step, ModelPickerStep::Thinking);
-        assert!(r.state.model_query.text.is_empty(), "query cleared");
+
+        // Favorites tab starts empty until a model is starred.
+        tap(&mut r, "model-rail/favorites");
         settle(&mut r);
-        assert!(r.find("model-back").is_some(), "step 2 shows Back");
-        assert!(
-            r.find("model-thinking-model").is_some(),
-            "step 2 header shows the model"
-        );
-        assert!(
-            r.find("model-item/kimi-k3").is_none(),
-            "model list replaced by thinking options"
-        );
-        assert!(r.find("model-effort/auto").is_some(), "Auto option shown");
-        assert_eq!(
-            r.state.model_sel,
-            Some(0),
-            "highlight starts on the active option (Auto)"
-        );
-        // Arrows wrap among the thinking options in step 2.
-        composer_key(&mut r, Key::Down);
-        composer_key(&mut r, Key::Down);
-        composer_key(&mut r, Key::Down);
-        assert_eq!(r.state.model_sel, Some(3), "Down reaches Max");
-        composer_key(&mut r, Key::Down);
-        assert_eq!(r.state.model_sel, Some(0), "Down wraps to Auto");
-        composer_key(&mut r, Key::Up);
-        assert_eq!(r.state.model_sel, Some(3), "Up wraps to Max");
-        // Esc on step 2 is Back: step 1, model kept + highlighted,
-        // search focused again.
+        assert!(r.find("model-favorites-empty").is_some());
+
+        // Switch to Claude Code rail tab: 5 models collapse to 4 + Show more + ⌘1..⌘4 badges.
+        tap(&mut r, "model-rail/claude-code");
+        settle(&mut r);
+        assert!(r.find("model-item/claude-sonnet-5-5").is_some());
+        assert!(r.find("model-shortcut/4").is_some());
+        assert!(r.find("model-item/sonnet").is_none(), "collapsed >4");
+        assert!(r.find("models-show-more").is_some());
+
+        // Expand Show more -> 5th model visible.
+        tap(&mut r, "models-show-more");
+        settle(&mut r);
+        assert!(r.find("model-item/sonnet").is_some());
+
+        // Star first Claude model without switching active selection, then check Favorites tab.
+        tap(&mut r, "model-star/claude-sonnet-5-5");
+        assert!(is_favorite(&r.state, "claude-code", "claude-sonnet-5-5"));
+        tap(&mut r, "model-rail/favorites");
+        settle(&mut r);
+        assert!(r.find("model-item/claude-sonnet-5-5").is_some());
+
+        // Tab -> Reasoning column navigation, Up/Down, Esc returns focus to search,
+        // and Cmd+1 quick-selects row 1 and closes.
+        composer_key(&mut r, Key::Tab);
+        assert_eq!(r.state.model_focus, ModelPickerFocus::Reasoning);
         composer_key(&mut r, Key::Escape);
-        assert_eq!(r.state.model_step, ModelPickerStep::Models, "Esc = Back");
-        assert!(
-            r.state.expanded.contains(MODELS_PANEL_KEY),
-            "panel stays open on Back"
-        );
+        assert_eq!(r.state.model_focus, ModelPickerFocus::Models);
+        assert!(r.state.expanded.contains(MODELS_PANEL_KEY));
+
+        r.key(rune::KeyEvent {
+            key: Key::Command('1'),
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.draft_provider.as_deref(), Some("claude-code"));
+        assert_eq!(r.state.draft_model.as_deref(), Some("claude-sonnet-5-5"));
+        assert!(!r.state.expanded.contains(MODELS_PANEL_KEY));
+
+        // Composer label shows short name + effort and '+' navigates to Settings.
         assert_eq!(
-            r.state.draft_model.as_deref(),
-            Some("deepseek-v4.1-flash"),
-            "Back keeps the provisional model"
+            element_text(&r, "composer-model-text").as_deref(),
+            Some("Sonnet 5.5 High")
         );
-        assert_eq!(
-            r.state.model_sel,
-            model_picker_options(&r.state)
-                .iter()
-                .position(|m| m == "deepseek-v4.1-flash"),
-            "picked row highlighted (its index follows the effective default)"
-        );
-        assert!(r.state.model_query.focused, "search regains focus");
-        settle(&mut r);
-        assert!(
-            r.find("model-item/kimi-k3").is_some(),
-            "model list back on step 1"
-        );
-        assert!(
-            r.find("model-effort/max").is_none(),
-            "thinking options gone on step 1"
-        );
-        // Enter on the highlighted model re-advances; the Back
-        // button then returns the same way Esc did.
-        composer_key(&mut r, Key::Enter);
-        assert_eq!(r.state.model_step, ModelPickerStep::Thinking);
-        settle(&mut r);
-        tap(&mut r, "model-back");
-        assert_eq!(r.state.model_step, ModelPickerStep::Models, "Back button");
-        assert_eq!(
-            r.state.model_sel,
-            model_picker_options(&r.state)
-                .iter()
-                .position(|m| m == "deepseek-v4.1-flash"),
-            "picked row highlighted (its index follows the effective default)"
-        );
-        // Re-advance and click Auto: closes, effort absent, composer focused.
-        composer_key(&mut r, Key::Enter);
-        assert_eq!(r.state.model_step, ModelPickerStep::Thinking);
-        settle(&mut r);
-        tap(&mut r, "model-effort/auto");
-        assert_eq!(r.state.draft_effort, None, "Auto clears the effort");
-        assert_eq!(
-            r.state.draft_model.as_deref(),
-            Some("deepseek-v4.1-flash"),
-            "model kept after Auto"
-        );
-        assert!(
-            !r.state.expanded.contains(MODELS_PANEL_KEY),
-            "thinking pick closes the panel"
-        );
-        assert_eq!(r.state.model_step, ModelPickerStep::Models);
-        assert!(r.state.draft.focused, "composer regains focus");
-        assert_eq!(
-            turn_options_json(&r.state),
-            serde_json::json!({ "models": ["deepseek-v4.1-flash"] }),
-            "Auto sends no effort key"
-        );
-        // Reopen (step 1), tap the model (step 2), arrows + Enter on
-        // Max: closes with model + effort on the wire.
-        settle(&mut r);
         tap(&mut r, "composer-model-label");
         settle(&mut r);
-        assert!(
-            r.state.expanded.contains(MODELS_PANEL_KEY),
-            "label reopens the panel"
-        );
-        assert_eq!(
-            r.state.model_step,
-            ModelPickerStep::Models,
-            "reopen starts at step 1"
-        );
-        tap(&mut r, "model-item/deepseek-v4.1-flash");
-        assert_eq!(
-            r.state.model_step,
-            ModelPickerStep::Thinking,
-            "model tap advances to step 2"
-        );
-        settle(&mut r);
-        composer_key(&mut r, Key::Up);
-        assert_eq!(r.state.model_sel, Some(3), "Up from Auto wraps to Max");
-        composer_key(&mut r, Key::Enter);
-        assert_eq!(r.state.draft_effort.as_deref(), Some("max"));
-        assert!(
-            !r.state.expanded.contains(MODELS_PANEL_KEY),
-            "Enter pick closes the panel"
-        );
-        assert!(r.state.draft.focused, "composer regains focus");
-        assert_eq!(
-            turn_options_json(&r.state),
-            serde_json::json!({ "models": ["deepseek-v4.1-flash"], "effort": "max" }),
-            "model + effort ride the next send"
-        );
+        tap(&mut r, "model-rail/add-provider");
+        assert_eq!(r.state.page, Page::Settings);
     }
 
     /// Focus the composer the way the pointer does, then drive keys
@@ -25150,6 +25574,7 @@ mod tests {
         s.last_page_bot = bot;
         s.models = vec![ModelEntry {
             id: "m1".into(),
+            display_name: None,
             ..Default::default()
         }];
         let mut r = Runtime::new(
