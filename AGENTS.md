@@ -118,6 +118,20 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   `/oauth/callback` (state-matched, Host-checked) or paste via `wot mcp auth-callback`; tokens
   are vault values under reserved `MCP_OAUTH_` prefix (never listable/usable/readable by wots,
   auto-refresh, one sign-in shared globally). CLI: `wot mcp list|add|rm|enable|disable|refresh|auth|auth-callback|sign-out`.
+- **Onboarding** (`wot setup` / `wot onboard`, `apps/desktop/src/onboarding.rs`): first-run wizard (API key,
+  default wot name/persona, global prompt, passive learning; every step skippable). State is
+  `Settings.onboarded: Option<bool>` in `settings.json` (no new op: CLI uses `SettingsStore`, desktop patches the
+  file). Rule (`Settings::needs_onboarding`, mirrored in the desktop): explicit flag wins; unset (older installs)
+  = onboarded if an API key or a non-`default` wot exists. `Op::WipeAllData` writes `onboarded: false` (kept key
+  must not hide the wizard) and the desktop wipe ack reopens the wizard. Desktop shows it full-window instead of
+  the launch chat; CLI offers it on a TTY before `chat`/`run`/`web`.
+- **Wot management** (`daemon.rs::delete_bot`, `tools/wots.rs`): `Op::DeleteBot{bot}` (CLI
+  `wot wots [list|rm]`, desktop Settings > General > Wots, typed-name confirm) removes the wot dir,
+  sessions/runs, jobs, private memory, per-wot MCP config; refused for the default wot and while any
+  of its sessions run/await approval. Only the **default wot** gets `wots` actions `create` and
+  `delete` (attended only); `delete` always shows a card naming the wot, never session-approvable,
+  never skipped by `yolo`/guardian (`agent.rs::always_ask`). Other wots' frozen prompt says to ask
+  the default wot instead.
 - **Quick chats** (`sessions.kind = "chat"`): app opens a draft chat with the *default wot*
   (`Settings.default_bot`, else built-in `default`; `BotInfo.is_default`; `Op::SetDefaultBot`,
   `wot default-bot`). Nothing exists until the first message: `Op::StartChat{bot?, text,

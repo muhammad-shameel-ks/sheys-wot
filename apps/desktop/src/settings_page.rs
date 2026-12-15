@@ -332,6 +332,14 @@ pub struct SettingsState {
     /// Danger zone: a wipe op is in flight; confirm shows progress and
     /// ignores further presses until the ack (or an error) lands.
     pub wipe_busy: bool,
+    /// Wots section: the wot whose delete confirm panel is open.
+    pub wot_delete: Option<String>,
+    /// Wots section: the typed confirmation (must equal the wot's name).
+    pub wot_delete_text: TextEdit,
+    /// Wots section: a `delete_bot` op is in flight.
+    pub wot_delete_busy: bool,
+    /// Wots section: the daemon's refusal (busy wot, ...), shown inline.
+    pub wot_delete_error: String,
     /// Model-options cache (F10): computed once per (models
     /// generation, current-model text) by `ensure_model_options` in
     /// poll, instead of the O(n²) dedup+clone per view. The gen
@@ -382,6 +390,10 @@ impl Default for SettingsState {
             wipe_open: false,
             wipe_text: TextEdit::new(""),
             wipe_busy: false,
+            wot_delete: None,
+            wot_delete_text: TextEdit::new(""),
+            wot_delete_busy: false,
+            wot_delete_error: String::new(),
             model_opts_cache: Vec::new(),
             model_opts_key_gen: 0,
             model_opts_key_current: String::new(),
@@ -579,6 +591,7 @@ pub fn on_open(s: &mut State) {
     s.settings.wipe_open = false;
     s.settings.wipe_text = TextEdit::new("");
     s.settings.wipe_busy = false;
+    cancel_delete_wot(s);
     reload_saved_defaults(s);
     request_models(s);
     request_providers(s);
@@ -732,6 +745,271 @@ pub(crate) fn confirm_wipe(s: &mut State) {
         s.settings.status = "Couldn't reach wotd — nothing was deleted.".to_string();
         s.settings.status_error = true;
     }
+}
+
+// ---------------------------------------------------------------- wots
+//
+// Wots section (General tab): list, edit persona, make default, delete.
+// Deleting is irreversible (persona, workspace, sessions, jobs, memory), so
+// it follows the wipe pattern: a second inline step where the wot's exact
+// name must be typed. The default wot has no delete (hint instead). The op
+// is tracked in `State.pending` under kind `delete_bot`.
+
+/// Typed confirmation for deleting `name`: its exact name, case-sensitive.
+pub(crate) fn wot_delete_ready(text: &str, name: &str) -> bool {
+    !name.is_empty() && text == name
+}
+
+/// Open the inline confirm panel for `name` (never for the default wot).
+pub(crate) fn request_delete_wot(s: &mut State, name: &str) {
+    if s.bots.iter().any(|b| b.id == name && b.is_default) {
+        return;
+    }
+    s.settings.wot_delete = Some(name.to_string());
+    s.settings.wot_delete_text = TextEdit::new("");
+    s.settings.wot_delete_busy = false;
+    s.settings.wot_delete_error.clear();
+}
+
+/// Close the confirm panel and send nothing.
+pub(crate) fn cancel_delete_wot(s: &mut State) {
+    s.settings.wot_delete = None;
+    s.settings.wot_delete_text = TextEdit::new("");
+    s.settings.wot_delete_busy = false;
+    s.settings.wot_delete_error.clear();
+}
+
+/// Send `delete_bot` once: guarded by the typed name, the busy flag and the
+/// default-wot rule. A failed send reports inline and deletes nothing.
+pub(crate) fn confirm_delete_wot(s: &mut State) {
+    let Some(name) = s.settings.wot_delete.clone() else {
+        return;
+    };
+    if s.settings.wot_delete_busy
+        || !wot_delete_ready(&s.settings.wot_delete_text.text, &name)
+        || s.bots.iter().any(|b| b.id == name && b.is_default)
+    {
+        return;
+    }
+    let req_id = s.next_req();
+    if send_op_with_id(
+        s,
+        req_id.clone(),
+        serde_json::json!({ "type": "delete_bot", "bot": name }),
+    ) {
+        s.pending.insert(req_id, ("delete_bot".to_string(), name));
+        s.settings.wot_delete_busy = true;
+        s.settings.wot_delete_error.clear();
+    } else {
+        s.settings.wot_delete_error = "Couldn't reach wotd \u{2014} nothing was deleted.".into();
+    }
+}
+
+/// The ack of a tracked `delete_bot`: forget the wot locally (roster,
+/// sessions, selection) and refetch.
+pub(crate) fn after_delete_wot(s: &mut State, name: &str) {
+    cancel_delete_wot(s);
+    s.bots.retain(|b| b.id != name);
+    s.sessions.retain(|x| x.bot != name);
+    let fallback = s.default_bot();
+    if s.selected_bot == name {
+        s.selected_bot = fallback.clone();
+        s.sel = Sel::Draft;
+    }
+    if s.draft_bot == name {
+        s.draft_bot = fallback;
+    }
+    if let Sel::Session(id) = &s.sel
+        && !s.sessions.iter().any(|x| &x.id == id)
+    {
+        s.sel = Sel::Draft;
+    }
+    s.settings.status = format!("Deleted {}", prettify(name));
+    s.settings.status_error = false;
+    list_all(s);
+}
+
+/// A refused or failed `delete_bot`: unbusy and say why, inline.
+pub(crate) fn delete_wot_failed(s: &mut State, message: &str) {
+    s.settings.wot_delete_busy = false;
+    s.settings.wot_delete_error = message.to_string();
+}
+
+/// One-line blurb for a wot row: first persona line that is not a heading.
+fn persona_blurb(md: &str) -> String {
+    let line = md
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .unwrap_or("No persona text yet.");
+    let mut out: String = line.chars().take(90).collect();
+    if line.chars().count() > 90 {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+fn wot_row(s: &State, b: &Bot) -> El {
+    let id = b.id.clone();
+    let key = format!("settings-wot-{id}");
+    let name = row()
+        .key(format!("{key}-name"))
+        .gap(8.0)
+        .center_y()
+        .child(text(prettify(&id)).font(body(13.5, 600.0)).color(c(TEXT)))
+        .child(if b.is_default {
+            el().key(format!("{key}-default"))
+                .h(20.0)
+                .px(8.0)
+                .center()
+                .radius(10.0)
+                .border(1.0, c(BORDER3))
+                .child(
+                    text("Default".to_string())
+                        .font(body(11.5, 600.0))
+                        .color(c(TEXT2)),
+                )
+        } else {
+            el().key(format!("{key}-nobadge"))
+        });
+    let summary = if b.is_default {
+        format!(
+            "{} The default wot can't be deleted \u{2014} make another wot the default first.",
+            persona_blurb(&b.agents_md)
+        )
+    } else {
+        persona_blurb(&b.agents_md)
+    };
+    let mut controls = row().key(format!("{key}-controls")).gap(6.0).center_y();
+    {
+        let id = id.clone();
+        controls = controls.child(mini_pill(
+            &format!("{key}-edit"),
+            "Edit persona",
+            false,
+            move |st: &mut State| crate::wot_admin::open_edit(st, &id),
+        ));
+    }
+    if !b.is_default {
+        let id = id.clone();
+        controls = controls.child(mini_pill(
+            &format!("{key}-default-btn"),
+            "Make default",
+            false,
+            move |st: &mut State| pick_wot(st, &id),
+        ));
+    }
+    {
+        let id = id.clone();
+        controls = controls.child(wipe_pill(
+            &format!("{key}-delete"),
+            "Delete\u{2026}",
+            !b.is_default,
+            false,
+            move |st: &mut State| request_delete_wot(st, &id),
+        ));
+    }
+    let st = &s.settings;
+    let mut block = col().key(format!("{key}-block")).w_full().child(
+        row()
+            .key(format!("{key}-row"))
+            .w_full()
+            .center_y()
+            .gap(16.0)
+            .py(10.0)
+            .child(
+                col()
+                    .key(format!("{key}-texts"))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(name)
+                    .child(wrap(&format!("{key}-summary"), &summary)),
+            )
+            .child(controls),
+    );
+    if st.wot_delete.as_deref() == Some(id.as_str()) {
+        let ready = wot_delete_ready(&st.wot_delete_text.text, &id) && !st.wot_delete_busy;
+        let mut panel = col()
+            .key("settings-wot-delete-panel")
+            .w_full()
+            .gap(8.0)
+            .pb(12.0)
+            .transition(enter_snap())
+            .child(wrap(
+                "settings-wot-delete-explain",
+                &format!(
+                    "This permanently deletes {} with its persona, workspace, sessions, jobs and private memory. Type {id} to confirm.",
+                    prettify(&id)
+                ),
+            ))
+            .child(text_field(
+                "settings-wot-delete-text",
+                &st.wot_delete_text,
+                "Type the wot's name to confirm",
+                &id,
+                |stt: &mut State| &mut stt.settings.wot_delete_text,
+            ));
+        if !st.wot_delete_error.is_empty() {
+            panel = panel.child(
+                text(st.wot_delete_error.clone())
+                    .key("settings-wot-delete-error")
+                    .font(body(13.0, 400.0))
+                    .color(c(RED)),
+            );
+        }
+        panel = panel.child(
+            row()
+                .key("settings-wot-delete-actions")
+                .w_full()
+                .gap(8.0)
+                .child(wipe_pill(
+                    "settings-wot-delete-cancel",
+                    "Cancel",
+                    !st.wot_delete_busy,
+                    false,
+                    cancel_delete_wot,
+                ))
+                .child(wipe_pill(
+                    "settings-wot-delete-confirm",
+                    if st.wot_delete_busy {
+                        "Deleting\u{2026}"
+                    } else {
+                        "Delete wot"
+                    },
+                    ready,
+                    true,
+                    confirm_delete_wot,
+                )),
+        );
+        block = block.child(panel);
+    }
+    block
+}
+
+fn wots_group(s: &State) -> El {
+    let mut rows: Vec<El> = vec![
+        col()
+            .key("settings-wots-intro")
+            .w_full()
+            .py(10.0)
+            .child(wrap(
+                "settings-wots-intro-text",
+                "Your wots. Edit a persona, choose the default wot, or delete one you no longer need.",
+            )),
+    ];
+    if s.bots.is_empty() {
+        rows.push(
+            col()
+                .key("settings-wots-empty")
+                .w_full()
+                .py(10.0)
+                .child(wrap("settings-wots-empty-text", "No wots yet.")),
+        );
+    }
+    rows.extend(s.bots.iter().map(|b| wot_row(s, b)));
+    group("settings-wots", "Wots", 1, rows)
 }
 
 // ---------------------------------------------------------------- setters
@@ -3313,7 +3591,13 @@ fn global_group() -> El {
 
 /// Danger-zone pill button: red outline, quiet fill; truly disabled (no
 /// role, no handler) while `enabled` is false.
-fn wipe_pill(key: &str, label: &str, enabled: bool, filled: bool, on_press: fn(&mut State)) -> El {
+fn wipe_pill(
+    key: &str,
+    label: &str,
+    enabled: bool,
+    filled: bool,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
     let mut btn = el()
         .key(key.to_string())
         .h(36.0)
@@ -3685,6 +3969,7 @@ pub fn view(s: &State) -> El {
             // the danger zone at the very bottom.
             _ => inner
                 .child(general_group(s).mt(16.0))
+                .child(wots_group(s).mt(20.0))
                 .child(global_group().mt(20.0))
                 .child(danger_group(s).mt(20.0)),
         };

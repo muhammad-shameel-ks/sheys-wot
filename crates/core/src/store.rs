@@ -309,6 +309,29 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Remove every session, event and run of one wot. Returns the
+    /// `chat` scratch workspaces so the caller can delete those directories.
+    pub fn delete_bot_data(&self, bot: &BotId) -> Result<Vec<String>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let chats: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT workspace FROM sessions
+                 WHERE bot = ?1 AND kind = 'chat' AND workspace IS NOT NULL",
+            )?;
+            stmt.query_map(params![bot.0], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        tx.execute(
+            "DELETE FROM events WHERE session_id IN (SELECT id FROM sessions WHERE bot = ?1)",
+            params![bot.0],
+        )?;
+        tx.execute("DELETE FROM runs WHERE bot = ?1", params![bot.0])?;
+        tx.execute("DELETE FROM sessions WHERE bot = ?1", params![bot.0])?;
+        tx.commit()?;
+        Ok(chats)
+    }
+
     /// Debug reset: erase every session, event and run row. The tables
     /// stay (and the connection stays open), so the daemon keeps serving;
     /// `VACUUM` reclaims the pages afterwards. Idempotent.
