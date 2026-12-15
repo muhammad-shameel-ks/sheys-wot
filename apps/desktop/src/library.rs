@@ -446,6 +446,12 @@ pub struct SkillsState {
     pub changes: Vec<SkillChange>,
     /// Live table filter (search pill above the skills table).
     pub query: TextEdit,
+    /// Optional scope filter (`None` = all, or `"private"`, `"shared"`).
+    pub filter_scope: Option<String>,
+    /// Show only pinned skills when true.
+    pub filter_pinned: bool,
+    /// Show only stale skills when true.
+    pub filter_stale: bool,
     /// Cached `skill_visible_indices` result (indices into `skills`),
     /// recomputed in poll by `ensure_skills_visible` on fingerprint
     /// change; the virtual table reads it by index.
@@ -467,6 +473,9 @@ pub struct SkillsState {
     pub visible_key_first: Option<String>,
     pub visible_key_last: Option<String>,
     pub visible_key_query: String,
+    pub visible_key_scope: Option<String>,
+    pub visible_key_pinned: bool,
+    pub visible_key_stale: bool,
     pub visible_key_bot: String,
     pub visible_key_valid: bool,
     /// Bumped on recompute; part of the virtual rows version.
@@ -486,6 +495,9 @@ impl Default for SkillsState {
             skills: Vec::new(),
             changes: Vec::new(),
             query: TextEdit::new(""),
+            filter_scope: None,
+            filter_pinned: false,
+            filter_stale: false,
             visible_idx: Vec::new(),
             skills_gen: 0,
             changes_gen: 0,
@@ -495,6 +507,9 @@ impl Default for SkillsState {
             visible_key_first: None,
             visible_key_last: None,
             visible_key_query: String::new(),
+            visible_key_scope: None,
+            visible_key_pinned: false,
+            visible_key_stale: false,
             visible_key_bot: String::new(),
             visible_key_valid: false,
             visible_gen: 0,
@@ -1687,6 +1702,9 @@ pub fn ensure_skills_visible(s: &mut State) {
         && same_name(&k.visible_key_first, k.skills.first())
         && same_name(&k.visible_key_last, k.skills.last())
         && k.visible_key_query == k.query.text
+        && k.visible_key_scope == k.filter_scope
+        && k.visible_key_pinned == k.filter_pinned
+        && k.visible_key_stale == k.filter_stale
         && k.visible_key_bot == k.loaded_bot
     {
         s.library.skills.visible_fresh = true;
@@ -1697,16 +1715,28 @@ pub fn ensure_skills_visible(s: &mut State) {
     let first = k.skills.first().map(|sk| sk.name.clone());
     let last = k.skills.last().map(|sk| sk.name.clone());
     let query = k.query.text.clone();
+    let fscope = k.filter_scope.clone();
+    let fpinned = k.filter_pinned;
+    let fstale = k.filter_stale;
     let bot = k.loaded_bot.clone();
     let sgen = k.skills_gen;
     let len = k.skills.len();
-    s.library.skills.visible_idx = skill_visible_indices(&s.library.skills.skills, &query);
+    s.library.skills.visible_idx = skill_filtered_indices(
+        &s.library.skills.skills,
+        &query,
+        fscope.as_deref(),
+        fpinned,
+        fstale,
+    );
     let k = &mut s.library.skills;
     k.visible_key_gen = sgen;
     k.visible_key_len = len;
     k.visible_key_first = first;
     k.visible_key_last = last;
     k.visible_key_query = query;
+    k.visible_key_scope = fscope;
+    k.visible_key_pinned = fpinned;
+    k.visible_key_stale = fstale;
     k.visible_key_bot = bot;
     k.visible_key_valid = true;
     k.visible_fresh = true;
@@ -3336,10 +3366,40 @@ fn skill_visible_indices(skills: &[SkillInfo], query: &str) -> Vec<usize> {
     prefix
 }
 
+/// Apply search query plus optional scope, pinned, and stale filters.
+fn skill_filtered_indices(
+    skills: &[SkillInfo],
+    query: &str,
+    scope: Option<&str>,
+    pinned_only: bool,
+    stale_only: bool,
+) -> Vec<usize> {
+    skill_visible_indices(skills, query)
+        .into_iter()
+        .filter(|&i| {
+            let sk = &skills[i];
+            let scope_ok = scope.is_none_or(|s| {
+                if s == "shared" {
+                    sk.scope == "shared"
+                } else {
+                    sk.scope != "shared"
+                }
+            });
+            let pinned_ok = !pinned_only || sk.pinned;
+            let stale_ok = !stale_only || sk.stale;
+            scope_ok && pinned_ok && stale_ok
+        })
+        .collect()
+}
+
+const SKILL_COL_SCOPE_W: f32 = 172.0;
+const SKILL_COL_STATS_W: f32 = 175.0;
+const SKILL_COL_ACTIONS_W: f32 = 248.0;
+
 fn skill_th_label(key: &str, label: &str) -> El {
     text(label.to_string())
         .key(key.to_string())
-        .font(body(13.0, 500.0))
+        .font(body(12.5, 500.0))
         .color(c(TEXT3))
         .shrink()
 }
@@ -3348,19 +3408,40 @@ fn skills_table_header() -> El {
     row()
         .key("skills-table-head")
         .w_full()
-        .h(36.0)
-        .px(12.0)
-        .gap(8.0)
+        .h(38.0)
+        .px(14.0)
+        .gap(10.0)
         .center_y()
         .child(
-            skill_th_label("skills-th-name", "Name")
+            row()
                 .grow(1.0)
+                .shrink()
                 .min_w(0.0)
-                .truncate(),
+                .center_y()
+                .child(skill_th_label("skills-th-name", "Name").truncate()),
         )
-        .child(skill_th_label("skills-th-scope", "Scope"))
-        .child(skill_th_label("skills-th-stats", "Stats"))
-        .child(skill_th_label("skills-th-actions", "Actions"))
+        .child(
+            row()
+                .w(SKILL_COL_SCOPE_W)
+                .shrink()
+                .center_y()
+                .child(skill_th_label("skills-th-scope", "Scope")),
+        )
+        .child(
+            row()
+                .w(SKILL_COL_STATS_W)
+                .shrink()
+                .center_y()
+                .child(skill_th_label("skills-th-stats", "Stats")),
+        )
+        .child(
+            row()
+                .w(SKILL_COL_ACTIONS_W)
+                .shrink()
+                .justify_end()
+                .center_y()
+                .child(skill_th_label("skills-th-actions", "Actions")),
+        )
 }
 
 fn skill_row(s: &State, sk: &SkillInfo, idx: usize) -> El {
@@ -3369,32 +3450,21 @@ fn skill_row(s: &State, sk: &SkillInfo, idx: usize) -> El {
     let armed = s.expanded.contains(&format!("delskill/{}", sk.name));
     let name = sk.name.clone();
 
-    let mut head = row()
-        .key(format!("skill-head/{}", sk.name))
-        .w_full()
-        .min_h(44.0)
-        .px(12.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(sk.name.clone())
-                .key(format!("skill-name/{}", sk.name))
-                .font(body(15.0, 600.0))
-                .color(c(TEXT))
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        );
+    let mut scope_cell = row()
+        .w(SKILL_COL_SCOPE_W)
+        .shrink()
+        .flex_wrap()
+        .gap(6.0)
+        .center_y();
     if is_shared {
-        head = head.child(static_tag(
+        scope_cell = scope_cell.child(static_tag(
             &format!("skill-shared/{}", sk.name),
             "Shared",
             GREEN_OK,
             "#12251a",
         ));
     } else {
-        head = head.child(static_tag(
+        scope_cell = scope_cell.child(static_tag(
             &format!("skill-scope/{}", sk.name),
             "Private",
             TEXT2,
@@ -3402,7 +3472,7 @@ fn skill_row(s: &State, sk: &SkillInfo, idx: usize) -> El {
         ));
     }
     if sk.pinned {
-        head = head.child(static_tag(
+        scope_cell = scope_cell.child(static_tag(
             &format!("skill-pinned/{}", sk.name),
             "Pinned",
             AMBER,
@@ -3410,23 +3480,44 @@ fn skill_row(s: &State, sk: &SkillInfo, idx: usize) -> El {
         ));
     }
     if sk.stale {
-        head = head.child(static_tag(
+        scope_cell = scope_cell.child(static_tag(
             &format!("skill-stale/{}", sk.name),
             "Stale",
             TEXT3,
             SURFACE2,
         ));
     }
-    head = head.child(
-        text(format!(
-            "loads {} \u{b7} wins {} \u{b7} fails {}",
-            sk.loads, sk.wins, sk.fails
-        ))
-        .key(format!("skill-stats/{}", sk.name))
-        .font(body(12.0, 400.0))
-        .color(c(TEXT3))
-        .shrink(),
-    );
+    let mut head = row()
+        .key(format!("skill-head/{}", sk.name))
+        .w_full()
+        .min_h(48.0)
+        .px(14.0)
+        .py(6.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            row().grow(1.0).shrink().min_w(0.0).center_y().child(
+                text(sk.name.clone())
+                    .key(format!("skill-name/{}", sk.name))
+                    .font(body(14.0, 600.0))
+                    .color(c(TEXT))
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+        )
+        .child(scope_cell)
+        .child(
+            row().w(SKILL_COL_STATS_W).shrink().center_y().child(
+                text(format!(
+                    "loads {} \u{b7} wins {} \u{b7} fails {}",
+                    sk.loads, sk.wins, sk.fails
+                ))
+                .key(format!("skill-stats/{}", sk.name))
+                .font(body(12.0, 400.0))
+                .color(c(TEXT3))
+                .truncate(),
+            ),
+        );
 
     // actions
     let pinned = sk.pinned;
@@ -3435,6 +3526,7 @@ fn skill_row(s: &State, sk: &SkillInfo, idx: usize) -> El {
     let nm_del = name.clone();
     let mut actions = row()
         .key(format!("skill-actions/{}", sk.name))
+        .w(SKILL_COL_ACTIONS_W)
         .gap(6.0)
         .center_y()
         .justify_end()
@@ -3862,22 +3954,47 @@ pub fn skills_view(s: &State) -> El {
         .pb(24.0)
         .gap(14.0);
 
+    page = page.child(bot_chips(s, "skills", &bot, false));
+
+    if !k.status.is_empty() {
+        page = page.child(
+            text(k.status.clone())
+                .key("skills-status")
+                .font(body(12.5, 400.0))
+                .color(c(TEXT2))
+                .w_full(),
+        );
+    }
+
+    // Search pill + Tidy button on top right of the table.
+    let (search_bw, search_bc) = if k.query.focused {
+        (1.5, TEXT)
+    } else {
+        (1.0, BORDER2)
+    };
+    let search_field = text_input(&k.query, body(13.0, 400.0))
+        .key("skills-search")
+        .label("Search skills")
+        .placeholder("Search skills\u{2026}", c(TEXT3))
+        .color(c(TEXT))
+        .align_y(Align::Center)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(36.0)
+        .px(14.0)
+        .radius(18.0)
+        .fill(c(SURFACE2))
+        .border(search_bw, c(search_bc))
+        .motion(motion::SNAP)
+        .on_edit(|st: &mut State| &mut st.library.skills.query);
     page = page.child(
         row()
-            .key("skills-head")
+            .key("skills-toolbar")
             .w_full()
-            .gap(10.0)
+            .gap(8.0)
             .center_y()
-            .child(
-                text(format!("@{bot} · Skills"))
-                    .key("skills-title")
-                    .font(body(20.0, 600.0))
-                    .color(c(TEXT))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            )
+            .child(search_field)
             .child(pill_button(
                 "skills-tidy".into(),
                 "Tidy now".into(),
@@ -3897,42 +4014,73 @@ pub fn skills_view(s: &State) -> El {
             )),
     );
 
-    page = page.child(bot_chips(s, "skills", &bot, false));
-
-    if !k.status.is_empty() {
-        page = page.child(
-            text(k.status.clone())
-                .key("skills-status")
-                .font(body(12.5, 400.0))
-                .color(c(TEXT2))
-                .w_full(),
-        );
-    }
-
-    page = page.child(section_label("skills-head-label", "Skills"));
-
-    // Search pill above the table (same pill styling as the sidebar
-    // search); its focus ring follows the real `TextEdit.focused`.
-    let (search_bw, search_bc) = if k.query.focused {
-        (1.5, TEXT)
-    } else {
-        (1.0, BORDER2)
-    };
+    // Filter chips above the table.
     page = page.child(
-        text_input(&k.query, body(13.0, 400.0))
-            .key("skills-search")
-            .label("Search skills")
-            .placeholder("Search skills\u{2026}", c(TEXT3))
-            .color(c(TEXT))
-            .align_y(Align::Center)
+        row()
+            .key("skills-filters")
             .w_full()
-            .h(36.0)
-            .px(14.0)
-            .radius(18.0)
-            .fill(c(SURFACE2))
-            .border(search_bw, c(search_bc))
-            .motion(motion::SNAP)
-            .on_edit(|st: &mut State| &mut st.library.skills.query),
+            .flex_wrap()
+            .gap(6.0)
+            .center_y()
+            .child(mini_pill(
+                "skills-filter-all",
+                "All",
+                k.filter_scope.is_none() && !k.filter_pinned && !k.filter_stale,
+                |st: &mut State| {
+                    st.library.skills.filter_scope = None;
+                    st.library.skills.filter_pinned = false;
+                    st.library.skills.filter_stale = false;
+                },
+            ))
+            .child(mini_pill(
+                "skills-filter-private",
+                "Private",
+                k.filter_scope.as_deref() == Some("private"),
+                |st: &mut State| {
+                    st.library.skills.filter_scope =
+                        if st.library.skills.filter_scope.as_deref() == Some("private") {
+                            None
+                        } else {
+                            Some("private".to_string())
+                        };
+                },
+            ))
+            .child(mini_pill(
+                "skills-filter-shared",
+                "Shared",
+                k.filter_scope.as_deref() == Some("shared"),
+                |st: &mut State| {
+                    st.library.skills.filter_scope =
+                        if st.library.skills.filter_scope.as_deref() == Some("shared") {
+                            None
+                        } else {
+                            Some("shared".to_string())
+                        };
+                },
+            ))
+            .child(
+                el().key("skills-filter-sep")
+                    .w(1.0)
+                    .h(16.0)
+                    .mx(4.0)
+                    .fill(c(BORDER2)),
+            )
+            .child(mini_pill(
+                "skills-filter-pinned",
+                "Pinned",
+                k.filter_pinned,
+                |st: &mut State| {
+                    st.library.skills.filter_pinned = !st.library.skills.filter_pinned;
+                },
+            ))
+            .child(mini_pill(
+                "skills-filter-stale",
+                "Stale",
+                k.filter_stale,
+                |st: &mut State| {
+                    st.library.skills.filter_stale = !st.library.skills.filter_stale;
+                },
+            )),
     );
 
     // One grouped table: header, hairline-separated rows, and the
@@ -3944,7 +4092,13 @@ pub fn skills_view(s: &State) -> El {
     let visible_fallback: Vec<usize> = if skills_fresh {
         Vec::new()
     } else {
-        skill_visible_indices(&k.skills, &k.query.text)
+        skill_filtered_indices(
+            &k.skills,
+            &k.query.text,
+            k.filter_scope.as_deref(),
+            k.filter_pinned,
+            k.filter_stale,
+        )
     };
     let visible_len = if skills_fresh {
         k.visible_idx.len()
@@ -3969,20 +4123,44 @@ pub fn skills_view(s: &State) -> El {
                     .font(body(13.0, 400.0))
                     .color(c(TEXT3))
                     .w_full()
-                    .px(12.0)
-                    .py(12.0),
+                    .px(14.0)
+                    .py(14.0),
             );
     } else if visible_len == 0 {
+        let msg = if k.query.text.trim().is_empty() {
+            "No skills match the active filters.".to_string()
+        } else {
+            format!("No skills match \"{}\".", k.query.text)
+        };
         table = table
             .child(hairline_el("skills-table-div-nomatch", BORDER))
             .child(
-                text(format!("No skills match \"{}\"", k.query.text))
-                    .key("skills-no-match")
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT3))
+                row()
+                    .key("skills-no-match-row")
                     .w_full()
-                    .px(12.0)
-                    .py(12.0),
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(
+                        text(msg)
+                            .key("skills-no-match")
+                            .font(body(13.0, 400.0))
+                            .color(c(TEXT3))
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(mini_pill(
+                        "skills-clear-filters",
+                        "Clear filters",
+                        false,
+                        |st: &mut State| {
+                            st.library.skills.query.clear();
+                            st.library.skills.filter_scope = None;
+                            st.library.skills.filter_pinned = false;
+                            st.library.skills.filter_stale = false;
+                        },
+                    )),
             );
     } else if skills_fresh {
         // Virtualized skills rows (MED 9): mounted window only, keyed

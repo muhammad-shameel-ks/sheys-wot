@@ -94,6 +94,12 @@ pub struct JobsState {
     pub cancel_error: Option<(String, String)>,
     /// Jobs table live search.
     pub query: TextEdit,
+    /// Optional kind filter (`None` = all, or `"agent"`, `"script"`).
+    pub filter_kind: Option<String>,
+    /// Optional enabled filter (`None` = all, `Some(true)` = enabled, `Some(false)` = paused).
+    pub filter_enabled: Option<bool>,
+    /// Whether the create-job card is open.
+    pub show_create: bool,
     /// Poll-clock (`State.clock_t`) of the last jobs/runs refresh, so the
     /// ~10s freshness poll in `main::poll` can pace itself.
     pub last_refresh_t: f64,
@@ -124,6 +130,8 @@ pub struct JobsState {
     pub cache_jobs_len: usize,
     pub cache_runs_len: usize,
     pub cache_query: String,
+    pub cache_filter_kind: Option<String>,
+    pub cache_filter_enabled: Option<bool>,
     pub cache_owner: String,
     pub cache_armed: Vec<String>,
     pub cache_valid: bool,
@@ -151,6 +159,9 @@ impl Default for JobsState {
             selected_run: None,
             cancel_error: None,
             query: TextEdit::new(""),
+            filter_kind: None,
+            filter_enabled: None,
+            show_create: false,
             last_refresh_t: -100.0,
             seeded: false,
             jobs_gen: 0,
@@ -165,6 +176,8 @@ impl Default for JobsState {
             cache_jobs_len: 0,
             cache_runs_len: 0,
             cache_query: String::new(),
+            cache_filter_kind: None,
+            cache_filter_enabled: None,
             cache_owner: String::new(),
             cache_armed: Vec::new(),
             cache_valid: false,
@@ -522,6 +535,7 @@ fn submit_create(s: &mut State) {
     s.jobs.form_body.clear();
     s.jobs.form_secrets.clear();
     s.jobs.status.clear();
+    s.jobs.show_create = false;
     if s.connected {
         refresh(s);
     }
@@ -781,6 +795,8 @@ pub fn ensure_jobs_cache(s: &mut State) {
         && s.jobs.cache_jobs_len == s.jobs.jobs.len()
         && s.jobs.cache_runs_len == s.jobs.runs.len()
         && s.jobs.cache_query == s.jobs.query.text
+        && s.jobs.cache_filter_kind == s.jobs.filter_kind
+        && s.jobs.cache_filter_enabled == s.jobs.filter_enabled
         && s.jobs.cache_owner == owner
         && armed_hit
     {
@@ -790,18 +806,23 @@ pub fn ensure_jobs_cache(s: &mut State) {
     #[cfg(test)]
     JOBS_CACHE_RECOMPUTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let q = s.jobs.query.text.trim().to_lowercase();
+    let fk = s.jobs.filter_kind.as_deref();
+    let fe = s.jobs.filter_enabled;
     let filtered_idx: Vec<usize> = s
         .jobs
         .jobs
         .iter()
         .enumerate()
         .filter(|(_, j)| {
-            q.is_empty()
+            let kind_ok = fk.is_none_or(|k| j.kind == k);
+            let enabled_ok = fe.is_none_or(|e| j.enabled == e);
+            let q_ok = q.is_empty()
                 || j.name.to_lowercase().contains(&q)
                 || j.task.to_lowercase().contains(&q)
                 || j.script.to_lowercase().contains(&q)
                 || j.bot.to_lowercase().contains(&q)
-                || j.kind.to_lowercase().contains(&q)
+                || j.kind.to_lowercase().contains(&q);
+            kind_ok && enabled_ok && q_ok
         })
         .map(|(i, _)| i)
         .collect();
@@ -842,6 +863,8 @@ pub fn ensure_jobs_cache(s: &mut State) {
     j.cache_jobs_len = j.jobs.len();
     j.cache_runs_len = j.runs.len();
     j.cache_query = j.query.text.clone();
+    j.cache_filter_kind = j.filter_kind.clone();
+    j.cache_filter_enabled = j.filter_enabled;
     j.cache_owner = owner;
     j.cache_armed = armed;
     j.cache_valid = true;
@@ -2090,17 +2113,22 @@ fn jobs_table(s: &State, win_w: f32) -> El {
         Vec::new()
     } else {
         let q = s.jobs.query.text.trim().to_lowercase();
+        let fk = s.jobs.filter_kind.as_deref();
+        let fe = s.jobs.filter_enabled;
         s.jobs
             .jobs
             .iter()
             .enumerate()
             .filter(|(_, j)| {
-                q.is_empty()
+                let kind_ok = fk.is_none_or(|k| j.kind == k);
+                let enabled_ok = fe.is_none_or(|e| j.enabled == e);
+                let q_ok = q.is_empty()
                     || j.name.to_lowercase().contains(&q)
                     || j.task.to_lowercase().contains(&q)
                     || j.script.to_lowercase().contains(&q)
                     || j.bot.to_lowercase().contains(&q)
-                    || j.kind.to_lowercase().contains(&q)
+                    || j.kind.to_lowercase().contains(&q);
+                kind_ok && enabled_ok && q_ok
             })
             .map(|(i, _)| i)
             .collect()
@@ -2187,23 +2215,52 @@ fn jobs_table(s: &State, win_w: f32) -> El {
         )
         .child(hairline_el("jobs-table-div-head", BORDER));
     if filtered_len == 0 {
-        let msg = if s.jobs.jobs.is_empty() {
-            "No jobs yet — create one below.".to_string()
+        if s.jobs.jobs.is_empty() {
+            table = table.child(
+                row().key("jobs-table-empty").w_full().py(16.0).child(
+                    text("No jobs yet. Click + Add job above to schedule one.".to_string())
+                        .key("jobs-table-empty-text")
+                        .font(body(13.5, 400.0))
+                        .color(c(TEXT3))
+                        .w_full(),
+                ),
+            );
         } else {
-            format!(
-                "No jobs match \u{201c}{}\u{201d}.",
-                s.jobs.query.text.trim()
-            )
-        };
-        table = table.child(
-            row().key("jobs-table-empty").w_full().py(16.0).child(
-                text(msg)
-                    .key("jobs-table-empty-text")
-                    .font(body(13.5, 400.0))
-                    .color(c(TEXT3))
-                    .w_full(),
-            ),
-        );
+            let msg = if s.jobs.query.text.trim().is_empty() {
+                "No jobs match the active filters.".to_string()
+            } else {
+                format!(
+                    "No jobs match \u{201c}{}\u{201d}.",
+                    s.jobs.query.text.trim()
+                )
+            };
+            table = table.child(
+                row()
+                    .key("jobs-table-empty")
+                    .w_full()
+                    .py(14.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(
+                        text(msg)
+                            .key("jobs-table-empty-text")
+                            .font(body(13.5, 400.0))
+                            .color(c(TEXT3))
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(mini_pill(
+                        "jobs-clear-filters",
+                        "Clear filters",
+                        false,
+                        |st: &mut State| {
+                            st.jobs.query.clear();
+                            st.jobs.filter_kind = None;
+                            st.jobs.filter_enabled = None;
+                        },
+                    )),
+            );
+        }
         return table;
     }
     if s.jobs.cache_fresh {
@@ -2419,7 +2476,7 @@ fn job_table_row(s: &State, job: &JobRow, i: usize, win_w: f32) -> El {
     row_el
 }
 
-pub fn view(s: &State, win_w: f32) -> El {
+pub fn modal_view(s: &State) -> El {
     let j = &s.jobs;
     let bot = owner_bot(s);
     let is_script = j.form_kind == "script";
@@ -2429,47 +2486,41 @@ pub fn view(s: &State, win_w: f32) -> El {
     } else {
         "What should the sub-agent do each run?"
     };
-
-    let mut page = col()
-        .key("jobs-page")
-        .w_full()
-        .px(24.0)
-        .pt(16.0)
-        .pb(24.0)
-        .gap(14.0)
-        .child(
-            text(
-                "Scheduled jobs and the runs they produce. Agent jobs hand each run to a \
-                 sub-agent;\nscript jobs run shell commands with no AI. Results are recorded \
-                 here, not sent to the wot (newest runs first, up to 30)."
-                    .to_string(),
-            )
-            .key("jobs-intro")
-            .font(body(12.5, 400.0))
-            .color(c(TEXT3))
-            .w_full()
-            .wrap()
-            .shrink()
-            .min_w(0.0),
-        );
-
-    // ---- create-job card
     let mut card = col()
         .key("job-create-card")
-        .w_full()
-        .radius(18.0)
-        .fill(c(SURFACE))
+        .w(560.0)
+        .max_w(560.0)
+        .radius(20.0)
+        .fill(c("#171717"))
         .border(1.0, c(BORDER2))
-        .px(18.0)
-        .py(16.0)
+        .px(22.0)
+        .py(20.0)
+        .shadow(12.0, 40.0, c("#00000088"))
         .motion(motion::MORPH)
         .transition(enter_card())
         .enter_in_instant()
         .child(
-            text("Create job".to_string())
-                .key("job-create-title")
-                .font(body(16.0, 600.0))
-                .color(c(TEXT)),
+            row()
+                .key("job-create-head")
+                .w_full()
+                .center_y()
+                .child(
+                    text("Create job".to_string())
+                        .key("job-create-title")
+                        .font(body(16.0, 600.0))
+                        .color(c(TEXT))
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(pill_button(
+                    "job-create-cancel".to_string(),
+                    "Cancel".to_string(),
+                    false,
+                    |st: &mut State| {
+                        st.jobs.show_create = false;
+                        st.jobs.status.clear();
+                    },
+                )),
         )
         .child(
             text(format!("for @{bot}"))
@@ -2626,7 +2677,7 @@ pub fn view(s: &State, win_w: f32) -> El {
         );
     }
 
-    card = card.child(
+    card.child(
         row()
             .key("job-create-actions")
             .w_full()
@@ -2639,7 +2690,34 @@ pub fn view(s: &State, win_w: f32) -> El {
                 true,
                 |st: &mut State| submit_create(st),
             )),
-    );
+    )
+}
+
+pub fn view(s: &State, win_w: f32) -> El {
+    let j = &s.jobs;
+
+    let mut page = col()
+        .key("jobs-page")
+        .w_full()
+        .px(24.0)
+        .pt(16.0)
+        .pb(24.0)
+        .gap(14.0)
+        .child(
+            text(
+                "Scheduled jobs and the runs they produce. Agent jobs hand each run to a \
+                 sub-agent;\nscript jobs run shell commands with no AI. Results are recorded \
+                 here, not sent to the wot (newest runs first, up to 30)."
+                    .to_string(),
+            )
+            .key("jobs-intro")
+            .font(body(12.5, 400.0))
+            .color(c(TEXT3))
+            .w_full()
+            .wrap()
+            .shrink()
+            .min_w(0.0),
+        );
 
     // ---- toolbar: live search + rail toggle (V3)
     let search_field = text_input(&j.query, body(13.5, 400.0))
@@ -2670,22 +2748,93 @@ pub fn view(s: &State, win_w: f32) -> El {
                 "Routines".to_string(),
                 j.rail_open,
                 |st: &mut State| toggle_rail(st),
+            ))
+            .child(pill_button(
+                "jobs-open-add".to_string(),
+                if j.show_create { "Close" } else { "+ Add job" }.to_string(),
+                !j.show_create,
+                |st: &mut State| {
+                    st.jobs.show_create = !st.jobs.show_create;
+                },
+            )),
+    );
+
+    // ---- filters
+    page = page.child(
+        row()
+            .key("jobs-filters")
+            .w_full()
+            .flex_wrap()
+            .gap(6.0)
+            .center_y()
+            .child(mini_pill(
+                "jobs-filter-all",
+                "All",
+                j.filter_kind.is_none() && j.filter_enabled.is_none(),
+                |st: &mut State| {
+                    st.jobs.filter_kind = None;
+                    st.jobs.filter_enabled = None;
+                },
+            ))
+            .child(mini_pill(
+                "jobs-filter-kind-agent",
+                "Agent",
+                j.filter_kind.as_deref() == Some("agent"),
+                |st: &mut State| {
+                    st.jobs.filter_kind = if st.jobs.filter_kind.as_deref() == Some("agent") {
+                        None
+                    } else {
+                        Some("agent".to_string())
+                    };
+                },
+            ))
+            .child(mini_pill(
+                "jobs-filter-kind-script",
+                "Script",
+                j.filter_kind.as_deref() == Some("script"),
+                |st: &mut State| {
+                    st.jobs.filter_kind = if st.jobs.filter_kind.as_deref() == Some("script") {
+                        None
+                    } else {
+                        Some("script".to_string())
+                    };
+                },
+            ))
+            .child(
+                el().key("jobs-filter-sep")
+                    .w(1.0)
+                    .h(16.0)
+                    .mx(4.0)
+                    .fill(c(BORDER2)),
+            )
+            .child(mini_pill(
+                "jobs-filter-enabled-on",
+                "Enabled",
+                j.filter_enabled == Some(true),
+                |st: &mut State| {
+                    st.jobs.filter_enabled = if st.jobs.filter_enabled == Some(true) {
+                        None
+                    } else {
+                        Some(true)
+                    };
+                },
+            ))
+            .child(mini_pill(
+                "jobs-filter-enabled-off",
+                "Paused",
+                j.filter_enabled == Some(false),
+                |st: &mut State| {
+                    st.jobs.filter_enabled = if st.jobs.filter_enabled == Some(false) {
+                        None
+                    } else {
+                        Some(false)
+                    };
+                },
             )),
     );
 
     // ---- jobs table (management surface; runs live in the rail drill)
-    page = page.child(
-        text(format!("Jobs ({})", j.jobs.len()))
-            .key("jobs-head")
-            .font(body(16.0, 600.0))
-            .color(c(TEXT)),
-    );
-    page = page.child(jobs_table(s, win_w));
-
-    // ---- create-job card (below the table, as before)
-    page = page.child(card);
-
-    page
+    page.child(jobs_table(s, win_w))
 }
 
 #[cfg(test)]

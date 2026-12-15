@@ -33,6 +33,10 @@ pub struct SecretsState {
     pub form_hosts: TextEdit,
     pub form_shared: bool,
     pub form_autonomous: bool,
+    pub query: TextEdit,
+    pub filter_scope: Option<bool>,
+    pub filter_auto: Option<bool>,
+    pub show_form: bool,
     /// Names (scoped) whose delete button is armed for confirmation.
     pub armed: std::collections::HashSet<String>,
 }
@@ -50,6 +54,10 @@ impl Default for SecretsState {
             form_hosts: TextEdit::new(""),
             form_shared: false,
             form_autonomous: false,
+            query: TextEdit::new(""),
+            filter_scope: None,
+            filter_auto: None,
+            show_form: false,
             armed: std::collections::HashSet::new(),
         }
     }
@@ -243,68 +251,107 @@ fn passive_pill(key: String, label: &str, fg: Color, border: Color) -> El {
         .child(text(label.to_string()).font(body(11.0, 600.0)).color(fg))
 }
 
-pub fn view(s: &State) -> El {
-    let bot = active_bot(s);
-    let mut page = col()
-        .key("secrets-page")
-        .w_full()
-        .px(24.0)
-        .pt(16.0)
-        .pb(24.0)
-        .gap(14.0);
+/// Filter secrets by search query (name, description, hosts), scope, and autonomous mode.
+fn secrets_visible_indices(
+    secrets: &[SecretRow],
+    query: &str,
+    scope: Option<bool>,
+    auto: Option<bool>,
+) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    secrets
+        .iter()
+        .enumerate()
+        .filter(|(_, sec)| {
+            if let Some(s) = scope {
+                if sec.shared != s {
+                    return false;
+                }
+            }
+            if let Some(a) = auto {
+                if sec.autonomous != a {
+                    return false;
+                }
+            }
+            q.is_empty()
+                || sec.name.to_lowercase().contains(&q)
+                || sec.description.to_lowercase().contains(&q)
+                || sec.hosts.iter().any(|h| h.to_lowercase().contains(&q))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
 
-    // ---- explainer
-    page = page.child(
-        col()
-            .key("secrets-explainer")
-            .w_full()
-            .radius(18.0)
-            .fill(c(SURFACE))
-            .border(1.0, c(BORDER2))
-            .px(18.0)
-            .py(14.0)
-            .transition(enter_snap())
-            .enter_in_instant()
-            .child(
-                text(
-                    "The vault — API keys wots can use but never read. Values are encrypted \
-                     at rest,\nwrite-only here and scrubbed from every tool output. Each use \
-                     of an autonomous secret is reviewed by the guardian."
-                        .to_string(),
-                )
-                .font(body(13.0, 400.0))
-                .color(c(TEXT2))
-                .w_full()
-                .shrink()
-                .min_w(0.0),
-            ),
-    );
+const SEC_COL_NAME_W: f32 = 180.0;
+const SEC_COL_SCOPE_W: f32 = 84.0;
+const SEC_COL_MODE_W: f32 = 122.0;
+const SEC_COL_USED_W: f32 = 104.0;
+const SEC_COL_ACTIONS_W: f32 = 136.0;
 
-    // ---- bot chips
-    let mut chips = row()
-        .key("secrets-bots")
+fn secrets_th(key: &str, label: &str) -> El {
+    text(label.to_string())
+        .key(key.to_string())
+        .font(body(12.5, 500.0))
+        .color(c(TEXT3))
+        .shrink()
+}
+
+fn secrets_table_header() -> El {
+    row()
+        .key("secrets-table-head")
         .w_full()
-        .gap(8.0)
+        .h(38.0)
+        .px(14.0)
+        .gap(10.0)
         .center_y()
-        .flex_wrap();
-    for b in &s.bots {
-        let bid = b.id.clone();
-        chips = chips.child(mini_pill(
-            &format!("secrets-bot/{}", b.id),
-            &prettify(&b.id),
-            b.id == bot,
-            move |st: &mut State| {
-                st.secrets_admin.loaded_bot = bid.clone();
-                st.secrets_admin.armed.clear();
-                st.secrets_admin.status.clear();
-                st.secrets_admin.status_error = false;
-                refresh(st);
-            },
-        ));
-    }
-    page = page.child(chips);
+        .child(
+            row()
+                .w(SEC_COL_NAME_W)
+                .shrink()
+                .center_y()
+                .child(secrets_th("secrets-th-name", "Name").truncate()),
+        )
+        .child(
+            row()
+                .w(SEC_COL_SCOPE_W)
+                .shrink()
+                .center_y()
+                .child(secrets_th("secrets-th-scope", "Scope")),
+        )
+        .child(
+            row()
+                .w(SEC_COL_MODE_W)
+                .shrink()
+                .center_y()
+                .child(secrets_th("secrets-th-mode", "Mode")),
+        )
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .child(secrets_th("secrets-th-hosts", "Hosts").truncate()),
+        )
+        .child(
+            row()
+                .w(SEC_COL_USED_W)
+                .shrink()
+                .center_y()
+                .child(secrets_th("secrets-th-used", "Added / Used")),
+        )
+        .child(
+            row()
+                .w(SEC_COL_ACTIONS_W)
+                .shrink()
+                .justify_end()
+                .center_y()
+                .child(secrets_th("secrets-th-actions", "Actions")),
+        )
+}
 
-    // ---- add-secret card
+pub fn modal_view(s: &State) -> El {
+    let bot = active_bot(s);
     let shared_label = if s.secrets_admin.form_shared {
         "Shared — every wot".to_string()
     } else {
@@ -312,18 +359,43 @@ pub fn view(s: &State) -> El {
     };
     let mut add = col()
         .key("secrets-add")
-        .w_full()
-        .radius(18.0)
-        .fill(c(SURFACE))
+        .w(560.0)
+        .max_w(560.0)
+        .radius(20.0)
+        .fill(c("#171717"))
         .border(1.0, c(BORDER2))
-        .px(18.0)
-        .py(16.0)
+        .px(22.0)
+        .py(20.0)
+        .shadow(12.0, 40.0, c("#00000088"))
+        .motion(motion::MORPH)
         .transition(enter_card())
         .enter_in_instant()
         .child(
-            text("Store a secret".to_string())
-                .font(body(15.0, 600.0))
-                .color(c(TEXT)),
+            row()
+                .key("secrets-add-head")
+                .w_full()
+                .center_y()
+                .child(
+                    text("Store a secret".to_string())
+                        .font(body(15.0, 600.0))
+                        .color(c(TEXT))
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(pill_button(
+                    "secrets-form-cancel".into(),
+                    "Cancel".into(),
+                    false,
+                    |st: &mut State| {
+                        st.secrets_admin.show_form = false;
+                        st.secrets_admin.form_value.clear();
+                        st.secrets_admin.form_name.clear();
+                        st.secrets_admin.form_description.clear();
+                        st.secrets_admin.form_hosts.clear();
+                        st.secrets_admin.status.clear();
+                        st.secrets_admin.status_error = false;
+                    },
+                )),
         )
         .child(
             text("Stored encrypted. You will never see the value again — only its name.")
@@ -485,6 +557,7 @@ pub fn view(s: &State) -> El {
                         st.secrets_admin.form_name.clear();
                         st.secrets_admin.form_description.clear();
                         st.secrets_admin.form_hosts.clear();
+                        st.secrets_admin.show_form = false;
                         st.secrets_admin.status =
                             format!("Stored {name} — write-only from here on.");
                         st.secrets_admin.status_error = false;
@@ -492,11 +565,191 @@ pub fn view(s: &State) -> El {
                     },
                 )),
         );
-    if !s.secrets_admin.status.is_empty() {
+    if s.secrets_admin.status_error && !s.secrets_admin.status.is_empty() {
         add = add.child(
             text(s.secrets_admin.status.clone())
-                .key("secrets-status")
+                .key("secrets-modal-status")
                 .mt(10.0)
+                .font(body(12.5, 500.0))
+                .color(c(RED))
+                .w_full(),
+        );
+    }
+    add
+}
+
+pub fn view(s: &State) -> El {
+    let bot = active_bot(s);
+    let mut page = col()
+        .key("secrets-page")
+        .w_full()
+        .px(24.0)
+        .pt(16.0)
+        .pb(24.0)
+        .gap(14.0);
+
+    // ---- explainer
+    page = page.child(
+        col()
+            .key("secrets-explainer")
+            .w_full()
+            .radius(18.0)
+            .fill(c(SURFACE))
+            .border(1.0, c(BORDER2))
+            .px(18.0)
+            .py(14.0)
+            .transition(enter_snap())
+            .enter_in_instant()
+            .child(
+                text(
+                    "The vault — API keys wots can use but never read. Values are encrypted \
+                     at rest,\nwrite-only here and scrubbed from every tool output. Each use \
+                     of an autonomous secret is reviewed by the guardian."
+                        .to_string(),
+                )
+                .font(body(13.0, 400.0))
+                .color(c(TEXT2))
+                .w_full()
+                .shrink()
+                .min_w(0.0),
+            ),
+    );
+
+    // ---- bot chips
+    let mut chips = row()
+        .key("secrets-bots")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap();
+    for b in &s.bots {
+        let bid = b.id.clone();
+        chips = chips.child(mini_pill(
+            &format!("secrets-bot/{}", b.id),
+            &prettify(&b.id),
+            b.id == bot,
+            move |st: &mut State| {
+                st.secrets_admin.loaded_bot = bid.clone();
+                st.secrets_admin.armed.clear();
+                st.secrets_admin.status.clear();
+                st.secrets_admin.status_error = false;
+                refresh(st);
+            },
+        ));
+    }
+    page = page.child(chips);
+
+    // ---- toolbar: search + Add secret button on top right of table
+    let (search_bw, search_bc) = if s.secrets_admin.query.focused {
+        (1.5, TEXT)
+    } else {
+        (1.0, BORDER2)
+    };
+    let search_field = text_input(&s.secrets_admin.query, body(13.0, 400.0))
+        .key("secrets-search")
+        .label("Search secrets")
+        .placeholder("Search secrets\u{2026}", c(TEXT3))
+        .color(c(TEXT))
+        .align_y(Align::Center)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(36.0)
+        .px(14.0)
+        .radius(18.0)
+        .fill(c(SURFACE2))
+        .border(search_bw, c(search_bc))
+        .motion(motion::SNAP)
+        .on_edit(|st: &mut State| &mut st.secrets_admin.query);
+    page = page.child(
+        row()
+            .key("secrets-toolbar")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(search_field)
+            .child(pill_button(
+                "secrets-open-add".into(),
+                if s.secrets_admin.show_form {
+                    "Close"
+                } else {
+                    "+ Add secret"
+                }
+                .into(),
+                !s.secrets_admin.show_form,
+                |st: &mut State| {
+                    st.secrets_admin.show_form = !st.secrets_admin.show_form;
+                },
+            )),
+    );
+
+    // ---- filters
+    page = page.child(
+        row()
+            .key("secrets-filters")
+            .w_full()
+            .flex_wrap()
+            .gap(6.0)
+            .center_y()
+            .child(mini_pill(
+                "secrets-filter-all",
+                "All",
+                s.secrets_admin.filter_scope.is_none() && s.secrets_admin.filter_auto.is_none(),
+                |st: &mut State| {
+                    st.secrets_admin.filter_scope = None;
+                    st.secrets_admin.filter_auto = None;
+                },
+            ))
+            .child(mini_pill(
+                "secrets-filter-private",
+                "Private",
+                s.secrets_admin.filter_scope == Some(false),
+                |st: &mut State| {
+                    st.secrets_admin.filter_scope = if st.secrets_admin.filter_scope == Some(false)
+                    {
+                        None
+                    } else {
+                        Some(false)
+                    };
+                },
+            ))
+            .child(mini_pill(
+                "secrets-filter-shared",
+                "Shared",
+                s.secrets_admin.filter_scope == Some(true),
+                |st: &mut State| {
+                    st.secrets_admin.filter_scope = if st.secrets_admin.filter_scope == Some(true) {
+                        None
+                    } else {
+                        Some(true)
+                    };
+                },
+            ))
+            .child(
+                el().key("secrets-filter-sep")
+                    .w(1.0)
+                    .h(16.0)
+                    .mx(4.0)
+                    .fill(c(BORDER2)),
+            )
+            .child(mini_pill(
+                "secrets-filter-auto",
+                "Autonomous",
+                s.secrets_admin.filter_auto == Some(true),
+                |st: &mut State| {
+                    st.secrets_admin.filter_auto = if st.secrets_admin.filter_auto == Some(true) {
+                        None
+                    } else {
+                        Some(true)
+                    };
+                },
+            )),
+    );
+
+    if !s.secrets_admin.status.is_empty() {
+        page = page.child(
+            text(s.secrets_admin.status.clone())
+                .key("secrets-status")
                 .font(body(12.5, 500.0))
                 .color(c(if s.secrets_admin.status_error {
                     RED
@@ -506,162 +759,211 @@ pub fn view(s: &State) -> El {
                 .w_full(),
         );
     }
-    page = page.child(add);
 
-    // ---- list
-    page = page.child(
-        text(format!("Secrets for @{bot}"))
-            .key("secrets-heading")
-            .font(body(15.0, 600.0))
-            .color(c(TEXT)),
+    // ---- table
+    let visible = secrets_visible_indices(
+        &s.secrets_admin.secrets,
+        &s.secrets_admin.query.text,
+        s.secrets_admin.filter_scope,
+        s.secrets_admin.filter_auto,
     );
+    let mut table = col()
+        .key("secrets-table")
+        .w_full()
+        .radius(12.0)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .enter_in_instant()
+        .child(secrets_table_header());
+
     if s.secrets_admin.secrets.is_empty() {
-        page = page.child(
-            col()
-                .key("secrets-empty")
-                .w_full()
-                .radius(18.0)
-                .fill(c(SURFACE))
-                .border(1.0, c(BORDER2))
-                .px(18.0)
-                .py(14.0)
-                .transition(enter_snap())
-                .enter_in_instant()
-                .child(
+        table = table
+            .child(hairline_el("secrets-table-div-empty", BORDER))
+            .child(
+                col().key("secrets-empty").w_full().px(14.0).py(16.0).child(
                     text(format!(
-                        "No secrets for @{bot} yet — store the first one above."
+                        "No secrets for @{bot} yet. Click + Add secret above to store one."
                     ))
                     .font(body(13.0, 400.0))
                     .color(c(TEXT3))
                     .w_full(),
                 ),
-        );
-    }
-    for (idx, sec) in s.secrets_admin.secrets.iter().enumerate() {
-        let scope = if sec.shared { "shared" } else { "private" };
-        let row_key = format!("secret-row/{scope}-{}", sec.name);
-        let arm_key = armed_key(sec);
-        let armed = s.secrets_admin.armed.contains(&arm_key);
-        let hosts_line = if sec.hosts.is_empty() {
-            "any host you approve".to_string()
-        } else {
-            format!("hosts: {}", sec.hosts.join(", "))
-        };
-        let mut meta = format!("added {}", fmt_ms(sec.created_ms));
-        if let Some(used) = sec.last_used_ms {
-            meta.push_str(&format!(" · last used {}", fmt_ms(used)));
-        }
-        let del_name = sec.name.clone();
-        let del_shared = sec.shared;
-        let del_key = arm_key;
-        let mut head = row()
-            .key(format!("{row_key}-head"))
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .flex_wrap()
-            .child(
-                text(sec.name.clone())
-                    .font(body(14.0, 600.0).mono())
-                    .color(c(TEXT))
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(passive_pill(
-                format!("{row_key}-scope"),
-                if sec.shared { "Shared" } else { "Private" },
-                if sec.shared { c(TEXT) } else { c(TEXT3) },
-                c(BORDER3),
-            ));
-        if sec.autonomous {
-            head = head.child(passive_pill(
-                format!("{row_key}-autonomous"),
-                "autonomous · guardian-reviewed",
-                c(AMBER),
-                c(AMBER),
-            ));
-        }
-        let mut card = col()
-            .key(row_key.clone())
-            .w_full()
-            .radius(18.0)
-            .fill(c(SURFACE))
-            .border(1.0, c(BORDER2))
-            .px(18.0)
-            .py(14.0)
-            .gap(8.0)
-            .transition(enter_snap())
-            .enter_in_instant()
-            .enter_delay(idx as f32 * 0.04)
-            .child(head);
-        if !sec.description.is_empty() {
-            card = card.child(
-                text(sec.description.clone())
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT2))
-                    .w_full(),
             );
-        }
-        card = card
-            .child(
-                text(hosts_line)
-                    .font(body(11.5, 400.0).mono())
-                    .color(c(MUTED))
-                    .w_full(),
-            )
+    } else if visible.is_empty() {
+        let msg = if s.secrets_admin.query.text.trim().is_empty() {
+            "No secrets match the active filters.".to_string()
+        } else {
+            format!("No secrets match \"{}\".", s.secrets_admin.query.text)
+        };
+        table = table
+            .child(hairline_el("secrets-table-div-nomatch", BORDER))
             .child(
                 row()
-                    .key(format!("{row_key}-foot"))
+                    .key("secrets-no-match-row")
                     .w_full()
+                    .px(14.0)
+                    .py(12.0)
                     .gap(10.0)
                     .center_y()
                     .child(
-                        text(meta)
-                            .font(body(11.5, 400.0))
+                        text(msg)
+                            .key("secrets-no-match")
+                            .font(body(13.0, 400.0))
                             .color(c(TEXT3))
                             .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .truncate(),
+                            .min_w(0.0),
                     )
-                    .child(pill_button(
-                        format!("secret-delete/{scope}-{}", sec.name),
-                        if armed {
-                            "Confirm delete".into()
-                        } else {
-                            "Delete?".into()
-                        },
-                        armed,
-                        move |st: &mut State| {
-                            if st.secrets_admin.armed.remove(&del_key) {
-                                let bot = active_bot(st);
-                                if st.connected {
-                                    let _ = send_op(
-                                        st,
-                                        serde_json::json!({
-                                            "type": "delete_secret",
-                                            "bot": bot,
-                                            "name": del_name.clone(),
-                                            "shared": del_shared,
-                                        }),
-                                    );
-                                } else {
-                                    st.secrets_admin.secrets.retain(|x| {
-                                        !(x.name == del_name && x.shared == del_shared)
-                                    });
-                                }
-                                st.secrets_admin.status = format!("Deleted {del_name}.");
-                                st.secrets_admin.status_error = false;
-                                refresh(st);
-                            } else {
-                                st.secrets_admin.armed.insert(del_key.clone());
-                            }
+                    .child(mini_pill(
+                        "secrets-clear-filters",
+                        "Clear filters",
+                        false,
+                        |st: &mut State| {
+                            st.secrets_admin.query.clear();
+                            st.secrets_admin.filter_scope = None;
+                            st.secrets_admin.filter_auto = None;
                         },
                     )),
             );
-        page = page.child(card);
+    } else {
+        for (pos, &si) in visible.iter().enumerate() {
+            let sec = &s.secrets_admin.secrets[si];
+            if pos > 0 {
+                table = table.child(hairline_el(&format!("secrets-table-div-{pos}"), BORDER));
+            } else {
+                table = table.child(hairline_el("secrets-table-div-head", BORDER));
+            }
+            let scope = if sec.shared { "shared" } else { "private" };
+            let row_key = format!("secret-row/{scope}-{}", sec.name);
+            let arm_key = armed_key(sec);
+            let armed = s.secrets_admin.armed.contains(&arm_key);
+            let hosts_line = if sec.hosts.is_empty() {
+                "Any approved".to_string()
+            } else {
+                sec.hosts.join(", ")
+            };
+            let date_line = if let Some(used) = sec.last_used_ms {
+                fmt_ms(used)
+            } else {
+                fmt_ms(sec.created_ms)
+            };
+            let del_name = sec.name.clone();
+            let del_shared = sec.shared;
+            let del_key = arm_key;
+            let mut name_col = col().w(SEC_COL_NAME_W).shrink().gap(2.0).child(
+                text(sec.name.clone())
+                    .font(body(13.5, 600.0).mono())
+                    .color(c(TEXT))
+                    .min_w(0.0)
+                    .truncate(),
+            );
+            if !sec.description.is_empty() {
+                name_col = name_col.child(
+                    text(sec.description.clone())
+                        .font(body(11.5, 400.0))
+                        .color(c(TEXT3))
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            }
+            let mode_cell = if sec.autonomous {
+                passive_pill(
+                    format!("{row_key}-autonomous"),
+                    "Autonomous",
+                    c(AMBER),
+                    c(AMBER),
+                )
+            } else {
+                passive_pill(format!("{row_key}-ask"), "Ask", c(TEXT3), c(BORDER3))
+            };
+            table = table.child(
+                row()
+                    .key(row_key.clone())
+                    .w_full()
+                    .min_h(48.0)
+                    .px(14.0)
+                    .py(8.0)
+                    .gap(10.0)
+                    .center_y()
+                    .transition(enter_snap())
+                    .enter_in_instant()
+                    .enter_delay(pos as f32 * 0.03)
+                    .child(name_col)
+                    .child(
+                        row()
+                            .w(SEC_COL_SCOPE_W)
+                            .shrink()
+                            .center_y()
+                            .child(passive_pill(
+                                format!("{row_key}-scope"),
+                                if sec.shared { "Shared" } else { "Private" },
+                                if sec.shared { c(TEXT) } else { c(TEXT3) },
+                                c(BORDER3),
+                            )),
+                    )
+                    .child(row().w(SEC_COL_MODE_W).shrink().center_y().child(mode_cell))
+                    .child(
+                        row().grow(1.0).shrink().min_w(0.0).center_y().child(
+                            text(hosts_line)
+                                .font(body(12.0, 400.0).mono())
+                                .color(c(MUTED))
+                                .min_w(0.0)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        row().w(SEC_COL_USED_W).shrink().center_y().child(
+                            text(date_line)
+                                .font(body(12.0, 400.0).mono())
+                                .color(c(TEXT3))
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        row()
+                            .w(SEC_COL_ACTIONS_W)
+                            .shrink()
+                            .justify_end()
+                            .center_y()
+                            .child(pill_button(
+                                format!("secret-delete/{scope}-{}", sec.name),
+                                if armed {
+                                    "Confirm delete".into()
+                                } else {
+                                    "Delete?".into()
+                                },
+                                armed,
+                                move |st: &mut State| {
+                                    if st.secrets_admin.armed.remove(&del_key) {
+                                        let bot = active_bot(st);
+                                        if st.connected {
+                                            let _ = send_op(
+                                                st,
+                                                serde_json::json!({
+                                                    "type": "delete_secret",
+                                                    "bot": bot,
+                                                    "name": del_name.clone(),
+                                                    "shared": del_shared,
+                                                }),
+                                            );
+                                        } else {
+                                            st.secrets_admin.secrets.retain(|x| {
+                                                !(x.name == del_name && x.shared == del_shared)
+                                            });
+                                        }
+                                        st.secrets_admin.status = format!("Deleted {del_name}.");
+                                        st.secrets_admin.status_error = false;
+                                        refresh(st);
+                                    } else {
+                                        st.secrets_admin.armed.insert(del_key.clone());
+                                    }
+                                },
+                            )),
+                    ),
+            );
+        }
     }
+    page = page.child(table);
     page
 }
 
