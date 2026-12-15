@@ -1,0 +1,238 @@
+name: Release
+
+# A release happens when main carries a version that has a "## [x.y.z]" section in CHANGELOG.md
+# and no GitHub release yet: merging the PR from `just release <version>` ships it. Pushing a
+# v<version> tag (on a main commit) does the same; re-run by hand with workflow_dispatch on main.
+on:
+  push:
+    branches: [main]
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scripts/release.sh check
+          version="$(scripts/release.sh version)"; tag="v$version"
+          {
+            echo "version=$version"; echo "tag=$tag"
+            [[ "$version" == *-* ]] && echo "prerelease=true" || echo "prerelease=false"
+          } >> "$GITHUB_OUTPUT"
+          skip() { echo "::notice::No release: $*"; echo "release=false" >> "$GITHUB_OUTPUT"; exit 0; }
+
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "$tag" ]] || { echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1; }
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$tag is not on main"; exit 1; }
+            scripts/release.sh notes "$version" > /dev/null
+          else
+            [[ "$GITHUB_REF_NAME" == main ]] || skip "releases are cut from main only"
+            grep -q "^## \[$version\]" CHANGELOG.md || skip "$version has no CHANGELOG section yet (not prepared)"
+            scripts/release.sh notes "$version" > /dev/null
+            if git rev-parse -q --verify "refs/tags/$tag" > /dev/null \
+                && [[ "$(git rev-list -n1 "$tag")" != "$GITHUB_SHA" ]]; then
+              skip "tag $tag already exists on another commit (its own tag push releases it)"
+            fi
+          fi
+          gh release view "$tag" > /dev/null 2>&1 && skip "$tag is already released"
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "::notice::Releasing $tag from $GITHUB_SHA"
+
+  build-linux:
+    name: Build ${{ matrix.target }}
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    # Debian 12 base: binaries currently need glibc >= 2.34 (Debian 12+, Ubuntu 22.04+, RHEL 9+).
+    container: rust:1-bookworm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-gnu
+            apt: gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+            cc: aarch64-linux-gnu-gcc
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cross toolchain
+        if: matrix.cc
+        run: |
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends ${{ matrix.apt }}
+          triple="$(echo "$TARGET" | tr 'a-z-' 'A-Z_')"
+          echo "CARGO_TARGET_${triple}_LINKER=${{ matrix.cc }}" >> "$GITHUB_ENV"
+          echo "CC_$(echo "$TARGET" | tr '-' '_')=${{ matrix.cc }}" >> "$GITHUB_ENV"
+      - run: rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target "$TARGET" -p wot-cli -p wot-daemon
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="sheys-wot-$TAG-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/wot" "target/$TARGET/release/wotd" CHANGELOG.md "dist/$name/"
+          if [[ -z "${{ matrix.cc }}" ]]; then
+            "dist/$name/wot" --version | grep -qx "wot $VERSION"
+            "dist/$name/wotd" --version | grep -qx "wotd $VERSION"
+          fi
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          ls -l dist/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    name: Build ${{ matrix.target }}
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target "$TARGET" -p wot-cli -p wot-daemon
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="sheys-wot-$TAG-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/wot" "target/$TARGET/release/wotd" CHANGELOG.md "dist/$name/"
+          if [[ "$TARGET" == "$(uname -m | sed 's/arm64/aarch64/')-apple-darwin" ]]; then
+            "dist/$name/wot" --version | grep -qx "wot $VERSION"
+            "dist/$name/wotd" --version | grep -qx "wotd $VERSION"
+          fi
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          ls -l dist/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub release
+    needs: [plan, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Release notes
+        run: |
+          set -euo pipefail
+          {
+            scripts/release.sh notes "$VERSION"
+            echo
+            echo "---"
+            echo
+            echo "**Install** (Linux/macOS): download the archive for your platform, check it against"
+            echo "\`SHA256SUMS\`, put \`wot\` and \`wotd\` on your \`PATH\`, then run \`wot daemon restart\`."
+            echo
+            echo "\`\`\`sh"
+            echo "gh release download $TAG -R $GITHUB_REPOSITORY -p 'sheys-wot-$TAG-<target>.tar.gz' -p SHA256SUMS"
+            echo "\`\`\`"
+            echo
+            echo "macOS binaries are not notarized: \`xattr -d com.apple.quarantine wot wotd\` after extracting."
+          } > notes.md
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+      - name: Create release
+        run: |
+          set -euo pipefail
+          flags=()
+          [[ "${{ needs.plan.outputs.prerelease }}" == true ]] && flags+=(--prerelease) || flags+=(--latest)
+          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS \
+            --target "$GITHUB_SHA" --title "sheys-wot $TAG" --notes-file notes.md "${flags[@]}"
+
+  # Best effort: a desktop build failure never blocks the CLI/daemon release above.
+  desktop:
+    name: Desktop app (aarch64-apple-darwin)
+    needs: [plan, publish]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop
+      - run: cargo build --release --locked --manifest-path apps/desktop/Cargo.toml
+      - name: Package and upload
+        run: |
+          set -euo pipefail
+          name="wot-desktop-$TAG-aarch64-apple-darwin"
+          mkdir -p "dist/$name"
+          cp apps/desktop/target/release/wot-desktop CHANGELOG.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          cd dist
+          gh release download "$TAG" -p SHA256SUMS
+          shasum -a 256 "$name.tar.gz" >> SHA256SUMS
+          gh release upload "$TAG" "$name.tar.gz" SHA256SUMS --clobber

@@ -27,7 +27,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time", "process", "io-util", "fs"] }
 tokio-util = "0.7.20"
 tracing = "0.1.44"
-wot-protocol = { version = "0.1.0", path = "../protocol" }
+wot-protocol = { path = "../protocol" }
 xxhash-rust = { version = "0.8.21", features = ["xxh32", "xxh64"] }
 
 [lints]
