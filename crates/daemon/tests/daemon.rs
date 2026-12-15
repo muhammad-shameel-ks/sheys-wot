@@ -1212,6 +1212,67 @@ async fn wots_have_their_own_agents_md_and_can_be_edited() {
 }
 
 #[tokio::test]
+async fn a_wots_face_is_saved_listed_and_reset() {
+    let env = start(vec![]).await;
+    let mut c = connect(&env).await;
+    create_bot(&mut c, "ada", "# ada").await;
+    let face = |bots: &[wot_protocol::BotInfo]| {
+        bots.iter()
+            .find(|b| b.id.0 == "ada")
+            .and_then(|b| b.appearance.clone())
+    };
+    let bots = match c.request(Op::ListBots).await.unwrap() {
+        ServerMessage::Bots { bots, .. } => bots,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(face(&bots), None, "no face until one is drawn");
+
+    c.request(Op::SetBotAppearance {
+        bot: BotId("ada".into()),
+        appearance: Some(wot_protocol::BotAppearance {
+            shape: Some(4),
+            light: Some("#FF0000".into()),
+            rotation: Some(900.0),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+    let bots = match c.request(Op::ListBots).await.unwrap() {
+        ServerMessage::Bots { bots, .. } => bots,
+        other => panic!("{other:?}"),
+    };
+    let got = face(&bots).expect("face saved");
+    assert_eq!(
+        (got.shape, got.light.as_deref()),
+        (Some(4), Some("#ff0000"))
+    );
+    assert_eq!(got.rotation, Some(45.0), "clamped");
+
+    c.request(Op::SetBotAppearance {
+        bot: BotId("ada".into()),
+        appearance: None,
+    })
+    .await
+    .unwrap();
+    let bots = match c.request(Op::ListBots).await.unwrap() {
+        ServerMessage::Bots { bots, .. } => bots,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(face(&bots), None, "reset");
+
+    assert!(
+        c.request(Op::SetBotAppearance {
+            bot: BotId("ghost".into()),
+            appearance: Some(wot_protocol::BotAppearance::default()),
+        })
+        .await
+        .is_err(),
+        "unknown wot refused"
+    );
+}
+
+#[tokio::test]
 async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
     let env = start(vec![
         say("@bob what is 2+2?"), // ada decides to ask bob

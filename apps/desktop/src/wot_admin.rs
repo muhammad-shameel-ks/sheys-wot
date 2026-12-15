@@ -176,7 +176,6 @@ fn save(s: &mut State) {
             // or pasted one.
             let body = s.wot_admin.body_draft.text.replace("{name}", &name);
             if s.demo {
-                let (accent, shape) = crate::appearance(&name);
                 if let Some(b) = s.bots.iter_mut().find(|b| b.id == name) {
                     b.agents_md = body.clone();
                 } else {
@@ -185,8 +184,7 @@ fn save(s: &mut State) {
                         preview: String::new(),
                         status: "idle".to_string(),
                         is_default: false,
-                        accent,
-                        shape,
+                        look: crate::Look::derived(&name),
                         agents_md: body.clone(),
                         model_role_default: String::new(),
                     });
