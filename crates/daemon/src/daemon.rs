@@ -2085,6 +2085,15 @@ impl Daemon {
             tracing::warn!(error = %e, "wipe: could not clear the stale default wot setting");
         }
 
+        // Back to first-run: clients show onboarding again (the kept API key
+        // would otherwise mark the install as already set up).
+        if let Some(store) = self.settings_store.get() {
+            collect(
+                store.set_onboarded(false).map_err(|e| e.to_string()),
+                &mut errors,
+            );
+        }
+
         tracing::warn!("wipe_all_data: deleted all bots, sessions and data (debug reset)");
         if errors.is_empty() {
             Ok(Reply::Ack)
