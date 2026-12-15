@@ -224,7 +224,7 @@ fn chip(key: &str, label: &str) -> El {
 fn state_chip(key: &str, b: &Bot, status: &str) -> El {
     let (word, semantic) = state_word(status);
     let dot = match (status, semantic) {
-        ("running", _) => ACCENTS[b.accent % ACCENTS.len()].0,
+        ("running", _) => b.look.light.as_str(),
         (_, Some(col)) => col,
         _ => MUTED,
     };
@@ -437,12 +437,22 @@ fn identity(s: &State, b: &Bot, idx: usize) -> El {
                         .truncate(),
                 ),
         )
+        .child({
+            let id = id.clone();
+            mini_pill(
+                "wots-detail-face",
+                "Edit face",
+                false,
+                move |st: &mut State| crate::face_editor::open(st, &id),
+            )
+            .shrink()
+        })
 }
 
 /// Save inside the wot's own page: its light colour, near-black label
 /// (the one place its colour may fill a primary). Disabled = neutral.
 fn save_button(b: &Bot, enabled: bool, busy: bool) -> El {
-    let light = ACCENTS[b.accent % ACCENTS.len()].0;
+    let light = b.look.light.as_str();
     let label = if busy {
         "Saving\u{2026}"
     } else {

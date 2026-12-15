@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::{Risk, Tool, ToolCtx, ToolResult, bound};
 use crate::llm::ToolSpec;
+use wot_protocol::BotAppearance;
 
 /// One wot in the roster.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +71,112 @@ pub trait WotsProvider: Send + Sync {
     /// Replace the persona of the existing wot `name`. The provider re-checks
     /// that `caller` is the default wot. It applies from that wot's next turn.
     fn edit(&self, caller: &str, name: &str, agents_md: &str) -> Result<(), String>;
+    /// The wot's saved avatar face (`None` = the app's default face for it).
+    fn appearance(&self, _bot: &str) -> Option<BotAppearance> {
+        None
+    }
+    /// Replace `bot`'s face (`None` resets it). The provider re-checks that
+    /// `caller` is `bot` itself or the default wot.
+    fn set_appearance(
+        &self,
+        _caller: &str,
+        _bot: &str,
+        _appearance: Option<BotAppearance>,
+    ) -> Result<(), String> {
+        Err("changing faces is not available here".into())
+    }
+}
+
+/// A `face` patch as the model writes it: shape by name or number, the rest as
+/// in [`BotAppearance`] (unknown keys ignored, values clamped later).
+fn parse_face(v: &Value) -> Result<BotAppearance, String> {
+    let mut v = v.clone();
+    let Some(obj) = v.as_object_mut() else {
+        return Err("`face` must be an object, e.g. {\"mood\": \"happy\"}".into());
+    };
+    if let Some(name) = obj.get("shape").and_then(Value::as_str) {
+        let name = name.trim().to_ascii_lowercase();
+        let Some(i) = BotAppearance::SHAPES.iter().position(|s| *s == name) else {
+            return Err(format!(
+                "unknown shape `{name}` — one of {}",
+                BotAppearance::SHAPES.join(", ")
+            ));
+        };
+        obj.insert("shape".into(), json!(i));
+    }
+    for (key, names) in [
+        ("mood", &BotAppearance::MOODS[..]),
+        ("accessory", &BotAppearance::ACCESSORIES[..]),
+    ] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let norm = raw.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+            if !names.contains(&norm.as_str()) {
+                return Err(format!(
+                    "unknown {key} `{raw}` — one of {}",
+                    names.join(", ")
+                ));
+            }
+        }
+    }
+    for key in ["light", "base"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let ok = raw.len() == 7
+                && raw.starts_with('#')
+                && raw[1..].chars().all(|c| c.is_ascii_hexdigit());
+            if !ok {
+                return Err(format!("`{key}` must be a #rrggbb colour, got `{raw}`"));
+            }
+        }
+    }
+    serde_json::from_value::<BotAppearance>(v)
+        .map(BotAppearance::sanitized)
+        .map_err(|e| format!("bad `face`: {e}"))
+}
+
+/// One line per set field, for showing a face back to the model.
+fn describe_face(a: &BotAppearance) -> String {
+    if a.is_empty() {
+        return "the app's default face (nothing customised)".into();
+    }
+    let mut parts = Vec::new();
+    if let Some(s) = a.shape {
+        parts.push(format!(
+            "shape {}",
+            BotAppearance::SHAPES.get(s as usize).unwrap_or(&"?")
+        ));
+    }
+    if let Some(v) = &a.light {
+        parts.push(format!("light {v}"));
+    }
+    if let Some(v) = &a.base {
+        parts.push(format!("base {v}"));
+    }
+    if let Some(v) = &a.mood {
+        parts.push(format!("mood {v}"));
+    }
+    if let Some(v) = &a.accessory {
+        parts.push(format!("accessory {v}"));
+    }
+    for (k, v) in [
+        ("rotation", a.rotation),
+        ("scale", a.scale),
+        ("eye_width", a.eye_width),
+        ("eye_height", a.eye_height),
+        ("eye_spacing", a.eye_spacing),
+        ("eye_y", a.eye_y),
+        ("eye_round", a.eye_round),
+    ] {
+        if let Some(v) = v {
+            parts.push(format!("{k} {v:.2}"));
+        }
+    }
+    if let Some(cs) = a.corners {
+        parts.push(format!(
+            "corners [{:.2}, {:.2}, {:.2}, {:.2}]",
+            cs[0], cs[1], cs[2], cs[3]
+        ));
+    }
+    parts.join(", ")
 }
 
 #[derive(Clone)]
@@ -122,6 +229,13 @@ fn action_of(args: &Value) -> &str {
     args.get("action").and_then(Value::as_str).unwrap_or("")
 }
 
+/// A `face` call that changes something (not just a look).
+fn face_writes(args: &Value) -> bool {
+    action_of(args) == "face"
+        && (args.get("face").is_some_and(|f| !f.is_null())
+            || args.get("reset").and_then(Value::as_bool).unwrap_or(false))
+}
+
 /// A wot name as the model may type it: `@`-prefixed and mixed-case input is
 /// normalised the same way `status`/`sessions` targets are.
 fn normalize_name(raw: &str) -> String {
@@ -172,7 +286,7 @@ impl Tool for WotsTool {
 
     fn spec(&self) -> ToolSpec {
         let mut create_desc = String::new();
-        let mut actions = vec!["list", "status", "sessions"];
+        let mut actions = vec!["list", "status", "sessions", "face"];
         if self.allow_create {
             actions.push("create");
             create_desc.push_str(
@@ -213,6 +327,11 @@ impl Tool for WotsTool {
                 "There is no action to delete, rename or edit a wot: if asked, say only the default wot can, in a chat the user is watching (don't look for another way)."
             }
         };
+        let face_who = if self.allow_delete {
+            "your own face or, as the default wot, any wot's (`bot`)"
+        } else {
+            "your own face only (ask the default wot to change another wot's)"
+        };
         ToolSpec {
             name: "wots".into(),
             description: format!(
@@ -224,6 +343,13 @@ impl Tool for WotsTool {
                  Sessions for another wot show status and times only — no titles or content; \
                  to reach that wot, start your reply with its @name. \"Not found\" means it never \
                  existed or was deleted and you cannot tell which — say exactly that. \
+                 `face` shows or changes the avatar face the user sees for a wot — {face_who} — \
+                 when the user asks: pass `face` with only the fields to change (shape: circle| \
+                 squircle|blob|sparkle|capsule|diamond|egg|pebble|heart|ghost|cloud|hexagon|clover|burst; light/base: #rrggbb gradient top/bottom; \
+                 mood: neutral|happy|sad|angry|surprised|sleepy|wink|love|smug; accessory: \
+                 none|crown|halo|glasses|bow|party_hat|antenna|flower; rotation −45..45; \
+                 scale 0.55..1; eye_width/eye_height/eye_spacing 0.4..2; eye_y −0.2..0.2; \
+                 eye_round 0..1; corners [4× 0..0.65]), or `reset: true`; no `face` just shows it. \
                  {create_desc}{no_delete} `bot` defaults to yourself."
             ),
             parameters: json!({
@@ -234,7 +360,9 @@ impl Tool for WotsTool {
                     "limit": {"type": "integer", "description": "sessions: how many to show (default 10, max 50)"},
                     "name": {"type": "string", "description": "create: the new wot's name (lowercase-hyphenated, e.g. `nova`); delete / persona / edit: the existing wot — required"},
                     "description": {"type": "string", "description": "create: one line on what the new wot is for"},
-                    "persona": {"type": "string", "description": "create: full AGENTS.md persona, used verbatim instead of the description template; edit: the complete new AGENTS.md, replacing the old one"}
+                    "persona": {"type": "string", "description": "create: full AGENTS.md persona, used verbatim instead of the description template; edit: the complete new AGENTS.md, replacing the old one"},
+                    "face": {"type": "object", "description": "face: only the fields to change, e.g. {\"mood\": \"happy\", \"light\": \"#ffd166\"}"},
+                    "reset": {"type": "boolean", "description": "face: back to the app's default face"}
                 },
                 "required": ["action"]
             }),
@@ -242,15 +370,16 @@ impl Tool for WotsTool {
     }
 
     fn risk(&self, args: &Value, _: &Path) -> Risk {
-        if matches!(action_of(args), "create" | "delete" | "edit") {
-            Risk::Other
-        } else {
-            Risk::ReadOnly
+        match action_of(args) {
+            "create" | "delete" | "edit" => Risk::Other,
+            // Cosmetic and reversible: a workspace-level edit, not a read.
+            "face" if face_writes(args) => Risk::WorkspaceWrite,
+            _ => Risk::ReadOnly,
         }
     }
 
     fn is_parallel_safe(&self, args: &Value, _: &Path) -> bool {
-        !matches!(action_of(args), "create" | "delete" | "edit")
+        !matches!(action_of(args), "create" | "delete" | "edit") && !face_writes(args)
     }
 
     /// Every creation is its own decision: the card shows the new wot's name
@@ -510,6 +639,41 @@ impl Tool for WotsTool {
                         Err(e) => ToolResult::err(e),
                     }
                 }
+                "face" => {
+                    let bot = target(&args);
+                    if bot != caller && !c.is_default {
+                        return ToolResult::err(format!(
+                            "you can only change your own face — only the default wot can \
+                             change @{bot}'s; ask it with a reply starting `@` + its name"
+                        ));
+                    }
+                    let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
+                    let patch = match args.get("face").filter(|f| !f.is_null()) {
+                        Some(f) => match parse_face(f) {
+                            Ok(p) => Some(p),
+                            Err(e) => return ToolResult::err(e),
+                        },
+                        None => None,
+                    };
+                    if !reset && patch.is_none() {
+                        let now = c.provider.appearance(&bot).unwrap_or_default();
+                        return ToolResult::ok(format!("@{bot}'s face: {}", describe_face(&now)));
+                    }
+                    let next = if reset {
+                        None
+                    } else {
+                        let base = c.provider.appearance(&bot).unwrap_or_default();
+                        Some(base.merged(patch.unwrap_or_default()))
+                    };
+                    match c.provider.set_appearance(&caller, &bot, next.clone()) {
+                        Ok(()) => ToolResult::ok(format!(
+                            "@{bot}'s face is now: {}. The user sees it in the app within a few \
+                             seconds.",
+                            describe_face(&next.unwrap_or_default())
+                        )),
+                        Err(e) => ToolResult::err(e),
+                    }
+                }
                 other => ToolResult::err(format!("unknown action `{other}`")),
             }
         })
@@ -533,6 +697,8 @@ mod tests {
         deleted: Mutex<Vec<(String, String)>>,
         /// (caller, name, agents_md) for every edit that reached the provider.
         edited: Mutex<Vec<(String, String, String)>>,
+        /// Saved faces by wot.
+        faces: Mutex<std::collections::HashMap<String, BotAppearance>>,
     }
 
     fn sess(id: &str, bot: &str, kind: Option<&str>, title: Option<&str>) -> SessionMeta {
@@ -601,6 +767,24 @@ mod tests {
                 "bob" => vec![sess("s-bob", "bob", Some("chat"), Some("bob secret plan"))],
                 _ => Vec::new(),
             }
+        }
+
+        fn appearance(&self, bot: &str) -> Option<BotAppearance> {
+            self.faces.lock().unwrap().get(bot).cloned()
+        }
+
+        fn set_appearance(
+            &self,
+            _caller: &str,
+            bot: &str,
+            appearance: Option<BotAppearance>,
+        ) -> Result<(), String> {
+            let mut faces = self.faces.lock().unwrap();
+            match appearance {
+                Some(a) => faces.insert(bot.into(), a),
+                None => faces.remove(bot),
+            };
+            Ok(())
         }
 
         fn delete(&self, caller: &str, name: &str) -> Result<(), String> {
@@ -673,6 +857,7 @@ mod tests {
             created: Mutex::new(Vec::new()),
             deleted: Mutex::new(Vec::new()),
             edited: Mutex::new(Vec::new()),
+            faces: Mutex::new(std::collections::HashMap::new()),
         });
         (
             ToolCtx {
@@ -702,6 +887,81 @@ mod tests {
         }
         .call(c, args)
         .await
+    }
+
+    #[tokio::test]
+    async fn face_patches_merge_validate_reset_and_respect_who_may_edit() {
+        let d = TempDir::new();
+        let (mut c, fake) = ctx(&d);
+        let r = run(&c, json!({"action": "face"})).await;
+        assert!(r.output.contains("default face"), "{}", r.output);
+
+        let r = run(
+            &c,
+            json!({"action": "face", "face": {"shape": "Capsule", "mood": "happy"}}),
+        )
+        .await;
+        assert!(r.ok, "{}", r.output);
+        let r = run(
+            &c,
+            json!({"action": "face", "face": {"light": "#FFD166", "accessory": "party-hat"}}),
+        )
+        .await;
+        assert!(r.ok, "{}", r.output);
+        let saved = fake.faces.lock().unwrap().get("ada").cloned().unwrap();
+        assert_eq!(saved.shape, Some(4), "earlier fields kept");
+        assert_eq!(saved.mood.as_deref(), Some("happy"));
+        assert_eq!(saved.light.as_deref(), Some("#ffd166"));
+        assert_eq!(saved.accessory.as_deref(), Some("party_hat"));
+
+        for bad in [
+            json!({"shape": "triangle"}),
+            json!({"mood": "ecstatic"}),
+            json!({"base": "red"}),
+            json!("happy"),
+        ] {
+            let r = run(&c, json!({"action": "face", "face": bad})).await;
+            assert!(!r.ok, "{bad} should be refused");
+        }
+
+        // The default wot may change another wot's face...
+        let r = run(
+            &c,
+            json!({"action": "face", "bot": "@Bob", "face": {"mood": "sad"}}),
+        )
+        .await;
+        assert!(r.ok, "{}", r.output);
+        assert!(fake.faces.lock().unwrap().contains_key("bob"));
+        // ...a non-default wot only its own.
+        if let Some(w) = c.wots.as_mut() {
+            w.is_default = false;
+        }
+        let r = run(
+            &c,
+            json!({"action": "face", "bot": "bob", "face": {"mood": "angry"}}),
+        )
+        .await;
+        assert!(!r.ok && r.output.contains("only change your own"));
+        assert_eq!(
+            fake.faces.lock().unwrap()["bob"].mood.as_deref(),
+            Some("sad")
+        );
+
+        let r = run(&c, json!({"action": "face", "reset": true})).await;
+        assert!(r.ok, "{}", r.output);
+        assert!(!fake.faces.lock().unwrap().contains_key("ada"));
+
+        let t = WotsTool {
+            allow_create: false,
+            allow_delete: false,
+            allow_edit: false,
+        };
+        let look = json!({"action": "face"});
+        assert_eq!(t.risk(&look, Path::new("/")), Risk::ReadOnly);
+        let edit = json!({"action": "face", "face": {"mood": "wink"}});
+        assert_eq!(t.risk(&edit, Path::new("/")), Risk::WorkspaceWrite);
+        assert!(t.session_approvable(&edit));
+        assert!(!t.is_parallel_safe(&edit, Path::new("/")));
     }
 
     #[test]

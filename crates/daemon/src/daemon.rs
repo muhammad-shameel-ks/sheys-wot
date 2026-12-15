@@ -542,6 +542,31 @@ impl WotsProvider for WotsHandle {
         })
     }
 
+    fn appearance(&self, bot: &str) -> Option<wot_protocol::BotAppearance> {
+        self.0.upgrade()?.bots.appearance(bot)
+    }
+
+    fn set_appearance(
+        &self,
+        caller: &str,
+        bot: &str,
+        appearance: Option<wot_protocol::BotAppearance>,
+    ) -> Result<(), String> {
+        let Some(d) = self.0.upgrade() else {
+            return Err("changing faces is not available here".into());
+        };
+        // Re-checked live: a wot changes its own face; the default wot any.
+        if caller != bot && caller != d.default_bot() {
+            return Err(format!(
+                "only @{bot} itself or the default wot can change @{bot}'s face"
+            ));
+        }
+        d.bots.set_appearance(bot, appearance).map_err(|e| match e {
+            BotError::Missing(n) => format!("no such wot: @{n}"),
+            e => format!("could not save @{bot}'s face: {e}"),
+        })
+    }
+
     fn delete(&self, caller: &str, name: &str) -> Result<(), String> {
         let Some(d) = self.0.upgrade() else {
             return Err("wot deletion is not available here".into());
@@ -718,6 +743,7 @@ impl Daemon {
                 agents_md,
                 skill_count: u32::try_from(self.skills(&BotId(name.clone())).list().len())
                     .unwrap_or(u32::MAX),
+                appearance: self.bots.appearance(&name),
                 id: BotId(name),
             })
             .collect()
@@ -953,6 +979,10 @@ impl Daemon {
             Op::DeleteBot { bot } => self.delete_bot(&bot.0),
             Op::UpdateBot { bot, agents_md } => {
                 self.bots.update(&bot.0, &agents_md)?;
+                Ok(Reply::Ack)
+            }
+            Op::SetBotAppearance { bot, appearance } => {
+                self.bots.set_appearance(&bot.0, appearance)?;
                 Ok(Reply::Ack)
             }
             Op::GetGlobalPrompt => Ok(Reply::GlobalPrompt(
@@ -2227,6 +2257,9 @@ impl Daemon {
         if let Err(e) = self.jobs.delete_bot(bot) {
             errors.push(e.to_string());
         }
+        if let Err(e) = self.bots.forget_appearance(bot) {
+            errors.push(format!("appearance: {e}"));
+        }
         self.mcp.forget(bot);
         let mcp_file = self.mcp.layout().wot_path(bot);
         if let Err(e) = std::fs::remove_file(&mcp_file)
@@ -2395,6 +2428,7 @@ impl Daemon {
             self.shared_dir.clone(),
             self.tasks_dir.clone(),
             self.mcp.layout().wot_dir.clone(),
+            self.bots.appearance_dir(),
         ] {
             collect(delete_contents_under(&dir), &mut errors);
         }
