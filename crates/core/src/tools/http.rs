@@ -293,6 +293,7 @@ impl Tool for HttpTool {
             ToolResult {
                 ok: status.is_success(),
                 output: bound(&text, MAX_OUTPUT_BYTES),
+                diff: String::new(),
             }
         })
     }

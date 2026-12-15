@@ -293,6 +293,7 @@ impl Tool for BashTool {
                     ToolResult {
                         ok: code == "0",
                         output: bound(&text, MAX_OUTPUT_BYTES),
+                        diff: String::new(),
                     }
                 }
                 Err(_) => {

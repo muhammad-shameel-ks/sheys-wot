@@ -52,6 +52,9 @@ pub struct ToolCtx {
 pub struct ToolResult {
     pub ok: bool,
     pub output: String,
+    /// Display-only unified diff for file changes (logged on
+    /// `ToolCallFinished.diff`, never sent to the model). Empty otherwise.
+    pub diff: String,
 }
 
 impl ToolResult {
@@ -59,13 +62,20 @@ impl ToolResult {
         Self {
             ok: true,
             output: output.into(),
+            diff: String::new(),
         }
     }
     pub fn err(output: impl Into<String>) -> Self {
         Self {
             ok: false,
             output: output.into(),
+            diff: String::new(),
         }
+    }
+    /// Attach a display-only diff.
+    pub fn with_diff(mut self, diff: String) -> Self {
+        self.diff = diff;
+        self
     }
 }
 

@@ -298,6 +298,7 @@ mod tests {
             },
             SessionEvent::AssistantMessageDone { turn: t.clone() },
             SessionEvent::ToolCallFinished {
+                diff: String::new(),
                 turn: t.clone(),
                 call: c1,
                 ok: true,
@@ -341,6 +342,7 @@ mod tests {
             },
             SessionEvent::AssistantMessageDone { turn: t.clone() },
             SessionEvent::ToolCallFinished {
+                diff: String::new(),
                 turn: t.clone(),
                 call: c,
                 ok: true,
@@ -424,6 +426,7 @@ mod tests {
             steer("focus on tests"),
             SessionEvent::AssistantMessageDone { turn: t.clone() },
             SessionEvent::ToolCallFinished {
+                diff: String::new(),
                 turn: t.clone(),
                 call: c,
                 ok: true,
