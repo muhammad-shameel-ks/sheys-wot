@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{ApprovalId, BotId, McpScope, McpServerSpec, ReqId, SecretValue, SessionId, TurnId};
+use crate::{
+    ApprovalId, BotAppearance, BotId, McpScope, McpServerSpec, ReqId, SecretValue, SessionId,
+    TurnId,
+};
 
 /// Everything a client sends to the daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -44,6 +47,14 @@ pub enum Op {
     UpdateBot {
         bot: BotId,
         agents_md: String,
+    },
+    /// Replace (or, with `None`, reset to the client default) a wot's avatar face.
+    /// Stored outside the wot's workspace; values are clamped, unset fields keep the
+    /// client default. Replies `Ack`.
+    SetBotAppearance {
+        bot: BotId,
+        #[serde(default)]
+        appearance: Option<BotAppearance>,
     },
     /// Delete a wot and everything it owns: persona/workspace directory, sessions, runs, jobs,
     /// private memory and its per-wot MCP config. Refused for the default wot and while the

@@ -35,6 +35,7 @@ use rune::{
     TextStyle, Transition, Tx, Waker, auto_grow, col, color, el, memo, row, text, text_input,
 };
 
+mod face_editor;
 mod icons;
 mod jobs_page;
 mod library;
@@ -285,8 +286,8 @@ struct Bot {
     preview: String,
     status: String,
     is_default: bool,
-    accent: usize,
-    shape: u8,
+    /// The drawn face (saved `appearance`, else derived from the id).
+    look: Look,
     /// Persona text from BotInfo (`agents_md`); empty in the demo seed until
     /// filled by the wot-admin agent's defaults. Used by Persona edit.
     agents_md: String,
@@ -1115,6 +1116,7 @@ struct State {
     jobs: jobs_page::JobsState,
     secrets_admin: secrets_page::SecretsState,
     wot_admin: wot_admin::WotAdminState,
+    face_editor: face_editor::FaceEditorState,
     onboarding: onboarding::OnboardState,
 }
 
@@ -1403,6 +1405,321 @@ fn blob_corners(seed: &str, size: f32) -> [f32; 4] {
     out
 }
 
+/// A wot's drawn face: the desktop mirror of the protocol's `BotAppearance`
+/// (same field names and ranges). Built from the saved `appearance` when the
+/// daemon has one, else derived from the id (`appearance` + `blob_corners`),
+/// so an untouched wot keeps exactly the face it always had.
+#[derive(Clone, Debug, PartialEq)]
+struct Look {
+    /// 0 circle, 1 squircle, 2 blob, 3 sparkle, 4 capsule, 5 diamond,
+    /// 6+ part-built shapes (`shape_parts`).
+    shape: u8,
+    /// Gradient top / bottom, `#rrggbb`.
+    light: String,
+    base: String,
+    /// Blob corner radii as fractions of the face size (TL, TR, BR, BL).
+    corners: [f32; 4],
+    /// Extra tilt in degrees on top of the shape's own.
+    rotation: f32,
+    /// Body size as a fraction of the avatar box.
+    scale: f32,
+    eye_width: f32,
+    eye_height: f32,
+    eye_spacing: f32,
+    /// Eye vertical offset, fraction of the face size.
+    eye_y: f32,
+    /// Eye corner roundness, 0 square – 1 pill.
+    eye_round: f32,
+    /// Resting expression while idle (index into `MOODS`).
+    mood: u8,
+    /// What the face wears (index into `ACCESSORIES`; 0 = none).
+    accessory: u8,
+}
+
+/// Wire names, in the protocol's order (`BotAppearance::MOODS`).
+const MOODS: [&str; 9] = [
+    "neutral",
+    "happy",
+    "sad",
+    "angry",
+    "surprised",
+    "sleepy",
+    "wink",
+    "love",
+    "smug",
+];
+/// Wire names, in the protocol's order (`BotAppearance::ACCESSORIES`).
+const ACCESSORIES: [&str; 8] = [
+    "none",
+    "crown",
+    "halo",
+    "glasses",
+    "bow",
+    "party_hat",
+    "antenna",
+    "flower",
+];
+/// Accessories that sit on top of the head (the default wot's crown
+/// takes that spot, so these are skipped on it).
+const TOP_ACCESSORIES: [u8; 5] = [1, 2, 4, 5, 6];
+
+/// Number of face shapes (the protocol's `BotAppearance::SHAPES`).
+const SHAPE_COUNT: usize = 14;
+
+/// One rounded-rect piece of a part-built shape, in face units (0–1):
+/// centre, size, corner radii (TL, TR, BR, BL) and its own rotation.
+#[derive(Clone, Copy)]
+struct Part {
+    cx: f32,
+    cy: f32,
+    w: f32,
+    h: f32,
+    r: [f32; 4],
+    rot: f32,
+}
+
+const fn part(cx: f32, cy: f32, w: f32, h: f32, r: [f32; 4], rot: f32) -> Part {
+    Part {
+        cx,
+        cy,
+        w,
+        h,
+        r,
+        rot,
+    }
+}
+
+const fn disc(cx: f32, cy: f32, d: f32) -> Part {
+    part(cx, cy, d, d, [d / 2.0; 4], 0.0)
+}
+
+const DEG: f32 = std::f32::consts::PI / 180.0;
+
+/// Shapes 6+ as unions of rounded rects (the same list draws the face and
+/// rasterizes the mention-pill image). Empty for the hand-built 0–5.
+fn shape_parts(shape: u8) -> &'static [Part] {
+    static EGG: [Part; 1] = [part(0.5, 0.53, 0.8, 0.94, [0.4, 0.4, 0.34, 0.34], 0.0)];
+    static PEBBLE: [Part; 1] = [part(0.5, 0.55, 1.0, 0.76, [0.42, 0.34, 0.38, 0.3], -0.06)];
+    static HEART: [Part; 3] = [
+        disc(0.32, 0.38, 0.52),
+        disc(0.68, 0.38, 0.52),
+        part(0.5, 0.56, 0.56, 0.56, [0.07; 4], 45.0 * DEG),
+    ];
+    static GHOST: [Part; 4] = [
+        part(0.5, 0.46, 0.84, 0.84, [0.42, 0.42, 0.06, 0.06], 0.0),
+        disc(0.22, 0.86, 0.28),
+        disc(0.5, 0.86, 0.28),
+        disc(0.78, 0.86, 0.28),
+    ];
+    static CLOUD: [Part; 3] = [
+        part(0.5, 0.64, 1.0, 0.54, [0.27; 4], 0.0),
+        disc(0.35, 0.44, 0.5),
+        disc(0.64, 0.4, 0.58),
+    ];
+    static HEXAGON: [Part; 3] = [
+        part(0.5, 0.5, 0.52, 0.9, [0.04; 4], 0.0),
+        part(0.5, 0.5, 0.52, 0.9, [0.04; 4], 60.0 * DEG),
+        part(0.5, 0.5, 0.52, 0.9, [0.04; 4], 120.0 * DEG),
+    ];
+    static CLOVER: [Part; 5] = [
+        disc(0.3, 0.3, 0.54),
+        disc(0.7, 0.3, 0.54),
+        disc(0.3, 0.7, 0.54),
+        disc(0.7, 0.7, 0.54),
+        part(0.5, 0.5, 0.5, 0.5, [0.1; 4], 0.0),
+    ];
+    static BURST: [Part; 3] = [
+        part(0.5, 0.5, 0.72, 0.72, [0.1; 4], 0.0),
+        part(0.5, 0.5, 0.72, 0.72, [0.1; 4], 30.0 * DEG),
+        part(0.5, 0.5, 0.72, 0.72, [0.1; 4], 60.0 * DEG),
+    ];
+    match shape {
+        6 => &EGG,
+        7 => &PEBBLE,
+        8 => &HEART,
+        9 => &GHOST,
+        10 => &CLOUD,
+        11 => &HEXAGON,
+        12 => &CLOVER,
+        13 => &BURST,
+        _ => &[],
+    }
+}
+
+/// `a`→`b` at `t` (0–1) as `#rrggbb`.
+fn lerp_hex(a: &str, b: &str, t: f32) -> String {
+    let p = |h: &str| u32::from_str_radix(h.trim_start_matches('#'), 16).unwrap_or(0);
+    let (a, b) = (p(a), p(b));
+    let ch = |sh: u32| {
+        let (x, y) = (((a >> sh) & 0xff) as f32, ((b >> sh) & 0xff) as f32);
+        (x + (y - x) * t.clamp(0.0, 1.0)).round() as u32
+    };
+    format!("#{:06x}", (ch(16) << 16) | (ch(8) << 8) | ch(0))
+}
+
+/// Field ranges, shared by the wire clamp and the editor's sliders.
+const LOOK_CORNER: (f32, f32) = (0.0, 0.65);
+const LOOK_ROTATION: (f32, f32) = (-45.0, 45.0);
+const LOOK_SCALE: (f32, f32) = (0.55, 1.0);
+const LOOK_EYE: (f32, f32) = (0.4, 2.0);
+const LOOK_EYE_Y: (f32, f32) = (-0.2, 0.2);
+
+/// `#rrggbb` (any case) → lowercase, else `None`.
+fn norm_hex(v: &str) -> Option<String> {
+    let v = v.trim();
+    (v.len() == 7 && v.starts_with('#') && v[1..].chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| v.to_ascii_lowercase())
+}
+
+impl Look {
+    /// The face a wot has when nobody drew one.
+    fn derived(id: &str) -> Self {
+        let (accent, shape) = appearance(id);
+        let (light, base) = ACCENTS[accent % ACCENTS.len()];
+        Self {
+            shape,
+            light: light.into(),
+            base: base.into(),
+            corners: blob_corners(id, 1.0),
+            rotation: 0.0,
+            scale: 1.0,
+            eye_width: 1.0,
+            eye_height: 1.0,
+            eye_spacing: 1.0,
+            eye_y: 0.0,
+            eye_round: 1.0,
+            mood: 0,
+            accessory: 0,
+        }
+    }
+
+    /// `BotInfo.appearance` (null/absent → `derived`); missing or bad
+    /// fields keep the derived value, numbers are clamped.
+    fn from_wire(id: &str, v: &serde_json::Value) -> Self {
+        let mut look = Self::derived(id);
+        if !v.is_object() {
+            return look;
+        }
+        let num = |k: &str| {
+            get(v, k)
+                .as_f64()
+                .map(|x| x as f32)
+                .filter(|x| x.is_finite())
+        };
+        if let Some(shape) = get(v, "shape").as_u64() {
+            look.shape = shape.min(SHAPE_COUNT as u64 - 1) as u8;
+        }
+        if let Some(h) = get(v, "light").as_str().and_then(norm_hex) {
+            look.light = h;
+        }
+        if let Some(h) = get(v, "base").as_str().and_then(norm_hex) {
+            look.base = h;
+        }
+        if let Some(arr) = get(v, "corners").as_array() {
+            for (slot, x) in look.corners.iter_mut().zip(arr) {
+                if let Some(x) = x.as_f64().filter(|x| x.is_finite()) {
+                    *slot = x as f32;
+                }
+            }
+        }
+        let fields: [(&str, &mut f32); 7] = [
+            ("rotation", &mut look.rotation),
+            ("scale", &mut look.scale),
+            ("eye_width", &mut look.eye_width),
+            ("eye_height", &mut look.eye_height),
+            ("eye_spacing", &mut look.eye_spacing),
+            ("eye_y", &mut look.eye_y),
+            ("eye_round", &mut look.eye_round),
+        ];
+        for (k, slot) in fields {
+            if let Some(x) = num(k) {
+                *slot = x;
+            }
+        }
+        let named = |k: &str, names: &[&str]| {
+            get(v, k)
+                .as_str()
+                .and_then(|m| names.iter().position(|n| *n == m))
+                .map(|i| i as u8)
+        };
+        if let Some(i) = named("mood", &MOODS) {
+            look.mood = i;
+        }
+        if let Some(i) = named("accessory", &ACCESSORIES) {
+            look.accessory = i;
+        }
+        look.clamped()
+    }
+
+    fn clamped(mut self) -> Self {
+        let cl = |v: f32, (lo, hi): (f32, f32)| v.clamp(lo, hi);
+        self.shape = self.shape.min(SHAPE_COUNT as u8 - 1);
+        for c in &mut self.corners {
+            *c = cl(*c, LOOK_CORNER);
+        }
+        self.rotation = cl(self.rotation, LOOK_ROTATION);
+        self.scale = cl(self.scale, LOOK_SCALE);
+        self.eye_width = cl(self.eye_width, LOOK_EYE);
+        self.eye_height = cl(self.eye_height, LOOK_EYE);
+        self.eye_spacing = cl(self.eye_spacing, LOOK_EYE);
+        self.eye_y = cl(self.eye_y, LOOK_EYE_Y);
+        self.eye_round = cl(self.eye_round, (0.0, 1.0));
+        self.mood = self.mood.min(MOODS.len() as u8 - 1);
+        self.accessory = self.accessory.min(ACCESSORIES.len() as u8 - 1);
+        self
+    }
+
+    /// Wire form for `set_bot_appearance`.
+    fn to_wire(&self) -> serde_json::Value {
+        serde_json::json!({
+            "shape": self.shape,
+            "light": self.light,
+            "base": self.base,
+            "corners": self.corners,
+            "rotation": self.rotation,
+            "scale": self.scale,
+            "eye_width": self.eye_width,
+            "eye_height": self.eye_height,
+            "eye_spacing": self.eye_spacing,
+            "eye_y": self.eye_y,
+            "eye_round": self.eye_round,
+            "mood": MOODS[self.mood as usize % MOODS.len()],
+            "accessory": ACCESSORIES[self.accessory as usize % ACCESSORIES.len()],
+        })
+    }
+
+    /// Stable fingerprint for memo versions and the raster cache.
+    fn hash(&self) -> u64 {
+        let mut h = fnv_mix(0xcbf2_9ce4_8422_2325, self.shape as u64);
+        h = fnv_mix(h, ((self.mood as u64) << 8) | self.accessory as u64);
+        h = fnv_str(h, &self.light);
+        h = fnv_str(h, &self.base);
+        for v in self.corners.iter().chain([
+            &self.rotation,
+            &self.scale,
+            &self.eye_width,
+            &self.eye_height,
+            &self.eye_spacing,
+            &self.eye_y,
+            &self.eye_round,
+        ]) {
+            h = fnv_mix(h, v.to_bits() as u64);
+        }
+        h
+    }
+
+    /// Eye geometry in face-unit fractions: (width, height, spread, centre y).
+    fn eye_geom(&self) -> (f32, f32, f32, f32) {
+        let narrow = matches!(self.shape, 3 | 4);
+        (
+            if narrow { 0.075 } else { 0.092 } * self.eye_width,
+            if narrow { 0.20 } else { 0.23 } * self.eye_height,
+            if narrow { 0.075 } else { 0.10 } * self.eye_spacing,
+            0.49 + self.eye_y,
+        )
+    }
+}
+
 /// Transcript top fade width in points (scroll edge mask under the header).
 const TRANSCRIPT_TOP_FADE: f32 = 72.0;
 
@@ -1468,7 +1785,8 @@ fn avatar(bot: &Bot, size: f32, idx: usize, running: bool) -> El {
 /// face mounts the one-shot settle burst for that finished run
 /// (`avatar_settle`, keyed by the generation so each run replays once).
 fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, settle: u32) -> El {
-    let (light, base) = ACCENTS[bot.accent % ACCENTS.len()];
+    let look = &bot.look;
+    let (light, base) = (look.light.as_str(), look.base.as_str());
     let animate = avatar_animated(size, running, expr);
     let breathe =
         LoopSpec::scale(3.2 + (idx % 3) as f64 * 0.4, idx as f64 * 0.37, 0.99, 1.015).fps(30.0);
@@ -1479,84 +1797,112 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
         blink_anim(blink_delay)
     };
     let grad = |e: El| e.gradient(c(light), c(base));
-    let shape_el = match bot.shape {
+    // The body draws at `fs` inside the `size` box, centred (offset `o`).
+    let fs = size * look.scale;
+    let o = (size - fs) / 2.0;
+    let tilt = look.rotation.to_radians();
+    let shape_el = match look.shape {
         0 => grad(
             el().key("face")
-                .absolute(0.0, 0.0)
-                .size(size, size)
-                .radius(size / 2.0),
+                .absolute(o, o)
+                .size(fs, fs)
+                .radius(fs / 2.0)
+                .rotate(tilt),
         ),
         1 => grad(
             el().key("face")
-                .absolute(0.0, 0.0)
-                .size(size, size)
-                .radius(size * 0.26)
-                .rotate(-0.21),
+                .absolute(o, o)
+                .size(fs, fs)
+                .radius(fs * 0.26)
+                .rotate(-0.21 + tilt),
         ),
         3 => {
             // Sparkle: a rotated square over an upright one (starburst blob).
-            let big = size * 0.68;
-            let small = size * 0.52;
+            let big = fs * 0.68;
+            let small = fs * 0.52;
             grad(
                 el().key("face")
-                    .absolute((size - big) / 2.0, (size - big) / 2.0)
+                    .absolute(o + (fs - big) / 2.0, o + (fs - big) / 2.0)
                     .size(big, big)
-                    .radius(size * 0.12)
-                    .rotate(std::f32::consts::FRAC_PI_4),
+                    .radius(fs * 0.12)
+                    .rotate(std::f32::consts::FRAC_PI_4 + tilt),
             )
             .child(
                 el().key("face-core")
                     .absolute(
-                        (size - small) / 2.0 - (size - big) / 2.0,
-                        (size - small) / 2.0 - (size - big) / 2.0,
+                        (fs - small) / 2.0 - (fs - big) / 2.0,
+                        (fs - small) / 2.0 - (fs - big) / 2.0,
                     )
                     .size(small, small)
-                    .radius(size * 0.14)
+                    .radius(fs * 0.14)
                     .fill(c(base)),
             )
         }
         4 => {
-            let w = size * 0.38;
-            let h = size * 0.78;
+            let w = fs * 0.38;
+            let h = fs * 0.78;
             grad(
                 el().key("face")
-                    .absolute((size - w) / 2.0, (size - h) / 2.0)
+                    .absolute(o + (fs - w) / 2.0, o + (fs - h) / 2.0)
                     .size(w, h)
                     .radius(w / 2.0)
-                    .rotate(-0.10),
+                    .rotate(-0.10 + tilt),
             )
         }
         5 => {
-            let s = size * 0.62;
+            let d = fs * 0.62;
             grad(
                 el().key("face")
-                    .absolute((size - s) / 2.0, (size - s) / 2.0)
-                    .size(s, s)
-                    .radius(size * 0.08)
-                    .rotate(std::f32::consts::FRAC_PI_4),
+                    .absolute(o + (fs - d) / 2.0, o + (fs - d) / 2.0)
+                    .size(d, d)
+                    .radius(fs * 0.08)
+                    .rotate(std::f32::consts::FRAC_PI_4 + tilt),
             )
+        }
+        n if !shape_parts(n).is_empty() => {
+            // One group tilts as a whole; each part takes the slice of
+            // the gradient it covers, so the parts read as one body.
+            let mut group = el().key("face").absolute(o, o).size(fs, fs).rotate(tilt);
+            for (i, p) in shape_parts(n).iter().enumerate() {
+                let (y0, y1) = (p.cy - p.h / 2.0, p.cy + p.h / 2.0);
+                group = group.child(
+                    el().key(format!("face-part-{i}"))
+                        .absolute((p.cx - p.w / 2.0) * fs, y0 * fs)
+                        .size(p.w * fs, p.h * fs)
+                        .corners(p.r.map(|r| r * fs))
+                        .rotate(p.rot)
+                        .gradient(c(&lerp_hex(light, base, y0)), c(&lerp_hex(light, base, y1))),
+                );
+            }
+            group
         }
         _ => grad(
             el().key("face")
-                .absolute(0.0, 0.0)
-                .size(size, size)
-                .corners(blob_corners(&bot.id, size))
-                .rotate(0.05),
+                .absolute(o, o)
+                .size(fs, fs)
+                .corners(look.corners.map(|f| f * fs))
+                .rotate(0.05 + tilt),
         ),
     };
-    let narrow = matches!(bot.shape, 3 | 4);
-    let eye_w = size * if narrow { 0.075 } else { 0.092 };
-    let eye_h = size * if narrow { 0.20 } else { 0.23 };
-    let cy = size * 0.49;
-    let spread = size * if narrow { 0.075 } else { 0.10 };
+    let (ew, eh, sp, ey) = look.eye_geom();
+    let eye_w = fs * ew;
+    let eye_h = fs * eh;
+    let eye_r = eye_w.min(eye_h) / 2.0 * look.eye_round;
+    let cy = o + fs * ey;
+    let spread = fs * sp;
     let cx = size * 0.5;
+    let resting = expr == Expr::Idle && !running;
     let eye = |i: usize, ex: f32| {
-        let (sx, sy, ox, oy) = eye_pose(expr, running, i, size / 28.0);
+        let (sx, sy, ox, oy) = if resting {
+            mood_eye_pose(look.mood, i, fs / 28.0)
+        } else {
+            eye_pose(expr, running, i, fs / 28.0)
+        };
         let mut eye = el()
             .key(format!("eye/{}/{i}", bot.id))
             .absolute(ex - eye_w / 2.0, cy - eye_h / 2.0)
             .size(eye_w, eye_h)
-            .radius(eye_w / 2.0)
+            .radius(eye_r)
             .fill(c(FACE_INK))
             .scale_xy(sx, sy)
             .offset(ox, oy)
@@ -1588,6 +1934,21 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
         face = face.child(halo);
     }
     let mut face = face.child(shape_el).child(eyes);
+    if resting && fs >= 18.0 {
+        for part in mood_features(
+            look.mood,
+            &bot.id,
+            size,
+            fs,
+            (cx, cy),
+            (eye_w, eye_h, spread),
+        ) {
+            face = face.child(part);
+        }
+    }
+    for part in face_accessories(bot, size, fs, (cx, cy), (eye_w, eye_h, spread)) {
+        face = face.child(part);
+    }
     if expr == Expr::Idle && settle > 0 {
         face = face.child(avatar_settle(&bot.id, settle, size, light));
     }
@@ -1595,6 +1956,359 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
         face = face.child(prop);
     }
     face
+}
+
+// --- Moods and accessories: the face's resting look --------------------
+
+/// Gold for the default wot's crown and the halo.
+const GOLD_LIGHT: &str = "#ffe07a";
+const GOLD_BASE: &str = "#f5a524";
+
+/// Resting eye pose per mood (same tuple as `eye_pose`: scale x/y,
+/// offset x/y), `k` = face size / 28.
+fn mood_eye_pose(mood: u8, i: usize, k: f32) -> (f32, f32, f32, f32) {
+    match MOODS.get(mood as usize).copied().unwrap_or("neutral") {
+        // Smiling eyes: squeezed up into crescents.
+        "happy" | "love" => (1.1, 0.5, 0.0, -0.8 * k),
+        "sad" => (0.95, 0.8, 0.0, 1.2 * k),
+        "angry" => (1.05, 0.7, 0.0, 0.6 * k),
+        "surprised" => (1.2, 1.2, 0.0, -0.4 * k),
+        "sleepy" => (1.15, 0.16, 0.0, 1.2 * k),
+        "wink" if i == 1 => (1.2, 0.16, 0.0, 0.6 * k),
+        "smug" => (1.1, 0.5, 0.6 * k, 1.0 * k),
+        _ => (1.0, 1.0, 0.0, 0.0),
+    }
+}
+
+/// Brows, mouth, blush and the sleepy "z" for a resting mood. All ink is
+/// `FACE_INK`; only blush adds a soft pink.
+fn mood_features(
+    mood: u8,
+    id: &str,
+    size: f32,
+    fs: f32,
+    (cx, cy): (f32, f32),
+    (eye_w, eye_h, spread): (f32, f32, f32),
+) -> Vec<El> {
+    let u = fs / 28.0;
+    let ink = c(FACE_INK);
+    let mood = MOODS.get(mood as usize).copied().unwrap_or("neutral");
+    let mouth_y = cy + eye_h / 2.0 + 2.6 * u;
+    let key = |part: &str| format!("mood/{id}/{}/{part}", size as i32);
+    let mut out = Vec::new();
+    // A half-disc mouth: open smile (round bottom) or frown (round top).
+    let half_disc = |w: f32, h: f32, smile: bool| {
+        let corners = if smile {
+            [0.0, 0.0, h, h]
+        } else {
+            [h, h, 0.0, 0.0]
+        };
+        el().key(key("mouth"))
+            .absolute(cx - w / 2.0, mouth_y)
+            .size(w, h)
+            .corners(corners)
+            .fill(ink)
+    };
+    let pill = |part: &str, x: f32, y: f32, w: f32, h: f32, rot: f32| {
+        el().key(key(part))
+            .absolute(x - w / 2.0, y - h / 2.0)
+            .size(w, h)
+            .radius(h.min(w) / 2.0)
+            .rotate(rot)
+            .fill(ink)
+    };
+    let brows = |out: &mut Vec<El>, tilt: f32| {
+        let bw = (eye_w * 2.4).max(3.0 * u);
+        let bh = (1.3 * u).max(1.0);
+        let by = cy - eye_h / 2.0 - 2.2 * u;
+        out.push(pill("brow-l", cx - spread, by, bw, bh, tilt));
+        out.push(pill("brow-r", cx + spread, by, bw, bh, -tilt));
+    };
+    let blush = |out: &mut Vec<El>| {
+        let (bw, bh) = (4.2 * u, 2.2 * u);
+        for (i, sx) in [-1.0f32, 1.0].into_iter().enumerate() {
+            out.push(
+                el().key(key(&format!("blush-{i}")))
+                    .absolute(cx + sx * (spread + 3.4 * u) - bw / 2.0, cy + eye_h * 0.35)
+                    .size(bw, bh)
+                    .radius(bh / 2.0)
+                    .fill(c("#ff7aa880")),
+            );
+        }
+    };
+    match mood {
+        "happy" => {
+            out.push(half_disc(6.0 * u, 3.0 * u, true));
+            blush(&mut out);
+        }
+        "love" => {
+            out.push(half_disc(5.0 * u, 2.6 * u, true));
+            blush(&mut out);
+        }
+        "sad" => {
+            brows(&mut out, -0.35);
+            out.push(half_disc(5.0 * u, 2.2 * u, false));
+        }
+        "angry" => {
+            brows(&mut out, 0.45);
+            out.push(pill("mouth", cx, mouth_y + 1.0 * u, 5.0 * u, 1.4 * u, 0.0));
+        }
+        "surprised" => {
+            let d = 3.2 * u;
+            out.push(
+                el().key(key("mouth"))
+                    .absolute(cx - d / 2.0, mouth_y)
+                    .size(d, d * 1.15)
+                    .radius(d / 2.0)
+                    .fill(ink),
+            );
+        }
+        "sleepy" => {
+            out.push(pill("mouth", cx, mouth_y + 1.0 * u, 3.2 * u, 1.3 * u, 0.0));
+            out.push(
+                text("z".to_string())
+                    .key(key("z"))
+                    .absolute(cx + spread + 4.0 * u, cy - eye_h - 6.0 * u)
+                    .font(body(7.0 * u, 800.0))
+                    .color(c(TEXT2)),
+            );
+        }
+        "wink" => {
+            out.push(half_disc(4.6 * u, 2.2 * u, true));
+        }
+        "smug" => {
+            out.push(pill(
+                "mouth",
+                cx + 1.6 * u,
+                mouth_y + 0.8 * u,
+                5.0 * u,
+                1.4 * u,
+                -0.3,
+            ));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// What the face wears: the default wot's crown, then its own accessory
+/// (a top-of-head accessory gives way to the crown).
+fn face_accessories(
+    bot: &Bot,
+    size: f32,
+    fs: f32,
+    (cx, cy): (f32, f32),
+    (eye_w, eye_h, spread): (f32, f32, f32),
+) -> Vec<El> {
+    let look = &bot.look;
+    let o = (size - fs) / 2.0;
+    let u = fs / 28.0;
+    let key = |part: &str| format!("acc/{}/{}/{part}", bot.id, size as i32);
+    let gold = |e: El| e.gradient(c(GOLD_LIGHT), c(GOLD_BASE));
+    let mut out = Vec::new();
+    let mut kind = look.accessory;
+    if bot.is_default {
+        kind = if TOP_ACCESSORIES.contains(&kind) {
+            1
+        } else {
+            kind
+        };
+        if kind != 1 {
+            out.extend(accessory_parts(
+                1,
+                &key,
+                &gold,
+                &bot.look,
+                (o, fs, u, cx, cy),
+                (eye_w, eye_h, spread),
+            ));
+        }
+    }
+    out.extend(accessory_parts(
+        kind,
+        &key,
+        &gold,
+        look,
+        (o, fs, u, cx, cy),
+        (eye_w, eye_h, spread),
+    ));
+    out
+}
+
+#[allow(clippy::too_many_lines)]
+fn accessory_parts(
+    kind: u8,
+    key: &dyn Fn(&str) -> String,
+    gold: &dyn Fn(El) -> El,
+    look: &Look,
+    (o, fs, u, cx, cy): (f32, f32, f32, f32, f32),
+    (eye_w, eye_h, spread): (f32, f32, f32),
+) -> Vec<El> {
+    let ink = c(FACE_INK);
+    let mut out = Vec::new();
+    match ACCESSORIES.get(kind as usize).copied().unwrap_or("none") {
+        "crown" => {
+            let cw = fs * 0.52;
+            let band_h = fs * 0.11;
+            let d = fs * 0.17;
+            let bottom = o + fs * 0.07;
+            let band_top = bottom - band_h;
+            for (i, (x, lift)) in [
+                (cx - cw / 2.0 + d * 0.5, 0.0),
+                (cx, d * 0.18),
+                (cx + cw / 2.0 - d * 0.5, 0.0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                out.push(gold(
+                    el().key(key(&format!("crown-pt-{i}")))
+                        .absolute(x - d / 2.0, band_top - d / 2.0 - lift)
+                        .size(d, d)
+                        .radius(d * 0.15)
+                        .rotate(std::f32::consts::FRAC_PI_4),
+                ));
+            }
+            out.push(gold(
+                el().key(key("crown-band"))
+                    .absolute(cx - cw / 2.0, band_top)
+                    .size(cw, band_h)
+                    .radius(band_h * 0.3),
+            ));
+            let j = (fs * 0.07).max(1.5);
+            out.push(
+                el().key(key("crown-jewel"))
+                    .absolute(cx - j / 2.0, band_top + (band_h - j) / 2.0)
+                    .size(j, j)
+                    .radius(j / 2.0)
+                    .fill(c("#e5484d")),
+            );
+        }
+        "halo" => {
+            let (w, h) = (fs * 0.62, fs * 0.17);
+            out.push(
+                el().key(key("halo"))
+                    .absolute(cx - w / 2.0, o - h * 0.9)
+                    .size(w, h)
+                    .radius(h / 2.0)
+                    .border((1.6 * u).max(1.0), c(GOLD_LIGHT)),
+            );
+        }
+        "glasses" => {
+            let d = (eye_h * 1.25).max(eye_w * 3.4);
+            let bw = (1.3 * u).max(1.0);
+            for (i, sx) in [-1.0f32, 1.0].into_iter().enumerate() {
+                out.push(
+                    el().key(key(&format!("lens-{i}")))
+                        .absolute(cx + sx * spread - d / 2.0, cy - d / 2.0)
+                        .size(d, d)
+                        .radius(d / 2.0)
+                        .fill(c("#ffffff22"))
+                        .border(bw, ink),
+                );
+            }
+            let gap = (2.0 * spread - d).max(0.0);
+            if gap > 0.0 {
+                out.push(
+                    el().key(key("bridge"))
+                        .absolute(cx - gap / 2.0, cy - d * 0.18)
+                        .size(gap, bw)
+                        .fill(ink),
+                );
+            }
+        }
+        "bow" => {
+            let w = fs * 0.17;
+            let (bx, by) = (cx + fs * 0.24, o + fs * 0.1);
+            for (i, (sx, rot)) in [(-1.0f32, 0.5f32), (1.0, -0.5)].into_iter().enumerate() {
+                out.push(
+                    el().key(key(&format!("bow-{i}")))
+                        .absolute(bx + sx * w * 0.55 - w / 2.0, by - w * 0.4)
+                        .size(w, w * 0.8)
+                        .radius(w * 0.3)
+                        .rotate(rot)
+                        .gradient(c("#ff9ec4"), c("#e2457a")),
+                );
+            }
+            let k = w * 0.45;
+            out.push(
+                el().key(key("bow-knot"))
+                    .absolute(bx - k / 2.0, by - k / 2.0)
+                    .size(k, k)
+                    .radius(k / 2.0)
+                    .fill(c("#c2185b")),
+            );
+        }
+        "party_hat" => {
+            let (w, h) = (fs * 0.26, fs * 0.36);
+            let (hx, top) = (cx + fs * 0.12, o - h * 0.62);
+            out.push(
+                el().key(key("hat"))
+                    .absolute(hx - w / 2.0, top)
+                    .size(w, h)
+                    .corners([w * 0.5, w * 0.5, w * 0.12, w * 0.12])
+                    .rotate(0.3)
+                    .gradient(c("#ff9ec4"), c("#8b5cf6"))
+                    .child(
+                        el().key(key("hat-stripe"))
+                            .absolute(0.0, h * 0.5)
+                            .size(w, (h * 0.12).max(1.0))
+                            .fill(c("#ffffffaa")),
+                    ),
+            );
+            let p = fs * 0.11;
+            out.push(
+                el().key(key("hat-pom"))
+                    .absolute(hx - p / 2.0 + h * 0.15, top - p * 0.6)
+                    .size(p, p)
+                    .radius(p / 2.0)
+                    .fill(c("#fff4d6")),
+            );
+        }
+        "antenna" => {
+            let (w, h) = ((fs * 0.035).max(1.0), fs * 0.2);
+            out.push(
+                el().key(key("antenna-stick"))
+                    .absolute(cx - w / 2.0, o - h + fs * 0.05)
+                    .size(w, h)
+                    .fill(ink),
+            );
+            let b = fs * 0.13;
+            out.push(
+                el().key(key("antenna-ball"))
+                    .absolute(cx - b / 2.0, o - h + fs * 0.05 - b * 0.8)
+                    .size(b, b)
+                    .radius(b / 2.0)
+                    .gradient(c(&look.light), c(&look.base))
+                    .border((0.8 * u).max(0.75), ink),
+            );
+        }
+        "flower" => {
+            let (fx, fy) = (cx - fs * 0.26, o + fs * 0.1);
+            let p = fs * 0.11;
+            let r = fs * 0.075;
+            for i in 0..5 {
+                let a = i as f32 * std::f32::consts::TAU / 5.0 - std::f32::consts::FRAC_PI_2;
+                out.push(
+                    el().key(key(&format!("petal-{i}")))
+                        .absolute(fx + a.cos() * r - p / 2.0, fy + a.sin() * r - p / 2.0)
+                        .size(p, p)
+                        .radius(p / 2.0)
+                        .fill(c("#fff1f7")),
+                );
+            }
+            let m = fs * 0.09;
+            out.push(
+                el().key(key("flower-mid"))
+                    .absolute(fx - m / 2.0, fy - m / 2.0)
+                    .size(m, m)
+                    .radius(m / 2.0)
+                    .fill(c("#ffd166")),
+            );
+        }
+        _ => {}
+    }
+    out
 }
 
 // --- Expressive blob: the face acts out what the wot is doing ----------
@@ -2986,20 +3700,34 @@ fn unit_rrect_contains(u: f32, v: f32, w: f32, h: f32, r: f32, rot: f32) -> bool
 
 /// Whether unit-space point `(u, v)` is inside this bot's blob shape —
 /// the raster mirror of `avatar`'s shape match (blob corners averaged).
-fn avatar_shape_contains(shape: u8, seed: &str, u: f32, v: f32) -> bool {
-    match shape {
-        0 => unit_rrect_contains(u, v, 1.0, 1.0, 0.5, 0.0),
-        1 => unit_rrect_contains(u, v, 1.0, 1.0, 0.26, -0.21),
+fn avatar_shape_contains(look: &Look, u: f32, v: f32) -> bool {
+    // Undo the body scale so the unit shapes below stay the same.
+    let u = (u - 0.5) / look.scale + 0.5;
+    let v = (v - 0.5) / look.scale + 0.5;
+    let t = look.rotation.to_radians();
+    match look.shape {
+        0 => unit_rrect_contains(u, v, 1.0, 1.0, 0.5, t),
+        1 => unit_rrect_contains(u, v, 1.0, 1.0, 0.26, -0.21 + t),
         3 => {
-            unit_rrect_contains(u, v, 0.68, 0.68, 0.12, std::f32::consts::FRAC_PI_4)
-                || unit_rrect_contains(u, v, 0.52, 0.52, 0.14, 0.0)
+            unit_rrect_contains(u, v, 0.68, 0.68, 0.12, std::f32::consts::FRAC_PI_4 + t)
+                || unit_rrect_contains(u, v, 0.52, 0.52, 0.14, t)
         }
-        4 => unit_rrect_contains(u, v, 0.38, 0.78, 0.19, -0.10),
-        5 => unit_rrect_contains(u, v, 0.62, 0.62, 0.08, std::f32::consts::FRAC_PI_4),
+        4 => unit_rrect_contains(u, v, 0.38, 0.78, 0.19, -0.10 + t),
+        5 => unit_rrect_contains(u, v, 0.62, 0.62, 0.08, std::f32::consts::FRAC_PI_4 + t),
+        n if !shape_parts(n).is_empty() => {
+            // Undo the group tilt about the centre, then test each part
+            // (shifted so it sits at the unit centre the helper expects).
+            let (sn, cs) = (-t).sin_cos();
+            let (dx, dy) = (u - 0.5, v - 0.5);
+            let (gu, gv) = (0.5 + dx * cs - dy * sn, 0.5 + dx * sn + dy * cs);
+            shape_parts(n).iter().any(|p| {
+                let r = p.r.iter().sum::<f32>() / 4.0;
+                unit_rrect_contains(gu - p.cx + 0.5, gv - p.cy + 0.5, p.w, p.h, r, p.rot)
+            })
+        }
         _ => {
-            let corners = blob_corners(seed, 1.0);
-            let r = corners.iter().sum::<f32>() / 4.0;
-            unit_rrect_contains(u, v, 1.0, 1.0, r, 0.05)
+            let r = (look.corners.iter().sum::<f32>() / 4.0).min(0.5);
+            unit_rrect_contains(u, v, 1.0, 1.0, r, 0.05 + t)
         }
     }
 }
@@ -3008,12 +3736,12 @@ fn avatar_shape_contains(shape: u8, seed: &str, u: f32, v: f32) -> bool {
 /// (`pill_image`): the drawn `avatar` shape has no raster form, so the
 /// same silhouette/gradient/eyes are painted into RGBA once per bot
 /// and cached (the handle is an Arc, cloning it per frame is free).
-type AvatarPixelCache = HashMap<(String, usize, u8), Pixels>;
+type AvatarPixelCache = HashMap<(String, u64), Pixels>;
 
 fn bot_avatar_pixels(bot: &Bot) -> Pixels {
     use std::sync::OnceLock;
     static CACHE: OnceLock<Mutex<AvatarPixelCache>> = OnceLock::new();
-    let key = (bot.id.clone(), bot.accent, bot.shape);
+    let key = (bot.id.clone(), bot.look.hash());
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(p) = guard.get(&key) {
@@ -3036,18 +3764,21 @@ fn raster_bot_avatar(bot: &Bot) -> Pixels {
             (v & 0xff) as f32 / 255.0,
         )
     };
-    let (light, base) = ACCENTS[bot.accent % ACCENTS.len()];
-    let (lr, lg, lb) = rgb(light);
-    let (br, bgc, bb) = rgb(base);
+    let look = &bot.look;
+    let (lr, lg, lb) = rgb(&look.light);
+    let (br, bgc, bb) = rgb(&look.base);
     let (er, eg, eb) = rgb("#101014");
-    let narrow = matches!(bot.shape, 3 | 4);
-    let eye_w = if narrow { 0.075 } else { 0.092 };
-    let eye_h = if narrow { 0.20 } else { 0.23 };
-    let spread = if narrow { 0.075 } else { 0.10 };
+    let (ew, eh, sp, ey) = look.eye_geom();
+    let (eye_w, eye_h, spread, eye_cy) = (
+        ew * look.scale,
+        eh * look.scale,
+        sp * look.scale,
+        0.5 + (ey - 0.5) * look.scale,
+    );
     let in_eye = |u: f32, v: f32| {
         [0.5 - spread, 0.5 + spread]
             .iter()
-            .any(|&ex| (u - ex).abs() <= eye_w / 2.0 && (v - 0.49).abs() <= eye_h / 2.0)
+            .any(|&ex| (u - ex).abs() <= eye_w / 2.0 && (v - eye_cy).abs() <= eye_h / 2.0)
     };
     let mut rgba = vec![0u8; (N * N * 4) as usize];
     for y in 0..N {
@@ -3057,19 +3788,18 @@ fn raster_bot_avatar(bot: &Bot) -> Pixels {
                 for sx in 0..2 {
                     let u = (x as f32 + 0.25 + sx as f32 * 0.5) / N as f32;
                     let v = (y as f32 + 0.25 + sy as f32 * 0.5) / N as f32;
-                    let (r, g, b, a) =
-                        if in_eye(u, v) && avatar_shape_contains(bot.shape, &bot.id, u, v) {
-                            (er, eg, eb, 1.0)
-                        } else if avatar_shape_contains(bot.shape, &bot.id, u, v) {
-                            (
-                                lr + (br - lr) * v,
-                                lg + (bgc - lg) * v,
-                                lb + (bb - lb) * v,
-                                1.0,
-                            )
-                        } else {
-                            (0.0, 0.0, 0.0, 0.0)
-                        };
+                    let (r, g, b, a) = if in_eye(u, v) && avatar_shape_contains(look, u, v) {
+                        (er, eg, eb, 1.0)
+                    } else if avatar_shape_contains(look, u, v) {
+                        (
+                            lr + (br - lr) * v,
+                            lg + (bgc - lg) * v,
+                            lb + (bb - lb) * v,
+                            1.0,
+                        )
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0)
+                    };
                     sr += r * a;
                     sg += g * a;
                     sb += b * a;
@@ -3091,20 +3821,16 @@ fn raster_bot_avatar(bot: &Bot) -> Pixels {
 // ---------------------------------------------------------------- demo seed
 
 fn demo_state() -> State {
-    let mk_bot = |id: &str, preview: &str, is_default: bool| {
-        let (accent, shape) = appearance(id);
-        Bot {
-            id: id.into(),
-            preview: preview.into(),
-            status: "idle".into(),
-            is_default,
-            accent,
-            shape,
-            agents_md: format!(
-                "# {id}\n\nA dependable teammate. Keep replies clear, direct, and check your work before sharing it."
-            ),
-            model_role_default: String::new(),
-        }
+    let mk_bot = |id: &str, preview: &str, is_default: bool| Bot {
+        id: id.into(),
+        preview: preview.into(),
+        status: "idle".into(),
+        is_default,
+        look: Look::derived(id),
+        agents_md: format!(
+            "# {id}\n\nA dependable teammate. Keep replies clear, direct, and check your work before sharing it."
+        ),
+        model_role_default: String::new(),
     };
     let bots = vec![
         mk_bot(
@@ -3295,6 +4021,7 @@ fn demo_state() -> State {
         jobs: jobs_page::JobsState::default(),
         secrets_admin: secrets_page::SecretsState::default(),
         wot_admin: wot_admin::WotAdminState::default(),
+        face_editor: face_editor::FaceEditorState::default(),
         onboarding: onboarding::OnboardState::default(),
     };
     // Perf-UI1: seed the per-item scans + fold indexes for the demo
@@ -3677,7 +4404,7 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
         .iter()
         .map(|b| {
             let id = get_str(b, "id");
-            let (accent, shape) = appearance(&id);
+            let look = Look::from_wire(&id, get(b, "appearance"));
             // Iteration lookup (F6): rosters are small (a handful of
             // wots), so this avoids cloning the whole old roster into
             // a HashMap on every relist.
@@ -3689,8 +4416,7 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
                     .unwrap_or_else(|| "idle".into()),
                 is_default: get(b, "is_default").as_bool().unwrap_or(false),
                 id,
-                accent,
-                shape,
+                look,
                 agents_md: get_str(b, "agents_md"),
                 model_role_default: {
                     let role = get_str(b, "model_role_default");
@@ -4723,14 +5449,12 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.session_models.clear();
     s.pending_chat_models = None;
     s.demo_reply = None;
-    let (accent, shape) = appearance("default");
     s.bots = vec![Bot {
         id: "default".to_string(),
         preview: String::new(),
         status: "idle".to_string(),
         is_default: true,
-        accent,
-        shape,
+        look: Look::derived("default"),
         agents_md: String::new(),
         model_role_default: String::new(),
     }];
@@ -4745,6 +5469,7 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.jobs = jobs_page::JobsState::default();
     s.secrets_admin = secrets_page::SecretsState::default();
     s.wot_admin = wot_admin::WotAdminState::default();
+    s.face_editor = face_editor::FaceEditorState::default();
     s.sub_strip_fetch_session = None;
     s.sub_strip_seen_session = None;
     s.sub_strip_delegate_call = None;
@@ -5289,6 +6014,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if s.page == Page::Settings {
         wots_page::sync(s);
     }
+    face_editor::sync_hex(s);
     if flush_expired_chat_deletes(s, t) {
         changed = true;
     }
@@ -7851,9 +8577,9 @@ fn status_dot(status: &str) -> El {
 
 /// Current bot's light accent end for a session's tool steps (falls
 /// back to neutral muted when the bot is unknown — never ACCENTS[0]).
-fn session_accent_hex(s: &State, ses: &Session) -> &'static str {
+fn session_accent_hex<'a>(s: &'a State, ses: &Session) -> &'a str {
     s.bot(&ses.bot)
-        .map(|bot| ACCENTS[bot.accent % ACCENTS.len()].0)
+        .map(|bot| bot.look.light.as_str())
         .unwrap_or(TEXT3)
 }
 
@@ -8422,8 +9148,7 @@ fn latest_avatar_memo_version(
     match bot {
         Some(b) => {
             h = fnv_str(h, &b.id);
-            h = fnv_mix(h, b.accent as u64);
-            h = fnv_mix(h, b.shape as u64);
+            h = fnv_mix(h, b.look.hash());
         }
         None => h = fnv_mix(h, u64::MAX),
     }
@@ -9360,7 +10085,7 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         row_el = row_el.fill(c(SURFACE2));
     }
     let dot_fill = match bot.status.as_str() {
-        "running" => c(ACCENTS[bot.accent % ACCENTS.len()].0),
+        "running" => c(bot.look.light.as_str()),
         "awaiting_approval" => c(AMBER),
         "paused" => c(RED),
         _ => c(BORDER3),
@@ -9384,7 +10109,7 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
             )
         }
     };
-    let accent_hex = ACCENTS[bot.accent % ACCENTS.len()].0;
+    let accent_hex = bot.look.light.as_str();
     // The wrapper always mounts so the face keeps one node path (and its
     // blink/breathe loop phase) when the row turns active or idle; only
     // the active breathe loop toggles on it.
@@ -9554,13 +10279,14 @@ where
 /// the menu and acts: pages navigate, Persona opens the existing
 /// wot-admin modal flow.
 fn overflow_menu(persona_bot: &str) -> El {
-    let items: [(&str, NavIcon, Option<Page>); 7] = [
+    let items: [(&str, NavIcon, Option<Page>); 8] = [
         ("Memory", NavIcon::Memory, Some(Page::Memory)),
         ("Skills", NavIcon::Skills, Some(Page::Skills)),
         ("MCP", NavIcon::Mcp, Some(Page::Mcp)),
         ("Jobs", NavIcon::Jobs, Some(Page::Jobs)),
         ("Secrets", NavIcon::Secrets, Some(Page::Secrets)),
         ("Persona", NavIcon::Persona, None),
+        ("Face", NavIcon::Persona, None),
         ("Settings", NavIcon::Gear, Some(Page::Settings)),
     ];
     let mut menu = col()
@@ -9579,6 +10305,7 @@ fn overflow_menu(persona_bot: &str) -> El {
             menu = menu.child(hairline_el(&format!("header-menu-div-{i}"), BORDER));
         }
         let page = *page;
+        let is_face = *label == "Face";
         let persona_bot = persona_bot.to_string();
         menu = menu.child(
             el().key(format!("header-menu-{label}"))
@@ -9597,6 +10324,7 @@ fn overflow_menu(persona_bot: &str) -> El {
                     st.expanded.remove(HEADER_MENU_KEY);
                     match page {
                         Some(p) => st.page = p,
+                        None if is_face => face_editor::open(st, &persona_bot),
                         None => wot_admin::open_edit(st, &persona_bot),
                     }
                 })
@@ -11293,7 +12021,7 @@ fn subagent_strip(s: &State) -> Option<El> {
     }
     let accent_hex = s
         .bot(&ses.bot)
-        .map(|b| ACCENTS[b.accent % ACCENTS.len()].0)
+        .map(|b| b.look.light.as_str())
         .unwrap_or(TEXT3);
     let mut col_el = col()
         .key("subagent-strip")
@@ -13742,7 +14470,7 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
     if chat.status == "running" {
         let hex = s
             .bot(&chat.bot)
-            .map(|b| ACCENTS[b.accent % ACCENTS.len()].0)
+            .map(|b| b.look.light.as_str())
             .unwrap_or(TEXT);
         r = r.child(
             row()
@@ -14130,7 +14858,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .map(|b| prettify(&b.id))
         .unwrap_or_else(|| prettify(&bot_id));
     let accent_hex = bot
-        .map(|b| ACCENTS[b.accent % ACCENTS.len()].0)
+        .map(|b| b.look.light.as_str())
         // No bot in context: neutral muted, never the global teal ACCENTS[0].
         .unwrap_or(TEXT3);
     let ses = s.cur();
@@ -14848,9 +15576,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     }
     // Send colour (M-B4): the display wot's light accent inside its own
     // chat/draft; neutral TEXT when no wot is in context.
-    let send_fill = bot
-        .map(|b| c(ACCENTS[b.accent % ACCENTS.len()].0))
-        .unwrap_or(c(TEXT));
+    let send_fill = bot.map(|b| c(b.look.light.as_str())).unwrap_or(c(TEXT));
     slot = match slot_kind {
         SlotKind::Send if has_text => slot
             .fill(send_fill)
@@ -15132,7 +15858,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             )
             .child(jobs_page::rail_panel(s));
     }
-    let modal = if s.wot_admin.open {
+    let modal = if s.face_editor.open {
+        Some(face_editor::modal_view(s))
+    } else if s.wot_admin.open {
         Some(wot_admin::modal_view(s))
     } else if s.page == Page::Mcp && (s.mcp.show_form || s.mcp.editing.is_some()) {
         Some(mcp_page::modal_view(s))
@@ -15575,6 +16303,8 @@ fn main() {
             ("persona", |s: &mut State| {
                 wot_admin::open_edit(s, "launch-bot")
             }),
+            ("face-editor", face_editor::snap_scene),
+            ("face-gallery", face_editor::gallery_scene),
             // Header overflow menu open over the launch transcript
             // (docs/built8/overflow-popup.png): pinned popup proof.
             ("overflow-popup", |s: &mut State| {

@@ -133,6 +133,15 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   wot's next turn) and `delete` (attended only); `delete` always shows a card naming the wot, never session-approvable,
   never skipped by `yolo`/guardian (`agent.rs::always_ask`). Other wots' frozen prompt says to ask
   the default wot instead.
+- **Wot faces** (`protocol BotAppearance`, `daemon/src/bots.rs`, `apps/desktop/src/face_editor.rs`): the avatar
+  blob is per-wot data at `<data>/appearance/<wot>.json` (outside the workspace; removed with the wot / wipe).
+  Every field optional — unset = the client's name-derived face — clamped by `BotAppearance::sanitized`:
+  shape (14: circle…diamond hand-built, egg…burst part-built via desktop `shape_parts`), light/base gradient,
+  blob corners, tilt, size, eye width/height/spacing/y/roundness, resting `mood`, `accessory`. `BotInfo.appearance`;
+  `Op::SetBotAppearance{bot, appearance|null}`. Wots change faces with `wots` action `face` (partial patch merged,
+  `reset`): own face always, any wot's for the default wot (re-checked in the daemon). The default wot always
+  wears a crown (client-drawn, not stored). Desktop editor: `face_editor::open(st, wot)` (Settings > Wots page header,
+  chat overflow "Face"); snap scenes `face-editor`, `face-gallery`.
 - **Quick chats** (`sessions.kind = "chat"`): app opens a draft chat with the *default wot*
   (`Settings.default_bot`, else built-in `default`; `BotInfo.is_default`; `Op::SetDefaultBot`,
   `wot default-bot`). Nothing exists until the first message: `Op::StartChat{bot?, text,
