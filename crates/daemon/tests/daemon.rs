@@ -2866,7 +2866,7 @@ async fn long_sessions_compact_themselves_save_memories_first_and_support_manual
     ));
     let settings = Settings {
         compaction: Some(wot_core::settings::CompactionSettings {
-            window: Some(6_000),
+            window: Some(6_300),
             method: Some("summary".into()),
             summary_model: Some("cheap".into()),
             precompact: Some(false), // keep the script order deterministic

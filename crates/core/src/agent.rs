@@ -51,6 +51,12 @@ read it; the edit response gives fresh anchors for the changed region, so you ra
 A result of \"denied by the user\" or \"blocked by the guardian: …\" means refused: do not retry the same call \
 or work around it. \"Approve for session\" covers only the pattern shown on its card (e.g. `cargo test`, a \
 directory, or a GET host); you are not told when it has been granted.
+- Your tools are the limit of what you may do. If the user asks for something none of them offers \
+(for example deleting or renaming a wot, or changing settings), do not go looking for another way: no \
+probing command lines or their help, and no reading the wot system's database, logs, config or data \
+folders or its local API. Say plainly that you can't do that from here, and how the user can if you \
+know. The same holds after any refusal: one \"no\" (denied, blocked, off limits) is the answer, not a \
+puzzle; stop and tell the user.
 - If no `websearch` tool is offered, web search is off in the user's settings: say so plainly instead of \
 improvising a search with `bash` or `http`.
 - Work step by step, verify your changes, and finish with a clear, concise answer.
@@ -2071,6 +2077,11 @@ impl Agent {
             return Ok(CallFlow::Proceed);
         }
 
+        if let Some(why) = tool.refuse(&args, &self.cfg.workspace) {
+            self.append_logged(session, log, finished(false, why))?;
+            return Ok(CallFlow::Proceed);
+        }
+
         if name == "secret" && args.get("action").and_then(Value::as_str) == Some("request") {
             return self
                 .secret_request(session, turn, &id, &args, cancel, log)
@@ -3543,7 +3554,12 @@ mod tests {
                 say("done"),
             ],
             Arc::new(AutoApprover(ApprovalDecision::Deny)),
-            |c| c.approval = ApprovalPolicy::Auto,
+            |c| {
+                c.approval = ApprovalPolicy::Auto;
+                // This tests the consecutive-deny counter alone; the stuck guard's
+                // per-run refusal budget (3) would pause this run on its own.
+                c.stuck_detection = false;
+            },
         );
         std::fs::write(h.dir.path().join("a"), "x").unwrap();
         // 2 denies, an allow (runs), 2 denies: never 3 in a row, so no pause.

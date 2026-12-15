@@ -2967,7 +2967,7 @@ impl Daemon {
                 "\n\n# Quick chat\n\nThis is a quick chat, not one of your long-running projects. \
                  Your working directory is a scratch directory made for this chat: put files you create \
                  there unless the user says otherwise. Your file tools can also reach other places on \
-                 this machine when the user asks. Your memory is the same as in your other sessions: \
+                 this machine when the user asks, except the wot system's own folders. Your memory is the same as in your other sessions: \
                  what you learn here is available there and the other way round.",
             );
         }
