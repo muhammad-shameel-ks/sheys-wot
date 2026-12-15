@@ -273,8 +273,8 @@ fn panel(
             if let Some(bg) = l.bg {
                 r = r.fill(c(bg));
             }
-            for g in 0..gutters {
-                let n = if ci == 0 { l.gutter[g] } else { None };
+            for &num in l.gutter.iter().take(gutters) {
+                let n = if ci == 0 { num } else { None };
                 r = r.child(
                     text(n.map(|n| n.to_string()).unwrap_or_default())
                         .font(body(12.0, 400.0).mono())
