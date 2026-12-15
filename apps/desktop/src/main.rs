@@ -39,6 +39,7 @@ mod jobs_page;
 mod library;
 mod markdown;
 mod mcp_page;
+mod onboarding;
 mod secrets_page;
 mod settings_page;
 mod wot_admin;
@@ -915,6 +916,7 @@ struct State {
     jobs: jobs_page::JobsState,
     secrets_admin: secrets_page::SecretsState,
     wot_admin: wot_admin::WotAdminState,
+    onboarding: onboarding::OnboardState,
 }
 
 impl State {
@@ -3074,6 +3076,7 @@ fn demo_state() -> State {
         jobs: jobs_page::JobsState::default(),
         secrets_admin: secrets_page::SecretsState::default(),
         wot_admin: wot_admin::WotAdminState::default(),
+        onboarding: onboarding::OnboardState::default(),
     };
     // Perf-UI1: seed the per-item scans + fold indexes for the demo
     // transcript so its first rebuild doesn't fall back to full scans.
@@ -3500,7 +3503,9 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
     }
     s.bots_reply_fp = fp;
     s.bots_reply_seen = true;
-    changed
+    let was_onboarding = s.onboarding.active;
+    onboarding::on_roster(s);
+    changed || s.onboarding.active != was_onboarding
 }
 
 /// Fold a `sessions` reply; returns whether anything visible
@@ -4508,6 +4513,7 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.sub_strip_delegate_call = None;
     s.demo = false;
     set_error_note(s, "Everything deleted. Fresh start.");
+    onboarding::after_wipe(s);
     list_all(s);
 }
 
@@ -13454,6 +13460,9 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
 }
 
 fn view(s: &State, _cx: &mut Cx<State>) -> El {
+    if s.onboarding.active {
+        return onboarding::view(s);
+    }
     let (win_w, win_h) = _cx.window_size();
     // F11: lowered query from the poll cache (recomputed only on edit);
     // bot rows iterate the roster directly below — no `Vec<&Bot>`
@@ -14890,6 +14899,8 @@ fn main() {
     rune::App::new(AppSpec::<State> {
         scenes: &[
             ("launch", |_s: &mut State| {}),
+            ("onboarding", |s: &mut State| onboarding::open(s)),
+            ("onboarding-wot", |s: &mut State| onboarding::open_at(s, 1)),
             ("thinking", |s: &mut State| {
                 if let Some(x) = s.cur_mut() {
                     x.approvals.clear();

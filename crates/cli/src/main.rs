@@ -11,6 +11,7 @@ mod prompt;
 mod run;
 mod secret;
 mod sessions;
+mod setup;
 mod skills;
 mod web;
 
@@ -31,6 +32,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// First-run wizard: sign in, name your default wot, optional model and preferences
+    #[command(alias = "onboard")]
+    Setup,
     /// Sign in: store and verify your OpenCode Go API key
     Login(auth::LoginArgs),
     /// Remove the stored API key
@@ -80,7 +84,15 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    if matches!(cli.cmd, Cmd::Chat(_) | Cmd::Run(_) | Cmd::Web(_)) {
+        // Fresh install on a terminal: offer the wizard first (never when scripted).
+        if let Err(e) = setup::offer().await {
+            eprintln!("{} {e:#}", ui::red("error:"));
+            return ExitCode::FAILURE;
+        }
+    }
     let result = match cli.cmd {
+        Cmd::Setup => setup::setup().await.map(|_| ExitCode::SUCCESS),
         Cmd::Login(a) => auth::login(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Logout => auth::logout().map(|_| ExitCode::SUCCESS),
         Cmd::Status => auth::status().await.map(|_| ExitCode::SUCCESS),

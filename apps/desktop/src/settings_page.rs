@@ -235,7 +235,7 @@ pub(crate) fn apply_to_doc(doc: &Value, f: &SettingsFields) -> Value {
 /// `<config_dir>/settings.json`, replicating `core::paths::config_dir`
 /// (`$WOT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/sheys-wot`, else
 /// `~/.config/sheys-wot`).
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("WOT_CONFIG_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
     }
