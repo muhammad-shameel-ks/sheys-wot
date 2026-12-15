@@ -2616,6 +2616,83 @@ fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
     )
 }
 
+/// Rail link to a full page (Memory, Skills, MCP, Jobs, Secrets): same
+/// look as a rail item, but pressing leaves Settings for that page (the
+/// page's own `on_open` runs on the page switch). Never "selected".
+fn rail_link(key: &str, icon: NavIcon, label: &'static str, page: Page) -> El {
+    el().key(key.to_string())
+        .role("button")
+        .label(format!("Open {label}"))
+        .focus_ring(1.5, 2.0, c(TEXT))
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .center_y()
+        .radius(10.0)
+        .hover_fill(c(SURFACE2))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .on_press(move |st: &mut State| {
+            st.expanded.remove(MODEL_MENU_OPEN);
+            st.expanded.remove(WOT_MENU_OPEN);
+            st.expanded.remove(EFFORT_MENU_OPEN);
+            st.expanded.remove(WEB_SEARCH_MENU_OPEN);
+            st.page = page;
+        })
+        .child(
+            row()
+                .key(format!("{key}/inner"))
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(nav_icon(icon, &format!("{key}/icon"), TEXT3))
+                .child(
+                    text(label.to_string())
+                        .font(body(13.5, 500.0))
+                        .color(c(TEXT2))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(icons::icon(
+                    &format!("{key}/go"),
+                    icons::Icon::ChevronRight,
+                    14.0,
+                    c(TEXT3),
+                )),
+        )
+}
+
+/// Full-page destinations listed under the Settings rail's "Pages" caption.
+pub(crate) const RAIL_PAGE_LINKS: [(&str, NavIcon, &str, Page); 5] = [
+    (
+        "settings-rail-memory",
+        NavIcon::Memory,
+        "Memory",
+        Page::Memory,
+    ),
+    (
+        "settings-rail-skills",
+        NavIcon::Skills,
+        "Skills",
+        Page::Skills,
+    ),
+    ("settings-rail-mcp", NavIcon::Mcp, "MCP Servers", Page::Mcp),
+    (
+        "settings-rail-jobs",
+        NavIcon::Jobs,
+        "Jobs & Runs",
+        Page::Jobs,
+    ),
+    (
+        "settings-rail-secrets",
+        NavIcon::Secrets,
+        "Secrets",
+        Page::Secrets,
+    ),
+];
+
 /// Group = small bold muted label above one radius-12 hairline card;
 /// rows are hairline-separated (never cards-in-cards).
 pub(crate) fn group(key: &str, title: &str, idx: usize, rows: Vec<El>) -> El {
@@ -3742,6 +3819,23 @@ pub fn view(s: &State) -> El {
         .gap(2.0);
     for (key, kind, label) in rail_items.iter() {
         rail = rail.child(rail_item(key, kind, label, *label == rail_sel));
+    }
+    rail = rail
+        .child(
+            hairline_el("settings-rail-pages-div", BORDER)
+                .mt(10.0)
+                .mb(8.0),
+        )
+        .child(
+            text("Pages".to_string())
+                .key("settings-rail-pages-caption")
+                .font(body(11.5, 600.0))
+                .color(c(TEXT3))
+                .px(10.0)
+                .pb(4.0),
+        );
+    for (key, icon, label, page) in RAIL_PAGE_LINKS {
+        rail = rail.child(rail_link(key, icon, label, page));
     }
 
     let header = row()

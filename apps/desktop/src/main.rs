@@ -14955,43 +14955,49 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     },
                 ));
             }
-            let menu_toggle = HEADER_MENU_KEY.to_string();
-            right_head = right_head.child(
-                el().key("overflow-btn")
-                    .role("button")
-                    .label("More actions for this wot".to_string())
-                    .size(32.0, 32.0)
-                    .center()
-                    .radius(16.0)
-                    .fill(if menu_open { c(SURFACE2) } else { c(SURFACE) })
-                    .border(1.0, if menu_open { c(BORDER3) } else { c(BORDER2) })
-                    .hover_fill(c(SURFACE2))
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .on_press(move |st: &mut State| {
-                        if !st.expanded.remove(&menu_toggle) {
-                            st.expanded.insert(menu_toggle.clone());
-                        }
-                    })
-                    .shrink()
-                    .child(nav_icon(
-                        NavIcon::Overflow,
-                        "overflow-icon",
-                        if menu_open { TEXT } else { TEXT2 },
-                    )),
-            );
-            if menu_open {
-                // Out-of-flow overlay under the `…` button, not an in-flow
-                // row: top 64 = 56 header + 8 gap, right 24 = the header's
-                // right padding (the 220 px card's right edge aligns with
-                // the button's). In flow this grew the layout by the menu
-                // height and pushed the transcript down on every toggle.
-                menu_slot = row()
-                    .key("header-menu-row")
-                    .pin(None, Some(64.0), Some(24.0), None)
-                    .child(overflow_menu(&x.bot));
-            }
+        }
+        // The `…` menu is the way into Memory / Skills / MCP / Jobs /
+        // Secrets, so it shows on the empty launch draft too (menu
+        // targets the composer's wot there), not only once a session exists.
+        let menu_bot = ses
+            .map(|x| x.bot.clone())
+            .unwrap_or_else(|| s.display_bot());
+        let menu_toggle = HEADER_MENU_KEY.to_string();
+        right_head = right_head.child(
+            el().key("overflow-btn")
+                .role("button")
+                .label("More actions for this wot".to_string())
+                .size(32.0, 32.0)
+                .center()
+                .radius(16.0)
+                .fill(if menu_open { c(SURFACE2) } else { c(SURFACE) })
+                .border(1.0, if menu_open { c(BORDER3) } else { c(BORDER2) })
+                .hover_fill(c(SURFACE2))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .on_press(move |st: &mut State| {
+                    if !st.expanded.remove(&menu_toggle) {
+                        st.expanded.insert(menu_toggle.clone());
+                    }
+                })
+                .shrink()
+                .child(nav_icon(
+                    NavIcon::Overflow,
+                    "overflow-icon",
+                    if menu_open { TEXT } else { TEXT2 },
+                )),
+        );
+        if menu_open {
+            // Out-of-flow overlay under the `…` button, not an in-flow
+            // row: top 64 = 56 header + 8 gap, right 24 = the header's
+            // right padding (the 220 px card's right edge aligns with
+            // the button's). In flow this grew the layout by the menu
+            // height and pushed the transcript down on every toggle.
+            menu_slot = row()
+                .key("header-menu-row")
+                .pin(None, Some(64.0), Some(24.0), None)
+                .child(overflow_menu(&menu_bot));
         }
     }
 
@@ -21219,6 +21225,49 @@ mod tests {
             "Settings press closes the menu"
         );
         assert!(r.find("header-menu").is_none(), "menu card gone");
+    }
+
+    /// The `…` menu is the only header way into Memory/Skills/MCP/Jobs/
+    /// Secrets: it must exist on the empty launch draft (no session yet),
+    /// targeting the composer's wot.
+    #[test]
+    fn overflow_menu_shows_on_empty_draft_chat() {
+        let mut r = rt();
+        r.update(|s, _| new_chat(s));
+        r.frame(0.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.state.cur().is_none(), "draft has no session");
+        let (x, y) = r.find("overflow-btn").expect("overflow button on draft");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        let (x, y) = r.find("header-menu-Skills").expect("Skills menu item");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.page, Page::Skills, "Skills reachable from draft");
+    }
+
+    /// Settings rail lists the full pages under "Pages"; each navigates.
+    #[test]
+    fn settings_rail_links_open_full_pages() {
+        for (key, _, _, page) in settings_page::RAIL_PAGE_LINKS {
+            let mut r = rt();
+            r.update(|s, _| s.page = Page::Settings);
+            r.frame(0.0);
+            for _ in 0..4 {
+                r.frame(1.0 / 60.0);
+            }
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} in rail"));
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            r.frame(1.0 / 60.0);
+            assert_eq!(r.state.page, page, "{key} navigates");
+        }
     }
 
     #[test]
