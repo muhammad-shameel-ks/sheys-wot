@@ -24,6 +24,9 @@ pub struct WotAdminState {
     pub body_draft: TextEdit,
     pub status: String,
     pub error: bool,
+    /// New mode: the starter text last seeded while the persona is
+    /// untouched; its heading follows the Name field (`sync_starter`).
+    pub auto_text: Option<String>,
 }
 
 impl Default for WotAdminState {
@@ -36,7 +39,45 @@ impl Default for WotAdminState {
             body_draft: TextEdit::new(""),
             status: String::new(),
             error: false,
+            auto_text: None,
         }
+    }
+}
+
+/// Heading shown while the Name field is empty.
+const NAME_PLACEHOLDER: &str = "New wot";
+
+/// The starter persona for `name` (empty name -> placeholder heading).
+fn starter_for(name: &str) -> String {
+    let name = name.trim();
+    let name = if name.is_empty() {
+        NAME_PLACEHOLDER
+    } else {
+        name
+    };
+    STARTER_TEMPLATE.replace("{name}", name)
+}
+
+/// Keep the New-mode starter persona's heading in step with the Name
+/// field, until the user edits the persona body themselves (the body no
+/// longer equals the text last seeded). A string compare per poll while
+/// the New dialog is open.
+pub fn sync_starter(s: &mut State) {
+    let a = &mut s.wot_admin;
+    if !a.open || a.mode != AdminMode::New {
+        return;
+    }
+    let Some(prev) = a.auto_text.as_ref() else {
+        return;
+    };
+    if a.body_draft.text != *prev {
+        a.auto_text = None;
+        return;
+    }
+    let want = starter_for(&a.name_draft.text);
+    if want != *prev {
+        a.body_draft = TextEdit::new(want.clone());
+        a.auto_text = Some(want);
     }
 }
 
@@ -60,7 +101,9 @@ pub fn open_new(s: &mut State) {
     s.wot_admin.mode = AdminMode::New;
     s.wot_admin.bot.clear();
     s.wot_admin.name_draft = TextEdit::new("");
-    s.wot_admin.body_draft = TextEdit::new(STARTER_TEMPLATE);
+    let starter = starter_for("");
+    s.wot_admin.body_draft = TextEdit::new(starter.clone());
+    s.wot_admin.auto_text = Some(starter);
     s.wot_admin.status.clear();
     s.wot_admin.error = false;
 }
@@ -69,6 +112,7 @@ pub fn open_edit(s: &mut State, bot: &str) {
     s.wot_admin.open = true;
     s.wot_admin.mode = AdminMode::Edit;
     s.wot_admin.bot = bot.to_string();
+    s.wot_admin.auto_text = None;
     s.wot_admin.name_draft = TextEdit::new("");
     s.wot_admin.status.clear();
     s.wot_admin.error = false;
@@ -89,6 +133,7 @@ pub fn open_global(s: &mut State) {
     s.wot_admin.open = true;
     s.wot_admin.mode = AdminMode::Global;
     s.wot_admin.bot.clear();
+    s.wot_admin.auto_text = None;
     s.wot_admin.name_draft = TextEdit::new("");
     s.wot_admin.body_draft = TextEdit::new("");
     s.wot_admin.status.clear();
@@ -118,6 +163,7 @@ fn close(s: &mut State) {
 }
 
 fn save(s: &mut State) {
+    sync_starter(s);
     match s.wot_admin.mode {
         AdminMode::New => {
             let name = s.wot_admin.name_draft.text.trim().to_string();
@@ -126,7 +172,9 @@ fn save(s: &mut State) {
                 s.wot_admin.error = true;
                 return;
             }
-            let body = s.wot_admin.body_draft.text.clone();
+            // Never persist a literal placeholder, even if the user kept
+            // or pasted one.
+            let body = s.wot_admin.body_draft.text.replace("{name}", &name);
             if s.demo {
                 let (accent, shape) = crate::appearance(&name);
                 if let Some(b) = s.bots.iter_mut().find(|b| b.id == name) {
@@ -402,6 +450,38 @@ mod tests {
             &mut s,
             &serde_json::json!({ "type": "bots" })
         ));
+    }
+
+    #[test]
+    fn starter_heading_follows_name_until_body_edited() {
+        let mut s = crate::demo_state();
+        open_new(&mut s);
+        assert!(s.wot_admin.body_draft.text.starts_with("# New wot\n"));
+        assert!(!s.wot_admin.body_draft.text.contains("{name}"));
+        s.wot_admin.name_draft = TextEdit::new("research-bot");
+        sync_starter(&mut s);
+        assert!(s.wot_admin.body_draft.text.starts_with("# research-bot\n"));
+        s.wot_admin.name_draft = TextEdit::new("");
+        sync_starter(&mut s);
+        assert!(s.wot_admin.body_draft.text.starts_with("# New wot\n"));
+        // User edits the body: auto-update stops.
+        s.wot_admin.body_draft = TextEdit::new("# Mine\n");
+        sync_starter(&mut s);
+        s.wot_admin.name_draft = TextEdit::new("other");
+        sync_starter(&mut s);
+        assert_eq!(s.wot_admin.body_draft.text, "# Mine\n");
+    }
+
+    #[test]
+    fn created_persona_never_has_literal_name_placeholder() {
+        let mut s = crate::demo_state();
+        open_new(&mut s);
+        s.wot_admin.name_draft = TextEdit::new("zed");
+        s.wot_admin.body_draft = TextEdit::new("# {name}\nHi");
+        s.wot_admin.auto_text = None;
+        save(&mut s);
+        let b = s.bots.iter().find(|b| b.id == "zed").unwrap();
+        assert_eq!(b.agents_md, "# zed\nHi");
     }
 
     #[test]

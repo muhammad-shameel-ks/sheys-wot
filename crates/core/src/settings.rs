@@ -59,6 +59,23 @@ pub struct Settings {
     /// Web-search tool setup. `None` = the default free chain (auto).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<WebSearchSettings>,
+    /// First-run onboarding. `Some(true)` = finished or skipped; `Some(false)` = must run (set
+    /// by a data wipe); `None` = never recorded (installs from before onboarding existed), which
+    /// [`Settings::needs_onboarding`] infers from a stored key / user-created wots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarded: Option<bool>,
+}
+
+impl Settings {
+    /// Whether the first-run wizard should be offered. An explicit flag always wins; otherwise
+    /// an install that already has an API key or a wot besides the built-in `default` is
+    /// treated as onboarded, so existing users are never forced through the wizard.
+    pub fn needs_onboarding(&self, has_key: bool, has_user_wots: bool) -> bool {
+        match self.onboarded {
+            Some(done) => !done,
+            None => !(has_key || has_user_wots),
+        }
+    }
 }
 
 /// Web-search preferences for the `websearch` tool. Every field optional:
@@ -280,6 +297,12 @@ impl SettingsStore {
         self.save(&s)
     }
 
+    pub fn set_onboarded(&self, done: bool) -> io::Result<()> {
+        let mut s = self.load()?;
+        s.onboarded = Some(done);
+        self.save(&s)
+    }
+
     pub fn set_default_model(&self, model: &str) -> io::Result<()> {
         let mut s = self.load()?;
         s.default_model = Some(model.to_owned());
@@ -313,6 +336,31 @@ mod tests {
         assert_eq!(s.load().unwrap().default_bot.as_deref(), Some("ops"));
         s.set_default_bot(None).unwrap();
         assert_eq!(s.load().unwrap().default_bot, None);
+    }
+
+    #[test]
+    fn onboarding_flag_wins_else_inferred_from_existing_setup() {
+        let none = Settings::default();
+        assert!(none.needs_onboarding(false, false));
+        assert!(!none.needs_onboarding(true, false));
+        assert!(!none.needs_onboarding(false, true));
+        let done = Settings {
+            onboarded: Some(true),
+            ..Settings::default()
+        };
+        assert!(!done.needs_onboarding(false, false));
+        // A wipe records Some(false): a kept key must not hide the wizard.
+        let wiped = Settings {
+            onboarded: Some(false),
+            ..Settings::default()
+        };
+        assert!(wiped.needs_onboarding(true, true));
+        let d = TempDir::new();
+        let s = SettingsStore::at(d.path());
+        s.set_onboarded(true).unwrap();
+        assert_eq!(s.load().unwrap().onboarded, Some(true));
+        s.set_onboarded(false).unwrap();
+        assert_eq!(s.load().unwrap().onboarded, Some(false));
     }
 
     #[test]

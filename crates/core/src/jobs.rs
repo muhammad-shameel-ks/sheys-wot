@@ -199,6 +199,18 @@ impl Jobs {
         self.load()
     }
 
+    /// Forget every job of one wot (when the wot is deleted).
+    pub fn delete_bot(&self, bot: &str) -> Result<(), ScheduleError> {
+        let _g = self.lock.lock().expect("jobs poisoned");
+        let mut all = self.load()?;
+        let before = all.len();
+        all.retain(|j| j.bot != bot);
+        if all.len() == before {
+            return Ok(());
+        }
+        self.save(&all)
+    }
+
     /// Debug reset: forget every job (the file is rewritten as `[]`).
     pub fn wipe_all(&self) -> Result<(), ScheduleError> {
         let _g = self.lock.lock().expect("jobs poisoned");
