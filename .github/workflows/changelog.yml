@@ -1,0 +1,34 @@
+name: Changelog
+
+# Every PR records its user-visible change under [Unreleased] in CHANGELOG.md.
+# Opt out (internal refactors, CI, docs, tests) with the `no-changelog` label.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  changelog:
+    name: CHANGELOG.md updated
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      !contains(github.event.pull_request.labels.*.name, 'no-changelog') &&
+      !startsWith(github.head_ref, 'release/') &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    steps:
+      - name: Check the PR touches CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename' \
+              | grep -qx 'CHANGELOG.md'; then
+            echo "CHANGELOG.md updated"
+          else
+            echo "::error::Add a line under '## [Unreleased]' in CHANGELOG.md, or label the PR 'no-changelog' if users won't notice the change."
+            exit 1
+          fi
