@@ -10107,7 +10107,7 @@ pub(crate) fn active_provider(s: &State) -> String {
     s.draft_provider
         .as_deref()
         .map(str::trim)
-        .filter(|p| !p.is_empty())
+        .filter(|p| !p.is_empty() && provider_enabled(s, p))
         .map(str::to_string)
         .unwrap_or_else(|| effective_default_provider(s))
 }
@@ -10188,29 +10188,27 @@ fn effective_default_model(s: &State) -> String {
     default_model_for_provider(s, &effective_default_provider(s))
 }
 
-/// Left-rail tabs visible in `/model`: `★` Favorites and OpenCode Go/API
-/// are always available, plus any CLI provider reported installed/active
-/// or pre-populated with models.
+/// Left-rail tabs visible in `/model`: `★` Favorites and API are always
+/// available, plus the CLI provider that is toggled on in Settings.
 fn provider_tabs_for(s: &State) -> Vec<ModelRailTab> {
     let mut tabs = vec![ModelRailTab::Favorites, ModelRailTab::Api];
-    let eff_prov = effective_default_provider(s);
-    let cur_prov = active_provider(s);
     for (id, tab) in [
         ("claude-code", ModelRailTab::ClaudeCode),
         ("opencode", ModelRailTab::OpenCode),
         ("omp", ModelRailTab::Omp),
     ] {
-        let active = eff_prov == id || cur_prov == id;
-        let present = s
-            .providers
-            .iter()
-            .any(|p| p.id == id && (p.installed || p.ready || p.selected || !p.models.is_empty()));
-        let has_global_models = s.models.iter().any(|m| m.provider.as_deref() == Some(id));
-        if active || present || has_global_models {
+        if provider_enabled(s, id) {
             tabs.push(tab);
         }
     }
     tabs
+}
+
+/// An agent provider is on only when it is the saved (toggled-on) default
+/// provider in Settings. `"api"` is always available. Toggled-off agents
+/// must not surface in the model selector.
+pub(crate) fn provider_enabled(s: &State, id: &str) -> bool {
+    id == "api" || id == effective_default_provider(s)
 }
 
 fn resolve_model_provider(s: &State, id: &str) -> String {
@@ -10231,6 +10229,9 @@ fn resolve_model_provider(s: &State, id: &str) -> String {
 
 fn models_for_provider(s: &State, provider: &str) -> Vec<ModelChoice> {
     let mut out: Vec<ModelChoice> = Vec::new();
+    if !provider_enabled(s, provider) {
+        return out;
+    }
     let push = |id: &str, name: Option<&str>, out: &mut Vec<ModelChoice>| {
         let t = id.trim();
         if t.is_empty() {
@@ -10303,7 +10304,9 @@ fn models_for_tab(s: &State, tab: ModelRailTab) -> Vec<ModelChoice> {
                     .provider
                     .clone()
                     .unwrap_or_else(|| resolve_model_provider(s, &fav.id));
-                if !out.iter().any(|c| c.provider == prov && c.id == fav.id) {
+                if provider_enabled(s, &prov)
+                    && !out.iter().any(|c| c.provider == prov && c.id == fav.id)
+                {
                     out.push(ModelChoice {
                         provider: prov.clone(),
                         id: fav.id.clone(),
@@ -10401,7 +10404,10 @@ fn model_icon_provider(provider: &str, id: &str) -> &'static str {
         return "claude-code";
     }
     if tail.starts_with("gpt")
-        || matches!(tail, "o1" | "o3" | "o4" | "o1-mini" | "o3-mini" | "o4-mini" | "codex")
+        || matches!(
+            tail,
+            "o1" | "o3" | "o4" | "o1-mini" | "o3-mini" | "o4-mini" | "codex"
+        )
     {
         return "codex";
     }
@@ -10547,10 +10553,7 @@ fn filter_model_choices(choices: &[ModelChoice], query: &str) -> Vec<ModelChoice
     }
     choices
         .iter()
-        .filter(|c| {
-            c.id.to_lowercase().contains(&q)
-                || choice_label(c).to_lowercase().contains(&q)
-        })
+        .filter(|c| c.id.to_lowercase().contains(&q) || choice_label(c).to_lowercase().contains(&q))
         .cloned()
         .collect()
 }
@@ -15255,6 +15258,68 @@ fn main() {
                 }
             }),
             ("settings", |s: &mut State| s.page = Page::Settings),
+            // Settings with the agent-model dropdown open (aliases merged,
+            // friendly names, search field).
+            ("settings-model-menu", |s: &mut State| {
+                s.page = Page::Settings;
+                s.last_page = Page::Settings;
+                s.last_page_bot = s.display_bot();
+                s.settings.provider = Some("claude-code".into());
+                s.settings.claude_code_model.text = "sonnet".into();
+                s.providers = vec![ProviderEntry {
+                    id: "claude-code".into(),
+                    name: "Claude Code".into(),
+                    kind: "agent".into(),
+                    installed: true,
+                    ready: true,
+                    models: vec![
+                        ModelEntry {
+                            id: "sonnet".into(),
+                            display_name: Some("Sonnet 5.5".into()),
+                            provider: Some("claude-code".into()),
+                            ..Default::default()
+                        },
+                        ModelEntry {
+                            id: "default".into(),
+                            display_name: Some("Default (Sonnet 5.5)".into()),
+                            provider: Some("claude-code".into()),
+                            ..Default::default()
+                        },
+                        ModelEntry {
+                            id: "opus".into(),
+                            display_name: Some("Opus 5.5".into()),
+                            provider: Some("claude-code".into()),
+                            ..Default::default()
+                        },
+                        ModelEntry {
+                            id: "haiku".into(),
+                            display_name: None,
+                            provider: Some("claude-code".into()),
+                            ..Default::default()
+                        },
+                        ModelEntry {
+                            id: "claude-sonnet-5".into(),
+                            display_name: None,
+                            provider: Some("claude-code".into()),
+                            ..Default::default()
+                        },
+                        ModelEntry {
+                            id: "claude-sonnet-5-5".into(),
+                            display_name: Some("Sonnet 5.5".into()),
+                            provider: Some("claude-code".into()),
+                            ..Default::default()
+                        },
+                        ModelEntry {
+                            id: "claude-haiku-4-5-20251001".into(),
+                            display_name: None,
+                            provider: Some("claude-code".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }];
+                s.expanded.insert(settings_page::CLI_MODEL_MENU_OPEN.into());
+            }),
             // Danger-zone proof frame (docs/built-wipe/settings-danger.png):
             // General tab, confirm panel open with the word typed (armed).
             // last_page bookkeeping stops poll's on-open reset from closing it.
@@ -21605,10 +21670,7 @@ mod tests {
             model_icon_provider("opencode", "google/gemini-4-argon"),
             "google"
         );
-        assert_eq!(
-            model_icon_provider("opencode", "xai/grok-4.7"),
-            "xai"
-        );
+        assert_eq!(model_icon_provider("opencode", "xai/grok-4.7"), "xai");
         assert_eq!(
             model_icon_provider("opencode", "opencode/big-pickle"),
             "opencode"
@@ -21777,6 +21839,40 @@ mod tests {
             Some("high"),
             "supported high kept on picker open"
         );
+    }
+
+    #[test]
+    fn toggled_off_providers_are_hidden_from_model_selector() {
+        let mut s = demo_state();
+        let mk = |id: &str, sel: bool| ProviderEntry {
+            id: id.into(),
+            name: id.into(),
+            kind: "agent".into(),
+            installed: true,
+            ready: true,
+            selected: sel,
+            status: "authenticated".into(),
+            models: vec![ModelEntry {
+                id: format!("{id}-m"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        s.providers = vec![
+            mk("claude-code", true),
+            mk("opencode", false),
+            mk("omp", false),
+        ];
+        s.models.clear();
+        let tabs = provider_tabs_for(&s);
+        assert!(tabs.contains(&ModelRailTab::ClaudeCode));
+        assert!(!tabs.contains(&ModelRailTab::OpenCode));
+        assert!(!tabs.contains(&ModelRailTab::Omp));
+        assert!(models_for_provider(&s, "opencode").is_empty());
+        assert!(!models_for_provider(&s, "claude-code").is_empty());
+        // A draft pointing at a toggled-off provider falls back to the default.
+        s.draft_provider = Some("opencode".into());
+        assert_eq!(active_provider(&s), "claude-code");
     }
 
     #[test]
@@ -22151,6 +22247,7 @@ mod tests {
                     kind: "agent".into(),
                     installed: true,
                     ready: true,
+                    selected: true,
                     models: vec![
                         ModelEntry {
                             id: "claude-sonnet-5-5".into(),
@@ -22227,13 +22324,16 @@ mod tests {
         settle(&mut r);
         assert!(r.find("model-item/claude-sonnet-5-5").is_some());
         assert!(r.find("model-shortcut/4").is_some());
-        assert!(r.find("model-item/sonnet").is_none(), "collapsed >4");
+        assert!(
+            r.find("model-item/claude-haiku-5-5").is_none(),
+            "collapsed >4"
+        );
         assert!(r.find("models-show-more").is_some());
 
         // Expand Show more -> 5th model visible.
         tap(&mut r, "models-show-more");
         settle(&mut r);
-        assert!(r.find("model-item/sonnet").is_some());
+        assert!(r.find("model-item/claude-haiku-5-5").is_some());
 
         // Star first Claude model without switching active selection, then check Favorites tab.
         tap(&mut r, "model-star/claude-sonnet-5-5");
@@ -22255,7 +22355,8 @@ mod tests {
             mods: rune::Mods::default(),
         });
         r.frame(1.0 / 60.0);
-        assert_eq!(r.state.draft_provider.as_deref(), Some("claude-code"));
+        // Claude Code is the default provider, so no draft override is kept.
+        assert_eq!(r.state.draft_provider, None);
         assert_eq!(r.state.draft_model.as_deref(), Some("claude-sonnet-5-5"));
         assert!(!r.state.expanded.contains(MODELS_PANEL_KEY));
 

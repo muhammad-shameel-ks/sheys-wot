@@ -285,6 +285,8 @@ pub struct SettingsState {
     pub claude_code_model: TextEdit,
     pub opencode_model: TextEdit,
     pub omp_model: TextEdit,
+    /// Search box inside the open agent-model dropdown.
+    pub cli_model_query: TextEdit,
     pub default_effort: Option<String>,
     pub default_mode: Option<String>,
     pub passive_learning: Option<bool>,
@@ -351,6 +353,7 @@ impl Default for SettingsState {
             claude_code_model: TextEdit::new(""),
             opencode_model: TextEdit::new(""),
             omp_model: TextEdit::new(""),
+            cli_model_query: TextEdit::new(""),
             default_effort: None,
             default_mode: None,
             passive_learning: None,
@@ -963,8 +966,7 @@ pub(crate) fn opencode_icon(key: &str, active: bool) -> El {
 pub(crate) fn api_provider_icon(key: &str, active: bool) -> El {
     let fg = if active { TEXT } else { TEXT2 };
     logo_icon(key, opencode_logo(), Some(c(fg))).child(
-        el()
-            .key(format!("{key}-go-dot"))
+        el().key(format!("{key}-go-dot"))
             .absolute(12.4, 12.4)
             .size(5.6, 5.6)
             .radius(2.8)
@@ -990,18 +992,12 @@ pub(crate) fn provider_icon(provider: Option<&str>, key: &str, active: bool) -> 
         Some("opencode" | "opencode-cli") => opencode_icon(key, active),
         Some("omp" | "oh-my-pi" | "oh-my-pi-cli") => omp_icon(key, active),
         Some("codex") => codex_icon(key, active),
-        Some("google" | "gemini" | "googlegemini") => {
-            logo_icon(key, google_logo(), Some(c(TEXT2)))
-        }
+        Some("google" | "gemini" | "googlegemini") => logo_icon(key, google_logo(), Some(c(TEXT2))),
         Some("xai" | "grok" | "x") => logo_icon(key, xai_logo(), Some(c(TEXT2))),
         Some("deepseek") => logo_icon(key, deepseek_logo(), Some(c(TEXT2))),
         Some("qwen") => logo_icon(key, qwen_logo(), Some(c(TEXT2))),
-        Some("alibaba" | "alibabacloud") => {
-            logo_icon(key, alibaba_logo(), Some(c(TEXT2)))
-        }
-        Some("moonshot" | "moonshotai" | "kimi") => {
-            logo_icon(key, moonshot_logo(), Some(c(TEXT2)))
-        }
+        Some("alibaba" | "alibabacloud") => logo_icon(key, alibaba_logo(), Some(c(TEXT2))),
+        Some("moonshot" | "moonshotai" | "kimi") => logo_icon(key, moonshot_logo(), Some(c(TEXT2))),
         Some("minimax") => logo_icon(key, minimax_logo(), Some(c(TEXT2))),
         Some("meta" | "llama") => logo_icon(key, meta_logo(), Some(c(TEXT2))),
         Some("mistral" | "mistralai") => logo_icon(key, mistral_logo(), Some(c(TEXT2))),
@@ -1015,7 +1011,7 @@ fn provider_status_word(status: &str) -> &'static str {
         "authenticated" => "Authenticated",
         "available" => "Available",
         "signed_out" => "Not signed in",
-        "not_installed" => "Disabled",
+        "not_installed" => "Not installed",
         "missing_key" => "Not signed in",
         "unsupported" => "Unavailable",
         _ => "Unknown",
@@ -1322,6 +1318,213 @@ fn pick_omp_model(s: &mut State, v: &str) {
     s.expanded.remove(CLI_MODEL_MENU_OPEN);
 }
 
+/// One merged row in the agent-model dropdown: aliases (`sonnet`) fold into
+/// the concrete model that carries the same friendly label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CliModelRow {
+    label: String,
+    /// Raw ids, first is what gets saved when the row is picked.
+    ids: Vec<String>,
+}
+
+/// Drop a trailing `-YYYYMMDD` snapshot date from an id.
+fn strip_date_suffix(id: &str) -> &str {
+    match id.rsplit_once('-') {
+        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => id,
+    }
+}
+
+/// Friendly name for an id: the provider's display name when known (alias
+/// `sonnet` -> `Sonnet 5.5`), else derived from the id with any date removed.
+fn cli_model_label(id: &str, display: Option<&str>, provider: &str) -> String {
+    let raw = match display.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => super::friendly_model_label(n, provider),
+        None => super::model_display_name(strip_date_suffix(id), Some(provider)),
+    };
+    super::short_model_label(&raw)
+}
+
+fn is_model_alias(id: &str) -> bool {
+    !id.contains('/') && !id.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// `(id, provider display name)` for each option.
+fn cli_model_inputs(s: &State, provider: &str, options: &[String]) -> Vec<(String, String)> {
+    options
+        .iter()
+        .map(|id| {
+            let label = cli_model_label(
+                id,
+                super::model_raw_display_name(s, provider, id).as_deref(),
+                provider,
+            );
+            (id.clone(), label)
+        })
+        .collect()
+}
+
+/// Merge same-label ids into one row; alias rows sort first.
+fn cli_model_rows(inputs: &[(String, String)]) -> Vec<CliModelRow> {
+    let mut rows: Vec<CliModelRow> = Vec::new();
+    for (id, label) in inputs {
+        if let Some(r) = rows.iter_mut().find(|r| r.label == *label) {
+            if is_model_alias(id) && !is_model_alias(&r.ids[0]) {
+                r.ids.insert(0, id.clone());
+            } else {
+                r.ids.push(id.clone());
+            }
+        } else {
+            rows.push(CliModelRow {
+                label: label.clone(),
+                ids: vec![id.clone()],
+            });
+        }
+    }
+    rows.sort_by_key(|r| !r.ids.iter().any(|i| is_model_alias(i)));
+    rows
+}
+
+/// Case-insensitive filter on friendly name and any raw id.
+fn filter_cli_model_rows(rows: &[CliModelRow], query: &str) -> Vec<CliModelRow> {
+    let q = query.trim().to_lowercase();
+    rows.iter()
+        .filter(|r| {
+            q.is_empty()
+                || r.label.to_lowercase().contains(&q)
+                || r.ids.iter().any(|i| i.to_lowercase().contains(&q))
+        })
+        .cloned()
+        .collect()
+}
+
+fn cli_model_menu(
+    s: &State,
+    provider: &str,
+    rows: &[CliModelRow],
+    selected: &str,
+    pick: fn(&mut State, &str),
+) -> El {
+    let key = format!("settings-{provider}-model-menu");
+    let query = &s.settings.cli_model_query;
+    let shown = filter_cli_model_rows(rows, &query.text);
+    let search = row()
+        .key(format!("{key}/search"))
+        .w_full()
+        .h(36.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(library::mem_search_icon(&format!("{key}/search-icon")))
+        .child(
+            text_input(query, body(13.5, 400.0))
+                .key(format!("{key}/search-input"))
+                .label("Search models")
+                .placeholder("Search models\u{2026}", c(TEXT3))
+                .color(c(TEXT))
+                .align_y(Align::Center)
+                .single_line()
+                .shrink()
+                .min_w(0.0)
+                .grow(1.0)
+                .h(32.0)
+                .autofocus()
+                .on_edit(|st: &mut State| &mut st.settings.cli_model_query),
+        );
+    let mut list = col()
+        .key(format!("{key}/list"))
+        .w_full()
+        .gap(2.0)
+        .max_h(280.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    if shown.is_empty() {
+        list = list.child(
+            text(format!("No models match \"{}\"", query.text.trim()))
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .px(10.0)
+                .py(8.0),
+        );
+    }
+    for (i, r) in shown.iter().enumerate() {
+        let sel = r.ids.iter().any(|id| id == selected);
+        let value = r.ids[0].clone();
+        let okey = format!("{key}/opt-{i}");
+        let mut opt = el()
+            .key(okey.clone())
+            .role("button")
+            .label(format!("{} ({})", r.label, r.ids.join(", ")))
+            .focus_ring(1.5, 2.0, c(TEXT))
+            .w_full()
+            .h(36.0)
+            .px(10.0)
+            .center_y()
+            .radius(8.0)
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .on_press(move |st: &mut State| {
+                pick(st, &value);
+                st.expanded.remove(CLI_MODEL_MENU_OPEN);
+            });
+        if sel {
+            opt = opt.fill(c(BUBBLE_BOT));
+        }
+        let mut inner = row()
+            .key(format!("{okey}/inner"))
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(provider_icon(
+                Some(super::model_icon_provider(provider, &r.ids[0])),
+                &format!("{okey}/icon"),
+                true,
+            ))
+            .child(
+                text(r.label.clone())
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate()
+                    .font(body(13.0, if sel { 600.0 } else { 500.0 }))
+                    .color(c(if sel { TEXT } else { TEXT2 })),
+            )
+            .child(
+                text(r.ids.join(" \u{b7} "))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate()
+                    .font(body(11.5, 400.0))
+                    .color(c(TEXT3)),
+            );
+        if sel {
+            inner = inner.child(check_icon(&format!("{okey}/check"), TEXT));
+        }
+        list = list.child(opt.child(inner));
+    }
+    let menu = col()
+        .key(key)
+        .w_full()
+        .radius(12.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .px(6.0)
+        .py(6.0)
+        .gap(4.0)
+        .transition(enter_snap())
+        .child(search)
+        .child(el().w_full().h(1.0).fill(c(BORDER)))
+        .child(list);
+    dismiss_keys_outside(
+        menu,
+        |p: PointerEvent| p.y < 0.0 && p.y >= -40.0,
+        vec![CLI_MODEL_MENU_OPEN.to_string()],
+    )
+}
+
 fn cli_model_field(
     s: &State,
     provider: &str,
@@ -1338,23 +1541,16 @@ fn cli_model_field(
     } else {
         current.trim().to_string()
     };
+    let rows = cli_model_rows(&cli_model_inputs(s, provider, &options));
+    let pill_label = rows
+        .iter()
+        .find(|r| r.ids.contains(&value))
+        .map(|r| r.label.clone())
+        .unwrap_or_else(|| value.clone());
     let open = s.expanded.contains(CLI_MODEL_MENU_OPEN);
     let enabled = dropdown_pill_enabled(options.len(), s.settings.saving);
     let menu = if open {
-        let opts: Vec<(String, String)> = options.iter().map(|m| (m.clone(), m.clone())).collect();
-        Some(
-            dropdown_menu(
-                &format!("settings-{provider}-model-menu"),
-                &opts,
-                &value,
-                pick,
-                CLI_MODEL_MENU_OPEN,
-            )
-            .max_h(320.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            }),
-        )
+        Some(cli_model_menu(s, provider, &rows, &value, pick))
     } else {
         None
     };
@@ -1372,8 +1568,17 @@ fn cli_model_field(
             dropdown_pill(
                 &format!("settings-val-{provider}-model"),
                 label,
-                &value,
-                None,
+                &pill_label,
+                Some(provider_icon(
+                    Some(super::model_icon_provider(
+                        provider,
+                        rows.iter()
+                            .find(|r| r.ids.contains(&value))
+                            .map_or(value.as_str(), |r| r.ids[0].as_str()),
+                    )),
+                    &format!("settings-val-{provider}-model/icon"),
+                    true,
+                )),
                 CLI_MODEL_MENU_OPEN,
                 open,
                 enabled,
@@ -1530,6 +1735,11 @@ fn hairline(key: &str) -> El {
 fn toggle_expanded(s: &mut State, key: &str) {
     if !s.expanded.remove(key) {
         s.expanded.insert(key.to_string());
+        if key == CLI_MODEL_MENU_OPEN {
+            // Fresh search, caret ready to type.
+            s.settings.cli_model_query.clear();
+            s.settings.cli_model_query.focused = true;
+        }
     }
 }
 
@@ -3825,7 +4035,7 @@ mod tests {
             "Authenticated · Claude Team Subscription"
         );
         let codex = entry("codex", "not_installed", "", false, &[]);
-        assert_eq!(provider_status_text(&codex), "Disabled");
+        assert_eq!(provider_status_text(&codex), "Not installed");
         let keyless = entry("api", "missing_key", "Run `wot login`", false, &[]);
         assert_eq!(
             provider_status_text(&keyless),
@@ -3838,6 +4048,42 @@ mod tests {
         assert_eq!(opts, ["opus", "sonnet"]);
         let fallback = cli_model_options("", &[], &["sonnet", "opus"]);
         assert_eq!(fallback, ["sonnet", "opus"]);
+    }
+
+    #[test]
+    fn cli_model_labels_resolve_versions() {
+        assert_eq!(
+            cli_model_label("sonnet", Some("Sonnet 5.5"), "claude-code"),
+            "Sonnet 5.5"
+        );
+        assert_eq!(
+            cli_model_label("claude-haiku-4-5-20251001", None, "claude-code"),
+            "Haiku 4.5"
+        );
+        assert_eq!(
+            cli_model_label("claude-sonnet-5", None, "claude-code"),
+            "Sonnet 5"
+        );
+    }
+
+    #[test]
+    fn cli_model_rows_merge_aliases_and_filter() {
+        let inputs: Vec<(String, String)> = [
+            ("claude-sonnet-5-5", "Sonnet 5.5"),
+            ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            ("sonnet", "Sonnet 5.5"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        let rows = cli_model_rows(&inputs);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "Sonnet 5.5");
+        assert_eq!(rows[0].ids, vec!["sonnet", "claude-sonnet-5-5"]);
+        assert_eq!(filter_cli_model_rows(&rows, "HAIKU").len(), 1);
+        assert_eq!(filter_cli_model_rows(&rows, "5-5").len(), 1);
+        assert_eq!(filter_cli_model_rows(&rows, "").len(), 2);
+        assert!(filter_cli_model_rows(&rows, "zzz").is_empty());
     }
 
     #[test]
