@@ -275,6 +275,7 @@ mod tests {
                 args,
             },
             SessionEvent::ToolCallFinished {
+                diff: String::new(),
                 turn,
                 call: id,
                 ok,
