@@ -25,6 +25,10 @@ First tagged release. Everything built so far:
 - Secret vault with guardian review, sub-agents (`delegate`), cron jobs, background shell tasks.
 - MCP servers (stdio and streamable HTTP, OAuth), free web search tool, parallel tool waves.
 - Native desktop app (`wot-desktop`, Anomaly Rune) with full web-UI parity.
+- Wot faces: per-wot avatar editor (14 shapes, colours, eyes, resting moods, accessories), the
+  default wot wears a crown, and wots can change faces through the `wots` tool (`face`).
+- App logo and `just install-app`: installs `Wot.app` with its icon on macOS, or a `wot.desktop`
+  launcher with hicolor icons on Linux.
 - CI (fmt, clippy, tests, bindings drift, changelog check) and tag-based releases with prebuilt
   binaries for Linux and macOS.
 
