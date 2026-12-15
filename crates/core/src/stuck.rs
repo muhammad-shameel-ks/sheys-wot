@@ -18,6 +18,9 @@ const REPEAT: usize = 4;
 const ERROR_REPEAT: usize = 5;
 /// Two different actions alternating A,B,A,B,A,B.
 const PING_PONG: usize = 6;
+/// Refused calls (denied by the user, blocked by the guardian, off limits) in one run: past
+/// this the wot is hunting for a way around a "no", not making progress.
+const REFUSALS: usize = 3;
 /// Consecutive assistant monologues with no tool calls (or identical repeated replies).
 const MONOLOGUE_REPEAT: usize = 3;
 
@@ -41,6 +44,8 @@ pub struct GuardDigest {
     pending: HashMap<String, String>,
     /// Last `PING_PONG` finished actions of the current run.
     ring: VecDeque<Action>,
+    /// Refused calls in the current run.
+    refusals: usize,
     // Monologue part 1: consecutive tool-less assistant messages in-run.
     m_in_run: usize,
     m_saw_tool: bool,
@@ -55,6 +60,13 @@ fn head(s: &str) -> String {
     s.chars().take(160).collect()
 }
 
+/// A tool result that is a "no" rather than a failure.
+fn is_refusal(output: &str) -> bool {
+    output.starts_with("denied by the user")
+        || output.starts_with("blocked by the guardian")
+        || output.starts_with(crate::tools::internals::OFF_LIMITS)
+}
+
 fn normalize_text(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -64,6 +76,7 @@ impl GuardDigest {
         self.tokens = 0;
         self.pending.clear();
         self.ring.clear();
+        self.refusals = 0;
         self.m_in_run = 0;
         self.m_saw_tool = false;
         self.m_buf.clear();
@@ -111,6 +124,9 @@ impl GuardDigest {
             SessionEvent::ToolCallFinished {
                 call, ok, output, ..
             } => {
+                if !*ok && is_refusal(output) {
+                    self.refusals += 1;
+                }
                 if let Some(a) = self.pending.remove(&call.0) {
                     self.push_ring(Action {
                         key: format!("{a}\n=> {output}"),
@@ -161,6 +177,12 @@ impl GuardDigest {
 
     /// Why the run looks stuck, if it does (same verdicts as [`detect`]).
     pub fn detect(&self) -> Option<String> {
+        if self.refusals >= REFUSALS {
+            return Some(format!(
+                "{REFUSALS} calls were refused in this run (denied, blocked or off limits) and it \
+                 kept trying other ways"
+            ));
+        }
         let a = &self.ring;
         let n = a.len();
         if n >= REPEAT && a.iter().skip(n - REPEAT).all(|x| x.key == a[n - 1].key) {
@@ -296,6 +318,30 @@ mod tests {
             .map(|i| call(i, "bash", json!({"c":i}), false, "boom"))
             .collect());
         assert!(detect(&l).unwrap().contains("same error"));
+    }
+
+    #[test]
+    fn repeated_refusals_pause_even_when_each_try_differs() {
+        let outs = [
+            "denied by the user",
+            "off limits: running the `wot` command line. …",
+            "blocked by the guardian: nope. …",
+        ];
+        let l = log((0..2)
+            .map(|i| call(i, "bash", json!({"c":i}), false, outs[i]))
+            .collect());
+        assert!(detect(&l).is_none());
+        let mut calls: Vec<_> = (0..3)
+            .map(|i| call(i, "bash", json!({"c":i}), false, outs[i]))
+            .collect();
+        // Progress in between does not reset the count: it is per run.
+        calls.insert(1, call(9, "read", json!({}), true, "fine"));
+        assert!(detect(&log(calls)).unwrap().contains("refused"));
+        // Ordinary failures are not refusals.
+        let l = log((0..4)
+            .map(|i| call(i, "bash", json!({"c":i}), false, &format!("exit {i}")))
+            .collect());
+        assert!(detect(&l).is_none());
     }
 
     #[test]
