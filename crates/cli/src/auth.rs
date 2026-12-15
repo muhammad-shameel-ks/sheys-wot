@@ -39,6 +39,21 @@ pub struct LoginArgs {
     no_verify: bool,
 }
 
+impl LoginArgs {
+    /// The plain interactive login (used by `wot setup`).
+    pub fn interactive() -> Self {
+        Self {
+            key_stdin: false,
+            no_verify: false,
+        }
+    }
+}
+
+/// The interactive model + effort picker (used by `wot setup`).
+pub async fn choose_model() -> Result<()> {
+    models(ModelsArgs { list: false }).await
+}
+
 fn key_shape_error(key: &str) -> Option<&'static str> {
     let key = key.trim();
     if key.is_empty() {
