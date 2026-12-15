@@ -41,6 +41,12 @@ pub enum Op {
         bot: BotId,
         agents_md: String,
     },
+    /// Delete a wot and everything it owns: persona/workspace directory, sessions, runs, jobs,
+    /// private memory and its per-wot MCP config. Refused for the default wot and while the
+    /// wot has a running or approval-waiting session. Replies `Ack`. Irreversible.
+    DeleteBot {
+        bot: BotId,
+    },
     /// Read the user-defined global system prompt (never includes the built-in prompt).
     GetGlobalPrompt,
     /// Update (or clear, when empty) the user-defined global system prompt applied to every bot.

@@ -455,6 +455,19 @@ impl MemoryStore {
         self.conn.lock().expect("memory db mutex poisoned")
     }
 
+    /// Erase one wot's private memories, transcript index and skill
+    /// history (shared `*` rows stay). Used when the wot is deleted.
+    pub fn delete_bot(&self, bot: &str) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM skill_changes WHERE bot = ?1", [bot])?;
+        tx.execute("DELETE FROM skill_stats WHERE owner = ?1", [bot])?;
+        tx.execute("DELETE FROM messages WHERE bot = ?1", [bot])?;
+        tx.execute("DELETE FROM memories WHERE bot = ?1", [bot])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Debug reset: erase every memory, transcript message and skill
     /// change/stat. FTS indexes follow their tables via the delete
     /// triggers; `VACUUM` reclaims the pages. Idempotent.

@@ -423,9 +423,15 @@ fn force_user_family(
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
     tool == "mcp"
         || (tool == "job" && matches!(action, "create" | "delete"))
-        || (tool == "wots" && action == "create")
+        || (tool == "wots" && matches!(action, "create" | "delete"))
         || (tool == "secret" && action == "request")
         || !tool_session_approvable
+}
+
+/// Calls that need a human card even in yolo mode: deleting a wot is
+/// irreversible, so no mode, pattern or guardian ever waves it through.
+fn always_ask(tool: &str, args: &Value) -> bool {
+    tool == "wots" && args.get("action").and_then(Value::as_str) == Some("delete")
 }
 
 /// Consecutive guardian denies inside the current run, counted from the
@@ -1026,8 +1032,11 @@ impl Agent {
                 }
                 if cfg.wots.is_some() {
                     // Nobody watches an unattended run, so creation is withheld there.
+                    // Managing wots is the default wot's job alone.
+                    let manage = !cfg.unattended && cfg.wots.as_ref().is_some_and(|w| w.is_default);
                     t = t.with(Box::new(crate::tools::wots::WotsTool {
-                        allow_create: !cfg.unattended,
+                        allow_create: manage,
+                        allow_delete: manage,
                     }));
                 }
                 if cfg.sessions.is_some() {
@@ -2121,13 +2130,15 @@ impl Agent {
         let unattended_secret = self.cfg.unattended && holds_secrets;
         // A secret-using call is never "free" by risk alone (attended yolo
         // excepted, which skips the guardian and the card entirely).
-        let free = matches!(
-            (self.cfg.approval, risk),
-            (ApprovalPolicy::Yolo, _)
-                | (_, Risk::ReadOnly)
-                | (ApprovalPolicy::Auto, Risk::WorkspaceWrite)
-        ) && (!holds_secrets
-            || (self.cfg.approval == ApprovalPolicy::Yolo && !unattended_secret));
+        let free = !always_ask(name, &args)
+            && matches!(
+                (self.cfg.approval, risk),
+                (ApprovalPolicy::Yolo, _)
+                    | (_, Risk::ReadOnly)
+                    | (ApprovalPolicy::Auto, Risk::WorkspaceWrite)
+            )
+            && (!holds_secrets
+                || (self.cfg.approval == ApprovalPolicy::Yolo && !unattended_secret));
         let approval_summary = tool.approval_summary(&args);
         let mut guardian_ok = false;
         let mut guardian_concern = None;
@@ -3224,6 +3235,9 @@ mod tests {
         // wot stays a human card (and is also non-session-approvable).
         assert!(f("wots", json!({"action": "create"}), false, true));
         assert!(f("wots", json!({"action": "create"}), false, false));
+        assert!(f("wots", json!({"action": "delete"}), false, true));
+        assert!(always_ask("wots", &json!({"action": "delete"})));
+        assert!(!always_ask("wots", &json!({"action": "create"})));
         assert!(!f("wots", json!({"action": "list"}), false, true));
         assert!(!f("job", json!({"action": "pause"}), false, true));
         assert!(!f("job", json!({"action": "list"}), false, true));

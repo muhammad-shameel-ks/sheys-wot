@@ -14,6 +14,7 @@ mod sessions;
 mod setup;
 mod skills;
 mod web;
+mod wots;
 
 use std::process::ExitCode;
 
@@ -71,6 +72,8 @@ enum Cmd {
     Web(web::WebArgs),
     /// Start a quick chat with the default wot (or --bot): a new session, a scratch directory
     Chat(chat::ChatArgs),
+    /// List wots, or delete one (list, rm)
+    Wots(wots::WotsArgs),
     /// Choose the wot quick chats open with
     DefaultBot(chat::DefaultBotArgs),
     /// Run one prompt through the agent in this directory
@@ -111,6 +114,7 @@ async fn main() -> ExitCode {
         Cmd::Skills(a) => skills::skills(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Web(a) => web::web(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Chat(a) => chat::chat(a).await,
+        Cmd::Wots(a) => wots::wots(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::DefaultBot(a) => chat::default_bot(a).map(|_| ExitCode::SUCCESS),
         Cmd::Run(a) => run::run(a).await,
         Cmd::Sessions => sessions::sessions().await.map(|_| ExitCode::SUCCESS),
