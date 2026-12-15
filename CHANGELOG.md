@@ -32,4 +32,9 @@ First tagged release. Everything built so far:
 - CI (fmt, clippy, tests, bindings drift, changelog check) and tag-based releases with prebuilt
   binaries for Linux and macOS.
 
+### Fixed
+
+- Desktop: the chat `…` menu (Memory, Skills, MCP, Jobs, Secrets) now shows on a new empty chat,
+  and Settings lists those pages under "Pages".
+
 [Unreleased]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0...HEAD
