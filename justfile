@@ -51,3 +51,7 @@ release VERSION:
     git push -u origin HEAD
     gh pr create --base main --title "Release v$(scripts/release.sh version)" \
       --body "$(scripts/release.sh notes $(scripts/release.sh version))"
+
+# Build and install the desktop app with its logo (macOS: ~/Applications/Wot.app; Linux: .desktop launcher)
+install-app:
+    apps/desktop/scripts/install-app.sh
