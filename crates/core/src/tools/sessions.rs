@@ -761,6 +761,7 @@ mod tests {
             },
             SessionEvent::AssistantMessageDone { turn: t1.clone() },
             SessionEvent::ToolCallFinished {
+                diff: String::new(),
                 turn: t1.clone(),
                 call: c1,
                 ok: true,
@@ -774,6 +775,7 @@ mod tests {
             },
             SessionEvent::AssistantMessageDone { turn: t1.clone() },
             SessionEvent::ToolCallFinished {
+                diff: String::new(),
                 turn: t1.clone(),
                 call: c2.clone(),
                 ok: true,

@@ -56,4 +56,10 @@ args: unknown, } | { "type": "tool_call_finished", turn: TurnId, call: ToolCallI
 /**
  * Bounded, secret-scrubbed output (never raw megabytes of stdout).
  */
-output: string, } | { "type": "approval_requested", approval: PendingApproval, } | { "type": "approval_resolved", approval: ApprovalId, approved: boolean, } | { "type": "usage", turn: TurnId, spend: Spend, } | { "type": "paused", reason: PauseReason, } | { "type": "resumed" } | { "type": "turn_completed", turn: TurnId, } | { "type": "turn_failed", turn: TurnId, message: string, } | { "type": "rewound", to_seq: number, };
+output: string, 
+/**
+ * Display-only unified diff of a file change (`edit`/`write`):
+ * `@@ -a,n +b,m @@` hunks of ` `/`-`/`+` lines, bounded and
+ * secret-scrubbed. Never sent to the model; empty for other tools.
+ */
+diff?: string, } | { "type": "approval_requested", approval: PendingApproval, } | { "type": "approval_resolved", approval: ApprovalId, approved: boolean, } | { "type": "usage", turn: TurnId, spend: Spend, } | { "type": "paused", reason: PauseReason, } | { "type": "resumed" } | { "type": "turn_completed", turn: TurnId, } | { "type": "turn_failed", turn: TurnId, message: string, } | { "type": "rewound", to_seq: number, };

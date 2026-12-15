@@ -855,6 +855,7 @@ mod tests {
             },
             SessionEvent::AssistantMessageDone { turn: t.clone() },
             SessionEvent::ToolCallFinished {
+                diff: String::new(),
                 turn: t.clone(),
                 call: ToolCallId(id.into()),
                 ok: true,
@@ -1243,6 +1244,7 @@ mod tests {
             },
             SessionEvent::AssistantMessageDone { turn: t.clone() },
             SessionEvent::ToolCallFinished {
+                diff: String::new(),
                 turn: t.clone(),
                 call: ToolCallId("done".into()),
                 ok: true,

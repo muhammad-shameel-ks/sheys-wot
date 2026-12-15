@@ -43,6 +43,7 @@ mod mcp_page;
 mod onboarding;
 mod secrets_page;
 mod settings_page;
+mod tool_detail;
 mod wot_admin;
 mod wots_page;
 
@@ -349,6 +350,8 @@ enum Item {
         intent: String,
         ok: Option<bool>,
         output: String,
+        /// Display-only unified diff (`tool_call_finished.diff`, edit/write).
+        diff: String,
         guardian: Option<String>,
     },
     Notice {
@@ -2430,6 +2433,7 @@ fn expressions_scene_set(s: &mut State, chat: Option<&str>, set: usize) {
         ses.status = "running".into();
         let (phrase, intent) = tool_phrases(label);
         ses.items.push(Item::Tool {
+            diff: String::new(),
             key: format!("tool/expr-{i}"),
             call: format!("expr-{i}"),
             label: (*label).into(),
@@ -2451,6 +2455,7 @@ fn expressions_scene_set(s: &mut State, chat: Option<&str>, set: usize) {
             Some(label) => {
                 let (phrase, intent) = tool_phrases(label);
                 x.items.push(Item::Tool {
+                    diff: String::new(),
                     key: "tool/expr-chat".into(),
                     call: "expr-chat".into(),
                     label: label.into(),
@@ -4258,6 +4263,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             // F5: phrases parsed once here, never per view.
             let (phrase, intent) = tool_phrases(&label);
             ses.items.push(Item::Tool {
+                diff: String::new(),
                 key: format!("tool/{call}"),
                 call,
                 label,
@@ -4292,11 +4298,19 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                 Some((byte, _)) => out[..byte].to_string(),
                 None => out,
             };
+            let diff_text = get_str(ev, "diff");
             if let Some(i) = ses.tool_item_idx(&call) {
                 let mut bump = false;
-                if let Item::Tool { ok: o, output, .. } = &mut ses.items[i] {
+                if let Item::Tool {
+                    ok: o,
+                    output,
+                    diff,
+                    ..
+                } = &mut ses.items[i]
+                {
                     *o = Some(ok);
                     *output = truncated;
+                    *diff = diff_text;
                     bump = true;
                     changed = true;
                 }
@@ -7007,7 +7021,6 @@ fn activity_dot_fill(kind: BotActivity, accent_hex: &str) -> Color {
 
 const TOOL_FILENAME_MAX: usize = 40;
 const TOOL_COMMAND_MAX: usize = 48;
-const TOOL_ARGS_SHOWN_MAX: usize = 600;
 
 /// First whitespace-delimited token of a tool label (the tool name).
 fn tool_name_of(label: &str) -> &str {
@@ -7471,18 +7484,6 @@ fn tool_phrases(label: &str) -> (String, String) {
     (tool_step_phrase(label), tool_intent_phrase(label))
 }
 
-/// Expanded-detail args text: trimmed, capped so a huge write payload
-/// cannot flood the step; `wrap_text` chunks long tokens from here.
-fn tool_args_shown(args: &str) -> String {
-    let trimmed = args.trim();
-    if trimmed.chars().count() <= TOOL_ARGS_SHOWN_MAX {
-        trimmed.to_string()
-    } else {
-        let head: String = trimmed.chars().take(TOOL_ARGS_SHOWN_MAX - 1).collect();
-        format!("{head}\u{2026}")
-    }
-}
-
 /// 3-line clamp budget in characters, derived from the measured body
 /// width (Messages A M15): at 15px a character averages ~8.8px, so the
 /// 600px relay measure fits ~68 chars/line; 3 lines ≈ 204 chars.
@@ -7903,7 +7904,7 @@ fn tool_cross_icon(key: &str, colour: &str) -> El {
 /// the kit for labels (only avatar shape gradients), so the running
 /// label shimmers with an opacity pulse .55-1 at fps30 instead.
 fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex: &str) -> El {
-    let (key, call, label, phrase, ok, output, guardian) = match item {
+    let (key, call, label, phrase, ok, output, diff, guardian) = match item {
         Item::Tool {
             key,
             call,
@@ -7911,9 +7912,10 @@ fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex:
             phrase,
             ok,
             output,
+            diff,
             guardian,
             ..
-        } => (key, call, label, phrase, ok, output, guardian),
+        } => (key, call, label, phrase, ok, output, diff, guardian),
         _ => {
             return el().key("tool-step-empty").size(16.0, 16.0).shrink();
         }
@@ -7980,66 +7982,66 @@ fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex:
             Some(true) => "Done",
             Some(false) => "Failed",
         };
-        let mut detail = col()
-            .key(format!("tool-detail/{call}"))
+        let view = tool_detail::ToolView {
+            key,
+            call,
+            tool: tool_name,
+            args: tool_args_of(label),
+            ok: if stale { Some(false) } else { *ok },
+            output,
+            diff,
+        };
+        let mut status_row = row()
+            .key(format!("tool-chip-row/{call}"))
             .w_full()
-            .ml(24.0)
-            .mt(4.0)
-            .gap(6.0)
-            .motion(motion::REFLOW)
-            .transition(enter_snap())
-            .enter_in_instant()
+            .gap(8.0)
+            .center_y()
             .child(
-                row()
-                    .key(format!("tool-chip-row/{call}"))
-                    .w_full()
-                    .justify_start()
+                el().key(format!("tool-chip/{call}"))
+                    .px(8.0)
+                    .py(3.0)
+                    .center()
+                    .radius(6.0)
+                    .fill(c(SURFACE2))
+                    .shrink()
                     .child(
-                        el().key(format!("tool-chip/{call}"))
-                            .px(8.0)
-                            .py(3.0)
-                            .center()
-                            .radius(6.0)
-                            .fill(c(SURFACE2))
-                            .shrink()
-                            .child(
-                                text(if tool_name.is_empty() {
-                                    "tool".to_string()
-                                } else {
-                                    tool_name.to_string()
-                                })
-                                .font(body(13.0, 600.0).mono())
-                                .color(c(TEXT2)),
-                            ),
+                        text(if tool_name.is_empty() {
+                            "tool".to_string()
+                        } else {
+                            tool_name.to_string()
+                        })
+                        .font(body(12.5, 600.0).mono())
+                        .color(c(TEXT2)),
                     ),
             )
             .child(
                 text(status_line.to_string())
                     .key(format!("tool-status/{call}"))
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT3)),
+                    .font(body(12.5, 500.0))
+                    .color(tool_detail::status_colour(if stale { None } else { *ok })),
             );
-        let args_text = tool_args_shown(tool_args_of(label));
-        if !args_text.is_empty() {
-            detail = detail.child(wrap_text(
-                &format!("wrap/{key}-args"),
-                &args_text,
-                c(TEXT3),
-                body(13.0, 400.0).mono(),
-                None,
-            ));
+        if let Some(extra) = tool_detail::status_extra(&view) {
+            status_row = status_row.child(
+                text(format!("· {extra}"))
+                    .key(format!("tool-status-extra/{call}"))
+                    .font(body(12.5, 400.0).mono())
+                    .color(c(TEXT3))
+                    .shrink(),
+            );
         }
-        if !output.is_empty() {
-            detail = detail.child(
-                wrap_text(
-                    &format!("wrap/{key}-out"),
-                    output,
-                    c(TEXT3),
-                    body(13.0, 400.0).mono(),
-                    None,
-                )
-                .mt(2.0),
-            );
+        let mut detail = col()
+            .key(format!("tool-detail/{call}"))
+            .w_full()
+            .ml(24.0)
+            .mt(6.0)
+            .mb(4.0)
+            .gap(8.0)
+            .motion(motion::REFLOW)
+            .transition(enter_snap())
+            .enter_in_instant()
+            .child(status_row);
+        for block in tool_detail::detail_blocks(s, &view) {
+            detail = detail.child(block);
         }
         if let Some(verdict) = guardian {
             detail = detail.child(
@@ -8287,10 +8289,17 @@ fn transcript_row_version(s: &State, ses: &Session, idx: usize, rel: usize) -> u
             phrase,
             ok,
             output,
+            diff,
             guardian,
             ..
         } => {
             h = fnv_mix(h, 4);
+            h = fnv_mix(h, diff.len() as u64);
+            // Format only for an expanded step (no per-frame alloc otherwise).
+            h = fnv_mix(
+                h,
+                (s.expanded.contains(key) && s.expanded.contains(&format!("{key}-all"))) as u64,
+            );
             h = fnv_mix(h, label.len() as u64);
             h = fnv_mix(h, phrase.len() as u64);
             h = fnv_mix(
@@ -8364,10 +8373,17 @@ fn tool_group_memo_version(
             key,
             ok,
             output,
+            diff,
             guardian,
             ..
         } = &ses.items[idx]
         {
+            h = fnv_mix(h, diff.len() as u64);
+            // Format only for an expanded step (no per-frame alloc otherwise).
+            h = fnv_mix(
+                h,
+                (s.expanded.contains(key) && s.expanded.contains(&format!("{key}-all"))) as u64,
+            );
             h = fnv_mix(
                 h,
                 match ok {
@@ -15189,11 +15205,93 @@ fn overflow_md_scene(s: &mut State, stream: bool) {
     ses.rebuild_item_index();
 }
 
+/// Tool-detail proof frames: one expanded step per formatter — bash
+/// (stdout/stderr + exit), edit (red/green diff), http (request,
+/// response meta, body) and read (line-number gutter).
+fn tools_detail_scene(s: &mut State) {
+    s.sel = Sel::Session("demo-launch".into());
+    let Some(ses) = s.session_mut("demo-launch") else {
+        return;
+    };
+    ses.approvals.clear();
+    ses.secrets.clear();
+    ses.queue.clear();
+    let tool = |call: &str, label: String, ok: bool, output: &str, diff: &str| {
+        let (phrase, intent) = tool_phrases(&label);
+        Item::Tool {
+            key: format!("tool/{call}"),
+            call: call.into(),
+            label,
+            phrase,
+            intent,
+            ok: Some(ok),
+            output: output.into(),
+            diff: diff.into(),
+            guardian: None,
+        }
+    };
+    ses.items = vec![
+        tool(
+            "td-edit",
+            format!(
+                "edit {}",
+                serde_json::json!({"path": "src/launch.rs", "edits": [{"op": "replace", "anchor": "12:ab", "text": "let region = \"eu-west-1\";"}]})
+            ),
+            true,
+            "ok: applied 1 edit(s) to src/launch.rs",
+            "@@ -10,5 +10,6 @@\n fn deploy() {\n     let env = load();\n-    let region = \"us-east-1\";\n+    let region = \"eu-west-1\";\n+    log::info!(\"deploying to {region}\");\n     run(env, region)\n }\n",
+        ),
+        tool(
+            "td-bash",
+            format!(
+                "bash {}",
+                serde_json::json!({"command": "cargo test -p launch\ncargo fmt --check"})
+            ),
+            false,
+            "exit: 101\n--- stdout ---\nrunning 3 tests\ntest deploy_ok ... ok\ntest region ... FAILED\n--- stderr ---\nerror: test failed, to rerun pass `-p launch --lib`\n",
+            "",
+        ),
+        tool(
+            "td-http",
+            format!(
+                "http {}",
+                serde_json::json!({"method": "GET", "url": "https://api.example.com/v1/status"})
+            ),
+            true,
+            "status: 200\ncontent-type: application/json\n---\n{\"ok\": true,\n \"region\": \"eu-west-1\"}\n",
+            "",
+        ),
+        tool(
+            "td-read",
+            format!(
+                "read {}",
+                serde_json::json!({"path": "README.md", "limit": 3})
+            ),
+            true,
+            "1:3f|# Launch\n2:00|\n3:9a|Deploys the app to one region.\n[showing lines 1-3 of 40; use offset=4 to continue]\n",
+            "",
+        ),
+    ];
+    ses.streaming_turn = None;
+    ses.status = "idle".into();
+    ses.rebuild_item_index();
+    for k in [
+        "tool/td-edit",
+        "tool/td-bash",
+        "tool/td-http",
+        "tool/td-read",
+    ] {
+        s.expanded.insert(k.into());
+    }
+    s.expanded.insert("tool-group/tool/td-edit".into());
+}
+
 fn main() {
     rune::set_app_id("dev.sheys.wot.desktop");
     rune::App::new(AppSpec::<State> {
         scenes: &[
             ("launch", |_s: &mut State| {}),
+            ("tools", tools_detail_scene),
             ("onboarding", |s: &mut State| onboarding::open(s)),
             ("onboarding-wot", |s: &mut State| onboarding::open_at(s, 1)),
             ("thinking", |s: &mut State| {
@@ -17954,6 +18052,7 @@ mod tests {
             reactions: Vec::new(),
         };
         let t = Item::Tool {
+            diff: String::new(),
             key: "tool/c1".into(),
             call: "c1".into(),
             label: "bash".into(),
@@ -17981,6 +18080,7 @@ mod tests {
     #[test]
     fn tool_activity_ranges_group_consecutive_tools_and_break_on_others() {
         let tool = |call: &str| Item::Tool {
+            diff: String::new(),
             key: format!("tool/{call}"),
             call: call.into(),
             label: "bash ls".into(),
@@ -18166,8 +18266,6 @@ mod tests {
         assert_eq!(tool_step_phrase("custom_search q"), "Using custom search");
         assert_eq!(tool_step_phrase(""), "Working");
         // Expanded args display is capped.
-        assert_eq!(tool_args_shown(&"x".repeat(700)).chars().count(), 600);
-        assert_eq!(tool_args_shown("small"), "small");
     }
 
     #[test]
@@ -18402,6 +18500,7 @@ mod tests {
                     reactions: Vec::new(),
                 },
                 Item::Tool {
+                    diff: String::new(),
                     key: "tool/c1".into(),
                     call: "c1".into(),
                     label: "bash {\"command\":\"ls -la\"}".into(),
@@ -18412,6 +18511,7 @@ mod tests {
                     guardian: Some("Guardian allowed — checked".into()),
                 },
                 Item::Tool {
+                    diff: String::new(),
                     key: "tool/c2".into(),
                     call: "c2".into(),
                     label: format!("read {}", serde_json::json!({"path": "/repo/src/main.rs"})),
@@ -18484,12 +18584,13 @@ mod tests {
         r.frame(1.0 / 60.0);
         assert!(r.state.expanded.contains("tool/c1"));
         assert!(r.find("tool-detail/c1").is_some());
+        assert!(r.find("tool-cmd/c1").is_some(), "bash command panel");
         assert!(r.find("tool-chip/c1").is_some());
         assert!(r.find("tool-status/c1").is_some());
         assert!(r.find("guardian/c1").is_some());
         assert!(
-            r.find("wrap/tool/c1-out").is_some(),
-            "existing output wrap rendering inside the detail"
+            r.find("tool-out/c1").is_some(),
+            "bash output renders in the detail's output panel"
         );
         // Pressing again collapses via the same factored toggle, without
         // touching the group's own expanded state.
@@ -18536,6 +18637,7 @@ mod tests {
             reactions: Vec::new(),
         };
         let tool = |call: &str, label: &str, ok: Option<bool>| Item::Tool {
+            diff: String::new(),
             key: format!("tool/{call}"),
             call: call.to_string(),
             label: label.to_string(),
@@ -21791,6 +21893,7 @@ mod tests {
     #[test]
     fn usage_stats_aggregate_items() {
         let tool = |label: &str| Item::Tool {
+            diff: String::new(),
             key: format!("tool/{label}"),
             call: label.to_string(),
             label: label.to_string(),
@@ -23315,6 +23418,7 @@ mod tests {
     }
     fn t_tool(k: &str, label: &str, ok: Option<bool>) -> Item {
         Item::Tool {
+            diff: String::new(),
             key: k.into(),
             call: k.into(),
             label: label.into(),
@@ -25932,6 +26036,7 @@ mod tests {
                     }
                 } else {
                     Item::Tool {
+                        diff: String::new(),
                         key: format!("t/{i}"),
                         call: format!("c{i}"),
                         label: format!("tool {i}"),

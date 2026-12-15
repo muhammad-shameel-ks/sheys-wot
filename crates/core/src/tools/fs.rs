@@ -151,6 +151,9 @@ impl Tool for ReadTool {
 
 // ---------------------------------------------------------------- write
 
+/// Largest existing file `write` reads back to diff against.
+const WRITE_DIFF_MAX_OLD: u64 = 1024 * 1024;
+
 pub struct WriteTool;
 
 #[derive(Deserialize)]
@@ -209,13 +212,24 @@ impl Tool for WriteTool {
             {
                 return ToolResult::err(format!("cannot create directory: {e}"));
             }
+            // Display-only diff against what was there (skipped for big
+            // or non-text files: an overwrite then shows as all-new).
+            let before = match tokio::fs::metadata(&path).await {
+                Ok(m) if m.len() <= WRITE_DIFF_MAX_OLD => tokio::fs::read(&path)
+                    .await
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
             match tokio::fs::write(&path, a.content.as_bytes()).await {
                 Ok(()) => ToolResult::ok(format!(
                     "wrote {} bytes ({} lines) to {}",
                     a.content.len(),
                     hashline::split_lines(&a.content).0.len(),
                     a.path
-                )),
+                ))
+                .with_diff(hashline::text_diff(&before, &a.content)),
                 Err(e) => ToolResult::err(format!("write failed: {e}")),
             }
         })
@@ -305,7 +319,8 @@ impl Tool for EditTool {
                             applied.fresh
                         ),
                         MAX_OUTPUT_BYTES,
-                    )),
+                    ))
+                    .with_diff(applied.diff),
                     Err(e) => ToolResult::err(format!("write failed: {e}")),
                 },
                 Err(e @ EditError::Stale(_)) => ToolResult::err(format!(
@@ -361,8 +376,10 @@ mod tests {
             )
             .await;
         assert!(r.ok, "{}", r.output);
+        assert_eq!(r.diff, "@@ -1,0 +1,3 @@\n+one\n+two\n+three\n");
 
         let r = ReadTool.call(&c, json!({"path": "src/a.txt"})).await;
+        assert!(r.diff.is_empty());
         assert!(r.ok);
         let second = r.output.lines().nth(1).unwrap().to_owned();
         assert!(
@@ -375,6 +392,8 @@ mod tests {
             .call(&c, json!({"path": "src/a.txt", "edits": [{"op": "replace", "anchor": anchor, "text": "TWO"}]}))
             .await;
         assert!(r.ok, "{}", r.output);
+        assert_eq!(r.diff, "@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n");
+        assert!(!r.output.contains("-two"), "diff stays out of model output");
         assert_eq!(
             std::fs::read_to_string(d.path().join("src/a.txt")).unwrap(),
             "one\nTWO\nthree\n"
