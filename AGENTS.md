@@ -128,8 +128,9 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
 - **Wot management** (`daemon.rs::delete_bot`, `tools/wots.rs`): `Op::DeleteBot{bot}` (CLI
   `wot wots [list|rm]`, desktop Settings > General > Wots, typed-name confirm) removes the wot dir,
   sessions/runs, jobs, private memory, per-wot MCP config; refused for the default wot and while any
-  of its sessions run/await approval. Only the **default wot** gets `wots` actions `create` and
-  `delete` (attended only); `delete` always shows a card naming the wot, never session-approvable,
+  of its sessions run/await approval. Only the **default wot** gets `wots` actions `create`,
+  `persona`/`edit` (read/replace a wot's AGENTS.md, card shows the new persona; applies from that
+  wot's next turn) and `delete` (attended only); `delete` always shows a card naming the wot, never session-approvable,
   never skipped by `yolo`/guardian (`agent.rs::always_ask`). Other wots' frozen prompt says to ask
   the default wot instead.
 - **Quick chats** (`sessions.kind = "chat"`): app opens a draft chat with the *default wot*
