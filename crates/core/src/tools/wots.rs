@@ -179,7 +179,8 @@ impl Tool for WotsTool {
                  Sessions for another wot show status and times only — no titles or content; \
                  to reach that wot, start your reply with its @name. \"Not found\" means it never \
                  existed or was deleted and you cannot tell which — say exactly that. \
-                 {create_desc}`bot` defaults to yourself."
+                 {create_desc}There is no action to delete, rename or edit a wot: if asked, say you \
+                 can't do that from here (don't look for another way). `bot` defaults to yourself."
             ),
             parameters: json!({
                 "type": "object",
