@@ -62,6 +62,9 @@ pub trait WotsProvider: Send + Sync {
     /// Never overwrites: an existing name is an error, as is an invalid one
     /// (with the naming rule spelled out so the model can retry).
     fn create(&self, caller: &str, name: &str, agents_md: &str) -> Result<(), String>;
+    /// Delete the wot `name` and everything it owns. The provider re-checks
+    /// that `caller` is the default wot and that `name` is not (nor busy).
+    fn delete(&self, caller: &str, name: &str) -> Result<(), String>;
 }
 
 #[derive(Clone)]
@@ -69,6 +72,8 @@ pub struct WotsCtx {
     pub provider: Arc<dyn WotsProvider>,
     /// The calling wot itself; decides whose titles may be shown.
     pub bot: String,
+    /// The caller is the default wot: the only one that manages wots.
+    pub is_default: bool,
 }
 
 impl std::fmt::Debug for WotsCtx {
@@ -149,6 +154,8 @@ pub struct WotsTool {
     /// Creation is an attended-only act: nobody is watching an unattended
     /// run to approve it, so it is withheld there (a tool error, not a card).
     pub allow_create: bool,
+    /// Deleting another wot: same conditions as creation (attended, default wot).
+    pub allow_delete: bool,
 }
 
 impl Tool for WotsTool {
@@ -157,16 +164,30 @@ impl Tool for WotsTool {
     }
 
     fn spec(&self) -> ToolSpec {
-        let (actions, create_desc): (Vec<&str>, &str) = if self.allow_create {
-            (
-                vec!["list", "status", "sessions", "create"],
+        let mut create_desc = String::new();
+        let mut actions = vec!["list", "status", "sessions"];
+        if self.allow_create {
+            actions.push("create");
+            create_desc.push_str(
                 "`create` makes a new persisted wot when the user asks for one: give a \
                  lowercase-hyphenated `name` and optionally a one-line `description` or a \
                  full `persona` (its AGENTS.md). The user approves it with a card first \
                  (in yolo mode it runs without asking), and an existing name is never overwritten. ",
-            )
+            );
+        }
+        if self.allow_delete {
+            actions.push("delete");
+            create_desc.push_str(
+                "`delete` permanently removes another wot (persona, workspace, sessions, jobs, \
+                 memory) only when the user asked for it: give its `name`. The user approves \
+                 every delete with a card naming the wot, even in yolo mode; you cannot delete \
+                 the default wot (yourself) or a wot that is running. ",
+            );
+        }
+        let no_delete = if self.allow_delete {
+            "There is no action to rename or edit a wot: if asked, say you can't do that from here (don't look for another way)."
         } else {
-            (vec!["list", "status", "sessions"], "")
+            "There is no action to delete, rename or edit a wot: if asked, say you can't do that from here (don't look for another way)."
         };
         ToolSpec {
             name: "wots".into(),
@@ -179,8 +200,7 @@ impl Tool for WotsTool {
                  Sessions for another wot show status and times only — no titles or content; \
                  to reach that wot, start your reply with its @name. \"Not found\" means it never \
                  existed or was deleted and you cannot tell which — say exactly that. \
-                 {create_desc}There is no action to delete, rename or edit a wot: if asked, say you \
-                 can't do that from here (don't look for another way). `bot` defaults to yourself."
+                 {create_desc}{no_delete} `bot` defaults to yourself."
             ),
             parameters: json!({
                 "type": "object",
@@ -188,7 +208,7 @@ impl Tool for WotsTool {
                     "action": {"type": "string", "enum": actions},
                     "bot": {"type": "string", "description": "status / sessions: which wot (default: you)"},
                     "limit": {"type": "integer", "description": "sessions: how many to show (default 10, max 50)"},
-                    "name": {"type": "string", "description": "create: the new wot's name (lowercase-hyphenated, e.g. `nova`) — required"},
+                    "name": {"type": "string", "description": "create: the new wot's name (lowercase-hyphenated, e.g. `nova`); delete: the wot to delete — required"},
                     "description": {"type": "string", "description": "create: one line on what the new wot is for"},
                     "persona": {"type": "string", "description": "create: full AGENTS.md persona, used verbatim instead of the description template"}
                 },
@@ -198,7 +218,7 @@ impl Tool for WotsTool {
     }
 
     fn risk(&self, args: &Value, _: &Path) -> Risk {
-        if action_of(args) == "create" {
+        if matches!(action_of(args), "create" | "delete") {
             Risk::Other
         } else {
             Risk::ReadOnly
@@ -206,16 +226,27 @@ impl Tool for WotsTool {
     }
 
     fn is_parallel_safe(&self, args: &Value, _: &Path) -> bool {
-        action_of(args) != "create"
+        !matches!(action_of(args), "create" | "delete")
     }
 
     /// Every creation is its own decision: the card shows the new wot's name
     /// and persona/description, and "approve for session" never covers it.
     fn session_approvable(&self, args: &Value) -> bool {
-        action_of(args) != "create"
+        !matches!(action_of(args), "create" | "delete")
     }
 
     fn approval_summary(&self, args: &Value) -> Option<String> {
+        if self.allow_delete && action_of(args) == "delete" {
+            let name = normalize_name(args.get("name").and_then(Value::as_str).unwrap_or(""));
+            let display = if name.is_empty() {
+                "?".to_owned()
+            } else {
+                format!("@{name}")
+            };
+            return Some(format!(
+                "PERMANENTLY DELETE the wot {display}: its persona, workspace, sessions, jobs and private memory. This cannot be undone."
+            ));
+        }
         if !self.allow_create || action_of(args) != "create" {
             return None;
         }
@@ -385,6 +416,23 @@ impl Tool for WotsTool {
                         Err(e) => ToolResult::err(e),
                     }
                 }
+                "delete" => {
+                    if !self.allow_delete {
+                        return ToolResult::err(
+                            "deleting wots is only available to the default wot, in a chat the \
+                             user is watching — ask the user to request it from the default wot",
+                        );
+                    }
+                    let name =
+                        normalize_name(args.get("name").and_then(Value::as_str).unwrap_or(""));
+                    if name.is_empty() {
+                        return ToolResult::err("delete: `name` is required — which wot to delete");
+                    }
+                    match c.provider.delete(&caller, &name) {
+                        Ok(()) => ToolResult::ok(format!("deleted @{name} and all its data.")),
+                        Err(e) => ToolResult::err(e),
+                    }
+                }
                 other => ToolResult::err(format!("unknown action `{other}`")),
             }
         })
@@ -404,6 +452,8 @@ mod tests {
         calls: Mutex<Vec<(String, String, usize)>>,
         /// (caller, name, agents_md) for every successful create.
         created: Mutex<Vec<(String, String, String)>>,
+        /// (caller, name) for every delete that reached the provider.
+        deleted: Mutex<Vec<(String, String)>>,
     }
 
     fn sess(id: &str, bot: &str, kind: Option<&str>, title: Option<&str>) -> SessionMeta {
@@ -474,6 +524,14 @@ mod tests {
             }
         }
 
+        fn delete(&self, caller: &str, name: &str) -> Result<(), String> {
+            self.deleted
+                .lock()
+                .unwrap()
+                .push((caller.into(), name.into()));
+            Ok(())
+        }
+
         fn create(&self, caller: &str, name: &str, agents_md: &str) -> Result<(), String> {
             // Mirror the daemon's naming rule and never-overwrite behaviour.
             let valid = {
@@ -516,6 +574,7 @@ mod tests {
         let fake = Arc::new(Fake {
             calls: Mutex::new(Vec::new()),
             created: Mutex::new(Vec::new()),
+            deleted: Mutex::new(Vec::new()),
         });
         (
             ToolCtx {
@@ -530,6 +589,7 @@ mod tests {
                 wots: Some(WotsCtx {
                     provider: fake.clone(),
                     bot: "ada".into(),
+                    is_default: true,
                 }),
             },
             fake,
@@ -537,12 +597,20 @@ mod tests {
     }
 
     async fn run(c: &ToolCtx, args: Value) -> ToolResult {
-        WotsTool { allow_create: true }.call(c, args).await
+        WotsTool {
+            allow_create: true,
+            allow_delete: true,
+        }
+        .call(c, args)
+        .await
     }
 
     #[test]
     fn risk_parallel_and_session_approval_by_action() {
-        let t = WotsTool { allow_create: true };
+        let t = WotsTool {
+            allow_create: true,
+            allow_delete: true,
+        };
         for action in ["list", "status", "sessions"] {
             let a = json!({"action": action});
             assert_eq!(t.risk(&a, Path::new("/")), Risk::ReadOnly, "{action}");
@@ -573,6 +641,7 @@ mod tests {
         // the call itself returns the unattended error.
         let unattended = WotsTool {
             allow_create: false,
+            allow_delete: false,
         };
         assert_eq!(unattended.approval_summary(&create), None);
         assert_eq!(unattended.risk(&create, Path::new("/")), Risk::Other);
@@ -758,12 +827,64 @@ mod tests {
         assert!(fake.created.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn delete_is_a_per_call_card_naming_the_wot() {
+        let t = WotsTool {
+            allow_create: true,
+            allow_delete: true,
+        };
+        let del = json!({"action": "delete", "name": "@Bob"});
+        assert_eq!(t.risk(&del, Path::new("/")), Risk::Other);
+        assert!(!t.is_parallel_safe(&del, Path::new("/")));
+        assert!(
+            !t.session_approvable(&del),
+            "never covered by session approval"
+        );
+        let summary = t.approval_summary(&del).expect("card");
+        assert!(
+            summary.contains("@bob") && summary.contains("DELETE"),
+            "{summary}"
+        );
+        assert!(t.spec().description.contains("even in yolo mode"));
+        // A non-default or unattended wot is not offered the action at all.
+        let plain = WotsTool {
+            allow_create: false,
+            allow_delete: false,
+        };
+        let spec = plain.spec();
+        assert!(!spec.parameters.to_string().contains("\"delete\""));
+        assert_eq!(plain.approval_summary(&del), None);
+    }
+
+    #[tokio::test]
+    async fn delete_reaches_the_provider_only_when_allowed() {
+        let d = TempDir::new();
+        let (c, fake) = ctx(&d);
+        let ok = run(&c, json!({"action": "delete", "name": "@Bob"})).await;
+        assert!(ok.ok, "{}", ok.output);
+        assert_eq!(
+            fake.deleted.lock().unwrap().clone(),
+            [("ada".to_owned(), "bob".to_owned())]
+        );
+        let none = run(&c, json!({"action": "delete"})).await;
+        assert!(!none.ok);
+        let withheld = WotsTool {
+            allow_create: false,
+            allow_delete: false,
+        }
+        .call(&c, json!({"action": "delete", "name": "bob"}))
+        .await;
+        assert!(!withheld.ok && withheld.output.contains("default wot"));
+        assert_eq!(fake.deleted.lock().unwrap().len(), 1, "provider not called");
+    }
+
     #[tokio::test]
     async fn create_is_refused_when_withheld_for_unattended_runs() {
         let d = TempDir::new();
         let (c, fake) = ctx(&d);
         let tool = WotsTool {
             allow_create: false,
+            allow_delete: false,
         };
         let r = tool
             .call(
