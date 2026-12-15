@@ -408,7 +408,7 @@ fn pattern_key(tool: &str, pattern: &str) -> String {
 ///   `session_approvable` override says every call is its own decision —
 ///   except secret-bearing calls, handled by the caller;
 /// - job `create`/`delete` actions (one approval at creation, by design);
-/// - wot `create` (a human approves every new wot, card in hand);
+/// - wot `create`/`edit` (a human approves every new wot or persona, card in hand);
 /// - secret `request` (already preempts the gate entirely upstream; listed
 ///   here so the family is complete and cannot drift).
 fn force_user_family(
@@ -423,7 +423,7 @@ fn force_user_family(
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
     tool == "mcp"
         || (tool == "job" && matches!(action, "create" | "delete"))
-        || (tool == "wots" && matches!(action, "create" | "delete"))
+        || (tool == "wots" && matches!(action, "create" | "delete" | "edit"))
         || (tool == "secret" && action == "request")
         || !tool_session_approvable
 }
@@ -1037,6 +1037,7 @@ impl Agent {
                     t = t.with(Box::new(crate::tools::wots::WotsTool {
                         allow_create: manage,
                         allow_delete: manage,
+                        allow_edit: manage,
                     }));
                 }
                 if cfg.sessions.is_some() {

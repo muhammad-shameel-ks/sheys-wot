@@ -65,6 +65,11 @@ pub trait WotsProvider: Send + Sync {
     /// Delete the wot `name` and everything it owns. The provider re-checks
     /// that `caller` is the default wot and that `name` is not (nor busy).
     fn delete(&self, caller: &str, name: &str) -> Result<(), String>;
+    /// The current persona (`AGENTS.md`) of the existing wot `name`.
+    fn persona(&self, caller: &str, name: &str) -> Result<String, String>;
+    /// Replace the persona of the existing wot `name`. The provider re-checks
+    /// that `caller` is the default wot. It applies from that wot's next turn.
+    fn edit(&self, caller: &str, name: &str, agents_md: &str) -> Result<(), String>;
 }
 
 #[derive(Clone)]
@@ -156,6 +161,8 @@ pub struct WotsTool {
     pub allow_create: bool,
     /// Deleting another wot: same conditions as creation (attended, default wot).
     pub allow_delete: bool,
+    /// Reading and rewriting a wot's persona: same conditions as creation.
+    pub allow_edit: bool,
 }
 
 impl Tool for WotsTool {
@@ -184,10 +191,27 @@ impl Tool for WotsTool {
                  the default wot (yourself) or a wot that is running. ",
             );
         }
-        let no_delete = if self.allow_delete {
-            "There is no action to rename or edit a wot: if asked, say you can't do that from here (don't look for another way)."
-        } else {
-            "There is no action to delete, rename or edit a wot: if asked, say you can't do that from here (don't look for another way)."
+        if self.allow_edit {
+            actions.push("persona");
+            actions.push("edit");
+            create_desc.push_str(
+                "`persona` shows a wot's current persona (its AGENTS.md): read it before an edit. \
+                 `edit` replaces a wot's whole persona when the user asks to change it: give its \
+                 `name` and the complete new `persona` (not a diff). The user approves every edit \
+                 with a card showing the new persona (in yolo mode it runs without asking). \
+                 It takes effect from that wot's next turn. ",
+            );
+        }
+        let no_delete = match (self.allow_delete, self.allow_edit) {
+            (true, true) => {
+                "There is no action to rename a wot: if asked, say you can't do that from here (don't look for another way)."
+            }
+            (true, false) => {
+                "There is no action to rename or edit a wot: if asked, say you can't do that from here (don't look for another way)."
+            }
+            _ => {
+                "There is no action to delete, rename or edit a wot: if asked, say only the default wot can, in a chat the user is watching (don't look for another way)."
+            }
         };
         ToolSpec {
             name: "wots".into(),
@@ -208,9 +232,9 @@ impl Tool for WotsTool {
                     "action": {"type": "string", "enum": actions},
                     "bot": {"type": "string", "description": "status / sessions: which wot (default: you)"},
                     "limit": {"type": "integer", "description": "sessions: how many to show (default 10, max 50)"},
-                    "name": {"type": "string", "description": "create: the new wot's name (lowercase-hyphenated, e.g. `nova`); delete: the wot to delete — required"},
+                    "name": {"type": "string", "description": "create: the new wot's name (lowercase-hyphenated, e.g. `nova`); delete / persona / edit: the existing wot — required"},
                     "description": {"type": "string", "description": "create: one line on what the new wot is for"},
-                    "persona": {"type": "string", "description": "create: full AGENTS.md persona, used verbatim instead of the description template"}
+                    "persona": {"type": "string", "description": "create: full AGENTS.md persona, used verbatim instead of the description template; edit: the complete new AGENTS.md, replacing the old one"}
                 },
                 "required": ["action"]
             }),
@@ -218,7 +242,7 @@ impl Tool for WotsTool {
     }
 
     fn risk(&self, args: &Value, _: &Path) -> Risk {
-        if matches!(action_of(args), "create" | "delete") {
+        if matches!(action_of(args), "create" | "delete" | "edit") {
             Risk::Other
         } else {
             Risk::ReadOnly
@@ -226,13 +250,13 @@ impl Tool for WotsTool {
     }
 
     fn is_parallel_safe(&self, args: &Value, _: &Path) -> bool {
-        !matches!(action_of(args), "create" | "delete")
+        !matches!(action_of(args), "create" | "delete" | "edit")
     }
 
     /// Every creation is its own decision: the card shows the new wot's name
     /// and persona/description, and "approve for session" never covers it.
     fn session_approvable(&self, args: &Value) -> bool {
-        !matches!(action_of(args), "create" | "delete")
+        !matches!(action_of(args), "create" | "delete" | "edit")
     }
 
     fn approval_summary(&self, args: &Value) -> Option<String> {
@@ -245,6 +269,22 @@ impl Tool for WotsTool {
             };
             return Some(format!(
                 "PERMANENTLY DELETE the wot {display}: its persona, workspace, sessions, jobs and private memory. This cannot be undone."
+            ));
+        }
+        if self.allow_edit && action_of(args) == "edit" {
+            let name = normalize_name(args.get("name").and_then(Value::as_str).unwrap_or(""));
+            let display = if name.is_empty() {
+                "?".to_owned()
+            } else {
+                format!("@{name}")
+            };
+            let persona = args.get("persona").and_then(Value::as_str).unwrap_or("");
+            return Some(bound(
+                &format!(
+                    "Replace the persona (AGENTS.md) of the wot {display} with:\n{}",
+                    persona.trim()
+                ),
+                6000,
             ));
         }
         if !self.allow_create || action_of(args) != "create" {
@@ -433,6 +473,43 @@ impl Tool for WotsTool {
                         Err(e) => ToolResult::err(e),
                     }
                 }
+                "persona" | "edit" => {
+                    if !self.allow_edit {
+                        return ToolResult::err(
+                            "reading or editing a wot's persona is only available to the default \
+                             wot, in a chat the user is watching — ask the user to request it \
+                             from the default wot",
+                        );
+                    }
+                    let name =
+                        normalize_name(args.get("name").and_then(Value::as_str).unwrap_or(""));
+                    if name.is_empty() {
+                        return ToolResult::err("`name` is required — which wot");
+                    }
+                    if action_of(&args) == "persona" {
+                        return match c.provider.persona(&caller, &name) {
+                            Ok(p) if p.trim().is_empty() => {
+                                ToolResult::ok(format!("@{name} has an empty persona"))
+                            }
+                            Ok(p) => ToolResult::ok(format!("@{name}'s AGENTS.md:\n{p}")),
+                            Err(e) => ToolResult::err(e),
+                        };
+                    }
+                    let persona = args.get("persona").and_then(Value::as_str).unwrap_or("");
+                    if persona.trim().is_empty() {
+                        return ToolResult::err(
+                            "edit: `persona` is required — the complete new AGENTS.md (read the \
+                             current one with `persona` first and send the whole revised text)",
+                        );
+                    }
+                    match c.provider.edit(&caller, &name, persona) {
+                        Ok(()) => ToolResult::ok(format!(
+                            "updated @{name}'s persona. It applies from @{name}'s next turn, \
+                             in every session."
+                        )),
+                        Err(e) => ToolResult::err(e),
+                    }
+                }
                 other => ToolResult::err(format!("unknown action `{other}`")),
             }
         })
@@ -454,6 +531,8 @@ mod tests {
         created: Mutex<Vec<(String, String, String)>>,
         /// (caller, name) for every delete that reached the provider.
         deleted: Mutex<Vec<(String, String)>>,
+        /// (caller, name, agents_md) for every edit that reached the provider.
+        edited: Mutex<Vec<(String, String, String)>>,
     }
 
     fn sess(id: &str, bot: &str, kind: Option<&str>, title: Option<&str>) -> SessionMeta {
@@ -532,6 +611,24 @@ mod tests {
             Ok(())
         }
 
+        fn persona(&self, _caller: &str, name: &str) -> Result<String, String> {
+            match name {
+                "bob" => Ok("# @bob\nold persona".into()),
+                _ => Err(format!("no such wot: @{name}")),
+            }
+        }
+
+        fn edit(&self, caller: &str, name: &str, agents_md: &str) -> Result<(), String> {
+            if name != "bob" && name != "ada" {
+                return Err(format!("no such wot: @{name}"));
+            }
+            self.edited
+                .lock()
+                .unwrap()
+                .push((caller.into(), name.into(), agents_md.into()));
+            Ok(())
+        }
+
         fn create(&self, caller: &str, name: &str, agents_md: &str) -> Result<(), String> {
             // Mirror the daemon's naming rule and never-overwrite behaviour.
             let valid = {
@@ -575,6 +672,7 @@ mod tests {
             calls: Mutex::new(Vec::new()),
             created: Mutex::new(Vec::new()),
             deleted: Mutex::new(Vec::new()),
+            edited: Mutex::new(Vec::new()),
         });
         (
             ToolCtx {
@@ -600,6 +698,7 @@ mod tests {
         WotsTool {
             allow_create: true,
             allow_delete: true,
+            allow_edit: true,
         }
         .call(c, args)
         .await
@@ -610,6 +709,7 @@ mod tests {
         let t = WotsTool {
             allow_create: true,
             allow_delete: true,
+            allow_edit: true,
         };
         for action in ["list", "status", "sessions"] {
             let a = json!({"action": action});
@@ -642,6 +742,7 @@ mod tests {
         let unattended = WotsTool {
             allow_create: false,
             allow_delete: false,
+            allow_edit: false,
         };
         assert_eq!(unattended.approval_summary(&create), None);
         assert_eq!(unattended.risk(&create, Path::new("/")), Risk::Other);
@@ -832,6 +933,7 @@ mod tests {
         let t = WotsTool {
             allow_create: true,
             allow_delete: true,
+            allow_edit: true,
         };
         let del = json!({"action": "delete", "name": "@Bob"});
         assert_eq!(t.risk(&del, Path::new("/")), Risk::Other);
@@ -850,6 +952,7 @@ mod tests {
         let plain = WotsTool {
             allow_create: false,
             allow_delete: false,
+            allow_edit: false,
         };
         let spec = plain.spec();
         assert!(!spec.parameters.to_string().contains("\"delete\""));
@@ -871,6 +974,7 @@ mod tests {
         let withheld = WotsTool {
             allow_create: false,
             allow_delete: false,
+            allow_edit: false,
         }
         .call(&c, json!({"action": "delete", "name": "bob"}))
         .await;
@@ -885,6 +989,7 @@ mod tests {
         let tool = WotsTool {
             allow_create: false,
             allow_delete: false,
+            allow_edit: false,
         };
         let r = tool
             .call(
@@ -915,5 +1020,63 @@ mod tests {
             "{}",
             r.output
         );
+    }
+
+    #[test]
+    fn edit_is_a_per_call_card_showing_the_new_persona() {
+        let tool = WotsTool {
+            allow_create: true,
+            allow_delete: true,
+            allow_edit: true,
+        };
+        let edit = json!({"action": "edit", "name": "@Bob", "persona": "# @bob\nsharper"});
+        assert_eq!(tool.risk(&edit, Path::new("/")), Risk::Other);
+        assert!(!tool.session_approvable(&edit));
+        assert!(!tool.is_parallel_safe(&edit, Path::new("/")));
+        let card = tool.approval_summary(&edit).unwrap();
+        assert!(card.contains("@bob") && card.contains("sharper"), "{card}");
+        let read = json!({"action": "persona", "name": "bob"});
+        assert_eq!(tool.risk(&read, Path::new("/")), Risk::ReadOnly);
+        let spec = tool.spec();
+        assert!(spec.parameters.to_string().contains("\"edit\""));
+        let withheld = WotsTool {
+            allow_create: false,
+            allow_delete: false,
+            allow_edit: false,
+        };
+        assert!(!withheld.spec().parameters.to_string().contains("\"edit\""));
+    }
+
+    #[tokio::test]
+    async fn persona_and_edit_reach_the_provider_only_when_allowed() {
+        let d = TempDir::new();
+        let (c, fake) = ctx(&d);
+        let read = run(&c, json!({"action": "persona", "name": "@Bob"})).await;
+        assert!(
+            read.ok && read.output.contains("old persona"),
+            "{}",
+            read.output
+        );
+        let empty = run(&c, json!({"action": "edit", "name": "bob"})).await;
+        assert!(!empty.ok);
+        let ok = run(
+            &c,
+            json!({"action": "edit", "name": "bob", "persona": "new"}),
+        )
+        .await;
+        assert!(ok.ok, "{}", ok.output);
+        assert_eq!(
+            fake.edited.lock().unwrap().clone(),
+            vec![("ada".into(), "bob".into(), "new".into())]
+        );
+        let refused = WotsTool {
+            allow_create: false,
+            allow_delete: false,
+            allow_edit: false,
+        }
+        .call(&c, json!({"action": "edit", "name": "bob", "persona": "x"}))
+        .await;
+        assert!(!refused.ok);
+        assert_eq!(fake.edited.lock().unwrap().len(), 1, "provider not called");
     }
 }

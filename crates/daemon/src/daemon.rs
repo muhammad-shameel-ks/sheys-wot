@@ -552,6 +552,37 @@ impl WotsProvider for WotsHandle {
         }
         d.delete_bot(name).map(|_| ()).map_err(|e| e.message)
     }
+
+    fn persona(&self, caller: &str, name: &str) -> Result<String, String> {
+        let Some(d) = self.0.upgrade() else {
+            return Err("wot personas are not available here".into());
+        };
+        if caller != d.default_bot() {
+            return Err("only the default wot can read other wots' personas".into());
+        }
+        if !d.bots.exists(name) {
+            return Err(format!("no such wot: @{name}"));
+        }
+        Ok(d.bots.agents_md(name))
+    }
+
+    fn edit(&self, caller: &str, name: &str, agents_md: &str) -> Result<(), String> {
+        let Some(d) = self.0.upgrade() else {
+            return Err("wot editing is not available here".into());
+        };
+        // Re-checked live: only the current default wot manages wots.
+        if caller != d.default_bot() {
+            return Err("only the default wot can edit wots".into());
+        }
+        d.bots.update(name, agents_md).map_err(|e| match e {
+            BotError::Missing(n) => format!("no such wot: @{n} — check `wots list`"),
+            BotError::TooLarge => format!(
+                "the persona for @{name} is too large (max {} KiB) — shorten it and retry",
+                crate::bots::MAX_AGENTS_MD_BYTES / 1024
+            ),
+            e => format!("could not update @{name}: {e}"),
+        })
+    }
 }
 
 impl Daemon {
@@ -3062,7 +3093,7 @@ impl Daemon {
                 .to_owned()
         } else {
             format!(
-                "Managing wots (creating or deleting them) can only be done by the default wot, \
+                "Managing wots (creating, editing or deleting them) can only be done by the default wot, \
                  @{default}. If the user asks you to, don't try: tell them to ask @{default}."
             )
         };
