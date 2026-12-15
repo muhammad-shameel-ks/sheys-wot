@@ -4933,3 +4933,28 @@ async fn wipe_all_data_deletes_everything_and_the_daemon_stays_responsive() {
         other => panic!("{other:?}"),
     }
 }
+
+#[tokio::test]
+async fn wipe_all_data_sends_the_install_back_to_onboarding() {
+    let env = start(vec![]).await;
+    let cfg = env._dir.0.join("cfg");
+    let store = wot_core::settings::SettingsStore::at(&cfg);
+    env.daemon
+        .set_settings_store(wot_core::settings::SettingsStore::at(&cfg));
+    store.set_onboarded(true).unwrap();
+    store.set_default_model("keep-me").unwrap();
+    let mut c = connect(&env).await;
+    match c.request(Op::WipeAllData).await.unwrap() {
+        ServerMessage::Ack { .. } => {}
+        other => panic!("{other:?}"),
+    }
+    let s = store.load().unwrap();
+    assert_eq!(s.onboarded, Some(false), "wipe re-arms onboarding");
+    assert_eq!(
+        s.default_model.as_deref(),
+        Some("keep-me"),
+        "other settings kept"
+    );
+    // Even with a stored key and user wots, the explicit flag wins.
+    assert!(s.needs_onboarding(true, true));
+}
