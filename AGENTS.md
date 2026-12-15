@@ -188,6 +188,8 @@ values so protocol additions are tolerated. Rune pin: update `rune` plus all nin
 just check | test | lint | fmt     # cargo check / test / clippy -D warnings / fmt (root workspace)
 just types                         # regenerate TS bindings (cargo test -p wot-protocol)
 just install                       # install wot + wotd to ~/.cargo/bin
+just ci                            # every CI gate locally
+just release minor|patch|x.y.z     # release PR (bump + CHANGELOG); merging it publishes, see RELEASING.md
 wot daemon restart                 # needed after installing a new wotd
 wot chat "..." [--bot b]           # quick chat from the terminal; wot default-bot [name]
 wot web                            # open the UI (default 127.0.0.1:7777)
@@ -203,6 +205,8 @@ Before finishing: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- 
 
 ## Conventions and gotchas
 
+- User-visible change → one line under `## [Unreleased]` in `CHANGELOG.md` (Keep a Changelog
+  sections), or label the PR `no-changelog`. Never hand-edit versions; `scripts/release.sh` owns them.
 - Prefer existing dependencies; keep protocol changes backward compatible (`#[serde(default)]` on
   new fields) — daemon and clients can be different versions.
 - The web server binds loopback only and checks `Origin`/`Host` (anti-CSRF, DNS rebinding).
