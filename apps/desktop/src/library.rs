@@ -1151,11 +1151,11 @@ fn fact_age_short(updated_at_ms: i64, now_ms: i64) -> Option<String> {
     Some(label)
 }
 
-/// Row micro-meta in one glanceable string: `★4 · 2d · dreamed`.
+/// Row micro-meta in one glanceable string: `4/5 · 2d · dreamed`.
 /// Parts are omitted honestly when unknown (no source, no timestamp).
 /// Pure: the caller injects `now_ms`.
 fn mem_row_meta(f: &MemoryFact, now_ms: i64) -> String {
-    let mut parts = vec![format!("\u{2605}{}", f.importance.min(5))];
+    let mut parts = vec![format!("{}/5", f.importance.min(5))];
     if let Some(age) = fact_age_short(f.updated_at_ms, now_ms) {
         parts.push(age);
     }
@@ -1312,24 +1312,15 @@ fn mem_wrap_text(
     out
 }
 
-/// Drawn 16px kind icon: Fact = filled circle, Preference = filled
-/// diamond (rotated square, the avatar sparkle/diamond vocabulary).
+/// 16 px kind icon: Fact = filled circle, Preference = filled diamond
+/// (Lucide `circle` / `diamond` geometry, prebuilt).
 fn mem_kind_icon(key: String, is_preference: bool, fg: &str) -> El {
-    let shape = if is_preference {
-        el().key(format!("{key}-shape"))
-            .absolute(4.0, 4.0)
-            .size(8.0, 8.0)
-            .radius(2.0)
-            .fill(c(fg))
-            .rotate(std::f32::consts::FRAC_PI_4)
+    let glyph = if is_preference {
+        icons::Icon::DiamondFilled
     } else {
-        el().key(format!("{key}-shape"))
-            .absolute(3.5, 3.5)
-            .size(9.0, 9.0)
-            .radius(4.5)
-            .fill(c(fg))
+        icons::Icon::CircleFilled
     };
-    el().key(key).size(16.0, 16.0).shrink().child(shape)
+    icons::icon(&key, glyph, 16.0, c(fg))
 }
 
 /// Small neutral kind chip: drawn icon + word. Fact on SURFACE2/TEXT2;
@@ -1392,70 +1383,40 @@ fn mem_kind_label(kind: &str) -> String {
     label
 }
 
-/// Importance stars as labelled data: filled in TEXT2, empty in TEXT3.
-/// No amber — the owner face is the only saturated colour on the page.
+/// Importance stars as labelled data: five Lucide stars, filled in
+/// TEXT2 and empty in TEXT3. No amber — the owner face is the only
+/// saturated colour on the page.
 fn mem_stars(key: String, importance: u8, forgotten: bool) -> El {
     let n = (importance.min(5)) as usize;
     let label = format!("Importance {} of 5", importance.min(5));
-    if forgotten {
-        return text(format!(
-            "{}{}",
-            "\u{2605}".repeat(n),
-            "\u{2606}".repeat(5 - n)
-        ))
-        .key(key)
-        .label(label)
-        .font(body(13.0, 400.0))
-        .color(c(MUTED))
-        .shrink();
-    }
-    if n == 0 {
-        return text("\u{2606}".repeat(5))
-            .key(key)
-            .label(label)
-            .font(body(13.0, 400.0))
-            .color(c(TEXT3))
-            .shrink();
-    }
-    row()
-        .key(key)
+    let mut stars = row()
+        .key(key.clone())
         .label(label)
         .gap(0.0)
         .center_y()
-        .child(
-            text("\u{2605}".repeat(n))
-                .font(body(13.0, 400.0))
-                .color(c(TEXT2))
-                .shrink(),
-        )
-        .child(
-            text("\u{2606}".repeat(5 - n))
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .shrink(),
-        )
+        .shrink();
+    for i in 0..5 {
+        let (glyph, colour) = if i < n {
+            (
+                icons::Icon::StarFilled,
+                if forgotten { MUTED } else { TEXT2 },
+            )
+        } else {
+            (icons::Icon::Star, if forgotten { MUTED } else { TEXT3 })
+        };
+        stars = stars.child(icons::icon(
+            &format!("{key}-star-{i}"),
+            glyph,
+            12.0,
+            c(colour),
+        ));
+    }
+    stars
 }
 
-/// Drawn 16px search icon (ring + rotated handle bar), TEXT3.
-fn mem_search_icon(key: &str) -> El {
-    el().key(key.to_string())
-        .size(16.0, 16.0)
-        .shrink()
-        .child(
-            el().key(format!("{key}-ring"))
-                .absolute(1.5, 1.5)
-                .size(10.0, 10.0)
-                .radius(5.0)
-                .border(1.5, c(TEXT3)),
-        )
-        .child(
-            el().key(format!("{key}-handle"))
-                .absolute(9.0, 9.0)
-                .size(6.0, 2.0)
-                .radius(1.0)
-                .fill(c(TEXT3))
-                .rotate(std::f32::consts::FRAC_PI_4),
-        )
+/// 16 px search icon (Lucide `search`), TEXT3.
+pub(crate) fn mem_search_icon(key: &str) -> El {
+    icons::icon(key, icons::Icon::Search, 16.0, c(TEXT3))
 }
 
 /// Quiet text action. `raised` is the neutral pill used for Undo (the

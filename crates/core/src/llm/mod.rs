@@ -1,8 +1,14 @@
 //! Streaming LLM clients. Provider-neutral request/event types live here.
 
+pub mod agents;
+pub mod claude_code;
+pub(crate) mod cli_process;
 pub mod embeddings;
+pub mod omp_cli;
 pub mod openai;
 pub mod opencode;
+pub mod opencode_cli;
+pub mod prompt_protocol;
 pub mod sse;
 
 use std::sync::Arc;

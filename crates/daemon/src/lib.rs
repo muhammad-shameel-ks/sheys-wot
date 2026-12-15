@@ -12,4 +12,4 @@ pub mod socket;
 pub mod tasks;
 pub mod web;
 
-pub use daemon::{Daemon, FixedProvider, LlmProvider, OpenCodeProvider};
+pub use daemon::{ConfiguredProvider, Daemon, FixedProvider, LlmProvider, OpenCodeProvider};
