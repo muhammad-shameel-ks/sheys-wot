@@ -76,6 +76,8 @@ enum Cmd {
     Wots(wots::WotsArgs),
     /// Choose the wot quick chats open with
     DefaultBot(chat::DefaultBotArgs),
+    /// Choose the model backend: api (OpenCode Go key) or an installed agent (claude-code, opencode, omp); `wot provider list` discovers them
+    Provider(auth::ProviderArgs),
     /// Run one prompt through the agent in this directory
     Run(run::RunArgs),
     /// List sessions
@@ -116,6 +118,7 @@ async fn main() -> ExitCode {
         Cmd::Chat(a) => chat::chat(a).await,
         Cmd::Wots(a) => wots::wots(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::DefaultBot(a) => chat::default_bot(a).map(|_| ExitCode::SUCCESS),
+        Cmd::Provider(a) => auth::provider(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Run(a) => run::run(a).await,
         Cmd::Sessions => sessions::sessions().await.map(|_| ExitCode::SUCCESS),
         Cmd::Daemon(a) => daemon_ctl::daemon(a).await.map(|_| ExitCode::SUCCESS),

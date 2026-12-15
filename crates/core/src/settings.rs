@@ -11,6 +11,52 @@ use crate::llm::Effort;
 
 /// Used when neither `-m` nor a saved default is given.
 pub const FALLBACK_MODEL: &str = "kimi-k3";
+/// Default model passed to the installed Claude Code CLI when none is saved.
+pub const CLAUDE_CODE_FALLBACK_MODEL: &str = "sonnet";
+/// Default model passed to the installed OpenCode CLI when none is saved.
+pub const OPENCODE_FALLBACK_MODEL: &str = "opencode/big-pickle";
+/// Default model passed to the installed Oh My Pi CLI when none is saved.
+pub const OMP_FALLBACK_MODEL: &str = "anthropic/claude-sonnet-5-5";
+
+/// Which backend answers model requests. `Api` is the existing OpenAI-compatible
+/// flow (OpenCode Go or a compatible endpoint); the CLI variants drive installed
+/// agent CLIs with their own sign-in/plan, never an API key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelProvider {
+    Api,
+    ClaudeCode,
+    OpenCode,
+    Omp,
+}
+
+impl ModelProvider {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude-code" | "claude" | "claude-code-cli" => Self::ClaudeCode,
+            "opencode" | "opencode-cli" => Self::OpenCode,
+            "omp" | "oh-my-pi" | "oh-my-pi-cli" => Self::Omp,
+            _ => Self::Api,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::ClaudeCode => "claude-code",
+            Self::OpenCode => "opencode",
+            Self::Omp => "omp",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Api => "API",
+            Self::ClaudeCode => "Claude Code CLI",
+            Self::OpenCode => "OpenCode CLI",
+            Self::Omp => "Oh My Pi CLI",
+        }
+    }
+}
 
 /// Upper bound for the user-defined global system prompt.
 pub const MAX_GLOBAL_PROMPT_BYTES: usize = 64 * 1024;
@@ -34,6 +80,19 @@ pub fn normalize_global_prompt(raw: &str) -> Result<Option<String>, String> {
 pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    /// Model backend: unset/`api` = the API flow; `claude-code` / `opencode` =
+    /// installed agent CLI with its own sign-in/plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Model for the Claude Code CLI backend (`claude --model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_code_model: Option<String>,
+    /// Model for the OpenCode CLI backend (`opencode run --model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_model: Option<String>,
+    /// Model for the Oh My Pi CLI backend (`omp --model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omp_model: Option<String>,
     /// `None` = auto: the model's own default is used.
     /// The wot the app opens a quick chat with. `None` = not chosen yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,11 +262,37 @@ impl Settings {
         })
     }
 
-    /// The model to use when the user did not pass one.
+    pub fn provider_kind(&self) -> ModelProvider {
+        ModelProvider::parse(self.provider.as_deref().unwrap_or("api"))
+    }
+
+    /// The model for the selected backend, falling back to that backend's default.
     pub fn model_or_fallback(&self) -> String {
-        self.default_model
-            .clone()
-            .unwrap_or_else(|| FALLBACK_MODEL.to_owned())
+        self.model_for_provider(self.provider_kind())
+    }
+
+    /// The configured (or fallback) model for a specific backend provider.
+    pub fn model_for_provider(&self, provider: ModelProvider) -> String {
+        let nonempty = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        match provider {
+            ModelProvider::Api => self
+                .default_model
+                .clone()
+                .unwrap_or_else(|| FALLBACK_MODEL.to_owned()),
+            ModelProvider::ClaudeCode => nonempty(&self.claude_code_model)
+                .unwrap_or_else(|| CLAUDE_CODE_FALLBACK_MODEL.to_owned()),
+            ModelProvider::OpenCode => {
+                nonempty(&self.opencode_model).unwrap_or_else(|| OPENCODE_FALLBACK_MODEL.to_owned())
+            }
+            ModelProvider::Omp => {
+                nonempty(&self.omp_model).unwrap_or_else(|| OMP_FALLBACK_MODEL.to_owned())
+            }
+        }
     }
 }
 
@@ -306,6 +391,27 @@ impl SettingsStore {
     pub fn set_default_model(&self, model: &str) -> io::Result<()> {
         let mut s = self.load()?;
         s.default_model = Some(model.to_owned());
+        self.save(&s)
+    }
+
+    pub fn set_provider(&self, provider: ModelProvider) -> io::Result<()> {
+        let mut s = self.load()?;
+        s.provider = match provider {
+            ModelProvider::Api => None,
+            other => Some(other.as_str().to_owned()),
+        };
+        self.save(&s)
+    }
+
+    /// Set the model for a CLI provider (`claude_code_model` / `opencode_model`).
+    pub fn set_cli_model(&self, provider: ModelProvider, model: &str) -> io::Result<()> {
+        let mut s = self.load()?;
+        match provider {
+            ModelProvider::ClaudeCode => s.claude_code_model = Some(model.to_owned()),
+            ModelProvider::OpenCode => s.opencode_model = Some(model.to_owned()),
+            ModelProvider::Omp => s.omp_model = Some(model.to_owned()),
+            ModelProvider::Api => s.default_model = Some(model.to_owned()),
+        }
         self.save(&s)
     }
 
@@ -417,6 +523,42 @@ mod tests {
         let s = SettingsStore::at(d.path());
         std::fs::write(s.path(), r#"{"default_model":"a","future_flag":true}"#).unwrap();
         assert_eq!(s.load().unwrap().default_model.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn provider_roundtrips_and_picks_its_model() {
+        let d = TempDir::new();
+        let s = SettingsStore::at(d.path());
+        assert_eq!(s.load().unwrap().provider_kind(), ModelProvider::Api);
+        assert_eq!(s.load().unwrap().model_or_fallback(), FALLBACK_MODEL);
+
+        s.set_provider(ModelProvider::ClaudeCode).unwrap();
+        assert_eq!(s.load().unwrap().provider_kind(), ModelProvider::ClaudeCode);
+        assert_eq!(
+            s.load().unwrap().model_or_fallback(),
+            CLAUDE_CODE_FALLBACK_MODEL
+        );
+        s.set_cli_model(ModelProvider::ClaudeCode, "opus").unwrap();
+        assert_eq!(s.load().unwrap().model_or_fallback(), "opus");
+
+        s.set_provider(ModelProvider::OpenCode).unwrap();
+        assert_eq!(s.load().unwrap().provider_kind(), ModelProvider::OpenCode);
+        assert_eq!(
+            s.load().unwrap().model_or_fallback(),
+            OPENCODE_FALLBACK_MODEL
+        );
+        s.set_cli_model(ModelProvider::OpenCode, "opencode-go/kimi-k3")
+            .unwrap();
+        assert_eq!(s.load().unwrap().model_or_fallback(), "opencode-go/kimi-k3");
+
+        // API model is kept separately when switching back.
+        s.set_default_model("glm-5.4").unwrap();
+        s.set_provider(ModelProvider::Api).unwrap();
+        assert_eq!(s.load().unwrap().model_or_fallback(), "glm-5.4");
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(s.path()).unwrap()).unwrap();
+        assert!(raw.get("provider").is_none());
+        assert_eq!(raw["claude_code_model"], "opus");
     }
 
     #[test]

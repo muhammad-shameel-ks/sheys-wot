@@ -8,8 +8,10 @@ use wot_core::credentials::{
     self as creds, CredentialStore, KeySource, OPENCODE_GO, OPENCODE_KEY_ENV,
 };
 use wot_core::llm::Effort;
+use wot_core::llm::agents::{self, AgentInfo};
 use wot_core::llm::opencode::{self, KeyCheckError, UsageReport};
-use wot_core::settings::SettingsStore;
+use wot_core::llm::{claude_code, opencode_cli};
+use wot_core::settings::{ModelProvider, SettingsStore};
 use wot_protocol::ApprovalMode;
 
 use crate::ui;
@@ -247,6 +249,49 @@ pub fn logout() -> Result<()> {
 }
 
 pub async fn status() -> Result<()> {
+    let settings = SettingsStore::default_location();
+    let loaded = settings.load()?;
+    if loaded.provider_kind() != ModelProvider::Api {
+        outln!(
+            "{}  {}",
+            ui::bold("provider"),
+            loaded.provider_kind().label()
+        );
+        outln!("{}  {}", ui::dim("model"), loaded.model_or_fallback());
+        match loaded.provider_kind() {
+            ModelProvider::ClaudeCode | ModelProvider::OpenCode | ModelProvider::Omp => {
+                let id = loaded.provider_kind().as_str();
+                match agent_info(id).await {
+                    Some(info) if info.ready => {
+                        let detail = if info.detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", info.detail)
+                        };
+                        outln!(
+                            "{}  {}{} (uses your {} sign-in/plan)",
+                            ui::green("ok"),
+                            info.version.unwrap_or_else(|| "installed".to_owned()),
+                            detail,
+                            info.name
+                        );
+                    }
+                    Some(info) => outln!(
+                        "{}  {}",
+                        ui::yellow("issue"),
+                        if info.detail.is_empty() {
+                            status_word(info.status).to_owned()
+                        } else {
+                            info.detail
+                        }
+                    ),
+                    None => outln!("{}  provider is not available", ui::yellow("issue")),
+                }
+            }
+            ModelProvider::Api => {}
+        }
+        return Ok(());
+    }
     let store = CredentialStore::default_location();
     let Some(key) = creds::resolve(&store, OPENCODE_GO, OPENCODE_KEY_ENV)? else {
         bail!("not signed in; run `wot login`");
@@ -281,9 +326,139 @@ pub struct ModelsArgs {
 }
 
 pub async fn models(args: ModelsArgs) -> Result<()> {
-    let key = require_key()?;
     let interactive =
         !args.list && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let settings = SettingsStore::default_location();
+    let loaded = settings.load()?;
+    match loaded.provider_kind() {
+        ModelProvider::ClaudeCode => {
+            let models: Vec<String> = agents::list_models("claude-code")
+                .await
+                .map(|ms| ms.into_iter().map(|m| m.id).collect())
+                .unwrap_or_else(|_| {
+                    claude_code::MODELS
+                        .iter()
+                        .map(|m| (*m).to_owned())
+                        .collect()
+                });
+            if !interactive {
+                for m in &models {
+                    outln!("{m}");
+                }
+                return Ok(());
+            }
+            let current = loaded.claude_code_model.clone();
+            let items: Vec<(String, String, &str)> = models
+                .iter()
+                .map(|m| {
+                    let hint = if Some(m.as_str()) == current.as_deref() {
+                        "current default"
+                    } else {
+                        ""
+                    };
+                    (m.clone(), m.clone(), hint)
+                })
+                .collect();
+            let mut prompt = cliclack::select(format!(
+                "Pick a Claude Code model  {}",
+                ui::dim("(from `claude`; passed to `--model`)")
+            ))
+            .items(&items)
+            .filter_mode();
+            if let Some(cur) = current.filter(|c| models.iter().any(|m| m == c)) {
+                prompt = prompt.initial_value(cur);
+            }
+            let model = prompt.interact()?;
+            settings
+                .set_cli_model(ModelProvider::ClaudeCode, &model)
+                .context("saving the Claude Code model")?;
+            outln!("Claude Code model: {}", ui::bold(&model));
+            return Ok(());
+        }
+        ModelProvider::Omp => {
+            let models: Vec<String> = agents::list_models("omp")
+                .await
+                .map_err(anyhow::Error::msg)?
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+            if !interactive {
+                for m in &models {
+                    outln!("{m}");
+                }
+                return Ok(());
+            }
+            let current = loaded.omp_model.clone();
+            let items: Vec<(String, String, &str)> = models
+                .iter()
+                .map(|m| {
+                    let hint = if Some(m.as_str()) == current.as_deref() {
+                        "current default"
+                    } else {
+                        ""
+                    };
+                    (m.clone(), m.clone(), hint)
+                })
+                .collect();
+            let mut prompt = cliclack::select(format!(
+                "Pick an Oh My Pi model  {}",
+                ui::dim("(from `omp models`)")
+            ))
+            .items(&items)
+            .filter_mode()
+            .max_rows(12);
+            if let Some(cur) = current.filter(|c| models.iter().any(|m| m == c)) {
+                prompt = prompt.initial_value(cur);
+            }
+            let model = prompt.interact()?;
+            settings
+                .set_cli_model(ModelProvider::Omp, &model)
+                .context("saving the Oh My Pi model")?;
+            outln!("Oh My Pi model: {}", ui::bold(&model));
+            return Ok(());
+        }
+        ModelProvider::OpenCode => {
+            let models = opencode_cli::list_models()
+                .await
+                .map_err(anyhow::Error::msg)?;
+            if !interactive {
+                for m in &models {
+                    outln!("{m}");
+                }
+                return Ok(());
+            }
+            let current = loaded.opencode_model.clone();
+            let items: Vec<(String, String, &str)> = models
+                .iter()
+                .map(|m| {
+                    let hint = if Some(m.as_str()) == current.as_deref() {
+                        "current default"
+                    } else {
+                        ""
+                    };
+                    (m.clone(), m.clone(), hint)
+                })
+                .collect();
+            let mut prompt = cliclack::select(format!(
+                "Pick an OpenCode model  {}",
+                ui::dim("(from `opencode models`)")
+            ))
+            .items(&items)
+            .filter_mode()
+            .max_rows(12);
+            if let Some(cur) = current.filter(|c| models.iter().any(|m| m == c)) {
+                prompt = prompt.initial_value(cur);
+            }
+            let model = prompt.interact()?;
+            settings
+                .set_cli_model(ModelProvider::OpenCode, &model)
+                .context("saving the OpenCode model")?;
+            outln!("OpenCode model: {}", ui::bold(&model));
+            return Ok(());
+        }
+        ModelProvider::Api => {}
+    }
+    let key = require_key()?;
 
     let detailed = if interactive {
         let spinner = cliclack::spinner();
@@ -705,12 +880,14 @@ mod tests {
         let detailed = vec![
             ModelInfo {
                 id: "deepseek-v4.1-flash".into(),
+                display_name: None,
                 efforts: vec!["low".into(), "high".into(), "max".into()],
                 reasoning: true,
                 context: Some(1_000_000),
             },
             ModelInfo {
                 id: "toggle".into(),
+                display_name: None,
                 efforts: vec![],
                 reasoning: true,
                 context: None,
@@ -790,6 +967,285 @@ pub fn guard(args: GuardArgs) -> Result<()> {
     match g.max_run_tokens {
         Some(n) => outln!("Run token cap: {n}"),
         None => outln!("Run token cap: none"),
+    }
+    Ok(())
+}
+
+/// `wot provider`: choose the model backend — the existing API flow or an
+/// installed agent CLI using its own sign-in/plan.
+#[derive(Args)]
+pub struct ProviderArgs {
+    /// Backend: api, claude-code, opencode, omp, or `list`; omit to show the current one
+    backend: Option<String>,
+    /// Model for that backend (claude-code: sonnet/opus/…; opencode: id from `opencode models`; omp: selector from `omp models`)
+    #[arg(long)]
+    model: Option<String>,
+}
+
+fn parse_provider(raw: &str) -> Result<ModelProvider> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "api" | "opencode-go" | "opencode-go-api" => Ok(ModelProvider::Api),
+        "claude-code" | "claude" => Ok(ModelProvider::ClaudeCode),
+        "opencode" | "opencode-cli" => Ok(ModelProvider::OpenCode),
+        "omp" | "oh-my-pi" | "oh-my-pi-cli" => Ok(ModelProvider::Omp),
+        other => {
+            bail!("unknown provider {other:?}; expected api, claude-code, opencode, omp or list")
+        }
+    }
+}
+
+fn status_word(status: &str) -> &'static str {
+    match status {
+        "authenticated" => "Authenticated",
+        "available" => "Available",
+        "signed_out" => "Not signed in",
+        "not_installed" => "Not installed",
+        "missing_key" => "Not signed in",
+        "unsupported" => "Unavailable",
+        _ => "Unknown",
+    }
+}
+
+async fn agent_info(id: &str) -> Option<AgentInfo> {
+    agents::probe_all().await.into_iter().find(|a| a.id == id)
+}
+
+fn choose_agent_model(
+    label: &str,
+    available: &[String],
+    requested: Option<&str>,
+    existing: Option<String>,
+    fallback: &str,
+) -> Result<String> {
+    if let Some(req) = requested {
+        let model = req.trim();
+        if model.is_empty() {
+            bail!("--model cannot be empty");
+        }
+        if !available.is_empty() && !available.iter().any(|m| m == model) {
+            bail!(
+                "{label} does not list model {model:?}; run `wot models --list` to see the available models"
+            );
+        }
+        return Ok(model.to_owned());
+    }
+    if let Some(existing) = existing.filter(|m| !m.trim().is_empty()) {
+        return Ok(existing);
+    }
+    if !available.is_empty() {
+        if available.iter().any(|m| m == fallback) {
+            return Ok(fallback.to_owned());
+        }
+        return Ok(available[0].clone());
+    }
+    Ok(fallback.to_owned())
+}
+
+async fn provider_list(settings: &SettingsStore) -> Result<()> {
+    let loaded = settings.load()?;
+    let current = loaded.provider_kind();
+    let store = CredentialStore::default_location();
+    let key =
+        creds::resolve(&store, OPENCODE_GO, OPENCODE_KEY_ENV).context("reading credentials")?;
+    let api = async {
+        match key {
+            Some(k) => match opencode::list_models_detailed(&go_root(), &k.key).await {
+                Ok(models) => ("Authenticated · API key stored".to_owned(), models.len()),
+                Err(_) => ("Authenticated · model list unavailable".to_owned(), 0),
+            },
+            None => ("Not signed in · run `wot login`".to_owned(), 0),
+        }
+    };
+    let (api, agents) = tokio::join!(api, agents::probe_all());
+    outln!("{}", ui::bold("providers"));
+    let mark = if matches!(current, ModelProvider::Api) {
+        "*"
+    } else {
+        " "
+    };
+    outln!(
+        "{mark} {} {} · {} · {} models",
+        ui::bold("OpenCode Go API"),
+        ui::dim("(api)"),
+        api.0,
+        api.1
+    );
+    for a in agents {
+        let mark = if current.as_str() == a.id { "*" } else { " " };
+        let name = match &a.version {
+            Some(v) => format!("{} v{v}", a.name),
+            None => a.name.to_owned(),
+        };
+        let mut status = status_word(a.status).to_owned();
+        if !a.detail.is_empty() {
+            status.push_str(" · ");
+            status.push_str(&a.detail);
+        }
+        outln!(
+            "{mark} {} {} · {} · {} models",
+            ui::bold(&name),
+            ui::dim(&format!("({})", a.id)),
+            status,
+            a.models.len()
+        );
+    }
+    outln!(
+        "{}",
+        ui::dim("* = current. Use `wot provider <id> [--model <model>]`.")
+    );
+    Ok(())
+}
+
+pub async fn provider(args: ProviderArgs) -> Result<()> {
+    let settings = SettingsStore::default_location();
+    if args
+        .backend
+        .as_deref()
+        .is_some_and(|b| b.trim().eq_ignore_ascii_case("list"))
+    {
+        if args.model.is_some() {
+            bail!("usage: wot provider list");
+        }
+        return provider_list(&settings).await;
+    }
+    let Some(raw) = args.backend.as_deref() else {
+        if args.model.is_some() {
+            bail!("usage: wot provider <api|claude-code|opencode|omp|list> [--model <id>]");
+        }
+        let loaded = settings.load()?;
+        outln!(
+            "{}  {}",
+            ui::bold("provider"),
+            loaded.provider_kind().label()
+        );
+        outln!("{}  {}", ui::dim("model"), loaded.model_or_fallback());
+        match loaded.provider_kind() {
+            ModelProvider::ClaudeCode | ModelProvider::OpenCode | ModelProvider::Omp => {
+                let id = loaded.provider_kind().as_str();
+                match agent_info(id).await {
+                    Some(info) if info.ready => {
+                        let detail = if info.detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", info.detail)
+                        };
+                        outln!(
+                            "{}  {}{} (uses your {} sign-in/plan)",
+                            ui::green("ok"),
+                            info.version.unwrap_or_else(|| "installed".to_owned()),
+                            detail,
+                            info.name
+                        );
+                    }
+                    Some(info) => outln!(
+                        "{}  {}",
+                        ui::yellow("issue"),
+                        if info.detail.is_empty() {
+                            status_word(info.status).to_owned()
+                        } else {
+                            info.detail
+                        }
+                    ),
+                    None => outln!("{}  provider is not available", ui::yellow("issue")),
+                }
+            }
+            ModelProvider::Api => outln!(
+                "{}  OpenCode Go API key (run `wot login` / `wot models`)",
+                ui::dim("auth")
+            ),
+        }
+        outln!(
+            "{}  {}",
+            ui::dim("list"),
+            "`wot provider list` shows installed agents, sign-in status and model counts"
+        );
+        return Ok(());
+    };
+
+    let provider = parse_provider(raw)?;
+    match provider {
+        ModelProvider::Api => {
+            settings
+                .set_provider(ModelProvider::Api)
+                .context("saving the provider")?;
+            if let Some(model) = args.model.as_deref() {
+                let model = model.trim();
+                if model.is_empty() {
+                    bail!("--model cannot be empty");
+                }
+                settings
+                    .set_default_model(model)
+                    .context("saving the model")?;
+            }
+            let loaded = settings.load()?;
+            outln!(
+                "Model provider: {} · model {}",
+                ui::bold("OpenCode Go API"),
+                ui::bold(&loaded.model_or_fallback())
+            );
+            outln!(
+                "{}",
+                ui::dim(
+                    "API flow unchanged: `wot login` stores the key, `wot models` picks the model."
+                )
+            );
+        }
+        ModelProvider::ClaudeCode | ModelProvider::OpenCode | ModelProvider::Omp => {
+            let info = agent_info(provider.as_str())
+                .await
+                .ok_or_else(|| anyhow::anyhow!("{} is not available", provider.label()))?;
+            if !info.ready {
+                let issue = if info.detail.is_empty() {
+                    status_word(info.status).to_owned()
+                } else {
+                    info.detail.clone()
+                };
+                bail!("{} is not ready: {issue}", info.name);
+            }
+            let version = info
+                .version
+                .clone()
+                .unwrap_or_else(|| "installed".to_owned());
+            let available: Vec<String> = info.models.iter().map(|m| m.id.clone()).collect();
+            let loaded = settings.load()?;
+            let (existing, fallback, hint) = match provider {
+                ModelProvider::ClaudeCode => (
+                    loaded.claude_code_model.clone(),
+                    wot_core::settings::CLAUDE_CODE_FALLBACK_MODEL,
+                    "Uses your installed `claude` sign-in/plan. Pick a model with `wot models` or `wot provider claude-code --model <id>`.",
+                ),
+                ModelProvider::OpenCode => (
+                    loaded.opencode_model.clone(),
+                    wot_core::settings::OPENCODE_FALLBACK_MODEL,
+                    "Uses your installed `opencode` sign-in/plan (`opencode auth login`). Pick another model with `wot models`.",
+                ),
+                ModelProvider::Omp => (
+                    loaded.omp_model.clone(),
+                    wot_core::settings::OMP_FALLBACK_MODEL,
+                    "Uses your installed `omp` sign-in/plan. Pick a model with `wot models` or `wot provider omp --model <selector>`.",
+                ),
+                ModelProvider::Api => unreachable!(),
+            };
+            let model = choose_agent_model(
+                info.name,
+                &available,
+                args.model.as_deref(),
+                existing,
+                fallback,
+            )?;
+            settings
+                .set_provider(provider)
+                .context("saving the provider")?;
+            settings
+                .set_cli_model(provider, &model)
+                .context("saving the provider model")?;
+            outln!(
+                "Model provider: {} · model {} ({version})",
+                ui::bold(provider.label()),
+                ui::bold(&model)
+            );
+            outln!("{}", ui::dim(hint));
+        }
     }
     Ok(())
 }

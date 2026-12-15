@@ -1075,6 +1075,12 @@ fn rail_back_row(key: &str, label: &str, target_level: u32) -> El {
                 st.jobs.selected_run = None;
             }
         })
+        .child(icons::icon(
+            &format!("{key}-chevron"),
+            icons::Icon::ChevronLeft,
+            14.0,
+            c(TEXT3),
+        ))
         .child(
             text(label.to_string())
                 .font(body(13.5, 600.0))
@@ -1353,11 +1359,12 @@ fn rail_l1(s: &State) -> El {
                                     .truncate(),
                             ),
                     )
-                    .child(
-                        text("\u{203a}".to_string())
-                            .font(body(16.0, 400.0))
-                            .color(c(TEXT3)),
-                    ),
+                    .child(icons::icon(
+                        &format!("jobs-rail-running-chevron/{}", run.id),
+                        icons::Icon::ChevronRight,
+                        16.0,
+                        c(TEXT3),
+                    )),
             );
         }
         panel_col = panel_col.child(hairline_el("jobs-rail-div-running", BORDER));
@@ -1648,11 +1655,12 @@ fn rail_l2(s: &State) -> El {
                     })
                     .child(dot_for_status(&run.status))
                     .child(sub)
-                    .child(
-                        text("\u{203a}".to_string())
-                            .font(body(16.0, 400.0))
-                            .color(c(TEXT3)),
-                    ),
+                    .child(icons::icon(
+                        &format!("jobs-rail-running-chevron/{}", run.id),
+                        icons::Icon::ChevronRight,
+                        16.0,
+                        c(TEXT3),
+                    )),
             );
         }
     }
@@ -1924,11 +1932,7 @@ pub fn rail_panel(s: &State) -> El {
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(rail_back_row(
-                "jobs-rail-back-routines",
-                "\u{2039} Routines",
-                1,
-            ))
+            .child(rail_back_row("jobs-rail-back-routines", "Routines", 1))
             .child(el().key("jobs-rail-head-grow2").grow(1.0))
             .child(rail_close_btn("jobs-rail-close-l2")),
         3 => row()
@@ -1936,7 +1940,7 @@ pub fn rail_panel(s: &State) -> El {
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(rail_back_row("jobs-rail-back-runs", "\u{2039} Runs", 2))
+            .child(rail_back_row("jobs-rail-back-runs", "Runs", 2))
             .child(el().key("jobs-rail-head-grow3").grow(1.0))
             .child(rail_close_btn("jobs-rail-close-l3")),
         _ => row()

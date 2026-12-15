@@ -11,9 +11,11 @@
 //! `crates/core/src/settings.rs`.
 
 use crate::*;
+use rune::SurfaceFit;
 use rune::tok::motion;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 // ---------------------------------------------------------------- plain fields
 
@@ -28,6 +30,11 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SettingsFields {
     pub default_model: String,
+    /// `None` = the API flow (OpenCode Go / compatible endpoint).
+    pub provider: Option<String>,
+    pub claude_code_model: String,
+    pub opencode_model: String,
+    pub omp_model: String,
     pub default_effort: Option<String>,
     pub default_mode: Option<String>,
     pub passive_learning: Option<bool>,
@@ -66,6 +73,17 @@ pub(crate) fn fields_from_doc(doc: &Value) -> SettingsFields {
     let snap_scale = whole(sub("compaction", "snap_scale")).filter(|n| *n == 1 || *n == 2);
     SettingsFields {
         default_model: txt(doc.get("default_model")),
+        provider: doc.get("provider").and_then(Value::as_str).and_then(|s| {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "claude-code" | "claude" | "claude-code-cli" => Some("claude-code".to_string()),
+                "opencode" | "opencode-cli" => Some("opencode".to_string()),
+                "omp" | "oh-my-pi" | "oh-my-pi-cli" => Some("omp".to_string()),
+                _ => None,
+            }
+        }),
+        claude_code_model: txt(doc.get("claude_code_model")),
+        opencode_model: txt(doc.get("opencode_model")),
+        omp_model: txt(doc.get("omp_model")),
         default_effort: doc
             .get("default_effort")
             .and_then(Value::as_str)
@@ -220,6 +238,10 @@ pub(crate) fn apply_to_doc(doc: &Value, f: &SettingsFields) -> Value {
     };
     let map = out.as_object_mut().expect("object just ensured");
     put_str(map, "default_model", &f.default_model);
+    put_opt_str(map, "provider", &f.provider);
+    put_str(map, "claude_code_model", &f.claude_code_model);
+    put_str(map, "opencode_model", &f.opencode_model);
+    put_str(map, "omp_model", &f.omp_model);
     put_opt_str(map, "default_effort", &f.default_effort);
     put_opt_str(map, "default_mode", &f.default_mode);
     put_opt_bool(map, "passive_learning", f.passive_learning);
@@ -259,6 +281,12 @@ pub struct SettingsState {
     /// here so a save never drops them.
     pub doc: Value,
     pub default_model: TextEdit,
+    pub provider: Option<String>,
+    pub claude_code_model: TextEdit,
+    pub opencode_model: TextEdit,
+    pub omp_model: TextEdit,
+    /// Search box inside the open agent-model dropdown.
+    pub cli_model_query: TextEdit,
     pub default_effort: Option<String>,
     pub default_mode: Option<String>,
     pub passive_learning: Option<bool>,
@@ -329,6 +357,11 @@ impl Default for SettingsState {
         Self {
             doc: Value::Object(Map::new()),
             default_model: TextEdit::new(""),
+            provider: None,
+            claude_code_model: TextEdit::new(""),
+            opencode_model: TextEdit::new(""),
+            omp_model: TextEdit::new(""),
+            cli_model_query: TextEdit::new(""),
             default_effort: None,
             default_mode: None,
             passive_learning: None,
@@ -372,6 +405,10 @@ impl Default for SettingsState {
 
 fn fill_settings(st: &mut SettingsState, f: &SettingsFields) {
     st.default_model.text = f.default_model.clone();
+    st.provider = f.provider.clone();
+    st.claude_code_model.text = f.claude_code_model.clone();
+    st.opencode_model.text = f.opencode_model.clone();
+    st.omp_model.text = f.omp_model.clone();
     st.default_effort = f.default_effort.clone();
     st.default_mode = f.default_mode.clone();
     st.passive_learning = f.passive_learning;
@@ -442,6 +479,10 @@ fn fields_from_state(s: &State) -> Result<SettingsFields, String> {
     let st = &s.settings;
     Ok(SettingsFields {
         default_model: st.default_model.text.clone(),
+        provider: st.provider.clone(),
+        claude_code_model: st.claude_code_model.text.clone(),
+        opencode_model: st.opencode_model.text.clone(),
+        omp_model: st.omp_model.text.clone(),
         default_effort: st.default_effort.clone(),
         default_mode: st.default_mode.clone(),
         passive_learning: st.passive_learning,
@@ -467,12 +508,20 @@ fn fields_from_state(s: &State) -> Result<SettingsFields, String> {
 /// effort, against the model it belongs to) for the effective default
 /// model: a level the model doesn't offer resets to Auto (`None`).
 fn sanitize_saved_defaults(s: &mut State) {
+    let all = all_model_entries(s);
+    let def_provider = effective_default_provider(s);
     let model = effective_default_model(s);
     let prev = s.settings.default_effort.take();
-    s.settings.default_effort = effort_after_model_change(&model, &s.models, prev);
+    s.settings.default_effort =
+        effort_after_model_change_for(Some(&def_provider), &model, &all, prev);
     let draft_model = picker_chosen_model(s);
+    let draft_prov = active_provider(s);
     let prev_draft = s.draft_effort.take();
-    s.draft_effort = effort_after_model_change(&draft_model, &s.models, prev_draft);
+    s.draft_effort = if prev_draft.as_deref() == Some("auto") {
+        Some("auto".to_string())
+    } else {
+        effort_after_model_change_for(Some(&draft_prov), &draft_model, &all, prev_draft)
+    };
 }
 
 /// Reload the saved defaults from a parsed `settings.json` document into
@@ -497,6 +546,12 @@ pub(crate) fn reload_saved_defaults_from_doc(s: &mut State, v: &Value) {
 /// memory and reports the error — the file itself is only replaced when
 /// the user presses Save.
 pub(crate) fn reload_saved_defaults(s: &mut State) {
+    if (cfg!(test) || rune::is_headless() || std::env::var_os("WOT_DESKTOP_NO_DAEMON").is_some())
+        && std::env::var_os("WOT_CONFIG_DIR").is_none()
+    {
+        sanitize_saved_defaults(s);
+        return;
+    }
     let load_defaults = |s: &mut State, status: String, error: bool| {
         s.settings.doc = Value::Object(Map::new());
         fill_settings(&mut s.settings, &SettingsFields::default());
@@ -538,6 +593,8 @@ pub fn on_open(s: &mut State) {
     s.settings.wipe_busy = false;
     cancel_delete_wot(s);
     reload_saved_defaults(s);
+    request_models(s);
+    request_providers(s);
 }
 
 /// Validate the form and atomically write the patched document. Invalid
@@ -998,6 +1055,890 @@ fn set_web_search_provider(s: &mut State, v: &str) {
     };
 }
 
+/// Top-level provider choice is deliberately just two buckets: the API flow
+/// and installed agents. The active bucket renders a screenshot-style provider
+/// list (icon, name, version, sign-in/plan status, switch) whose rows come from
+/// discovery, so adding an ACP agent or API provider needs no new segment.
+fn provider_tier_segments(provider: Option<&str>) -> Vec<(&'static str, &'static str, bool)> {
+    let installed = provider.is_some();
+    vec![
+        ("api", "API", !installed),
+        ("installed", "Installed agents", installed),
+    ]
+}
+
+fn first_ready_agent(s: &State) -> String {
+    s.providers
+        .iter()
+        .find(|p| p.kind != "api" && p.ready)
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| "claude-code".to_string())
+}
+
+/// Fill an empty per-provider model with the provider's default/first
+/// discovered model, so toggling a provider on immediately has a valid model.
+fn ensure_provider_model(s: &mut State, id: &str) {
+    let models = s
+        .providers
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.models.clone())
+        .unwrap_or_default();
+    let pick = |preferred: &str| -> String {
+        models
+            .iter()
+            .find(|m| m.id == preferred)
+            .or_else(|| models.first())
+            .map(|m| m.id.clone())
+            .unwrap_or_default()
+    };
+    match id {
+        "claude-code" if s.settings.claude_code_model.text.trim().is_empty() => {
+            let m = pick("sonnet");
+            if !m.is_empty() {
+                s.settings.claude_code_model.text = m;
+            }
+        }
+        "opencode" if s.settings.opencode_model.text.trim().is_empty() => {
+            let m = pick("opencode/big-pickle");
+            if !m.is_empty() {
+                s.settings.opencode_model.text = m;
+            }
+        }
+        "omp" if s.settings.omp_model.text.trim().is_empty() => {
+            let m = pick("anthropic/claude-sonnet-5-5");
+            if !m.is_empty() {
+                s.settings.omp_model.text = m;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Switch the provider bucket. Choosing "Installed agents" from API selects
+/// the first ready discovered agent; clicking a row picks the concrete one.
+fn set_provider_tier(s: &mut State, v: &str) {
+    touched(s);
+    match v {
+        "installed" => {
+            if s.settings.provider.is_none() {
+                let id = first_ready_agent(s);
+                ensure_provider_model(s, &id);
+                s.settings.provider = Some(id);
+            }
+        }
+        _ => s.settings.provider = None,
+    }
+    s.expanded.remove(CLI_MODEL_MENU_OPEN);
+}
+
+fn set_provider_choice(s: &mut State, id: &str) {
+    touched(s);
+    if id == "api" {
+        s.settings.provider = None;
+    } else {
+        ensure_provider_model(s, id);
+        s.settings.provider = Some(id.to_string());
+    }
+    s.expanded.remove(CLI_MODEL_MENU_OPEN);
+}
+
+fn toggle_provider_choice(s: &mut State, id: &str) {
+    if id == "api" {
+        set_provider_choice(s, "api");
+        return;
+    }
+    if s.settings.provider.as_deref() == Some(id) {
+        touched(s);
+        s.settings.provider = None;
+        s.expanded.remove(CLI_MODEL_MENU_OPEN);
+    } else {
+        set_provider_choice(s, id);
+    }
+}
+
+/// Decode a bundled 128 px provider logo into an RGBA image handle once.
+fn decode_logo(bytes: &[u8]) -> Pixels {
+    match rune::image::png_rgba8(bytes) {
+        Ok(rgba) => {
+            let (w, h) = (rgba.width(), rgba.height());
+            Pixels::from_rgba(w, h, rgba.into_raw())
+        }
+        Err(_) => Pixels::new(),
+    }
+}
+
+fn cached_logo(cell: &'static OnceLock<Pixels>, bytes: &'static [u8]) -> &'static Pixels {
+    cell.get_or_init(|| decode_logo(bytes))
+}
+
+fn claude_logo() -> &'static Pixels {
+    static PIXELS: OnceLock<Pixels> = OnceLock::new();
+    cached_logo(&PIXELS, include_bytes!("../assets/providers/claude.png"))
+}
+
+fn openai_logo() -> &'static Pixels {
+    static PIXELS: OnceLock<Pixels> = OnceLock::new();
+    cached_logo(&PIXELS, include_bytes!("../assets/providers/openai.png"))
+}
+
+fn opencode_logo() -> &'static Pixels {
+    static PIXELS: OnceLock<Pixels> = OnceLock::new();
+    cached_logo(&PIXELS, include_bytes!("../assets/providers/opencode.png"))
+}
+
+fn omp_logo() -> &'static Pixels {
+    static PIXELS: OnceLock<Pixels> = OnceLock::new();
+    cached_logo(&PIXELS, include_bytes!("../assets/providers/omp.png"))
+}
+
+macro_rules! brand_logo {
+    ($name:ident, $file:literal) => {
+        fn $name() -> &'static Pixels {
+            static PIXELS: OnceLock<Pixels> = OnceLock::new();
+            cached_logo(
+                &PIXELS,
+                include_bytes!(concat!("../assets/providers/", $file)),
+            )
+        }
+    };
+}
+
+brand_logo!(google_logo, "google.png");
+brand_logo!(xai_logo, "xai.png");
+brand_logo!(deepseek_logo, "deepseek.png");
+brand_logo!(qwen_logo, "qwen.png");
+brand_logo!(alibaba_logo, "alibaba.png");
+brand_logo!(moonshot_logo, "moonshot.png");
+brand_logo!(minimax_logo, "minimax.png");
+brand_logo!(meta_logo, "meta.png");
+brand_logo!(mistral_logo, "mistral.png");
+brand_logo!(nvidia_logo, "nvidia.png");
+
+/// One 18 px brand logo, optionally drawn as an alpha mask tinted to the
+/// surrounding ink (monochrome marks adapt to active/inactive states).
+fn logo_icon(key: &str, pixels: &'static Pixels, tint: Option<Color>) -> El {
+    let slot = el()
+        .key(key.to_string())
+        .size(18.0, 18.0)
+        .shrink()
+        .pixels_fit(pixels, SurfaceFit::Fit);
+    match tint {
+        Some(color) => slot.pixels_tint(color),
+        None => slot,
+    }
+}
+
+/// Claude Code icon: the Claude starburst in Anthropic's orange.
+pub(crate) fn claude_icon(key: &str, _active: bool) -> El {
+    logo_icon(key, claude_logo(), Some(c("#d97757")))
+}
+
+/// OpenCode icon: the OpenCode block mark.
+pub(crate) fn opencode_icon(key: &str, active: bool) -> El {
+    let fg = if active { TEXT } else { TEXT2 };
+    logo_icon(key, opencode_logo(), Some(c(fg)))
+}
+
+/// OpenCode Go / API icon: same OpenCode mark (it is the same product).
+pub(crate) fn api_provider_icon(key: &str, active: bool) -> El {
+    let fg = if active { TEXT } else { TEXT2 };
+    logo_icon(key, opencode_logo(), Some(c(fg))).child(
+        el().key(format!("{key}-go-dot"))
+            .absolute(12.4, 12.4)
+            .size(5.6, 5.6)
+            .radius(2.8)
+            .fill(c("#f97316")),
+    )
+}
+
+/// Oh My Pi (`omp`) icon: the published white-pi + orange-plugin mark.
+pub(crate) fn omp_icon(key: &str, _active: bool) -> El {
+    logo_icon(key, omp_logo(), None)
+}
+
+/// Codex icon: the OpenAI knot (Codex is OpenAI's agent).
+fn codex_icon(key: &str, active: bool) -> El {
+    let fg = if active { TEXT } else { TEXT2 };
+    logo_icon(key, openai_logo(), Some(c(fg)))
+}
+
+/// Uniform provider icon dispatcher across Settings, composer, and `/model`.
+pub(crate) fn provider_icon(provider: Option<&str>, key: &str, active: bool) -> El {
+    match provider.map(|p| p.trim().to_ascii_lowercase()).as_deref() {
+        Some("claude-code" | "claude" | "claude-code-cli") => claude_icon(key, active),
+        Some("opencode" | "opencode-cli") => opencode_icon(key, active),
+        Some("omp" | "oh-my-pi" | "oh-my-pi-cli") => omp_icon(key, active),
+        Some("codex") => codex_icon(key, active),
+        Some("google" | "gemini" | "googlegemini") => logo_icon(key, google_logo(), Some(c(TEXT2))),
+        Some("xai" | "grok" | "x") => logo_icon(key, xai_logo(), Some(c(TEXT2))),
+        Some("deepseek") => logo_icon(key, deepseek_logo(), Some(c(TEXT2))),
+        Some("qwen") => logo_icon(key, qwen_logo(), Some(c(TEXT2))),
+        Some("alibaba" | "alibabacloud") => logo_icon(key, alibaba_logo(), Some(c(TEXT2))),
+        Some("moonshot" | "moonshotai" | "kimi") => logo_icon(key, moonshot_logo(), Some(c(TEXT2))),
+        Some("minimax") => logo_icon(key, minimax_logo(), Some(c(TEXT2))),
+        Some("meta" | "llama") => logo_icon(key, meta_logo(), Some(c(TEXT2))),
+        Some("mistral" | "mistralai") => logo_icon(key, mistral_logo(), Some(c(TEXT2))),
+        Some("nvidia") => logo_icon(key, nvidia_logo(), Some(c(TEXT2))),
+        _ => api_provider_icon(key, active),
+    }
+}
+
+fn provider_status_word(status: &str) -> &'static str {
+    match status {
+        "authenticated" => "Authenticated",
+        "available" => "Available",
+        "signed_out" => "Not signed in",
+        "not_installed" => "Not installed",
+        "missing_key" => "Not signed in",
+        "unsupported" => "Unavailable",
+        _ => "Unknown",
+    }
+}
+
+fn provider_status_text(p: &ProviderEntry) -> String {
+    let status = provider_status_word(&p.status);
+    let detail = if p.status == "not_installed" && p.detail == "Not installed" {
+        ""
+    } else {
+        p.detail.as_str()
+    };
+    if detail.is_empty() {
+        status.to_string()
+    } else {
+        format!("{status} · {detail}")
+    }
+}
+
+/// Provider switch with a captured row id (single active provider).
+fn provider_switch(key: &str, label: &str, on: bool, enabled: bool, id: &str) -> El {
+    let id = id.to_string();
+    let mut track = el()
+        .key(key.to_string())
+        .role("button")
+        .label(format!("{label}, {}", if on { "on" } else { "off" }))
+        .focus_ring(1.5, 2.0, c(TEXT))
+        .w(46.0)
+        .h(26.0)
+        .radius(13.0)
+        .fill(c(if on { super::SWITCH_ON_TRACK } else { SURFACE2 }))
+        .border(1.0, c(if on { super::SWITCH_ON_TRACK } else { BORDER2 }))
+        .press_scale(if enabled { 0.97 } else { 1.0 })
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::MORPH)
+        .opacity(if enabled { 1.0 } else { 0.55 });
+    if enabled {
+        track = track
+            .hover_fill(c(if on {
+                super::SWITCH_ON_TRACK_HOVER
+            } else {
+                BUBBLE_BOT
+            }))
+            .on_press(move |st: &mut State| toggle_provider_choice(st, &id));
+    }
+    if on {
+        track = track.child(
+            el().key(format!("{key}/rim"))
+                .absolute(6.0, 1.0)
+                .size(34.0, 1.0)
+                .radius(0.5)
+                .fill(c(TEXT2)),
+        );
+    }
+    track.child(
+        el().key(format!("{key}/thumb"))
+            .absolute(if on { 23.0 } else { 3.0 }, 3.0)
+            .size(20.0, 20.0)
+            .radius(10.0)
+            .gradient(c(TEXT), c(TEXT2))
+            .border(1.0, c(BORDER2))
+            .motion(motion::MORPH),
+    )
+}
+
+fn provider_row(p: &ProviderEntry, selected: bool) -> El {
+    let id = p.id.clone();
+    let icon = provider_icon(
+        Some(&p.id),
+        &format!("settings-provider-{}-icon", p.id),
+        selected,
+    );
+    let mut name_row = row()
+        .key(format!("settings-provider-{}-title", p.id))
+        .center_y()
+        .gap(7.0)
+        .child(text(p.name.clone()).font(body(15.0, 600.0)).color(c(TEXT)));
+    if let Some(v) = &p.version
+        && !v.is_empty()
+    {
+        name_row = name_row.child(
+            text(format!("v{v}"))
+                .font(body(12.0, 500.0))
+                .color(c(TEXT3)),
+        );
+    }
+    let mut row_el = row()
+        .key(format!("settings-provider-row-{}", p.id))
+        .w_full()
+        .min_h(66.0)
+        .px(14.0)
+        .py(11.0)
+        .gap(12.0)
+        .center_y();
+    if p.ready {
+        let press_id = id.clone();
+        row_el = row_el
+            .role("button")
+            .label(format!("Use {}", p.name))
+            .focus_ring(1.5, 2.0, c(TEXT))
+            .press_scale(0.995)
+            .on_press(move |st: &mut State| set_provider_choice(st, &press_id));
+        if !selected {
+            row_el = row_el.hover_fill(c(SURFACE2));
+        }
+    }
+    row_el
+        .child(
+            row()
+                .key(format!("settings-provider-{}-icon-slot", p.id))
+                .size(26.0, 26.0)
+                .center()
+                .shrink()
+                .child(icon),
+        )
+        .child(
+            col()
+                .key(format!("settings-provider-{}-body", p.id))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(name_row)
+                .child(
+                    text(provider_status_text(p))
+                        .key(format!("settings-provider-{}-status", p.id))
+                        .font(body(12.5, 400.0))
+                        .color(c(TEXT3)),
+                ),
+        )
+        .child(provider_switch(
+            &format!("settings-provider-toggle-{}", p.id),
+            &p.name,
+            selected,
+            p.ready,
+            &p.id,
+        ))
+}
+
+fn provider_card(entries: Vec<El>, footer: El) -> El {
+    let mut card = col()
+        .key("settings-provider-list")
+        .w_full()
+        .radius(14.0)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER));
+    let any = !entries.is_empty();
+    for (i, entry) in entries.into_iter().enumerate() {
+        if i > 0 {
+            card = card.child(hairline_key(&format!("settings-provider-sep-{i}")));
+        }
+        card = card.child(entry);
+    }
+    if any {
+        card = card.child(hairline_key("settings-provider-sep-final"));
+    }
+    card.child(footer)
+}
+
+/// Keyed hairline used between provider rows.
+fn hairline_key(key: &str) -> El {
+    el().key(key.to_string()).w_full().h(1.0).fill(c(BORDER))
+}
+
+fn provider_rescan_row(s: &State) -> El {
+    let busy = s.providers_loading;
+    let mut row_el = row()
+        .key("settings-provider-rescan")
+        .w_full()
+        .h(46.0)
+        .px(14.0)
+        .center_y()
+        .gap(10.0);
+    if !busy {
+        row_el = row_el
+            .role("button")
+            .label("Rescan installed agents".to_string())
+            .focus_ring(1.5, 2.0, c(TEXT))
+            .hover_fill(c(SURFACE2))
+            .on_press(|st: &mut State| refresh_providers(st));
+    }
+    row_el
+        .child(icons::icon(
+            "settings-provider-rescan-icon",
+            icons::Icon::Plus,
+            16.0,
+            c(TEXT3),
+        ))
+        .child(
+            text(if busy {
+                "Scanning installed agents…".to_string()
+            } else {
+                "Rescan installed agents".to_string()
+            })
+            .font(body(13.0, 500.0))
+            .color(c(TEXT3)),
+        )
+}
+
+fn provider_empty_row(s: &State) -> El {
+    row()
+        .key("settings-provider-empty")
+        .w_full()
+        .h(58.0)
+        .px(14.0)
+        .center_y()
+        .child(
+            text(if s.providers_loading {
+                "Scanning installed agents and models…".to_string()
+            } else {
+                "No providers discovered yet — press Rescan.".to_string()
+            })
+            .font(body(13.0, 400.0))
+            .color(c(TEXT3)),
+        )
+}
+
+fn provider_block(s: &State) -> El {
+    let st = &s.settings;
+    let api = st.provider.is_none();
+    let mut entries = Vec::new();
+    if s.providers.is_empty() {
+        entries.push(provider_empty_row(s));
+    } else if api {
+        if let Some(p) = s.providers.iter().find(|p| p.kind == "api") {
+            entries.push(provider_row(p, true));
+        } else {
+            entries.push(provider_empty_row(s));
+        }
+    } else {
+        for p in s.providers.iter().filter(|p| p.kind != "api") {
+            entries.push(provider_row(
+                p,
+                st.provider.as_deref() == Some(p.id.as_str()),
+            ));
+        }
+        if entries.is_empty() {
+            entries.push(provider_empty_row(s));
+        }
+    }
+    let controls = col()
+        .key("settings-provider-controls")
+        .w_full()
+        .gap(10.0)
+        .child(segmented(
+            "settings/provider",
+            &provider_tier_segments(st.provider.as_deref()),
+            set_provider_tier,
+        ))
+        .child(provider_card(entries, provider_rescan_row(s)));
+    labelled_block(
+        "settings/provider-block",
+        "Providers",
+        "API key or an agent installed and signed in on this machine. Discovered automatically with version, plan status and models.",
+        controls,
+    )
+}
+
+fn provider_models_for<'a>(s: &'a State, id: &str) -> &'a [ModelEntry] {
+    s.providers
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.models.as_slice())
+        .unwrap_or(&[])
+}
+
+fn cli_model_options(current: &str, known: &[ModelEntry], fallback: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let push = |m: &str, out: &mut Vec<String>| {
+        let m = m.trim();
+        if !m.is_empty() && !out.iter().any(|x| x == m) {
+            out.push(m.to_string());
+        }
+    };
+    push(current, &mut out);
+    if known.is_empty() {
+        for m in fallback {
+            push(m, &mut out);
+        }
+    } else {
+        for m in known {
+            push(&m.id, &mut out);
+        }
+    }
+    out
+}
+
+fn pick_claude_model(s: &mut State, v: &str) {
+    touched(s);
+    s.settings.claude_code_model.text = v.to_string();
+    s.expanded.remove(CLI_MODEL_MENU_OPEN);
+}
+
+fn pick_opencode_model(s: &mut State, v: &str) {
+    touched(s);
+    s.settings.opencode_model.text = v.to_string();
+    s.expanded.remove(CLI_MODEL_MENU_OPEN);
+}
+
+fn pick_omp_model(s: &mut State, v: &str) {
+    touched(s);
+    s.settings.omp_model.text = v.to_string();
+    s.expanded.remove(CLI_MODEL_MENU_OPEN);
+}
+
+/// One merged row in the agent-model dropdown: aliases (`sonnet`) fold into
+/// the concrete model that carries the same friendly label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CliModelRow {
+    label: String,
+    /// Raw ids, first is what gets saved when the row is picked.
+    ids: Vec<String>,
+}
+
+/// Drop a trailing `-YYYYMMDD` snapshot date from an id.
+fn strip_date_suffix(id: &str) -> &str {
+    match id.rsplit_once('-') {
+        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => id,
+    }
+}
+
+/// Friendly name for an id: the provider's display name when known (alias
+/// `sonnet` -> `Sonnet 5.5`), else derived from the id with any date removed.
+fn cli_model_label(id: &str, display: Option<&str>, provider: &str) -> String {
+    let raw = match display.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => super::friendly_model_label(n, provider),
+        None => super::model_display_name(strip_date_suffix(id), Some(provider)),
+    };
+    super::short_model_label(&raw)
+}
+
+fn is_model_alias(id: &str) -> bool {
+    !id.contains('/') && !id.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// `(id, provider display name)` for each option.
+fn cli_model_inputs(s: &State, provider: &str, options: &[String]) -> Vec<(String, String)> {
+    options
+        .iter()
+        .map(|id| {
+            let label = cli_model_label(
+                id,
+                super::model_raw_display_name(s, provider, id).as_deref(),
+                provider,
+            );
+            (id.clone(), label)
+        })
+        .collect()
+}
+
+/// Merge same-label ids into one row; alias rows sort first.
+fn cli_model_rows(inputs: &[(String, String)]) -> Vec<CliModelRow> {
+    let mut rows: Vec<CliModelRow> = Vec::new();
+    for (id, label) in inputs {
+        if let Some(r) = rows.iter_mut().find(|r| r.label == *label) {
+            if is_model_alias(id) && !is_model_alias(&r.ids[0]) {
+                r.ids.insert(0, id.clone());
+            } else {
+                r.ids.push(id.clone());
+            }
+        } else {
+            rows.push(CliModelRow {
+                label: label.clone(),
+                ids: vec![id.clone()],
+            });
+        }
+    }
+    rows.sort_by_key(|r| !r.ids.iter().any(|i| is_model_alias(i)));
+    rows
+}
+
+/// Case-insensitive filter on friendly name and any raw id.
+fn filter_cli_model_rows(rows: &[CliModelRow], query: &str) -> Vec<CliModelRow> {
+    let q = query.trim().to_lowercase();
+    rows.iter()
+        .filter(|r| {
+            q.is_empty()
+                || r.label.to_lowercase().contains(&q)
+                || r.ids.iter().any(|i| i.to_lowercase().contains(&q))
+        })
+        .cloned()
+        .collect()
+}
+
+fn cli_model_menu(
+    s: &State,
+    provider: &str,
+    rows: &[CliModelRow],
+    selected: &str,
+    pick: fn(&mut State, &str),
+) -> El {
+    let key = format!("settings-{provider}-model-menu");
+    let query = &s.settings.cli_model_query;
+    let shown = filter_cli_model_rows(rows, &query.text);
+    let search = row()
+        .key(format!("{key}/search"))
+        .w_full()
+        .h(36.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(library::mem_search_icon(&format!("{key}/search-icon")))
+        .child(
+            text_input(query, body(13.5, 400.0))
+                .key(format!("{key}/search-input"))
+                .label("Search models")
+                .placeholder("Search models\u{2026}", c(TEXT3))
+                .color(c(TEXT))
+                .align_y(Align::Center)
+                .single_line()
+                .shrink()
+                .min_w(0.0)
+                .grow(1.0)
+                .h(32.0)
+                .autofocus()
+                .on_edit(|st: &mut State| &mut st.settings.cli_model_query),
+        );
+    let mut list = col()
+        .key(format!("{key}/list"))
+        .w_full()
+        .gap(2.0)
+        .max_h(280.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    if shown.is_empty() {
+        list = list.child(
+            text(format!("No models match \"{}\"", query.text.trim()))
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .px(10.0)
+                .py(8.0),
+        );
+    }
+    for (i, r) in shown.iter().enumerate() {
+        let sel = r.ids.iter().any(|id| id == selected);
+        let value = r.ids[0].clone();
+        let okey = format!("{key}/opt-{i}");
+        let mut opt = el()
+            .key(okey.clone())
+            .role("button")
+            .label(format!("{} ({})", r.label, r.ids.join(", ")))
+            .focus_ring(1.5, 2.0, c(TEXT))
+            .w_full()
+            .h(36.0)
+            .px(10.0)
+            .center_y()
+            .radius(8.0)
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .on_press(move |st: &mut State| {
+                pick(st, &value);
+                st.expanded.remove(CLI_MODEL_MENU_OPEN);
+            });
+        if sel {
+            opt = opt.fill(c(BUBBLE_BOT));
+        }
+        let mut inner = row()
+            .key(format!("{okey}/inner"))
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(provider_icon(
+                Some(super::model_icon_provider(provider, &r.ids[0])),
+                &format!("{okey}/icon"),
+                true,
+            ))
+            .child(
+                text(r.label.clone())
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate()
+                    .font(body(13.0, if sel { 600.0 } else { 500.0 }))
+                    .color(c(if sel { TEXT } else { TEXT2 })),
+            )
+            .child(
+                text(r.ids.join(" \u{b7} "))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate()
+                    .font(body(11.5, 400.0))
+                    .color(c(TEXT3)),
+            );
+        if sel {
+            inner = inner.child(check_icon(&format!("{okey}/check"), TEXT));
+        }
+        list = list.child(opt.child(inner));
+    }
+    let menu = col()
+        .key(key)
+        .w_full()
+        .radius(12.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .px(6.0)
+        .py(6.0)
+        .gap(4.0)
+        .transition(enter_snap())
+        .child(search)
+        .child(el().w_full().h(1.0).fill(c(BORDER)))
+        .child(list);
+    dismiss_keys_outside(
+        menu,
+        |p: PointerEvent| p.y < 0.0 && p.y >= -40.0,
+        vec![CLI_MODEL_MENU_OPEN.to_string()],
+    )
+}
+
+fn cli_model_field(
+    s: &State,
+    provider: &str,
+    label: &str,
+    current: &str,
+    fallback: &str,
+    fallback_models: &[&str],
+    pick: fn(&mut State, &str),
+) -> El {
+    let known = provider_models_for(s, provider);
+    let options = cli_model_options(current, known, fallback_models);
+    let value = if current.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        current.trim().to_string()
+    };
+    let rows = cli_model_rows(&cli_model_inputs(s, provider, &options));
+    let pill_label = rows
+        .iter()
+        .find(|r| r.ids.contains(&value))
+        .map(|r| r.label.clone())
+        .unwrap_or_else(|| value.clone());
+    let open = s.expanded.contains(CLI_MODEL_MENU_OPEN);
+    let enabled = dropdown_pill_enabled(options.len(), s.settings.saving);
+    let menu = if open {
+        Some(cli_model_menu(s, provider, &rows, &value, pick))
+    } else {
+        None
+    };
+    col()
+        .key(format!("settings-field-{provider}-model"))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(
+            text(label.to_string())
+                .font(body(13.0, 500.0))
+                .color(c(TEXT3)),
+        )
+        .child(
+            dropdown_pill(
+                &format!("settings-val-{provider}-model"),
+                label,
+                &pill_label,
+                Some(provider_icon(
+                    Some(super::model_icon_provider(
+                        provider,
+                        rows.iter()
+                            .find(|r| r.ids.contains(&value))
+                            .map_or(value.as_str(), |r| r.ids[0].as_str()),
+                    )),
+                    &format!("settings-val-{provider}-model/icon"),
+                    true,
+                )),
+                CLI_MODEL_MENU_OPEN,
+                open,
+                enabled,
+                menu,
+            )
+            .mt(6.0),
+        )
+}
+
+fn provider_model_field(s: &State) -> El {
+    let st = &s.settings;
+    match st.provider.as_deref() {
+        Some("claude-code") => cli_model_field(
+            s,
+            "claude-code",
+            "Claude Code model",
+            &st.claude_code_model.text,
+            "sonnet",
+            &["sonnet", "opus", "fable"],
+            pick_claude_model,
+        ),
+        Some("opencode") => cli_model_field(
+            s,
+            "opencode",
+            "OpenCode model",
+            &st.opencode_model.text,
+            "opencode/big-pickle",
+            &["opencode/big-pickle"],
+            pick_opencode_model,
+        ),
+        Some("omp") => cli_model_field(
+            s,
+            "omp",
+            "Oh My Pi model",
+            &st.omp_model.text,
+            "anthropic/claude-sonnet-5-5",
+            &["anthropic/claude-sonnet-5-5"],
+            pick_omp_model,
+        ),
+        _ => default_model_field(s),
+    }
+}
+
+fn provider_model_summary(s: &State) -> String {
+    let st = &s.settings;
+    match st.provider.as_deref() {
+        Some("claude-code") | Some("opencode") | Some("omp") => {
+            let id = st.provider.as_deref().unwrap_or("api");
+            let info = s.providers.iter().find(|p| p.id == id);
+            let count = info.map(|p| p.models.len()).unwrap_or(0);
+            let mut detail = String::new();
+            if let Some(p) = info {
+                let status = provider_status_text(p);
+                detail.push_str(&status);
+                if let Some(v) = &p.version {
+                    detail.push_str(&format!(" · v{v}"));
+                }
+            }
+            let source = match id {
+                "claude-code" => "`claude`",
+                "opencode" => "`opencode`",
+                "omp" => "`omp`",
+                _ => "the CLI",
+            };
+            let models = if count > 0 {
+                format!("{count} models auto-pulled")
+            } else {
+                "models auto-pulled when available".to_string()
+            };
+            if detail.is_empty() {
+                format!("Uses your installed {source} sign-in, not an API key. {models}.")
+            } else {
+                format!(
+                    "Uses your installed {source} sign-in, not an API key ({detail}). {models}."
+                )
+            }
+        }
+        _ => "Used when a chat doesn't name a model. Empty uses the built-in fallback (kimi-k3)."
+            .to_string(),
+    }
+}
+
 fn set_compaction_enabled_on(s: &mut State, on: bool) {
     touched(s);
     s.settings.compaction_enabled = if on { None } else { Some(false) };
@@ -1058,6 +1999,7 @@ const RAIL_LABELS: [&str; 6] = [
 pub(crate) const MODEL_MENU_OPEN: &str = "settings/model-menu/open";
 pub(crate) const WOT_MENU_OPEN: &str = "settings/wot-menu/open";
 pub(crate) const EFFORT_MENU_OPEN: &str = "settings/effort-menu/open";
+pub(crate) const CLI_MODEL_MENU_OPEN: &str = "settings/cli-model-menu/open";
 const WEB_SEARCH_MENU_OPEN: &str = "settings/web-search-menu/open";
 
 fn wrap(key: &str, s: &str) -> El {
@@ -1071,6 +2013,11 @@ fn hairline(key: &str) -> El {
 fn toggle_expanded(s: &mut State, key: &str) {
     if !s.expanded.remove(key) {
         s.expanded.insert(key.to_string());
+        if key == CLI_MODEL_MENU_OPEN {
+            // Fresh search, caret ready to type.
+            s.settings.cli_model_query.clear();
+            s.settings.cli_model_query.focused = true;
+        }
     }
 }
 
@@ -1106,8 +2053,8 @@ fn fallback_efforts(model_id: &str) -> Vec<&'static str> {
 /// The effective effort ladder for a model: its advertised efforts when
 /// metadata is present, the fallback table otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct EffortLadder {
-    wires: Vec<String>,
+pub(crate) struct EffortLadder {
+    pub(crate) wires: Vec<String>,
     /// Metadata from the provider was used (vs the fallback table).
     known: bool,
     /// Reasoning model with no effort list ("toggle-only").
@@ -1116,12 +2063,23 @@ struct EffortLadder {
     non_reasoning: bool,
 }
 
-fn effort_ladder(model_id: &str, models: &[ModelEntry]) -> EffortLadder {
+pub(crate) fn effort_ladder_for(
+    provider: Option<&str>,
+    model_id: &str,
+    models: &[ModelEntry],
+) -> EffortLadder {
     let id = {
         let t = model_id.trim();
         if t.is_empty() { "kimi-k3" } else { t }
     };
-    if let Some(m) = models.iter().find(|m| m.id == id) {
+    let found = provider
+        .and_then(|p| {
+            models
+                .iter()
+                .find(|m| m.id == id && m.provider.as_deref() == Some(p))
+        })
+        .or_else(|| models.iter().find(|m| m.id == id));
+    if let Some(m) = found {
         if m.has_metadata {
             return EffortLadder {
                 toggle_only: m.reasoning && m.efforts.is_empty(),
@@ -1140,6 +2098,15 @@ fn effort_ladder(model_id: &str, models: &[ModelEntry]) -> EffortLadder {
         toggle_only: false,
         non_reasoning: false,
     }
+}
+
+pub(crate) fn model_reasoning_flags(
+    provider: Option<&str>,
+    model_id: &str,
+    models: &[ModelEntry],
+) -> (bool, bool) {
+    let l = effort_ladder_for(provider, model_id, models);
+    (l.toggle_only, l.non_reasoning)
 }
 
 /// One selectable effort entry. `value` is the wire string (`"auto"` for
@@ -1162,7 +2129,16 @@ pub(crate) fn effort_options(
     models: &[ModelEntry],
     current: Option<&str>,
 ) -> Vec<EffortOption> {
-    let ladder = effort_ladder(model_id, models);
+    effort_options_for_provider(None, model_id, models, current)
+}
+
+pub(crate) fn effort_options_for_provider(
+    provider: Option<&str>,
+    model_id: &str,
+    models: &[ModelEntry],
+    current: Option<&str>,
+) -> Vec<EffortOption> {
+    let ladder = effort_ladder_for(provider, model_id, models);
     let mut out = vec![EffortOption {
         value: "auto".to_string(),
         label: "Auto".to_string(),
@@ -1191,8 +2167,18 @@ pub(crate) fn effort_options(
 }
 
 /// The effort block's summary line for the selected model/current effort.
+#[cfg(test)]
 fn effort_summary(model_id: &str, models: &[ModelEntry], current: Option<&str>) -> String {
-    let ladder = effort_ladder(model_id, models);
+    effort_summary_for(None, model_id, models, current)
+}
+
+fn effort_summary_for(
+    provider: Option<&str>,
+    model_id: &str,
+    models: &[ModelEntry],
+    current: Option<&str>,
+) -> String {
+    let ladder = effort_ladder_for(provider, model_id, models);
     if let Some(cur) = current {
         if !ladder.wires.iter().any(|w| w == cur) {
             return format!(
@@ -1217,8 +2203,17 @@ pub(crate) fn effort_after_model_change(
     models: &[ModelEntry],
     current: Option<String>,
 ) -> Option<String> {
+    effort_after_model_change_for(None, new_model, models, current)
+}
+
+pub(crate) fn effort_after_model_change_for(
+    provider: Option<&str>,
+    new_model: &str,
+    models: &[ModelEntry],
+    current: Option<String>,
+) -> Option<String> {
     let cur = current?;
-    let ladder = effort_ladder(new_model, models);
+    let ladder = effort_ladder_for(provider, new_model, models);
     if ladder.wires.iter().any(|w| w == &cur) {
         Some(cur)
     } else {
@@ -1270,12 +2265,16 @@ fn model_options(current: &str, known: &[ModelEntry]) -> Vec<String> {
             out.push(m.to_string());
         }
     };
-    if known.is_empty() {
+    let api_known: Vec<&ModelEntry> = known
+        .iter()
+        .filter(|m| m.provider.as_deref().is_none_or(|p| p == "api"))
+        .collect();
+    if api_known.is_empty() {
         for m in ["kimi-k3", "deepseek-v4.1-flash"] {
             push(m, &mut out);
         }
     } else {
-        for m in known {
+        for m in api_known {
             push(m.id.trim(), &mut out);
         }
     }
@@ -1331,53 +2330,24 @@ fn model_display(current: &str) -> String {
     }
 }
 
-/// Drawn chevron in a 16x16 slot; the slot wrapper rotates on SNAP.
+/// Lucide down-chevron in a 16 px slot; the slot rotates on SNAP.
 fn chevron_icon(key: &str, open: bool, colour: &str) -> El {
     el().key(key.to_string())
         .size(16.0, 16.0)
         .shrink()
         .rotate(if open { std::f32::consts::PI } else { 0.0 })
         .motion(motion::SNAP)
-        .child(
-            el().key(format!("{key}/arm-l"))
-                .absolute(1.88, 6.88)
-                .size(8.0, 2.0)
-                .radius(1.0)
-                .fill(c(colour))
-                .rotate(std::f32::consts::FRAC_PI_4),
-        )
-        .child(
-            el().key(format!("{key}/arm-r"))
-                .absolute(6.12, 6.88)
-                .size(8.0, 2.0)
-                .radius(1.0)
-                .fill(c(colour))
-                .rotate(-std::f32::consts::FRAC_PI_4),
-        )
+        .child(icons::icon(
+            &format!("{key}/chevron"),
+            icons::Icon::ChevronDown,
+            16.0,
+            c(colour),
+        ))
 }
 
-/// Drawn check in a 16x16 slot (no text glyph).
+/// Lucide check in a 16 px slot.
 fn check_icon(key: &str, colour: &str) -> El {
-    el().key(key.to_string())
-        .size(16.0, 16.0)
-        .shrink()
-        .transition(enter_snap())
-        .child(
-            el().key(format!("{key}/tick-a"))
-                .absolute(1.0, 8.0)
-                .size(6.0, 2.0)
-                .radius(1.0)
-                .fill(c(colour))
-                .rotate(0.785),
-        )
-        .child(
-            el().key(format!("{key}/tick-b"))
-                .absolute(5.0, 4.5)
-                .size(11.0, 2.0)
-                .radius(1.0)
-                .fill(c(colour))
-                .rotate(-0.785),
-        )
+    icons::icon(key, icons::Icon::Check, 16.0, c(colour)).transition(enter_snap())
 }
 
 /// A dropdown pill is enabled only with something to pick and not
@@ -1663,143 +2633,17 @@ fn switch(key: &str, label: &str, on: bool, setter: fn(&mut State, bool)) -> El 
     )
 }
 
-/// Drawn-shape 16px rail icon in a fixed slot; `bg` paints holes/knobs so
-/// they read against the row fill behind them.
-fn rail_icon(key: &str, kind: &str, colour: &str, bg: &str) -> El {
-    let mut slot = el().key(key.to_string()).size(16.0, 16.0).shrink();
-    match kind {
-        "gear" => {
-            for i in 0..8 {
-                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-                let cx = 8.0 + 6.0 * a.sin();
-                let cy = 8.0 - 6.0 * a.cos();
-                slot = slot.child(
-                    el().key(format!("{key}/tooth-{i}"))
-                        .absolute(cx - 1.75, cy - 1.5)
-                        .size(3.5, 3.0)
-                        .radius(0.75)
-                        .fill(c(colour))
-                        .rotate(a),
-                );
-            }
-            slot = slot
-                .child(
-                    el().key(format!("{key}/hub"))
-                        .absolute(3.0, 3.0)
-                        .size(10.0, 10.0)
-                        .radius(5.0)
-                        .fill(c(colour)),
-                )
-                .child(
-                    el().key(format!("{key}/hole"))
-                        .absolute(6.5, 6.5)
-                        .size(3.0, 3.0)
-                        .radius(1.5)
-                        .fill(c(bg)),
-                );
-        }
-        "sliders" => {
-            for (i, (y, cx)) in [(3.0, 5.0), (7.0, 11.0), (11.0, 8.0)].iter().enumerate() {
-                slot = slot.child(
-                    el().key(format!("{key}/bar-{i}"))
-                        .absolute(2.0, *y)
-                        .size(12.0, 2.0)
-                        .radius(1.0)
-                        .fill(c(colour)),
-                );
-                slot = slot.child(
-                    el().key(format!("{key}/knob-{i}"))
-                        .absolute(cx - 2.5, y - 1.5)
-                        .size(5.0, 5.0)
-                        .radius(2.5)
-                        .fill(c(bg))
-                        .border(1.5, c(colour)),
-                );
-            }
-        }
-        "book" => {
-            slot = slot
-                .child(
-                    el().key(format!("{key}/cover"))
-                        .absolute(3.0, 2.0)
-                        .size(10.0, 12.0)
-                        .radius(2.0)
-                        .border(2.0, c(colour)),
-                )
-                .child(
-                    el().key(format!("{key}/spine"))
-                        .absolute(3.0, 2.0)
-                        .size(2.0, 12.0)
-                        .radius(1.0)
-                        .fill(c(colour)),
-                )
-                .child(
-                    el().key(format!("{key}/line-0"))
-                        .absolute(6.0, 6.0)
-                        .size(5.0, 2.0)
-                        .radius(1.0)
-                        .fill(c(colour)),
-                )
-                .child(
-                    el().key(format!("{key}/line-1"))
-                        .absolute(6.0, 9.5)
-                        .size(3.5, 2.0)
-                        .radius(1.0)
-                        .fill(c(colour)),
-                );
-        }
-        "shield" => {
-            slot = slot
-                .child(
-                    el().key(format!("{key}/point"))
-                        .absolute(4.5, 6.5)
-                        .size(7.0, 7.0)
-                        .radius(1.5)
-                        .fill(c(colour))
-                        .rotate(std::f32::consts::FRAC_PI_4),
-                )
-                .child(
-                    el().key(format!("{key}/face"))
-                        .absolute(3.0, 1.0)
-                        .size(10.0, 8.0)
-                        .radius(2.0)
-                        .fill(c(colour)),
-                )
-                .child(
-                    el().key(format!("{key}/mark"))
-                        .absolute(6.5, 5.5)
-                        .size(3.0, 3.0)
-                        .radius(1.5)
-                        .fill(c(bg)),
-                );
-        }
-        "stack" => {
-            for (i, (w, y)) in [(12.0, 4.0), (9.0, 7.5), (6.0, 11.0)].iter().enumerate() {
-                slot = slot.child(
-                    el().key(format!("{key}/bar-{i}"))
-                        .absolute((16.0 - *w) / 2.0, *y)
-                        .size(*w, 2.0)
-                        .radius(1.0)
-                        .fill(c(colour)),
-                );
-            }
-        }
-        _ => {
-            for (i, (cx, cy)) in [(3.5, 3.5), (12.5, 3.5), (3.5, 12.5), (12.5, 12.5)]
-                .iter()
-                .enumerate()
-            {
-                slot = slot.child(
-                    el().key(format!("{key}/dot-{i}"))
-                        .absolute(cx - 2.0, cy - 2.0)
-                        .size(4.0, 4.0)
-                        .radius(2.0)
-                        .fill(c(colour)),
-                );
-            }
-        }
-    }
-    slot
+/// Settings-rail icon (Lucide) in a 16 px slot.
+fn rail_icon(key: &str, kind: &str, colour: &str, _bg: &str) -> El {
+    let glyph = match kind {
+        "gear" => icons::Icon::Settings,
+        "sliders" => icons::Icon::SlidersHorizontal,
+        "book" => icons::Icon::BookOpen,
+        "shield" => icons::Icon::Shield,
+        "stack" => icons::Icon::Layers,
+        _ => icons::Icon::Grid2x2,
+    };
+    icons::icon(key, glyph, 16.0, c(colour))
 }
 
 fn rail_selected(s: &State) -> &'static str {
@@ -1892,6 +2736,7 @@ fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
             st.expanded.remove(WEB_SEARCH_MENU_OPEN);
             if label == "Basics" || label == "General" {
                 request_models(st);
+                request_providers(st);
             }
         });
     if selected {
@@ -2414,35 +3259,73 @@ fn default_fields_block(s: &State) -> El {
         .key("settings-fields")
         .w_full()
         .py(10.0)
+        .child(provider_block(s))
         .child(
             row()
                 .key("settings-fields-row")
                 .w_full()
                 .gap(16.0)
-                .child(default_model_field(s))
+                .mt(6.0)
+                .child(provider_model_field(s))
                 .child(default_wot_field(s)),
         )
-        .child(
-            wrap(
-                "settings-field-model-summary",
-                "Used when a chat doesn't name a model. Empty uses the built-in fallback (kimi-k3).",
-            )
-            .mt(8.0),
-        )
+        .child(wrap("settings-field-model-summary", &provider_model_summary(s)).mt(8.0))
 }
 
 fn basics_group(s: &State) -> El {
     let st = &s.settings;
     let fields_block = default_fields_block(s);
-    let model_value = model_display(&st.default_model.text);
+    let model_value = match st.provider.as_deref() {
+        Some("claude-code") => {
+            let t = st.claude_code_model.text.trim();
+            if t.is_empty() {
+                "sonnet".to_string()
+            } else {
+                t.to_string()
+            }
+        }
+        Some("opencode") => {
+            let t = st.opencode_model.text.trim();
+            if t.is_empty() {
+                "opencode/big-pickle".to_string()
+            } else {
+                t.to_string()
+            }
+        }
+        Some("omp") => {
+            let t = st.omp_model.text.trim();
+            if t.is_empty() {
+                "anthropic/claude-sonnet-5-5".to_string()
+            } else {
+                t.to_string()
+            }
+        }
+        _ => model_display(&st.default_model.text),
+    };
     let mode_now = st.default_mode.as_deref().unwrap_or("ask");
     let mode_help = match mode_now {
         "auto" => "Auto — Ask, plus file writes and edits inside the workspace run freely.",
         "yolo" => "Yolo — everything is allowed without asking. Only for disposable workspaces.",
         _ => "Ask — reads and read-only commands run freely; writes and other commands ask first.",
     };
-    let effort_opts = effort_options(&model_value, &s.models, st.default_effort.as_deref());
-    let effort_help = effort_summary(&model_value, &s.models, st.default_effort.as_deref());
+    let provider_models = st
+        .provider
+        .as_deref()
+        .map(|id| provider_models_for(s, id))
+        .filter(|ms| !ms.is_empty());
+    let effort_models: &[ModelEntry] = provider_models.unwrap_or(&s.models);
+    let effort_opts = effort_options_for_provider(
+        st.provider.as_deref(),
+        &model_value,
+        effort_models,
+        st.default_effort.as_deref(),
+    );
+    let effort_help = effort_summary_for(
+        st.provider.as_deref(),
+        &model_value,
+        effort_models,
+        st.default_effort.as_deref(),
+    );
     let mode = mode_segments(st.default_mode.as_deref());
     group(
         "settings-basics",
@@ -3046,22 +3929,12 @@ pub fn view(s: &State) -> El {
                 .on_press(|st: &mut State| {
                     st.page = Page::Chat;
                 })
-                .child(
-                    el().key("settings-close-bar-a")
-                        .absolute(10.0, 15.0)
-                        .size(12.0, 2.0)
-                        .radius(1.0)
-                        .fill(c(TEXT2))
-                        .rotate(0.785),
-                )
-                .child(
-                    el().key("settings-close-bar-b")
-                        .absolute(10.0, 15.0)
-                        .size(12.0, 2.0)
-                        .radius(1.0)
-                        .fill(c(TEXT2))
-                        .rotate(-0.785),
-                ),
+                .child(icons::icon(
+                    "settings-close-icon",
+                    icons::Icon::X,
+                    14.0,
+                    c(TEXT2),
+                )),
         );
 
     // Filter mode: the selected rail item's group fills the one scroll.
@@ -3179,6 +4052,10 @@ mod tests {
     fn apply_writes_known_values_and_clears_text() {
         let f = SettingsFields {
             default_model: "  glm-5.4  ".to_string(),
+            provider: Some("claude-code".to_string()),
+            claude_code_model: "opus".to_string(),
+            opencode_model: "opencode-go/kimi-k3".to_string(),
+            omp_model: "anthropic/claude-sonnet-5-5".to_string(),
             default_effort: Some("low".to_string()),
             default_mode: Some("yolo".to_string()),
             passive_learning: Some(false),
@@ -3200,6 +4077,10 @@ mod tests {
         };
         let out = apply_to_doc(&json!({}), &f);
         assert_eq!(out["default_model"], json!("glm-5.4")); // trimmed
+        assert_eq!(out["provider"], json!("claude-code"));
+        assert_eq!(out["claude_code_model"], json!("opus"));
+        assert_eq!(out["opencode_model"], json!("opencode-go/kimi-k3"));
+        assert_eq!(out["omp_model"], json!("anthropic/claude-sonnet-5-5"));
         assert_eq!(out["default_effort"], json!("low"));
         assert_eq!(out["default_mode"], json!("yolo"));
         assert_eq!(out["passive_learning"], json!(false));
@@ -3234,6 +4115,9 @@ mod tests {
 
         let f = fields_from_doc(&json!({
             "default_model": "kimi-k2",
+            "provider": "claude",
+            "claude_code_model": "opus",
+            "opencode_model": "opencode-go/kimi-k3",
             "default_effort": "high",
             "default_mode": "auto",
             "passive_learning": false,
@@ -3247,6 +4131,9 @@ mod tests {
             "web_search": { "provider": "tavily", "secret": "TAV_KEY", "searxng_endpoint": "https://searx.example" }
         }));
         assert_eq!(f.default_model, "kimi-k2");
+        assert_eq!(f.provider.as_deref(), Some("claude-code"));
+        assert_eq!(f.claude_code_model, "opus");
+        assert_eq!(f.opencode_model, "opencode-go/kimi-k3");
         assert_eq!(f.default_effort.as_deref(), Some("high"));
         assert_eq!(f.default_mode.as_deref(), Some("auto"));
         assert_eq!(f.passive_learning, Some(false));
@@ -3267,10 +4154,12 @@ mod tests {
 
         // Unrecognised enum values fall back to unset instead of panicking.
         let weird = fields_from_doc(&json!({
+            "provider": "mystery",
             "default_effort": "xlarge",
             "default_mode": "sometimes",
             "compaction": { "method": "teleport", "snap_scale": 9 }
         }));
+        assert_eq!(weird.provider, None);
         assert_eq!(weird.default_effort, None);
         assert_eq!(weird.default_mode, None);
         assert_eq!(weird.compaction_method, None);
@@ -3318,6 +4207,19 @@ mod tests {
                 .map(|(v, _, _)| *v)
                 .collect()
         }
+        // Provider UI is two buckets: API flow vs installed agents.
+        fn active_tier(p: Option<&str>) -> Vec<&'static str> {
+            provider_tier_segments(p)
+                .into_iter()
+                .filter(|(_, _, a)| *a)
+                .map(|(v, _, _)| v)
+                .collect()
+        }
+        assert_eq!(active_tier(None), ["api"]);
+        assert_eq!(active_tier(Some("claude-code")), ["installed"]);
+        assert_eq!(active_tier(Some("opencode")), ["installed"]);
+        assert_eq!(provider_tier_segments(None).len(), 2);
+
         // Unset = the documented built-in default segment.
         assert_eq!(active(&mode_segments(None)), ["ask"]);
         assert_eq!(active(&mode_segments(Some("ask"))), ["ask"]);
@@ -3384,6 +4286,92 @@ mod tests {
     }
 
     #[test]
+    fn provider_rows_status_and_auto_models() {
+        let entry =
+            |id: &str, status: &str, detail: &str, ready: bool, models: &[&str]| ProviderEntry {
+                id: id.to_string(),
+                name: id.to_string(),
+                kind: "agent".to_string(),
+                installed: ready,
+                ready,
+                selected: false,
+                version: Some("1.2.3".to_string()),
+                status: status.to_string(),
+                detail: detail.to_string(),
+                models: models
+                    .iter()
+                    .map(|m| ModelEntry {
+                        id: (*m).to_string(),
+                        provider: Some(id.to_string()),
+                        has_metadata: true,
+                        ..Default::default()
+                    })
+                    .collect(),
+            };
+        let claude = entry(
+            "claude-code",
+            "authenticated",
+            "Claude Team Subscription",
+            true,
+            &["sonnet", "opus"],
+        );
+        assert_eq!(
+            provider_status_text(&claude),
+            "Authenticated · Claude Team Subscription"
+        );
+        let codex = entry("codex", "not_installed", "", false, &[]);
+        assert_eq!(provider_status_text(&codex), "Not installed");
+        let keyless = entry("api", "missing_key", "Run `wot login`", false, &[]);
+        assert_eq!(
+            provider_status_text(&keyless),
+            "Not signed in · Run `wot login`"
+        );
+
+        // Provider model options prepend the current saved value and then
+        // every auto-pulled model, without duplicating the current one.
+        let opts = cli_model_options("opus", &claude.models, &["sonnet", "opus", "fable"]);
+        assert_eq!(opts, ["opus", "sonnet"]);
+        let fallback = cli_model_options("", &[], &["sonnet", "opus"]);
+        assert_eq!(fallback, ["sonnet", "opus"]);
+    }
+
+    #[test]
+    fn cli_model_labels_resolve_versions() {
+        assert_eq!(
+            cli_model_label("sonnet", Some("Sonnet 5.5"), "claude-code"),
+            "Sonnet 5.5"
+        );
+        assert_eq!(
+            cli_model_label("claude-haiku-4-5-20251001", None, "claude-code"),
+            "Haiku 4.5"
+        );
+        assert_eq!(
+            cli_model_label("claude-sonnet-5", None, "claude-code"),
+            "Sonnet 5"
+        );
+    }
+
+    #[test]
+    fn cli_model_rows_merge_aliases_and_filter() {
+        let inputs: Vec<(String, String)> = [
+            ("claude-sonnet-5-5", "Sonnet 5.5"),
+            ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            ("sonnet", "Sonnet 5.5"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        let rows = cli_model_rows(&inputs);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "Sonnet 5.5");
+        assert_eq!(rows[0].ids, vec!["sonnet", "claude-sonnet-5-5"]);
+        assert_eq!(filter_cli_model_rows(&rows, "HAIKU").len(), 1);
+        assert_eq!(filter_cli_model_rows(&rows, "5-5").len(), 1);
+        assert_eq!(filter_cli_model_rows(&rows, "").len(), 2);
+        assert!(filter_cli_model_rows(&rows, "zzz").is_empty());
+    }
+
+    #[test]
     fn dropdown_pills_disabled_without_options_or_while_saving() {
         // S-C2: the disabled pill state is exercised on real fields —
         // Default wot with no wots loaded, either pill mid-save.
@@ -3429,6 +4417,7 @@ mod tests {
             reasoning,
             context: Some(1_000_000),
             has_metadata: true,
+            ..Default::default()
         }
     }
 

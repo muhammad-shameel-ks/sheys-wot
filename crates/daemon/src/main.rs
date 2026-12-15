@@ -23,6 +23,9 @@ struct Args {
     /// Event-log database (default: <data dir>/wot.db)
     #[arg(long)]
     db: Option<PathBuf>,
+    /// Internal: serve a read-only MCP tool inventory to an agent CLI.
+    #[arg(long, hide = true)]
+    mcp_inventory: Option<PathBuf>,
 }
 
 async fn wait_for_signal() {
@@ -42,14 +45,19 @@ async fn wait_for_signal() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args = Args::parse();
+    if let Some(path) = args.mcp_inventory {
+        wot_core::llm::claude_code::run_mcp_inventory(&path)
+            .with_context(|| format!("serving MCP inventory {}", path.display()))?;
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
         .init();
-
-    let args = Args::parse();
     let socket_path = args.socket.unwrap_or_else(paths::socket_path);
     let db_path = args.db.unwrap_or_else(paths::db_path);
     if let Some(dir) = db_path.parent() {

@@ -41,6 +41,13 @@ pub enum ServerMessage {
         #[serde(default)]
         models: Vec<ModelInfo>,
     },
+    /// Reply to `Op::ListProviders`: every discovered provider row, API first
+    /// then installed agents. Models are pulled automatically per provider.
+    Providers {
+        req_id: ReqId,
+        #[serde(default)]
+        providers: Vec<ProviderInfo>,
+    },
     /// Reply to `Op::GetGoUsage`: the account's OpenCode Go rate-limit
     /// windows (only the ones the provider reported), when they were
     /// fetched, and — when they could not be — the error kind
@@ -154,6 +161,9 @@ pub enum ErrorCode {
 #[ts(export, export_to = "../../../apps/web/src/generated/")]
 pub struct ModelInfo {
     pub id: String,
+    /// Friendly label from the provider (e.g. `Opus 5.5`), when advertised.
+    #[serde(default)]
+    pub display_name: Option<String>,
     /// Advertised reasoning efforts, in the provider's order. Empty for
     /// toggle-only reasoning models and non-reasoning models.
     #[serde(default)]
@@ -165,6 +175,35 @@ pub struct ModelInfo {
     #[serde(default)]
     #[ts(type = "number | null")]
     pub context: Option<u64>,
+    /// Backend provider serving this model (`"api"`, `"claude-code"`, `"opencode"`).
+    /// `None` from older daemons means the daemon's active configured provider.
+    #[serde(default)]
+    pub provider: Option<String>,
+}
+
+/// One provider row in the Providers panel: the API flow or an installed
+/// agent CLI. `status` is machine-readable so clients can label it; `detail`
+/// carries the human bit after ` · ` (plan/subscription, sign-in hint).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct ProviderInfo {
+    pub id: String,
+    pub name: String,
+    /// `api` or `agent` (future ACP providers use the same row shape).
+    pub kind: String,
+    pub installed: bool,
+    /// Can be selected as the active model backend right now.
+    pub ready: bool,
+    pub selected: bool,
+    #[serde(default)]
+    pub version: Option<String>,
+    /// `authenticated` | `available` | `signed_out` | `not_installed` |
+    /// `missing_key` | `unsupported`.
+    pub status: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub models: Vec<ModelInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
