@@ -7,6 +7,7 @@ pub mod delegate;
 pub mod fs;
 pub mod hashline;
 pub mod http;
+pub mod internals;
 pub mod job;
 pub mod memory;
 pub mod react;
@@ -156,6 +157,11 @@ pub trait Tool: Send + Sync {
     fn secret_names(&self, _args: &Value) -> Vec<String> {
         Vec::new()
     }
+    /// `Some(reason)` when this call is refused outright, before any approval card or
+    /// guardian review (e.g. it reaches into the wot system's internals).
+    fn refuse(&self, _args: &Value, _workspace: &Path) -> Option<String> {
+        None
+    }
     fn call<'a>(&'a self, ctx: &'a ToolCtx, args: Value) -> BoxFuture<'a, ToolResult>;
 }
 
@@ -283,7 +289,11 @@ fn resolve(workspace: &Path, p: &str, global: bool) -> Result<PathBuf, String> {
     for part in rest.iter().rev() {
         real.push(part);
     }
-    if real.starts_with(&ws) {
+    if internals::Internals::current().path_blocked(&real, &ws) {
+        Err(internals::refusal(&format!(
+            "{p} is inside the wot system's own folders"
+        )))
+    } else if real.starts_with(&ws) {
         Ok(real)
     } else if global {
         // Never hand out the vault (master key + ciphertext), even with global access.

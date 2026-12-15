@@ -161,6 +161,13 @@ impl Tool for BashTool {
         self.risk(args, workspace) == Risk::ReadOnly
     }
 
+    fn refuse(&self, args: &Value, workspace: &Path) -> Option<String> {
+        let cmd = args.get("command").and_then(Value::as_str)?;
+        super::internals::Internals::current()
+            .bash_blocked(cmd, workspace)
+            .map(|what| super::internals::refusal(&what))
+    }
+
     fn approval_summary(&self, args: &Value) -> Option<String> {
         let cmd = args.get("command").and_then(Value::as_str).unwrap_or("?");
         let with = match args.get("secrets").and_then(Value::as_array) {
@@ -182,6 +189,11 @@ impl Tool for BashTool {
                 Ok(a) => a,
                 Err(e) => return ToolResult::err(format!("invalid arguments: {e}")),
             };
+            if let Some(why) =
+                super::internals::Internals::current().bash_blocked(&a.command, &ctx.workspace)
+            {
+                return ToolResult::err(super::internals::refusal(&why));
+            }
             let timeout = Duration::from_secs(
                 a.timeout_secs
                     .unwrap_or(DEFAULT_TIMEOUT_SECS)
