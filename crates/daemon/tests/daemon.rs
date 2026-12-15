@@ -1283,7 +1283,7 @@ async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
     // ada is not the default wot: the frozen prompt says who manages wots.
     assert!(
         first_system.contains(
-            "Managing wots (creating or deleting them) can only be done by the default wot, \
+            "Managing wots (creating, editing or deleting them) can only be done by the default wot, \
              @default."
         ) && first_system.contains("tell them to ask @default"),
         "non-default prompt names the default wot: {first_system}"

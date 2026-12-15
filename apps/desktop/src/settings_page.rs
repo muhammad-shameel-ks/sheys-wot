@@ -340,6 +340,18 @@ pub struct SettingsState {
     pub wot_delete_busy: bool,
     /// Wots section: the daemon's refusal (busy wot, ...), shown inline.
     pub wot_delete_error: String,
+    /// Wots page: the wot picked in the roster (falls back to the default).
+    pub wots_sel: Option<String>,
+    /// Wots page: persona editor for `persona_for`, loaded from `persona_base`.
+    pub persona_draft: TextEdit,
+    pub persona_base: String,
+    pub persona_for: String,
+    /// Unsaved persona drafts of other wots: id -> (base, draft text).
+    pub persona_stash: std::collections::HashMap<String, (String, String)>,
+    /// An `update_bot` is in flight.
+    pub persona_busy: bool,
+    pub persona_status: String,
+    pub persona_error: bool,
     /// Model-options cache (F10): computed once per (models
     /// generation, current-model text) by `ensure_model_options` in
     /// poll, instead of the O(n²) dedup+clone per view. The gen
@@ -394,6 +406,14 @@ impl Default for SettingsState {
             wot_delete_text: TextEdit::new(""),
             wot_delete_busy: false,
             wot_delete_error: String::new(),
+            wots_sel: None,
+            persona_draft: TextEdit::new(""),
+            persona_base: String::new(),
+            persona_for: String::new(),
+            persona_stash: std::collections::HashMap::new(),
+            persona_busy: false,
+            persona_status: String::new(),
+            persona_error: false,
             model_opts_cache: Vec::new(),
             model_opts_key_gen: 0,
             model_opts_key_current: String::new(),
@@ -833,183 +853,6 @@ pub(crate) fn after_delete_wot(s: &mut State, name: &str) {
 pub(crate) fn delete_wot_failed(s: &mut State, message: &str) {
     s.settings.wot_delete_busy = false;
     s.settings.wot_delete_error = message.to_string();
-}
-
-/// One-line blurb for a wot row: first persona line that is not a heading.
-fn persona_blurb(md: &str) -> String {
-    let line = md
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with('#'))
-        .unwrap_or("No persona text yet.");
-    let mut out: String = line.chars().take(90).collect();
-    if line.chars().count() > 90 {
-        out.push('\u{2026}');
-    }
-    out
-}
-
-fn wot_row(s: &State, b: &Bot) -> El {
-    let id = b.id.clone();
-    let key = format!("settings-wot-{id}");
-    let name = row()
-        .key(format!("{key}-name"))
-        .gap(8.0)
-        .center_y()
-        .child(text(prettify(&id)).font(body(13.5, 600.0)).color(c(TEXT)))
-        .child(if b.is_default {
-            el().key(format!("{key}-default"))
-                .h(20.0)
-                .px(8.0)
-                .center()
-                .radius(10.0)
-                .border(1.0, c(BORDER3))
-                .child(
-                    text("Default".to_string())
-                        .font(body(11.5, 600.0))
-                        .color(c(TEXT2)),
-                )
-        } else {
-            el().key(format!("{key}-nobadge"))
-        });
-    let summary = if b.is_default {
-        format!(
-            "{} The default wot can't be deleted \u{2014} make another wot the default first.",
-            persona_blurb(&b.agents_md)
-        )
-    } else {
-        persona_blurb(&b.agents_md)
-    };
-    let mut controls = row().key(format!("{key}-controls")).gap(6.0).center_y();
-    {
-        let id = id.clone();
-        controls = controls.child(mini_pill(
-            &format!("{key}-edit"),
-            "Edit persona",
-            false,
-            move |st: &mut State| crate::wot_admin::open_edit(st, &id),
-        ));
-    }
-    if !b.is_default {
-        let id = id.clone();
-        controls = controls.child(mini_pill(
-            &format!("{key}-default-btn"),
-            "Make default",
-            false,
-            move |st: &mut State| pick_wot(st, &id),
-        ));
-    }
-    {
-        let id = id.clone();
-        controls = controls.child(wipe_pill(
-            &format!("{key}-delete"),
-            "Delete\u{2026}",
-            !b.is_default,
-            false,
-            move |st: &mut State| request_delete_wot(st, &id),
-        ));
-    }
-    let st = &s.settings;
-    let mut block = col().key(format!("{key}-block")).w_full().child(
-        row()
-            .key(format!("{key}-row"))
-            .w_full()
-            .center_y()
-            .gap(16.0)
-            .py(10.0)
-            .child(
-                col()
-                    .key(format!("{key}-texts"))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(name)
-                    .child(wrap(&format!("{key}-summary"), &summary)),
-            )
-            .child(controls),
-    );
-    if st.wot_delete.as_deref() == Some(id.as_str()) {
-        let ready = wot_delete_ready(&st.wot_delete_text.text, &id) && !st.wot_delete_busy;
-        let mut panel = col()
-            .key("settings-wot-delete-panel")
-            .w_full()
-            .gap(8.0)
-            .pb(12.0)
-            .transition(enter_snap())
-            .child(wrap(
-                "settings-wot-delete-explain",
-                &format!(
-                    "This permanently deletes {} with its persona, workspace, sessions, jobs and private memory. Type {id} to confirm.",
-                    prettify(&id)
-                ),
-            ))
-            .child(text_field(
-                "settings-wot-delete-text",
-                &st.wot_delete_text,
-                "Type the wot's name to confirm",
-                &id,
-                |stt: &mut State| &mut stt.settings.wot_delete_text,
-            ));
-        if !st.wot_delete_error.is_empty() {
-            panel = panel.child(
-                text(st.wot_delete_error.clone())
-                    .key("settings-wot-delete-error")
-                    .font(body(13.0, 400.0))
-                    .color(c(RED)),
-            );
-        }
-        panel = panel.child(
-            row()
-                .key("settings-wot-delete-actions")
-                .w_full()
-                .gap(8.0)
-                .child(wipe_pill(
-                    "settings-wot-delete-cancel",
-                    "Cancel",
-                    !st.wot_delete_busy,
-                    false,
-                    cancel_delete_wot,
-                ))
-                .child(wipe_pill(
-                    "settings-wot-delete-confirm",
-                    if st.wot_delete_busy {
-                        "Deleting\u{2026}"
-                    } else {
-                        "Delete wot"
-                    },
-                    ready,
-                    true,
-                    confirm_delete_wot,
-                )),
-        );
-        block = block.child(panel);
-    }
-    block
-}
-
-fn wots_group(s: &State) -> El {
-    let mut rows: Vec<El> = vec![
-        col()
-            .key("settings-wots-intro")
-            .w_full()
-            .py(10.0)
-            .child(wrap(
-                "settings-wots-intro-text",
-                "Your wots. Edit a persona, choose the default wot, or delete one you no longer need.",
-            )),
-    ];
-    if s.bots.is_empty() {
-        rows.push(
-            col()
-                .key("settings-wots-empty")
-                .w_full()
-                .py(10.0)
-                .child(wrap("settings-wots-empty-text", "No wots yet.")),
-        );
-    }
-    rows.extend(s.bots.iter().map(|b| wot_row(s, b)));
-    group("settings-wots", "Wots", 1, rows)
 }
 
 // ---------------------------------------------------------------- setters
@@ -1987,8 +1830,9 @@ fn set_vision(s: &mut State, v: &str) {
 //   floating popover menu, neutral switches on `super::SWITCH_ON_TRACK`,
 //   hairline groups, and a pinned footer save bar (status / Revert / Save).
 
-const RAIL_LABELS: [&str; 6] = [
+const RAIL_LABELS: [&str; 7] = [
     "General",
+    "Wots",
     "Basics",
     "Learning",
     "Guard",
@@ -2002,11 +1846,11 @@ pub(crate) const EFFORT_MENU_OPEN: &str = "settings/effort-menu/open";
 pub(crate) const CLI_MODEL_MENU_OPEN: &str = "settings/cli-model-menu/open";
 const WEB_SEARCH_MENU_OPEN: &str = "settings/web-search-menu/open";
 
-fn wrap(key: &str, s: &str) -> El {
+pub(crate) fn wrap(key: &str, s: &str) -> El {
     rich_text(s, c(TEXT3), body(13.0, 400.0)).key(key.to_string())
 }
 
-fn hairline(key: &str) -> El {
+pub(crate) fn hairline(key: &str) -> El {
     el().key(key.to_string()).w_full().h(1.0).fill(c(BORDER))
 }
 
@@ -2532,7 +2376,7 @@ fn pick_model(s: &mut State, v: &str) {
     s.expanded.remove(EFFORT_MENU_OPEN);
 }
 
-fn pick_wot(s: &mut State, v: &str) {
+pub(crate) fn pick_wot(s: &mut State, v: &str) {
     s.settings.saved_flash = false;
     let ok = send_op(
         s,
@@ -2641,6 +2485,7 @@ fn rail_icon(key: &str, kind: &str, colour: &str, _bg: &str) -> El {
         "book" => icons::Icon::BookOpen,
         "shield" => icons::Icon::Shield,
         "stack" => icons::Icon::Layers,
+        "user" => icons::Icon::UserRound,
         _ => icons::Icon::Grid2x2,
     };
     icons::icon(key, glyph, 16.0, c(colour))
@@ -2659,6 +2504,7 @@ fn rail_selected(s: &State) -> &'static str {
 /// Unknown destinations fall back to General, like `rail_selected`.
 fn rail_groups(sel: &str) -> &'static [&'static str] {
     match sel {
+        "Wots" => &["wots"],
         "Basics" => &["basics"],
         "Learning" => &["learning"],
         "Guard" => &["guard"],
@@ -2772,7 +2618,7 @@ fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
 
 /// Group = small bold muted label above one radius-12 hairline card;
 /// rows are hairline-separated (never cards-in-cards).
-fn group(key: &str, title: &str, idx: usize, rows: Vec<El>) -> El {
+pub(crate) fn group(key: &str, title: &str, idx: usize, rows: Vec<El>) -> El {
     let mut block = col()
         .key(format!("{key}-block"))
         .w_full()
@@ -2802,7 +2648,7 @@ fn group(key: &str, title: &str, idx: usize, rows: Vec<El>) -> El {
 }
 
 /// Row with label + 13px muted summary left, control right.
-fn row_control(key: &str, label: &str, summary: &str, control: El) -> El {
+pub(crate) fn row_control(key: &str, label: &str, summary: &str, control: El) -> El {
     row()
         .key(key.to_string())
         .w_full()
@@ -2905,7 +2751,7 @@ fn effort_block(s: &State, key: &str, summary: &str, options: &[EffortOption]) -
 /// their menu options, segmented options, switches, and rail rows —
 /// take the kit's `focus_ring(1.5, 2.0, TEXT)` directly, the same call
 /// the composer slot uses in `main.rs`; disabled pills get no ring.
-fn field_border(focused: bool, error: bool) -> (f32, &'static str) {
+pub(crate) fn field_border(focused: bool, error: bool) -> (f32, &'static str) {
     if error {
         (1.5, RED)
     } else if focused {
@@ -2915,7 +2761,7 @@ fn field_border(focused: bool, error: bool) -> (f32, &'static str) {
     }
 }
 
-fn text_field(
+pub(crate) fn text_field(
     key: &str,
     edit: &TextEdit,
     label: &str,
@@ -3591,7 +3437,7 @@ fn global_group() -> El {
 
 /// Danger-zone pill button: red outline, quiet fill; truly disabled (no
 /// role, no handler) while `enabled` is false.
-fn wipe_pill(
+pub(crate) fn wipe_pill(
     key: &str,
     label: &str,
     enabled: bool,
@@ -3876,8 +3722,9 @@ fn footer(s: &State, dirty: bool) -> El {
 
 pub fn view(s: &State) -> El {
     let rail_sel = rail_selected(s);
-    let rail_items: [(&str, &str, &'static str); 6] = [
+    let rail_items: [(&str, &str, &'static str); 7] = [
         ("settings-rail-general", "gear", "General"),
+        ("settings-rail-wots", "user", "Wots"),
         ("settings-rail-basics", "sliders", "Basics"),
         ("settings-rail-learning", "book", "Learning"),
         ("settings-rail-guard", "shield", "Guard"),
@@ -3965,11 +3812,11 @@ pub fn view(s: &State) -> El {
             "compaction" => inner.child(compaction_group(s).mt(16.0)),
             "embeddings" => inner.child(embeddings_group(s).mt(16.0)),
             "basics" => inner.child(basics_group(s).mt(16.0)),
+            "wots" => inner.child(crate::wots_page::view(s).mt(16.0)),
             // General: defaults summary, the Global prompt editor, then
             // the danger zone at the very bottom.
             _ => inner
                 .child(general_group(s).mt(16.0))
-                .child(wots_group(s).mt(20.0))
                 .child(global_group().mt(20.0))
                 .child(danger_group(s).mt(20.0)),
         };
@@ -3992,8 +3839,14 @@ pub fn view(s: &State) -> El {
                 })
                 .scroll_edge_fade(16.0)
                 .child(inner),
-        )
-        .child(footer(s, dirty));
+        );
+    // The Wots page saves personas with its own bar; the settings.json
+    // bar only stays there while it still has unsaved changes to show.
+    let pane = if rail_sel == "Wots" && !dirty {
+        pane
+    } else {
+        pane.child(footer(s, dirty))
+    };
 
     row()
         .key("settings-page")
