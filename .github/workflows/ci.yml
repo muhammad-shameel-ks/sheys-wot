@@ -71,6 +71,17 @@ jobs:
             exit 1
           }
 
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+
   # Single required check for branch protection: green only if every job above is green.
   ci-ok:
     name: CI OK

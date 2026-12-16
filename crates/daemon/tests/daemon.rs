@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! End-to-end tests: real Unix socket, real `wot-client`, scripted model.
 
 use std::path::{Path, PathBuf};

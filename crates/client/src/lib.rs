@@ -8,9 +8,7 @@ use std::io;
 use std::path::Path;
 
 use futures_util::StreamExt;
-use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use wot_protocol::{ClientMessage, ErrorCode, Op, PROTOCOL_VERSION, ReqId, ServerMessage};
 
@@ -34,9 +32,43 @@ pub enum ClientError {
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
+/// The connection to the daemon: a Unix socket, or a named pipe on Windows.
+type Conn = Box<dyn Transport>;
+
+trait Transport: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
+
+#[cfg(unix)]
+async fn open(path: &Path) -> io::Result<Conn> {
+    Ok(Box::new(tokio::net::UnixStream::connect(path).await?))
+}
+
+#[cfg(windows)]
+async fn open(path: &Path) -> io::Result<Conn> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    // ERROR_PIPE_BUSY: every instance is mid-handshake; the server makes a new one in moments.
+    const PIPE_BUSY: i32 = 231;
+    let mut tries = 0;
+    loop {
+        match ClientOptions::new().open(path) {
+            Ok(c) => return Ok(Box::new(c)),
+            Err(e) if e.raw_os_error() == Some(PIPE_BUSY) && tries < 50 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Is something accepting connections at `path`?
+pub async fn is_listening(path: &Path) -> bool {
+    open(path).await.is_ok()
+}
+
 pub struct Client {
-    reader: FramedRead<OwnedReadHalf, LinesCodec>,
-    writer: OwnedWriteHalf,
+    reader: FramedRead<ReadHalf<Conn>, LinesCodec>,
+    writer: WriteHalf<Conn>,
     /// Messages that arrived while waiting for a reply.
     pending: VecDeque<ServerMessage>,
     server_version: String,
@@ -45,8 +77,7 @@ pub struct Client {
 impl Client {
     /// Connect to the socket and complete the `Hello` handshake.
     pub async fn connect(path: &Path, client_name: &str) -> Result<Self> {
-        let stream = UnixStream::connect(path).await?;
-        let (rd, writer) = stream.into_split();
+        let (rd, writer) = tokio::io::split(open(path).await?);
         let mut client = Self {
             reader: FramedRead::new(rd, LinesCodec::new_with_max_length(MAX_FRAME_BYTES)),
             writer,

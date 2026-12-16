@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
-use tokio::net::UnixStream;
 use wot_client::{Client, ClientError};
 use wot_core::paths;
 use wot_protocol::{Op, ServerMessage};
@@ -61,7 +60,7 @@ pub async fn daemon(args: DaemonArgs) -> Result<()> {
 }
 
 async fn is_running() -> bool {
-    UnixStream::connect(paths::socket_path()).await.is_ok()
+    wot_client::is_listening(&paths::socket_path()).await
 }
 
 /// A connected client, starting the daemon first if nothing is listening.
@@ -79,19 +78,21 @@ pub async fn connect_or_start() -> Result<Client> {
         .context("connecting to the daemon after starting it")
 }
 
+const WOTD: &str = if cfg!(windows) { "wotd.exe" } else { "wotd" };
+
 /// `wotd` next to this executable, else on `PATH`.
 fn find_wotd() -> Result<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let candidate = dir.join("wotd");
+        let candidate = dir.join(WOTD);
         if candidate.is_file() {
             return Ok(candidate);
         }
     }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            let candidate = dir.join("wotd");
+            let candidate = dir.join(WOTD);
             if candidate.is_file() {
                 return Ok(candidate);
             }
@@ -103,10 +104,22 @@ fn find_wotd() -> Result<PathBuf> {
     )
 }
 
+/// Make the child survive this terminal closing.
+#[cfg(unix)]
+fn detach(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(windows)]
+fn detach(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+}
+
 /// Spawn `wotd` detached, logging to the data directory, and wait until it accepts connections.
 async fn start() -> Result<()> {
-    use std::os::unix::process::CommandExt;
-
     let wotd = find_wotd()?;
     let log_path = paths::log_path();
     if let Some(dir) = log_path.parent() {
@@ -119,12 +132,10 @@ async fn start() -> Result<()> {
         .with_context(|| format!("opening {}", log_path.display()))?;
     let log_err = log.try_clone()?;
 
-    Command::new(&wotd)
-        .stdin(Stdio::null())
-        .stdout(log)
-        .stderr(log_err)
-        .process_group(0) // survive this terminal closing
-        .spawn()
+    let mut cmd = Command::new(&wotd);
+    cmd.stdin(Stdio::null()).stdout(log).stderr(log_err);
+    detach(&mut cmd);
+    cmd.spawn()
         .with_context(|| format!("starting {}", wotd.display()))?;
 
     for _ in 0..100 {
@@ -148,12 +159,35 @@ fn read_pid() -> Option<u32> {
 }
 
 /// Is `pid` really a `wotd`? Guards against killing an unrelated process via a stale pid file.
+#[cfg(unix)]
 fn is_wotd(pid: u32) -> bool {
     Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "comm="])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("wotd"))
         .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn is_wotd(pid: u32) -> bool {
+    Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("wotd.exe"))
+        .unwrap_or(false)
+}
+
+/// Ask the daemon process to exit. Unix: SIGTERM (graceful). Windows: a console-less daemon has
+/// no signal to receive, so it is ended outright; interrupted turns are repaired on next start.
+fn terminate(pid: u32) -> bool {
+    #[cfg(unix)]
+    let status = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+    #[cfg(windows)]
+    let status = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .status();
+    status.map(|s| s.success()).unwrap_or(false)
 }
 
 /// `Ok(true)` if a daemon was stopped, `Ok(false)` if none was running.
@@ -173,12 +207,8 @@ async fn stop() -> Result<bool> {
     if !is_wotd(pid) {
         bail!("pid {pid} from the pid file is not a wotd process; refusing to signal it");
     }
-    let status = Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()
-        .context("running kill")?;
-    if !status.success() {
-        bail!("could not signal pid {pid}");
+    if !terminate(pid) {
+        bail!("could not stop pid {pid}");
     }
     for _ in 0..100 {
         if !is_running().await {

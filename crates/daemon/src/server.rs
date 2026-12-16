@@ -10,8 +10,7 @@ use std::time::Duration;
 use std::future::Future;
 
 use futures_util::{Stream, StreamExt};
-use tokio::io::AsyncWriteExt;
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
@@ -25,13 +24,13 @@ use crate::daemon::{Daemon, Reply};
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const OUTBOX: usize = 256;
 
-pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) {
+pub async fn serve(mut listener: crate::socket::Listener, daemon: Arc<Daemon>) {
     let shutdown = daemon.shutdown_token();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => { tokio::spawn(handle_connection(daemon.clone(), stream)); }
+                Ok(stream) => { tokio::spawn(handle_connection(daemon.clone(), stream)); }
                 Err(e) => {
                     tracing::warn!(error = %e, "accept failed");
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -48,9 +47,12 @@ pub enum FrameError {
     Closed,
 }
 
-/// A Unix-socket client: newline-delimited JSON.
-pub async fn handle_connection(daemon: Arc<Daemon>, stream: UnixStream) {
-    let (rd, mut wr) = stream.into_split();
+/// A local client (Unix socket or named pipe): newline-delimited JSON.
+pub async fn handle_connection<T>(daemon: Arc<Daemon>, stream: T)
+where
+    T: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (rd, mut wr) = tokio::io::split(stream);
     let frames = FramedRead::new(rd, LinesCodec::new_with_max_length(MAX_FRAME_BYTES)).map(|r| {
         r.map_err(|e| match e {
             LinesCodecError::MaxLineLengthExceeded => FrameError::TooLarge,

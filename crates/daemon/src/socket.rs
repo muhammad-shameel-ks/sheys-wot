@@ -1,70 +1,133 @@
-//! Binding the daemon's Unix socket safely.
+//! Binding the daemon's endpoint safely: a Unix socket, or a named pipe on Windows.
 
 use std::io;
 use std::path::Path;
 
-use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+pub use unix::{Listener, bind};
+#[cfg(windows)]
+pub use windows::{Listener, bind};
 
-/// Bind `path` (mode 0600, parent directory 0700 when newly created).
-///
-/// A leftover socket from a crashed daemon is removed; a live one is an error so two
-/// daemons never share a database.
-pub async fn bind(path: &Path) -> io::Result<UnixListener> {
-    check_len(path)?;
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        create_private_dir(dir)?;
-    }
-    if path.exists() {
-        match UnixStream::connect(path).await {
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!("a daemon is already listening on {}", path.display()),
-                ));
-            }
-            Err(_) => std::fs::remove_file(path)?,
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use tokio::net::{UnixListener, UnixStream};
+
+    #[derive(Debug)]
+    pub struct Listener(UnixListener);
+
+    impl Listener {
+        pub async fn accept(&mut self) -> io::Result<UnixStream> {
+            self.0.accept().await.map(|(s, _)| s)
         }
     }
-    let listener = UnixListener::bind(path)?;
-    set_private(path)?;
-    Ok(listener)
-}
 
-/// `sockaddr_un` holds ~104 bytes on macOS and 108 on Linux; stay safely under both.
-const MAX_SOCKET_PATH: usize = 100;
-
-fn check_len(path: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let n = path.as_os_str().as_bytes().len();
-    if n > MAX_SOCKET_PATH {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "socket path is {n} bytes, over the ~{MAX_SOCKET_PATH} byte Unix limit: {}\n\
-                 set WOT_SOCKET (or --socket) to a shorter path",
-                path.display()
-            ),
-        ));
+    /// Bind `path` (mode 0600, parent directory 0700 when newly created).
+    ///
+    /// A leftover socket from a crashed daemon is removed; a live one is an error so two
+    /// daemons never share a database.
+    pub async fn bind(path: &Path) -> io::Result<Listener> {
+        check_len(path)?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            create_private_dir(dir)?;
+        }
+        if path.exists() {
+            match UnixStream::connect(path).await {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("a daemon is already listening on {}", path.display()),
+                    ));
+                }
+                Err(_) => std::fs::remove_file(path)?,
+            }
+        }
+        let listener = UnixListener::bind(path)?;
+        set_private(path)?;
+        Ok(Listener(listener))
     }
-    Ok(())
+
+    /// `sockaddr_un` holds ~104 bytes on macOS and 108 on Linux; stay safely under both.
+    const MAX_SOCKET_PATH: usize = 100;
+
+    fn check_len(path: &Path) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let n = path.as_os_str().as_bytes().len();
+        if n > MAX_SOCKET_PATH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "socket path is {n} bytes, over the ~{MAX_SOCKET_PATH} byte Unix limit: {}\n\
+                     set WOT_SOCKET (or --socket) to a shorter path",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn create_private_dir(dir: &Path) -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+
+    fn set_private(path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
 }
 
-#[cfg(unix)]
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    /// Named-pipe server: one instance waits for a client, and a fresh one is created before the
+    /// connected one is handed out, so there is always a free instance to connect to.
+    pub struct Listener {
+        name: std::ffi::OsString,
+        next: NamedPipeServer,
+    }
+
+    fn options(first: bool) -> ServerOptions {
+        let mut o = ServerOptions::new();
+        // Local clients only; the default security descriptor already limits the pipe to the
+        // creating user, SYSTEM and administrators.
+        o.reject_remote_clients(true).first_pipe_instance(first);
+        o
+    }
+
+    impl Listener {
+        pub async fn accept(&mut self) -> io::Result<NamedPipeServer> {
+            self.next.connect().await?;
+            let fresh = options(false).create(&self.name)?;
+            Ok(std::mem::replace(&mut self.next, fresh))
+        }
+    }
+
+    /// Create the pipe. `first_pipe_instance` makes a second daemon fail instead of sharing it.
+    pub async fn bind(path: &Path) -> io::Result<Listener> {
+        let next = options(true).create(path).map_err(|e| {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("a daemon is already listening on {}", path.display()),
+                )
+            } else {
+                e
+            }
+        })?;
+        Ok(Listener {
+            name: path.as_os_str().to_owned(),
+            next,
+        })
+    }
 }
 
-#[cfg(unix)]
-fn set_private(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
