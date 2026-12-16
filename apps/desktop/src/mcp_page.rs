@@ -1658,6 +1658,7 @@ mod tests {
 
     /// Capture the ops `add_server` sends through a socket pair, in
     /// order, as parsed JSON lines.
+    #[cfg(unix)]
     fn captured_ops(s: &mut State) -> std::os::unix::net::UnixStream {
         use std::os::unix::net::UnixStream;
         let (reader, writer) = UnixStream::pair().unwrap();
@@ -1668,6 +1669,7 @@ mod tests {
         reader
     }
 
+    #[cfg(unix)]
     fn drain_ops(reader: &mut std::os::unix::net::UnixStream) -> Vec<Value> {
         use std::io::Read;
         let mut text = String::new();
@@ -1690,6 +1692,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn mcp_edit_submit_replaces_and_scope_change_removes_first() {
         // Same-scope edit of an http server: one set_mcp replace.

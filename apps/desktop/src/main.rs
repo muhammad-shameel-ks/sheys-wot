@@ -16748,6 +16748,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn confirm_wipe_sends_once_and_its_ack_resets_local_state() {
         use std::io::{BufRead, BufReader};
@@ -16832,6 +16833,7 @@ mod tests {
         assert!(s.pending.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn deleting_a_wot_needs_its_typed_name_and_never_the_default() {
         use std::io::{BufRead, BufReader};
@@ -20449,6 +20451,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn io_loop_eof_before_hello_backs_off() {
         use std::os::unix::net::UnixListener;
@@ -26997,6 +27000,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn retained_item_caps_evict_idle_and_refetch_restores() {
         use serde_json::json;
@@ -28077,6 +28081,7 @@ mod tests {
         assert!(has_key(&r, "queue/q2"), "other queued row stays");
     }
 
+    #[cfg(unix)]
     #[test]
     fn queue_send_now_icon_sends_send_queued_now_op() {
         use std::io::Read;
@@ -28085,7 +28090,7 @@ mod tests {
         seed_two_queued(&mut r);
         // Live path: capture the op the handler writes to the daemon
         // socket (existing send_op pattern), by id.
-        let (writer, mut reader) = UnixStream::pair().expect("socket pair");
+        let (writer, mut reader) = std::os::unix::net::UnixStream::pair().expect("socket pair");
         reader
             .set_read_timeout(Some(Duration::from_millis(500)))
             .expect("read timeout");
