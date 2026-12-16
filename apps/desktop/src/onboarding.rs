@@ -725,12 +725,15 @@ mod tests {
         assert!(stored_key_exists(&d));
         let v = read_json(&d.join("credentials.json")).unwrap();
         assert_eq!(v["providers"]["opencode-go"]["api_key"], "sk-abcdefgh");
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(d.join("credentials.json"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d.join("credentials.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         std::fs::write(d.join("settings.json"), r#"{"default_model":"m","x":1}"#).unwrap();
         patch_settings(
