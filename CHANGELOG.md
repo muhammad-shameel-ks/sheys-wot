@@ -10,6 +10,11 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ## [Unreleased]
 
+### Added
+
+- Windows setup wizard `wot-setup-<version>-x86_64.exe` (per-user install, PATH, Start Menu entry,
+  uninstaller; installs Git for Windows via winget if bash is missing).
+
 ## [0.1.0-beta.2] - 2026-12-16
 
 ### Added

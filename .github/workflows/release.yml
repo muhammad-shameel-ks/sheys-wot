@@ -330,3 +330,14 @@ jobs:
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS
           (cd desktop && sha256sum -- *.tar.gz *.zip 2>/dev/null) >> SHA256SUMS
           gh release upload "$TAG" "${files[@]}" SHA256SUMS --clobber -R "$GITHUB_REPOSITORY"
+
+  # Best effort: the setup wizard wraps the Windows builds attached above.
+  windows-installer:
+    name: Windows installer
+    needs: [plan, desktop-publish]
+    if: always() && needs.plan.outputs.release == 'true' && needs.desktop-publish.result != 'skipped'
+    uses: ./.github/workflows/windows-installer.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+    permissions:
+      contents: write

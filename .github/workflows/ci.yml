@@ -117,6 +117,28 @@ jobs:
             if (-not (Test-Path "$PWD\inst\wotd.exe")) { throw "wotd.exe missing" }
           } finally { Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue }
 
+      - name: Setup wizard (build, silent install, uninstall)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force isrc | Out-Null
+          Copy-Item target/debug/wot.exe, target/debug/wotd.exe isrc/
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DVersion=0.0.0-ci" "/DSrc=$PWD\isrc" "/DOut=$PWD\iout" installer\windows\wot.iss
+          if ($LASTEXITCODE) { throw "iscc failed" }
+          $dir = "$PWD\iapp"
+          $p = Start-Process "$PWD\iout\wot-setup-0.0.0-ci-x86_64.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$dir", "/TASKS=" -Wait -PassThru
+          if ($p.ExitCode) { throw "setup exited $($p.ExitCode)" }
+          & "$dir\wot.exe" --version; if ($LASTEXITCODE) { throw "installed wot.exe does not run" }
+          if (-not (Test-Path "$dir\wotd.exe")) { throw "wotd.exe missing" }
+          if (([Environment]::GetEnvironmentVariable("Path", "User") -split ";") -notcontains $dir) { throw "not on the user PATH" }
+          $u = Get-ChildItem $dir -Filter "unins*.exe" | Select-Object -First 1
+          $p = Start-Process $u.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait -PassThru
+          Start-Sleep -Seconds 2
+          if (Test-Path "$dir\wot.exe") { throw "uninstall left wot.exe behind" }
+          if (([Environment]::GetEnvironmentVariable("Path", "User") -split ";") -contains $dir) { throw "uninstall left PATH entry" }
+
   # Single required check for branch protection: green only if every job above is green.
   ci-ok:
     name: CI OK
