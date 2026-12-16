@@ -97,6 +97,25 @@ jobs:
           & $wot daemon stop;   if ($LASTEXITCODE) { exit 1 }
           & $wot daemon status; if (-not $LASTEXITCODE) { Write-Error "daemon still running"; exit 1 }
           exit 0
+      - name: install.ps1 against a local fake release
+        shell: pwsh
+        run: |
+          $tag = "v0.0.0-ci"; $name = "sheys-wot-$tag-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force "rel/$name" | Out-Null
+          Copy-Item target/debug/wot.exe, target/debug/wotd.exe "rel/$name/"
+          Compress-Archive -Path "rel/$name" -DestinationPath "rel/$name.zip"
+          $h = (Get-FileHash "rel/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$h  $name.zip" | Out-File -Encoding ascii rel/SHA256SUMS
+          $srv = Start-Process python -ArgumentList "-m", "http.server", "8765", "--directory", "rel" -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 2
+          try {
+            $env:WOT_BASE_URL = "http://127.0.0.1:8765"; $env:WOT_VERSION = "0.0.0-ci"
+            $env:WOT_INSTALL_DIR = "$PWD\inst"
+            Get-Content install.ps1 -Raw | Invoke-Expression
+            & "$PWD\inst\wot.exe" --version
+            if ($LASTEXITCODE) { throw "installed wot.exe does not run" }
+            if (-not (Test-Path "$PWD\inst\wotd.exe")) { throw "wotd.exe missing" }
+          } finally { Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue }
 
   # Single required check for branch protection: green only if every job above is green.
   ci-ok:
