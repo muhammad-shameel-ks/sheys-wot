@@ -81,12 +81,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      - name: Daemon smoke test (named pipe, detach, stop)
+        shell: pwsh
+        run: |
+          $env:WOT_DATA_DIR = "$PWD\smoke\data"
+          $env:WOT_CONFIG_DIR = "$PWD\smoke\config"
+          $env:WOT_SOCKET = "ci-smoke"
+          $env:WOT_WEB = "off"
+          $env:OPENCODE_API_KEY = "k"
+          $wot = "$PWD\target\debug\wot.exe"
+          & $wot daemon start;  if ($LASTEXITCODE) { Get-Content "$env:WOT_DATA_DIR\wotd.log" -ErrorAction SilentlyContinue; exit 1 }
+          & $wot daemon status; if ($LASTEXITCODE) { exit 1 }
+          & $wot daemon restart; if ($LASTEXITCODE) { exit 1 }
+          & $wot daemon status; if ($LASTEXITCODE) { exit 1 }
+          & $wot daemon stop;   if ($LASTEXITCODE) { exit 1 }
+          & $wot daemon status; if (-not $LASTEXITCODE) { Write-Error "daemon still running"; exit 1 }
+          exit 0
 
   # Single required check for branch protection: green only if every job above is green.
   ci-ok:
     name: CI OK
     if: always()
-    needs: [hygiene, clippy, test]
+    needs: [hygiene, clippy, test, windows]
     runs-on: ubuntu-latest
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
