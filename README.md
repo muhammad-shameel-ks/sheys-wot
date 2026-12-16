@@ -249,6 +249,10 @@ desktop app too. **Or just download the desktop app** from the
 [Releases](https://github.com/muhammad-shameel-ks/sheys-wot/releases) page: on first launch it
 installs `wot` + `wotd` itself and starts the daemon.
 
+Windows also has a regular setup wizard, `wot-setup-<version>-x86_64.exe` on the
+[Releases](https://github.com/muhammad-shameel-ks/sheys-wot/releases) page (per-user, no admin rights,
+Start Menu entry, uninstaller in Settings > Apps).
+
 Targets: macOS (Apple Silicon, Intel), Linux (x86_64, aarch64; glibc ≥ 2.34), Windows 10/11
 (x86_64). On Windows the agent's shell tool needs bash, so the installer adds Git for Windows (via
 winget) if it is missing. Binaries are unsigned for now (macOS Gatekeeper / Windows SmartScreen may

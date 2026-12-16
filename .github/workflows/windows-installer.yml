@@ -1,0 +1,62 @@
+name: Windows installer
+
+# Builds wot-setup-<version>-x86_64.exe (Inno Setup wizard) from a release's Windows zips and
+# attaches it to that release. Called by release.yml; run by hand to add it to an older release.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, e.g. v0.1.0-beta.2
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    name: Build wot-setup.exe
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch the release's Windows builds
+        shell: pwsh
+        run: |
+          gh release download $env:TAG -R $env:GITHUB_REPOSITORY -D dl `
+            -p "sheys-wot-*-x86_64-pc-windows-msvc.zip" -p "wot-desktop-*-x86_64-pc-windows-msvc.zip"
+          New-Item -ItemType Directory -Force src | Out-Null
+          foreach ($z in Get-ChildItem dl/*.zip) {
+            Expand-Archive $z.FullName -DestinationPath dl/x -Force
+          }
+          Get-ChildItem dl/x -Recurse -Filter *.exe | Copy-Item -Destination src
+          Get-ChildItem src
+      - name: Compile the installer
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          $version = $env:TAG.TrimStart('v')
+          & $iscc "/DVersion=$version" "/DSrc=$PWD\src" "/DOut=$PWD\out" installer\windows\wot.iss
+          if ($LASTEXITCODE) { throw "iscc failed" }
+          Get-ChildItem out
+      - name: Attach to the release
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem out/wot-setup-*.exe | Select-Object -First 1
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          gh release download $env:TAG -R $env:GITHUB_REPOSITORY -p SHA256SUMS -D sums --clobber
+          $lines = @(Get-Content sums/SHA256SUMS | Where-Object { $_ -notmatch [regex]::Escape($exe.Name) }) + "$hash  $($exe.Name)"
+          [IO.File]::WriteAllText("$PWD/sums/SHA256SUMS", ($lines -join "`n") + "`n")
+          gh release upload $env:TAG $exe.FullName sums/SHA256SUMS --clobber -R $env:GITHUB_REPOSITORY

@@ -49,6 +49,10 @@ published.
 
 ## Installer
 
+`installer/windows/wot.iss` (Inno Setup) builds `wot-setup-<version>-x86_64.exe` from the release's Windows
+zips via `windows-installer.yml` (called by the release; run it by hand with a tag to add the wizard to an
+older release). CI compiles it and does a silent install + uninstall on every PR.
+
 `install.sh` (macOS/Linux; Git Bash hands over to PowerShell) and `install.ps1` (Windows, native)
 live at the repo root and are served from `main`, so they work for every release. They read the
 newest release from the GitHub API (`/releases/latest` skips pre-releases), verify the archive
