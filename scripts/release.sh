@@ -112,7 +112,11 @@ cmd_prepare() {
   git rev-parse -q --verify "refs/tags/v$new" >/dev/null && die "tag v$new already exists"
   has_section "$new" && die "$CHANGELOG already has a [$new] section"
   # The current version may be released only if it was never tagged (first release).
-  if [[ "$new" != "$cur" ]] && ! version_gt "$new" "$cur"; then die "$new is not greater than $cur"; fi
+  # Exception: with no tags yet, the placeholder version may be released as its own pre-release.
+  if [[ "$new" != "$cur" ]] && ! version_gt "$new" "$cur" \
+      && ! { [[ -z "$(last_tag)" ]] && [[ "${new%%-*}" == "${cur%%-*}" ]]; }; then
+    die "$new is not greater than $cur"
+  fi
   if [[ "$new" == "$cur" ]] && [[ -n "$(git tag -l "v$cur")" ]]; then die "v$cur already released"; fi
   [[ -z "$(git status --porcelain)" ]] || die "working tree not clean"
   [[ "$(git branch --show-current)" == main ]] || die "run from main (releases are cut from main)"
