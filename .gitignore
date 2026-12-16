@@ -4,3 +4,8 @@
 *.db-shm
 *.db-wal
 .DS_Store
+
+# Private planning notes, kept local only
+documents/rust-multi-bot-agent-blueprint.md
+# Browser-automation scratch output
+.playwright-mcp/

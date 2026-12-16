@@ -4,9 +4,10 @@ A self-hosted, multi-agent daemon in Rust. A **wot** is one named agent ("bot") 
 `AGENTS.md`, workspace, memory and skills that can message other wots like a teammate. A
 long-running daemon (`wotd`) owns all state; the CLI (`wot`), native desktop app and throwaway
 web UI are thin clients. Runs primarily on Linux, developed on macOS, talks to an OpenCode Go
-subscription (OpenAI-compatible API) today. Source of truth:
-`documents/rust-multi-bot-agent-blueprint.md` (§6 records what is built and why). Desktop visual
-design lock: `docs/design.md`.
+subscription (OpenAI-compatible API) today. Planning notes: the maintainer's local
+`documents/rust-multi-bot-agent-blueprint.md` (git-ignored, not in the public repo; §6 records what
+is built and why); this file is the public source of truth. Desktop visual design lock:
+`docs/design.md`.
 
 **Design goal: minimal resource footprint — as low, fast and small as possible, yet powerful.**
 Custom Rust daemon (`tokio` + SQLite WAL; target <15 MB idle RAM, ~0% idle CPU) and a custom
