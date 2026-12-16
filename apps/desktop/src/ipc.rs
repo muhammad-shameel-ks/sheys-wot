@@ -146,8 +146,11 @@ pub fn find_wotd() -> Option<PathBuf> {
 
 /// Start `wotd` detached, logging to `<data>/wotd.log`.
 pub fn spawn_wotd(wotd: &Path) -> io::Result<()> {
-    let dir = data_dir();
-    std::fs::create_dir_all(&dir)?;
+    spawn_in(wotd, &data_dir())
+}
+
+fn spawn_in(wotd: &Path, dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -220,4 +223,42 @@ pub fn install_wot() -> Result<(), String> {
         .join(" ")
         .trim()
         .to_owned())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn spawn_in_starts_the_binary_detached_and_logs_its_output() {
+        let d = std::env::temp_dir().join(format!("wot-ipc-spawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let fake = d.join("wotd");
+        std::fs::write(&fake, "#!/bin/sh\necho started-$$\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let data = d.join("data");
+        spawn_in(&fake, &data).unwrap();
+
+        let log = data.join("wotd.log");
+        let mut text = String::new();
+        for _ in 0..50 {
+            text = std::fs::read_to_string(&log).unwrap_or_default();
+            if !text.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(text.starts_with("started-"), "log was {text:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn spawn_in_reports_a_missing_binary() {
+        let d = std::env::temp_dir().join(format!("wot-ipc-missing-{}", std::process::id()));
+        assert!(spawn_in(&d.join("nope"), &d.join("data")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

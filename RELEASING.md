@@ -35,12 +35,13 @@ When the merge lands on `main`, `.github/workflows/release.yml`:
 1. **Plan**: releases only if the version has a CHANGELOG section and no GitHub release yet.
    Every other push to `main` is a no-op.
 2. **Build** `wot` + `wotd` (release profile, `--locked`) for `x86_64`/`aarch64` Linux (built in
-   Debian 12; currently glibc ≥ 2.34, so Ubuntu 22.04+ / RHEL 9+) and `aarch64`/`x86_64` macOS
-   (12+). Native builds are smoke-tested with `--version`.
+   Debian 12; currently glibc ≥ 2.34, so Ubuntu 22.04+ / RHEL 9+), `aarch64`/`x86_64` macOS (12+) and
+   `x86_64` Windows (`.zip`). Native builds are smoke-tested with `--version`.
 3. **Publish**: tag `vX.Y.Z` on the merge commit, create the GitHub release with the changelog
    section as notes, `sheys-wot-vX.Y.Z-<target>.tar.gz` archives and `SHA256SUMS`.
-4. **Desktop** (best effort): builds `wot-desktop` for Apple Silicon and attaches it. A failure
-   here does not undo the release.
+4. **Desktop** (best effort, one build per platform): `wot-desktop` for Apple Silicon and Intel macOS,
+   `x86_64`/`aarch64` Linux and `x86_64` Windows, attached afterwards with refreshed `SHA256SUMS`. A
+   failure here does not undo the release.
 
 You can also push a `vX.Y.Z` tag on a `main` commit whose version and CHANGELOG match. To retry a
 failed release, run the **Release** workflow by hand on `main`; it skips anything already
@@ -48,19 +49,22 @@ published.
 
 ## Installer
 
-`install.sh` (macOS/Linux; Git Bash hands over to PowerShell) and `install.ps1` (Windows: installs
-the Linux build into WSL2 and adds `wot.cmd`/`wotd.cmd` shims) live at the repo root and are served
-from `main`, so they work for every release. They read the newest release from the GitHub API
-(`/releases/latest` skips pre-releases), verify the archive against `SHA256SUMS`, and animate only on
-a TTY. To test one without publishing, serve a directory holding the archive + `SHA256SUMS` and run
-`WOT_BASE_URL=http://127.0.0.1:PORT WOT_VERSION=x.y.z sh install.sh`.
+`install.sh` (macOS/Linux; Git Bash hands over to PowerShell) and `install.ps1` (Windows, native)
+live at the repo root and are served from `main`, so they work for every release. They read the
+newest release from the GitHub API (`/releases/latest` skips pre-releases), verify the archive
+against `SHA256SUMS`, and animate only on a TTY. `WOT_DESKTOP=1` also installs the desktop app. The
+desktop app runs the same scripts (pinned to its own version) when `wotd` is missing.
+
+To test one without publishing, serve a directory holding the archive + `SHA256SUMS` and run
+`WOT_BASE_URL=http://127.0.0.1:PORT WOT_VERSION=x.y.z sh install.sh`. CI does this for
+`install.ps1` on Windows.
 
 ## CI
 
 | Workflow | When | What |
 |---|---|---|
-| `ci.yml` | PRs, `main` | fmt (root + desktop), version/changelog check, clippy `-D warnings`, tests (Linux on PRs; Linux + macOS on `main`), generated TS bindings committed. `CI OK` is the one check to require in branch protection. |
-| `desktop.yml` | changes under `apps/desktop/` | desktop clippy + tests on macOS |
+| `ci.yml` | PRs, `main` | fmt (root + desktop), version/changelog check, clippy `-D warnings`, tests (Linux and Windows on PRs, plus a Windows daemon smoke test and an `install.ps1` run; Linux, macOS and Windows on `main`), generated TS bindings committed. `CI OK` is the one check to require in branch protection. |
+| `desktop.yml` | changes under `apps/desktop/` | desktop tests on macOS, Linux, Windows; clippy on macOS |
 | `changelog.yml` | PRs | `CHANGELOG.md` touched, unless labelled `no-changelog` (skips `release/*` and Dependabot) |
 | `release.yml` | `main`, `v*` tags | the release pipeline above |
 
@@ -68,6 +72,6 @@ a TTY. To test one without publishing, serve a directory holding the archive + `
 
 ## Not done yet
 
-Code signing and notarization (macOS binaries need `xattr -d com.apple.quarantine`), a `.app`
-bundle for the desktop app, Linux desktop builds, native Windows (the installer uses WSL2), package managers (Homebrew, apt), and
-a self-update command.
+Code signing and notarization (macOS binaries need `xattr -d com.apple.quarantine`, Windows shows
+SmartScreen), a `.app` bundle / MSI / AppImage for the desktop app, Windows on ARM builds, package
+managers (Homebrew, winget, apt), and a self-update command.

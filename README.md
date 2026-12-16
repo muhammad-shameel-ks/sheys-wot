@@ -236,17 +236,23 @@ remote access, and auto-spawning the daemon from the desktop app.
 **Early beta.** One command installs prebuilt `wot` + `wotd` (checksum-verified, no root needed):
 
 ```sh
-# macOS and Linux (also works in Git Bash on Windows)
+# macOS and Linux
 curl -fsSL https://raw.githubusercontent.com/muhammad-shameel-ks/sheys-wot/main/install.sh | sh
 
-# Windows (PowerShell): installs into WSL2 and adds a `wot` command
+# Windows (PowerShell)
 irm https://raw.githubusercontent.com/muhammad-shameel-ks/sheys-wot/main/install.ps1 | iex
 ```
 
-It installs the newest release (pre-releases included) into `~/.local/bin`; pin one with
-`WOT_VERSION=0.1.0-beta.1`. Targets: Linux (x86_64, aarch64; glibc ≥ 2.34) and macOS (Apple
-Silicon, Intel). `wot`/`wotd` use Unix sockets, so Windows runs the Linux build in WSL2 for now.
-Archives are also on the [Releases](https://github.com/muhammad-shameel-ks/sheys-wot/releases) page.
+It installs the newest release (pre-releases included) into `~/.local/bin` (Windows:
+`%LOCALAPPDATA%\wot\bin`); pin one with `WOT_VERSION=0.1.0-beta.1`. Add `WOT_DESKTOP=1` to install the
+desktop app too. **Or just download the desktop app** from the
+[Releases](https://github.com/muhammad-shameel-ks/sheys-wot/releases) page: on first launch it
+installs `wot` + `wotd` itself and starts the daemon.
+
+Targets: macOS (Apple Silicon, Intel), Linux (x86_64, aarch64; glibc ≥ 2.34), Windows 10/11
+(x86_64). On Windows the agent's shell tool needs bash, so the installer adds Git for Windows (via
+winget) if it is missing. Binaries are unsigned for now (macOS Gatekeeper / Windows SmartScreen may
+warn).
 
 From source:
 

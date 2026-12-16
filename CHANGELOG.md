@@ -10,6 +10,19 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ## [Unreleased]
 
+### Added
+
+- Native Windows support: `wot.exe` and `wotd.exe` (loopback TCP endpoint with a per-user token file
+  instead of a Unix socket; data in `%LOCALAPPDATA%\sheys-wot`, config in `%APPDATA%\sheys-wot`; the
+  shell tool uses Git for Windows' bash). `install.ps1` installs them natively, without WSL.
+- Desktop app builds for macOS (Apple Silicon and Intel), Linux (x86_64, aarch64) and Windows.
+  The app now installs `wot` + `wotd` itself when they are missing and starts the daemon (set
+  `WOT_NO_AUTOSTART=1` to opt out). `WOT_DESKTOP=1` makes the installers fetch the app too.
+
+### Fixed
+
+- The Windows installer no longer reports success when nothing was installed.
+
 ## [0.1.0-beta.1] - 2026-12-16
 
 First tagged release. Everything built so far:
