@@ -1,1 +1,0 @@
-[   34583ms] [ERROR] WebSocket connection to 'ws://127.0.0.1:7791/ws' failed: Error in connection establishment: net::ERR_CONNECTION_REFUSED @ http://127.0.0.1:7791/:265
