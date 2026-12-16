@@ -1,0 +1,51 @@
+name: Bug report
+description: Something in wot, wotd, the desktop app or the web UI is broken
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problem? Don't file it here: see SECURITY.md and use private reporting.
+        Never paste API keys, vault contents or `settings.json` with keys in it.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. wot chat "..."
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `wot --version` (and `wotd --version` if different)
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS
+      options: [macOS (Apple Silicon), macOS (Intel), Linux x86_64, Linux aarch64, Other]
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where
+      multiple: true
+      options: [Daemon (wotd), CLI (wot), Desktop app, Web UI, Memory/skills, Jobs/sub-agents, MCP, Vault/secrets, Other]
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant daemon output or `WOT_DESKTOP_DEBUG=1` output. Check it for secrets first.
+      render: text
