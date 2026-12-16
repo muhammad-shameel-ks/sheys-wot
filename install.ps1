@@ -53,14 +53,28 @@ if (-not $distros.Trim()) {
 Write-Host "  $Ok WSL2 found" -ForegroundColor Green
 
 # ---- install the Linux build inside WSL -------------------------------------------------------
-$ver = if ($env:WOT_VERSION) { "WOT_VERSION=$($env:WOT_VERSION) " } else { '' }
-$cmd = "${ver}WOT_REPO=$Repo NO_COLOR=1 sh -c 'curl -fsSL https://raw.githubusercontent.com/$Repo/main/install.sh | sh'"
+$ver = if ($env:WOT_VERSION) { "WOT_VERSION='$($env:WOT_VERSION)'; export WOT_VERSION" } else { ':' }
+# The script goes in on stdin (no quoting trouble) and never pipes curl into sh, which would turn a
+# missing curl into a silent "success".
+$script = @"
+set -e
+$ver
+WOT_REPO='$Repo'; export WOT_REPO NO_COLOR=1
+if command -v curl >/dev/null 2>&1; then get='curl -fsSL -o'
+elif command -v wget >/dev/null 2>&1; then get='wget -q -O'
+else echo 'neither curl nor wget is installed in this WSL distro. Install one (Debian/Ubuntu: sudo apt update && sudo apt install -y curl) and re-run.'; exit 1; fi
+t=`$(mktemp)
+`$get "`$t" https://raw.githubusercontent.com/$Repo/main/install.sh
+sh "`$t"
+rm -f "`$t"
+test -x "`$HOME/.local/bin/wot" || { echo "install finished but `$HOME/.local/bin/wot is missing"; exit 1; }
+"@ -replace "`r`n", "`n"
 $log = Step 'installing wot + wotd in WSL' {
-    param($c)
-    $o = & wsl.exe -e sh -c $c 2>&1
+    param($sc)
+    $o = $sc | & wsl.exe -e sh -s 2>&1 | ForEach-Object { "$_" -replace "`0", '' }
     if ($LASTEXITCODE -ne 0) { throw ($o -join "`n") }
     $o
-} $cmd
+} $script
 
 # ---- `wot` / `wotd` on the Windows PATH -------------------------------------------------------
 $bin = Join-Path $env:LOCALAPPDATA 'wot\bin'
