@@ -10,6 +10,8 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ## [Unreleased]
 
+## [0.1.0-beta.2] - 2026-12-16
+
 ### Added
 
 - Native Windows support: `wot.exe` and `wotd.exe` (loopback TCP endpoint with a per-user token file
@@ -57,5 +59,6 @@ First tagged release. Everything built so far:
 - Desktop: frees its markdown cache when the window goes idle and no longer keeps a multi-MB read
   buffer after a large session snapshot.
 
-[Unreleased]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.1...HEAD
+[Unreleased]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.2...HEAD
+[0.1.0-beta.2]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/muhammad-shameel-ks/sheys-wot/releases/tag/v0.1.0-beta.1
