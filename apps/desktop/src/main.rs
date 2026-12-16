@@ -4181,6 +4181,10 @@ fn sleep_or_reconnect(flag: &AtomicBool, dur: Duration) {
     }
 }
 
+/// Reader line buffer capacity kept between daemon messages; a larger
+/// one (after a big snapshot) is dropped instead of retained.
+const LINE_BUF_KEEP: usize = 1 << 20;
+
 fn io_loop(
     inbox: Arc<Mutex<VecDeque<serde_json::Value>>>,
     writer_slot: Arc<Mutex<Option<UnixStream>>>,
@@ -4310,6 +4314,12 @@ fn io_loop_at(
                             }
                         }
                         push_inbox(&inbox, &waker, v);
+                    }
+                    // `read_line` keeps the capacity of the largest line
+                    // ever read (a session snapshot can be MBs): don't hold
+                    // that for the connection's life.
+                    if line.capacity() > LINE_BUF_KEEP {
+                        line = String::new();
                     }
                 }
             }
@@ -16020,6 +16030,17 @@ fn tools_detail_scene(s: &mut State) {
     s.expanded.insert("tool-group/tool/td-edit".into());
 }
 
+/// Window rested (Rune: 10 s with no frame, or hidden/covered): drop
+/// app caches of what isn't on screen. Rune has already released its own
+/// GPU/text/image caches. Only visible messages re-parse on the next
+/// frame. Nothing the view shows changes, so no redraw.
+fn on_rest(s: &mut State, _tx: &mut Tx) -> bool {
+    if let Ok(mut m) = s.md_cache.lock() {
+        *m = HashMap::new();
+    }
+    false
+}
+
 fn main() {
     rune::set_app_id("dev.sheys.wot.desktop");
     rune::App::new(AppSpec::<State> {
@@ -16541,6 +16562,7 @@ fn main() {
         min_size: Some((900.0, 600.0)),
         ..AppSpec::new("wot", (1280.0, 800.0), init, view)
     })
+    .on_rest(on_rest)
     .chrome(rune::Chrome {
         full_size_content: true,
         traffic_lights: Some((18.0, 16.0)),
@@ -21225,6 +21247,25 @@ mod tests {
             "Settings press closes the menu"
         );
         assert!(r.find("header-menu").is_none(), "menu card gone");
+    }
+
+    /// Resting drops the parsed-markdown cache (memory not on screen)
+    /// without asking for a redraw; the next parse repopulates it.
+    #[test]
+    fn on_rest_clears_markdown_cache_without_redraw() {
+        let mut r = rt();
+        r.update(|s, _| {
+            let _ = s.md_parsed("msg/x", "**hi** there");
+        });
+        assert_eq!(r.state.md_cache.lock().unwrap().len(), 1);
+        let mut changed = true;
+        r.update(|s, tx| changed = on_rest(s, tx));
+        assert!(!changed, "rest never asks for a redraw");
+        assert!(r.state.md_cache.lock().unwrap().is_empty(), "cache freed");
+        r.update(|s, _| {
+            let _ = s.md_parsed("msg/x", "**hi** there");
+        });
+        assert_eq!(r.state.md_cache.lock().unwrap().len(), 1, "repopulates");
     }
 
     /// The `…` menu is the only header way into Memory/Skills/MCP/Jobs/

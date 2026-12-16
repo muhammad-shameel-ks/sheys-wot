@@ -36,5 +36,7 @@ First tagged release. Everything built so far:
 
 - Desktop: the chat `…` menu (Memory, Skills, MCP, Jobs, Secrets) now shows on a new empty chat,
   and Settings lists those pages under "Pages".
+- Desktop: frees its markdown cache when the window goes idle and no longer keeps a multi-MB read
+  buffer after a large session snapshot.
 
 [Unreleased]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0...HEAD
