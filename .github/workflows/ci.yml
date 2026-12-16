@@ -86,7 +86,7 @@ jobs:
         run: |
           $env:WOT_DATA_DIR = "$PWD\smoke\data"
           $env:WOT_CONFIG_DIR = "$PWD\smoke\config"
-          $env:WOT_SOCKET = "ci-smoke"
+          $env:WOT_SOCKET = "$PWD\smoke\ipc.json"
           $env:WOT_WEB = "off"
           $env:OPENCODE_API_KEY = "k"
           $wot = "$PWD\target\debug\wot.exe"

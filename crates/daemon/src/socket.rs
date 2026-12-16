@@ -20,6 +20,11 @@ mod unix {
         pub async fn accept(&mut self) -> io::Result<UnixStream> {
             self.0.accept().await.map(|(s, _)| s)
         }
+
+        /// Unix sockets are protected by their file mode; no token needed.
+        pub fn token(&self) -> Option<&str> {
+            None
+        }
     }
 
     /// Bind `path` (mode 0600, parent directory 0700 when newly created).
@@ -80,50 +85,59 @@ mod unix {
     }
 }
 
+/// Windows has no Unix sockets in std/tokio, so the daemon listens on a loopback TCP port it
+/// picks and publishes `{"port", "token"}` in the endpoint file (under the user's profile, which
+/// other users cannot read). Clients must present the token in their `Hello`.
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use tokio::net::{TcpListener, TcpStream};
 
-    /// Named-pipe server: one instance waits for a client, and a fresh one is created before the
-    /// connected one is handed out, so there is always a free instance to connect to.
     pub struct Listener {
-        name: std::ffi::OsString,
-        next: NamedPipeServer,
-    }
-
-    fn options(first: bool) -> ServerOptions {
-        let mut o = ServerOptions::new();
-        // Local clients only; the default security descriptor already limits the pipe to the
-        // creating user, SYSTEM and administrators.
-        o.reject_remote_clients(true).first_pipe_instance(first);
-        o
+        inner: TcpListener,
+        token: String,
     }
 
     impl Listener {
-        pub async fn accept(&mut self) -> io::Result<NamedPipeServer> {
-            self.next.connect().await?;
-            let fresh = options(false).create(&self.name)?;
-            Ok(std::mem::replace(&mut self.next, fresh))
+        pub async fn accept(&mut self) -> io::Result<TcpStream> {
+            let (s, _) = self.inner.accept().await?;
+            let _ = s.set_nodelay(true);
+            Ok(s)
+        }
+
+        /// What every client's `Hello` must carry.
+        pub fn token(&self) -> Option<&str> {
+            Some(&self.token)
         }
     }
 
-    /// Create the pipe. `first_pipe_instance` makes a second daemon fail instead of sharing it.
     pub async fn bind(path: &Path) -> io::Result<Listener> {
-        let next = options(true).create(path).map_err(|e| {
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                io::Error::new(
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        if let Ok(raw) = std::fs::read(path) {
+            let live = serde_json::from_slice::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("port").and_then(serde_json::Value::as_u64))
+                .and_then(|p| u16::try_from(p).ok());
+            if let Some(port) = live
+                && TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+            {
+                return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
-                    format!("a daemon is already listening on {}", path.display()),
-                )
-            } else {
-                e
+                    format!("a daemon is already listening ({})", path.display()),
+                ));
             }
-        })?;
-        Ok(Listener {
-            name: path.as_os_str().to_owned(),
-            next,
-        })
+            std::fs::remove_file(path)?;
+        }
+        let inner = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = inner.local_addr()?.port();
+        let token = wot_core::vault::random_token()?;
+        std::fs::write(
+            path,
+            serde_json::json!({ "port": port, "token": token }).to_string(),
+        )?;
+        Ok(Listener { inner, token })
     }
 }
 

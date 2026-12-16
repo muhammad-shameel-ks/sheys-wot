@@ -57,23 +57,19 @@ pub fn data_dir() -> PathBuf {
 /// `$WOT_SOCKET`, else `$XDG_RUNTIME_DIR/sheys-wot/wotd.sock` (Linux), else
 /// `<data dir>/wotd.sock`. Unix socket paths are limited to ~100 bytes, so keep it short.
 ///
-/// On Windows this is a named-pipe path (`\\.\pipe\...`): per user by default, and
-/// `$WOT_SOCKET` is turned into a pipe name (see [`pipe_name`]).
+/// On Windows the endpoint is a small JSON file instead, `<data dir>\ipc.json`
+/// (`{"port": .., "token": ..}`): the daemon listens on a loopback TCP port it picks and the
+/// token proves the client can read the user's profile. `$WOT_SOCKET` overrides the file path.
 pub fn socket_path() -> PathBuf {
-    let over = std::env::var_os("WOT_SOCKET").filter(|v| !v.is_empty());
+    if let Some(p) = std::env::var_os("WOT_SOCKET").filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
     #[cfg(windows)]
     {
-        let raw = over.map(PathBuf::from).unwrap_or_else(|| {
-            let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
-            PathBuf::from(format!("wotd-{user}"))
-        });
-        return PathBuf::from(pipe_name(&raw.to_string_lossy()));
+        data_dir().join("ipc.json")
     }
     #[cfg(not(windows))]
     {
-        if let Some(p) = over {
-            return PathBuf::from(p);
-        }
         if let Some(p) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
             return PathBuf::from(p).join("sheys-wot").join("wotd.sock");
         }
@@ -81,43 +77,8 @@ pub fn socket_path() -> PathBuf {
     }
 }
 
-/// A Windows named-pipe path for `raw`: already-qualified `\\.\pipe\x` names pass through,
-/// anything else (a name or an old-style socket path) is reduced to `[A-Za-z0-9_-]`.
-pub fn pipe_name(raw: &str) -> String {
-    const PREFIX: &str = r"\\.\pipe\";
-    if raw.len() > PREFIX.len()
-        && raw
-            .get(..PREFIX.len())
-            .is_some_and(|h| h.eq_ignore_ascii_case(PREFIX))
-    {
-        return raw.to_owned();
-    }
-    let clean: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("{PREFIX}sheys-wot-{}", clean.trim_matches('_'))
-}
-
-/// The pid file that goes with the socket at `socket` (the daemon and the CLI must agree).
+/// The pid file that goes with the endpoint at `socket` (the daemon and the CLI must agree).
 pub fn pid_for(socket: &std::path::Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let tag: String = socket
-            .to_string_lossy()
-            .rsplit('\\')
-            .next()
-            .unwrap_or("wotd")
-            .to_owned();
-        data_dir().join(format!("{tag}.pid"))
-    }
-    #[cfg(not(windows))]
     socket.with_extension("pid")
 }
 
@@ -175,16 +136,6 @@ pub fn chats_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pipe_names_are_qualified_and_clean() {
-        assert_eq!(pipe_name(r"\\.\pipe\mine"), r"\\.\pipe\mine");
-        assert_eq!(
-            pipe_name("wotd-Ann Lee"),
-            r"\\.\pipe\sheys-wot-wotd-Ann_Lee"
-        );
-        assert_eq!(pipe_name("/tmp/x.sock"), r"\\.\pipe\sheys-wot-tmp_x_sock");
-    }
 
     #[test]
     fn derived_paths_sit_where_expected() {

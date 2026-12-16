@@ -26,11 +26,12 @@ const OUTBOX: usize = 256;
 
 pub async fn serve(mut listener: crate::socket::Listener, daemon: Arc<Daemon>) {
     let shutdown = daemon.shutdown_token();
+    let token: Option<Arc<str>> = listener.token().map(Arc::from);
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             accepted = listener.accept() => match accepted {
-                Ok(stream) => { tokio::spawn(handle_connection(daemon.clone(), stream)); }
+                Ok(stream) => { tokio::spawn(handle_connection(daemon.clone(), stream, token.clone())); }
                 Err(e) => {
                     tracing::warn!(error = %e, "accept failed");
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -48,7 +49,7 @@ pub enum FrameError {
 }
 
 /// A local client (Unix socket or named pipe): newline-delimited JSON.
-pub async fn handle_connection<T>(daemon: Arc<Daemon>, stream: T)
+pub async fn handle_connection<T>(daemon: Arc<Daemon>, stream: T, token: Option<Arc<str>>)
 where
     T: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -59,7 +60,7 @@ where
             LinesCodecError::Io(_) => FrameError::Closed,
         })
     });
-    run_connection(daemon, frames, move |mut out_rx| async move {
+    run_connection_with(daemon, token, frames, move |mut out_rx| async move {
         while let Some(msg) = out_rx.recv().await {
             let Ok(mut line) = serde_json::to_string(&msg) else {
                 continue;
@@ -81,6 +82,21 @@ where
     W: FnOnce(mpsc::Receiver<ServerMessage>) -> F,
     F: Future<Output = ()> + Send + 'static,
 {
+    run_connection_with(daemon, None, frames, writer).await;
+}
+
+/// [`run_connection`] for a transport that must prove who it is: `token`, when set, has to be
+/// in the client's `Hello`.
+pub async fn run_connection_with<S, W, F>(
+    daemon: Arc<Daemon>,
+    token: Option<Arc<str>>,
+    frames: S,
+    writer: W,
+) where
+    S: Stream<Item = Result<String, FrameError>> + Unpin,
+    W: FnOnce(mpsc::Receiver<ServerMessage>) -> F,
+    F: Future<Output = ()> + Send + 'static,
+{
     let (out, out_rx) = mpsc::channel::<ServerMessage>(OUTBOX);
     let writer = tokio::spawn(writer(out_rx));
 
@@ -89,6 +105,7 @@ where
         out,
         subs: HashMap::new(),
         greeted: false,
+        token,
     };
     conn.run(frames).await;
 
@@ -105,6 +122,8 @@ struct Conn {
     out: mpsc::Sender<ServerMessage>,
     subs: HashMap<SessionId, JoinHandle<()>>,
     greeted: bool,
+    /// Required in `Hello` (transports without OS-level access control).
+    token: Option<Arc<str>>,
 }
 
 impl Conn {
@@ -177,6 +196,19 @@ impl Conn {
 
         if !self.greeted {
             return match op {
+                Op::Hello { ref token, .. }
+                    if self.token.as_deref().is_some_and(|want| {
+                        token.as_deref().map(str::as_bytes) != Some(want.as_bytes())
+                    }) =>
+                {
+                    self.error(
+                        Some(req_id),
+                        ErrorCode::Unauthorized,
+                        "bad or missing token",
+                    )
+                    .await;
+                    false
+                }
                 Op::Hello {
                     protocol_version, ..
                 } if protocol_version == PROTOCOL_VERSION => {

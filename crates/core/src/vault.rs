@@ -657,6 +657,15 @@ impl Drop for Vault {
     }
 }
 
+/// A fresh random token (32 hex characters), e.g. for the Windows IPC endpoint file.
+pub fn random_token() -> io::Result<String> {
+    use std::fmt::Write;
+    Ok(random::<16>()?.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    }))
+}
+
 /// Random bytes from the operating system.
 fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut b = [0u8; N];
