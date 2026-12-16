@@ -1189,7 +1189,10 @@ mod tests {
 
         assert_eq!(s.session_kind(&used).unwrap().as_deref(), Some("chat"));
         let (_, ws) = s.session_info(&used).unwrap();
-        assert_eq!(ws.unwrap(), format!("/data/chats/{}", used.0));
+        assert_eq!(
+            std::path::PathBuf::from(ws.unwrap()),
+            std::path::Path::new("/data/chats").join(&used.0)
+        );
         let list = s.list_sessions().unwrap();
         let title = |id: &SessionId| list.iter().find(|x| x.id == *id).unwrap().title.clone();
         assert_eq!(title(&used).as_deref(), Some("plan my week"));

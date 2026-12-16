@@ -3120,6 +3120,7 @@ dependencies = [
  "croner",
  "font8x8",
  "futures-util",
+ "getrandom 0.4.4",
  "png",
  "reqwest",
  "rmcp",

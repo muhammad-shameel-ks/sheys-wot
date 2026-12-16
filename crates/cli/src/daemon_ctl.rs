@@ -173,7 +173,11 @@ fn is_wotd(pid: u32) -> bool {
     Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("wotd.exe"))
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .to_lowercase()
+                .contains("wotd.exe")
+        })
         .unwrap_or(false)
 }
 
@@ -181,7 +185,9 @@ fn is_wotd(pid: u32) -> bool {
 /// no signal to receive, so it is ended outright; interrupted turns are repaired on next start.
 fn terminate(pid: u32) -> bool {
     #[cfg(unix)]
-    let status = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
     #[cfg(windows)]
     let status = Command::new("taskkill")
         .args(["/F", "/PID", &pid.to_string()])

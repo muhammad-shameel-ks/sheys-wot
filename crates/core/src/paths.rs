@@ -3,7 +3,8 @@
 
 use std::path::PathBuf;
 
-fn home() -> PathBuf {
+/// The user's home directory (`$HOME`, or `%USERPROFILE%` on Windows).
+pub fn home_dir() -> PathBuf {
     #[cfg(windows)]
     let var = "USERPROFILE";
     #[cfg(not(windows))]
@@ -28,7 +29,7 @@ fn dir_from(override_var: &str, xdg_var: &str, home_rel: &str) -> PathBuf {
     if let Some(p) = std::env::var_os(xdg_var).filter(|v| !v.is_empty()) {
         return PathBuf::from(p).join("sheys-wot");
     }
-    home().join(home_rel).join("sheys-wot")
+    home_dir().join(home_rel).join("sheys-wot")
 }
 
 /// `$WOT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/sheys-wot`, else `~/.config/sheys-wot`.
@@ -93,7 +94,13 @@ pub fn pipe_name(raw: &str) -> String {
     }
     let clean: String = raw
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     format!("{PREFIX}sheys-wot-{}", clean.trim_matches('_'))
 }
@@ -117,6 +124,27 @@ pub fn pid_for(socket: &std::path::Path) -> PathBuf {
 /// Daemon pid file, next to the socket.
 pub fn pid_path() -> PathBuf {
     pid_for(&socket_path())
+}
+
+/// `p` canonicalized, even when its tail does not exist yet: the nearest existing ancestor is
+/// canonicalized and the rest re-joined. Needed to compare a path that may not exist (the vault
+/// directory) with a canonicalized one; on Windows `canonicalize` adds a `\\?\` prefix that a
+/// plain path would never match.
+pub fn canonical_lenient(p: &std::path::Path) -> PathBuf {
+    let mut existing = p.to_path_buf();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(n) => {
+                rest.push(n.to_owned());
+                existing.pop();
+            }
+            None => return p.to_path_buf(),
+        }
+    }
+    let mut real = existing.canonicalize().unwrap_or(existing);
+    real.extend(rest.iter().rev());
+    real
 }
 
 /// Daemon log file (stdout/stderr of an auto-started daemon).
@@ -151,7 +179,10 @@ mod tests {
     #[test]
     fn pipe_names_are_qualified_and_clean() {
         assert_eq!(pipe_name(r"\\.\pipe\mine"), r"\\.\pipe\mine");
-        assert_eq!(pipe_name("wotd-Ann Lee"), r"\\.\pipe\sheys-wot-wotd-Ann_Lee");
+        assert_eq!(
+            pipe_name("wotd-Ann Lee"),
+            r"\\.\pipe\sheys-wot-wotd-Ann_Lee"
+        );
         assert_eq!(pipe_name("/tmp/x.sock"), r"\\.\pipe\sheys-wot-tmp_x_sock");
     }
 
