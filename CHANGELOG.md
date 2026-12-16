@@ -14,6 +14,9 @@ First tagged release. Everything built so far:
 
 ### Added
 
+- One-line installers: `curl -fsSL …/install.sh | sh` (macOS, Linux; animated progress, SHA-256
+  verified, installs to `~/.local/bin`) and `irm …/install.ps1 | iex` (Windows, runs the Linux build
+  in WSL2). The first tagged release is an early beta (`0.1.0-beta.1`).
 - `wotd` daemon: Unix-socket NDJSON server, loopback web UI, append-only SQLite (WAL) event log per
   session, approvals hub (`ask | auto | yolo`), turn recovery.
 - `wot` CLI: login, models, chat/run, sessions, daemon control, onboarding wizard (`wot setup`).
