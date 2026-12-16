@@ -46,6 +46,15 @@ You can also push a `vX.Y.Z` tag on a `main` commit whose version and CHANGELOG 
 failed release, run the **Release** workflow by hand on `main`; it skips anything already
 published.
 
+## Installer
+
+`install.sh` (macOS/Linux; Git Bash hands over to PowerShell) and `install.ps1` (Windows: installs
+the Linux build into WSL2 and adds `wot.cmd`/`wotd.cmd` shims) live at the repo root and are served
+from `main`, so they work for every release. They read the newest release from the GitHub API
+(`/releases/latest` skips pre-releases), verify the archive against `SHA256SUMS`, and animate only on
+a TTY. To test one without publishing, serve a directory holding the archive + `SHA256SUMS` and run
+`WOT_BASE_URL=http://127.0.0.1:PORT WOT_VERSION=x.y.z sh install.sh`.
+
 ## CI
 
 | Workflow | When | What |
@@ -60,5 +69,5 @@ published.
 ## Not done yet
 
 Code signing and notarization (macOS binaries need `xattr -d com.apple.quarantine`), a `.app`
-bundle for the desktop app, Linux desktop builds, Windows, package managers (Homebrew, apt), and
+bundle for the desktop app, Linux desktop builds, native Windows (the installer uses WSL2), package managers (Homebrew, apt), and
 a self-update command.

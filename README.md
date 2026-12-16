@@ -233,9 +233,22 @@ remote access, and auto-spawning the daemon from the desktop app.
 
 ## Install
 
-Prebuilt `wot` + `wotd` binaries for Linux (x86_64, aarch64; glibc ≥ 2.34) and macOS (Apple
-Silicon, Intel) are on the [Releases](https://github.com/muhammad-shameel-ks/sheys-wot/releases)
-page. From source:
+**Early beta.** One command installs prebuilt `wot` + `wotd` (checksum-verified, no root needed):
+
+```sh
+# macOS and Linux (also works in Git Bash on Windows)
+curl -fsSL https://raw.githubusercontent.com/muhammad-shameel-ks/sheys-wot/main/install.sh | sh
+
+# Windows (PowerShell): installs into WSL2 and adds a `wot` command
+irm https://raw.githubusercontent.com/muhammad-shameel-ks/sheys-wot/main/install.ps1 | iex
+```
+
+It installs the newest release (pre-releases included) into `~/.local/bin`; pin one with
+`WOT_VERSION=0.1.0-beta.1`. Targets: Linux (x86_64, aarch64; glibc ≥ 2.34) and macOS (Apple
+Silicon, Intel). `wot`/`wotd` use Unix sockets, so Windows runs the Linux build in WSL2 for now.
+Archives are also on the [Releases](https://github.com/muhammad-shameel-ks/sheys-wot/releases) page.
+
+From source:
 
 ```sh
 git clone https://github.com/muhammad-shameel-ks/sheys-wot && cd sheys-wot
