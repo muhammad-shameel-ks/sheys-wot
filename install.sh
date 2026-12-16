@@ -8,6 +8,7 @@
 #
 # Environment:
 #   WOT_VERSION      version to install, e.g. 0.1.0-beta.1 (default: newest release, pre-releases included)
+#   WOT_DESKTOP=1    also install the desktop app (wot-desktop)
 #   WOT_INSTALL_DIR  where to put the binaries (default: ~/.local/bin)
 #   WOT_REPO         owner/name on GitHub (default: muhammad-shameel-ks/sheys-wot)
 #   WOT_BASE_URL     download root holding the archive + SHA256SUMS (testing/mirrors)
@@ -188,31 +189,38 @@ else
 fi
 printf '  %s%s%s version %s%s%s\n' "$G" "$OK" "$R" "$B" "$tag" "$R"
 
-# ---- download ---------------------------------------------------------------------------------
-name="sheys-wot-$tag-$target"
+# ---- download, verify, install ----------------------------------------------------------------
 base="${WOT_BASE_URL:-https://github.com/$REPO/releases/download/$tag}"
 fetch "$base/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null || die "no SHA256SUMS at $base (does release $tag exist?)"
-expect="$(sed -n "s/^\([0-9a-f]\{64\}\)  *\**$name\.tar\.gz\$/\1/p" "$TMP/SHA256SUMS" | head -n1)"
-[ -n "$expect" ] || die "release $tag has no build for $target"
-size=0
-if command -v curl >/dev/null 2>&1; then
-  size="$(curl -fsSLI "$base/$name.tar.gz" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="content-length:" {n=$2} END {print n+0}')"
-fi
-download "$base/$name.tar.gz" "$TMP/$name.tar.gz" "$size"
 
-# ---- verify + install -------------------------------------------------------------------------
-verify() { [ "$(sha256_of "$TMP/$name.tar.gz")" = "$expect" ] || { echo "checksum mismatch for $name.tar.gz"; return 1; }; }
-step "verifying SHA-256" verify
-step "unpacking" tar -xzf "$TMP/$name.tar.gz" -C "$TMP"
-place() {
-  mkdir -p "$DEST"
-  for b in wot wotd; do
-    cp "$TMP/$name/$b" "$DEST/$b.new" && chmod 755 "$DEST/$b.new" && mv -f "$DEST/$b.new" "$DEST/$b"
-  done
-  # Downloaded binaries carry the quarantine flag on macOS; they are unsigned for now.
-  [ "$os" = apple-darwin ] && xattr -d com.apple.quarantine "$DEST/wot" "$DEST/wotd" 2>/dev/null || true
+# get_archive PREFIX BIN... — download PREFIX-$tag-$target.tar.gz, verify it, put the binaries in DEST.
+get_archive() {
+  prefix="$1"; shift
+  name="$prefix-$tag-$target"
+  expect="$(sed -n "s/^\([0-9a-f]\{64\}\)  *\**$name\.tar\.gz\$/\1/p" "$TMP/SHA256SUMS" | head -n1)"
+  [ -n "$expect" ] || die "release $tag has no $prefix build for $target"
+  size=0
+  if command -v curl >/dev/null 2>&1; then
+    size="$(curl -fsSLI "$base/$name.tar.gz" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="content-length:" {n=$2} END {print n+0}')"
+  fi
+  download "$base/$name.tar.gz" "$TMP/$name.tar.gz" "$size"
+  verify() { [ "$(sha256_of "$TMP/$name.tar.gz")" = "$expect" ] || { echo "checksum mismatch for $name.tar.gz"; return 1; }; }
+  step "verifying SHA-256" verify
+  step "unpacking" tar -xzf "$TMP/$name.tar.gz" -C "$TMP"
+  place() {
+    mkdir -p "$DEST"
+    for b in "$@"; do
+      cp "$TMP/$name/$b" "$DEST/$b.new" && chmod 755 "$DEST/$b.new" && mv -f "$DEST/$b.new" "$DEST/$b" || return 1
+      # Downloaded binaries carry the quarantine flag on macOS; they are unsigned for now.
+      [ "$os" = apple-darwin ] && xattr -d com.apple.quarantine "$DEST/$b" 2>/dev/null || true
+    done
+  }
+  step "installing $* to $DEST" place "$@"
 }
-step "installing to $DEST" place
+
+get_archive sheys-wot wot wotd
+# Optional desktop app: WOT_DESKTOP=1. (The app also installs wot + wotd itself on first launch.)
+[ "${WOT_DESKTOP:-}" = 1 ] && get_archive wot-desktop wot-desktop
 
 # ---- running daemon -> restart so it picks up the new binary ----------------------------------
 if "$DEST/wot" daemon status >/dev/null 2>&1; then
@@ -230,5 +238,9 @@ case ":$PATH:" in
     printf '  %s!%s %s is not on your PATH. Add it:\n      %secho '"'"'export PATH="%s:$PATH"'"'"' >> %s && exec $SHELL%s\n\n' "$Y" "$R" "$DEST" "$D" "$DEST" "$shellrc" "$R"
     ;;
 esac
-printf '  Next:  %swot setup%s   %s# API key, name your default wot%s\n         %swot chat "hi"%s\n\n' "$B" "$R" "$D" "$R" "$B" "$R"
+if [ "${WOT_DESKTOP:-}" = 1 ]; then
+  printf '  Next:  %swot-desktop%s   %s# the app; it walks you through setup%s\n         %swot setup%s / %swot chat "hi"%s   %s# or stay in the terminal%s\n\n' "$B" "$R" "$D" "$R" "$B" "$R" "$B" "$R" "$D" "$R"
+else
+  printf '  Next:  %swot setup%s   %s# API key, name your default wot%s\n         %swot chat "hi"%s\n         %sWOT_DESKTOP=1%s  re-run for the desktop app\n\n' "$B" "$R" "$D" "$R" "$B" "$R" "$D" "$R"
+fi
 printf '  %sThis is an early beta: expect rough edges. Issues: https://github.com/%s/issues%s\n\n' "$D" "$REPO" "$R"

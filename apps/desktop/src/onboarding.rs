@@ -88,6 +88,18 @@ fn env_key_exists() -> bool {
     std::env::var(KEY_ENV).is_ok_and(|v| !v.trim().is_empty())
 }
 
+/// Windows: the profile directory's ACL already keeps other users out.
+#[cfg(not(unix))]
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     if let Some(dir) = path.parent() {
@@ -713,12 +725,15 @@ mod tests {
         assert!(stored_key_exists(&d));
         let v = read_json(&d.join("credentials.json")).unwrap();
         assert_eq!(v["providers"]["opencode-go"]["api_key"], "sk-abcdefgh");
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(d.join("credentials.json"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d.join("credentials.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         std::fs::write(d.join("settings.json"), r#"{"default_model":"m","x":1}"#).unwrap();
         patch_settings(

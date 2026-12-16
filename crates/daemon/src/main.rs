@@ -28,6 +28,7 @@ struct Args {
     mcp_inventory: Option<PathBuf>,
 }
 
+#[cfg(unix)]
 async fn wait_for_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut term), Ok(mut int)) = (
@@ -40,6 +41,23 @@ async fn wait_for_signal() {
     tokio::select! {
         _ = term.recv() => {}
         _ = int.recv() => {}
+    }
+}
+
+#[cfg(windows)]
+async fn wait_for_signal() {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+    let (Ok(mut c), Ok(mut b), Ok(mut cl), Ok(mut sh)) =
+        (ctrl_c(), ctrl_break(), ctrl_close(), ctrl_shutdown())
+    else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    tokio::select! {
+        _ = c.recv() => {}
+        _ = b.recv() => {}
+        _ = cl.recv() => {}
+        _ = sh.recv() => {}
     }
 }
 
@@ -85,7 +103,7 @@ async fn main() -> Result<()> {
     let listener = socket::bind(&socket_path)
         .await
         .with_context(|| format!("binding {}", socket_path.display()))?;
-    let pid_path = socket_path.with_extension("pid");
+    let pid_path = paths::pid_for(&socket_path);
     std::fs::write(&pid_path, std::process::id().to_string())
         .with_context(|| format!("writing {}", pid_path.display()))?;
     tracing::info!(socket = %socket_path.display(), db = %db_path.display(), version = env!("CARGO_PKG_VERSION"), "wotd ready");

@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -657,11 +657,19 @@ impl Drop for Vault {
     }
 }
 
+/// A fresh random token (32 hex characters), e.g. for the Windows IPC endpoint file.
+pub fn random_token() -> io::Result<String> {
+    use std::fmt::Write;
+    Ok(random::<16>()?.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    }))
+}
+
 /// Random bytes from the operating system.
 fn random<const N: usize>() -> io::Result<[u8; N]> {
-    use std::io::Read;
     let mut b = [0u8; N];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    getrandom::fill(&mut b).map_err(|e| io::Error::other(e.to_string()))?;
     Ok(b)
 }
 
@@ -679,6 +687,7 @@ fn url_encode(s: &str) -> String {
 
 #[cfg(unix)]
 fn write_private(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     std::fs::DirBuilder::new()
         .recursive(true)

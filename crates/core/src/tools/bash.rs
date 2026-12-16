@@ -96,6 +96,78 @@ pub fn uses_secrets(args: &Value) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
+/// Environment a command gets (everything else is cleared). Windows needs its system variables
+/// or nothing starts (`SystemRoot`) and Git's bash cannot find the user's home.
+#[cfg(unix)]
+const PASSED_ENV: [&str; 5] = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"];
+#[cfg(windows)]
+const PASSED_ENV: [&str; 12] = [
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "SystemRoot",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "COMSPEC",
+    "APPDATA",
+];
+
+/// The shell that runs `bash` tool commands: `sh` on Unix. On Windows, Git for Windows' bash
+/// (`WOT_BASH` overrides); the WSL launcher `bash.exe` in System32 is deliberately not used,
+/// since it would run commands inside a Linux VM instead of on the user's machine.
+#[cfg(unix)]
+fn shell() -> Result<Command, String> {
+    Ok(Command::new("sh"))
+}
+
+#[cfg(windows)]
+fn shell() -> Result<Command, String> {
+    use std::path::PathBuf;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("WOT_BASH").filter(|v| !v.is_empty()) {
+        candidates.push(p.into());
+    }
+    for var in [
+        "ProgramFiles",
+        "ProgramW6432",
+        "ProgramFiles(x86)",
+        "LOCALAPPDATA",
+    ] {
+        if let Some(base) = std::env::var_os(var) {
+            let base = PathBuf::from(base);
+            let git = if var == "LOCALAPPDATA" {
+                base.join("Programs").join("Git")
+            } else {
+                base.join("Git")
+            };
+            candidates.push(git.join("bin").join("bash.exe"));
+            candidates.push(git.join("usr").join("bin").join("bash.exe"));
+        }
+    }
+    // Any other `bash.exe` on PATH, except the WSL launcher.
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let low = dir.to_string_lossy().to_lowercase();
+            if !low.contains("\\windows\\system32") && !low.contains("windowsapps") {
+                candidates.push(dir.join("bash.exe"));
+            }
+        }
+    }
+    match candidates.into_iter().find(|c| c.is_file()) {
+        Some(bash) => Ok(Command::new(bash)),
+        None => Err(
+            "no bash found. Install Git for Windows (https://gitforwindows.org, or \
+                     `winget install Git.Git`) so the shell tool can run commands, or set \
+                     WOT_BASH to a bash.exe."
+                .to_owned(),
+        ),
+    }
+}
+
 impl Tool for BashTool {
     fn name(&self) -> &str {
         "bash"
@@ -200,7 +272,10 @@ impl Tool for BashTool {
                     .clamp(1, MAX_TIMEOUT_SECS),
             );
 
-            let mut cmd = Command::new("sh");
+            let mut cmd = match shell() {
+                Ok(c) => c,
+                Err(e) => return ToolResult::err(e),
+            };
             cmd.arg("-c")
                 .arg(&a.command)
                 .current_dir(&ctx.workspace)
@@ -210,7 +285,7 @@ impl Tool for BashTool {
                 .kill_on_drop(true)
                 .env_clear()
                 .env("TERM", "dumb");
-            for key in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"] {
+            for key in PASSED_ENV {
                 if let Ok(v) = std::env::var(key) {
                     cmd.env(key, v);
                 }
@@ -307,6 +382,15 @@ impl Tool for BashTool {
                             .status()
                             .await;
                     }
+                    #[cfg(windows)]
+                    if let Some(pid) = pid {
+                        let _ = Command::new("taskkill")
+                            .args(["/T", "/F", "/PID", &pid.to_string()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .await;
+                    }
                     let _ = child.start_kill();
                     ToolResult::err(format!(
                         "timed out after {}s and was killed",
@@ -351,6 +435,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn risk_global_access_reads_outside_like_the_read_tool() {
         let d = TempDir::new();
@@ -473,6 +558,7 @@ mod tests {
         assert!(!r.ok && r.output.starts_with("exit: 3"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn child_sees_only_allowlisted_env() {
         let d = TempDir::new();

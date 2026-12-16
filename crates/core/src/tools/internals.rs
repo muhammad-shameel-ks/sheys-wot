@@ -49,9 +49,8 @@ fn lexical(p: &Path) -> PathBuf {
 fn forms(p: &Path) -> Vec<PathBuf> {
     let raw = lexical(p);
     let mut v = vec![raw.clone()];
-    if let Ok(c) = raw.canonicalize()
-        && c != raw
-    {
+    let c = crate::paths::canonical_lenient(&raw);
+    if c != raw {
         v.push(c);
     }
     v
@@ -77,9 +76,7 @@ impl Internals {
                 crate::paths::config_dir(),
                 sock_root,
             ],
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_default(),
+            crate::paths::home_dir(),
             socket.to_string_lossy().into_owned(),
             web_port,
         )

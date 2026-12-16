@@ -308,7 +308,7 @@ fn resolve(workspace: &Path, p: &str, global: bool) -> Result<PathBuf, String> {
     } else if global {
         // Never hand out the vault (master key + ciphertext), even with global access.
         let vault = crate::paths::data_dir().join("vault");
-        let vault = vault.canonicalize().unwrap_or(vault);
+        let vault = crate::paths::canonical_lenient(&vault);
         if real.starts_with(&vault) {
             Err(format!("the secret vault is off limits: {p}"))
         } else {

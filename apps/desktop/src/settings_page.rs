@@ -254,20 +254,9 @@ pub(crate) fn apply_to_doc(doc: &Value, f: &SettingsFields) -> Value {
 
 // ---------------------------------------------------------------- paths
 
-/// `<config_dir>/settings.json`, replicating `core::paths::config_dir`
-/// (`$WOT_CONFIG_DIR`, else `$XDG_CONFIG_HOME/sheys-wot`, else
-/// `~/.config/sheys-wot`).
+/// Where `settings.json` lives (same rules as `core::paths::config_dir`).
 pub(crate) fn config_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("WOT_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(p);
-    }
-    if let Some(p) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(p).join("sheys-wot");
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".config").join("sheys-wot")
+    crate::ipc::config_dir()
 }
 
 fn settings_path() -> PathBuf {

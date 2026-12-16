@@ -8,9 +8,7 @@ use std::io;
 use std::path::Path;
 
 use futures_util::StreamExt;
-use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use wot_protocol::{ClientMessage, ErrorCode, Op, PROTOCOL_VERSION, ReqId, ServerMessage};
 
@@ -34,9 +32,44 @@ pub enum ClientError {
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
+/// The connection to the daemon: a Unix socket, or a named pipe on Windows.
+type Conn = Box<dyn Transport>;
+
+trait Transport: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
+
+#[cfg(unix)]
+async fn open(path: &Path) -> io::Result<(Conn, Option<String>)> {
+    Ok((Box::new(tokio::net::UnixStream::connect(path).await?), None))
+}
+
+/// Windows: `path` is the endpoint file the daemon writes (`{"port": .., "token": ..}`).
+#[cfg(windows)]
+async fn open(path: &Path) -> io::Result<(Conn, Option<String>)> {
+    let raw = std::fs::read(path)?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+    let port = v
+        .get("port")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .ok_or_else(|| io::Error::other("endpoint file has no port"))?;
+    let token = v
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    stream.set_nodelay(true)?;
+    Ok((Box::new(stream), token))
+}
+
+/// Is something accepting connections at `path`?
+pub async fn is_listening(path: &Path) -> bool {
+    open(path).await.is_ok()
+}
+
 pub struct Client {
-    reader: FramedRead<OwnedReadHalf, LinesCodec>,
-    writer: OwnedWriteHalf,
+    reader: FramedRead<ReadHalf<Conn>, LinesCodec>,
+    writer: WriteHalf<Conn>,
     /// Messages that arrived while waiting for a reply.
     pending: VecDeque<ServerMessage>,
     server_version: String,
@@ -45,8 +78,8 @@ pub struct Client {
 impl Client {
     /// Connect to the socket and complete the `Hello` handshake.
     pub async fn connect(path: &Path, client_name: &str) -> Result<Self> {
-        let stream = UnixStream::connect(path).await?;
-        let (rd, writer) = stream.into_split();
+        let (conn, token) = open(path).await?;
+        let (rd, writer) = tokio::io::split(conn);
         let mut client = Self {
             reader: FramedRead::new(rd, LinesCodec::new_with_max_length(MAX_FRAME_BYTES)),
             writer,
@@ -78,7 +111,7 @@ impl Client {
             .request(Op::Hello {
                 client: client_name.to_owned(),
                 protocol_version: PROTOCOL_VERSION,
-                token: None,
+                token,
             })
             .await?;
         Ok(client)

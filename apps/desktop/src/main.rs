@@ -23,10 +23,11 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use ipc::{Stream as DaemonStream, socket_path};
 
 use rune::tok::motion;
 use rune::{
@@ -37,6 +38,7 @@ use rune::{
 
 mod face_editor;
 mod icons;
+mod ipc;
 mod jobs_page;
 mod library;
 mod markdown;
@@ -984,7 +986,7 @@ struct State {
     /// cleared on send/session switch) instead of sticking forever.
     error_note_at: f64,
     inbox: Arc<Mutex<VecDeque<serde_json::Value>>>,
-    writer: Arc<Mutex<Option<UnixStream>>>,
+    writer: Arc<Mutex<Option<DaemonStream>>>,
     req_seq: u64,
     pending: HashMap<String, (String, String)>, // req_id -> (kind, arg)
     /// First message stashed while a persistent-session create is in
@@ -4042,36 +4044,6 @@ fn init() -> State {
 
 // ---------------------------------------------------------------- daemon bridge
 
-fn socket_path() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("WOT_SOCKET") {
-        if !p.is_empty() {
-            return p.into();
-        }
-    }
-    if let Ok(p) = std::env::var("XDG_RUNTIME_DIR") {
-        if !p.is_empty() {
-            return std::path::PathBuf::from(p)
-                .join("sheys-wot")
-                .join("wotd.sock");
-        }
-    }
-    let data = std::env::var("WOT_DATA_DIR")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-            let xdg = std::env::var("XDG_DATA_HOME")
-                .ok()
-                .filter(|v| !v.is_empty());
-            match xdg {
-                Some(x) => std::path::PathBuf::from(x).join("sheys-wot"),
-                None => std::path::PathBuf::from(home).join(".local/share/sheys-wot"),
-            }
-        });
-    data.join("wotd.sock")
-}
-
 fn send_op(s: &mut State, op: serde_json::Value) -> bool {
     let req = s.next_req();
     send_op_with_id(s, req, op)
@@ -4187,11 +4159,56 @@ const LINE_BUF_KEEP: usize = 1 << 20;
 
 fn io_loop(
     inbox: Arc<Mutex<VecDeque<serde_json::Value>>>,
-    writer_slot: Arc<Mutex<Option<UnixStream>>>,
+    writer_slot: Arc<Mutex<Option<DaemonStream>>>,
     waker: Waker,
     reconnect: Arc<AtomicBool>,
 ) {
-    io_loop_at(socket_path(), inbox, writer_slot, waker, reconnect);
+    let autostart = std::env::var_os("WOT_NO_AUTOSTART").is_none();
+    io_loop_at(
+        socket_path(),
+        inbox,
+        writer_slot,
+        waker,
+        reconnect,
+        autostart,
+    );
+}
+
+/// Nothing is listening: install `wot`/`wotd` if they are missing, then start the daemon. Runs
+/// at most once per Retry press, on the io thread (the UI keeps painting; the footer shows what
+/// is happening).
+fn ensure_daemon(inbox: &Arc<Mutex<VecDeque<serde_json::Value>>>, waker: &Waker) {
+    let say = |state: &str, note: &str| {
+        push_inbox(
+            inbox,
+            waker,
+            serde_json::json!({ "type": "_daemon", "state": state, "note": note }),
+        );
+    };
+    let wotd = match ipc::find_wotd() {
+        Some(p) => p,
+        None => {
+            say("installing", "Installing wot… (one-time, a few seconds)");
+            if let Err(e) = ipc::install_wot() {
+                say("install_failed", &format!("Couldn't install wot: {e}"));
+                return;
+            }
+            match ipc::find_wotd() {
+                Some(p) => p,
+                None => {
+                    say(
+                        "install_failed",
+                        "Couldn't install wot: wotd not found afterwards",
+                    );
+                    return;
+                }
+            }
+        }
+    };
+    say("starting", "Starting wotd…");
+    if let Err(e) = ipc::spawn_wotd(&wotd) {
+        say("install_failed", &format!("Couldn't start wotd: {e}"));
+    }
 }
 
 /// `io_loop` dialing `path` (split out so tests can point it at a
@@ -4199,22 +4216,39 @@ fn io_loop(
 fn io_loop_at(
     path: std::path::PathBuf,
     inbox: Arc<Mutex<VecDeque<serde_json::Value>>>,
-    writer_slot: Arc<Mutex<Option<UnixStream>>>,
+    writer_slot: Arc<Mutex<Option<DaemonStream>>>,
     waker: Waker,
     reconnect: Arc<AtomicBool>,
+    autostart: bool,
 ) {
+    // Install/start the daemon once, on the first failed dial (and again after each Retry).
+    let mut bootstrap_due = autostart;
     loop {
         // A Retry press landed while connected (or just before this
         // attempt) is consumed here: the dial below already happens now.
-        let _ = reconnect.swap(false, Ordering::SeqCst);
+        if reconnect.swap(false, Ordering::SeqCst) {
+            bootstrap_due = autostart;
+        }
         push_inbox(
             &inbox,
             &waker,
             serde_json::json!({ "type": "_daemon", "state": "connecting" }),
         );
-        let stream = match UnixStream::connect(&path) {
+        let (stream, token) = match ipc::connect(&path) {
             Ok(s) => s,
             Err(_) => {
+                if bootstrap_due {
+                    bootstrap_due = false;
+                    ensure_daemon(&inbox, &waker);
+                    // Give a freshly started daemon a moment to bind before redialling.
+                    for _ in 0..40 {
+                        if ipc::connect(&path).is_ok() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    continue;
+                }
                 push_inbox(
                     &inbox,
                     &waker,
@@ -4262,7 +4296,7 @@ fn io_loop_at(
         {
             let hello = serde_json::json!({
                 "req_id": "hello",
-                "op": { "type": "hello", "client": "desktop", "protocol_version": 1, "token": null }
+                "op": { "type": "hello", "client": "desktop", "protocol_version": 1, "token": token }
             })
             .to_string();
             let mut ok = false;
@@ -5515,6 +5549,13 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     if !s.connected {
                         s.conn_label = "Connecting to wotd…".into();
                     }
+                }
+                // Progress of the first-run install / daemon start (see `ensure_daemon`).
+                "installing" | "starting" | "install_failed" => {
+                    s.connected = false;
+                    s.daemon_version.clear();
+                    s.subscribed.clear();
+                    s.conn_label = get_str(msg, "note");
                 }
                 _ => {
                     s.connected = false;
@@ -16707,6 +16748,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn confirm_wipe_sends_once_and_its_ack_resets_local_state() {
         use std::io::{BufRead, BufReader};
@@ -16791,6 +16833,7 @@ mod tests {
         assert!(s.pending.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn deleting_a_wot_needs_its_typed_name_and_never_the_default() {
         use std::io::{BufRead, BufReader};
@@ -20408,6 +20451,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn io_loop_eof_before_hello_backs_off() {
         use std::os::unix::net::UnixListener;
@@ -20439,7 +20483,14 @@ mod tests {
         let writer = std::sync::Arc::new(std::sync::Mutex::new(None));
         let reconnect = std::sync::Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || {
-            io_loop_at(sock, inbox, writer, std::sync::Arc::new(|| {}), reconnect);
+            io_loop_at(
+                sock,
+                inbox,
+                writer,
+                std::sync::Arc::new(|| {}),
+                reconnect,
+                false,
+            );
         });
         std::thread::sleep(Duration::from_millis(1500));
         stop.store(true, Ordering::SeqCst);
@@ -26949,6 +27000,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn retained_item_caps_evict_idle_and_refetch_restores() {
         use serde_json::json;
@@ -28029,6 +28081,7 @@ mod tests {
         assert!(has_key(&r, "queue/q2"), "other queued row stays");
     }
 
+    #[cfg(unix)]
     #[test]
     fn queue_send_now_icon_sends_send_queued_now_op() {
         use std::io::Read;
@@ -28037,7 +28090,7 @@ mod tests {
         seed_two_queued(&mut r);
         // Live path: capture the op the handler writes to the daemon
         // socket (existing send_op pattern), by id.
-        let (writer, mut reader) = UnixStream::pair().expect("socket pair");
+        let (writer, mut reader) = std::os::unix::net::UnixStream::pair().expect("socket pair");
         reader
             .set_read_timeout(Some(Duration::from_millis(500)))
             .expect("read timeout");

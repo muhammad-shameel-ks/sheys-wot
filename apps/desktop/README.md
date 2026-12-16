@@ -1,6 +1,6 @@
 # wot desktop — Grok-bot-inspired native app in Anomaly Rune
 
-A native macOS desktop client for sheys-wot wots, built with
+A native desktop client (macOS, Linux, Windows) for sheys-wot wots, built with
 [Anomaly Rune](https://github.com/anomalyco/rune) (the OpenCode team's GPU-rendered
 Rust UI framework). Grok-bot-style layout from the reference shot: colourful
 blob-bot roster on the left (tiles + rows), chat bubbles, "Needs your OK"
@@ -23,7 +23,7 @@ cargo run --manifest-path apps/desktop/Cargo.toml
 apps/desktop/target/debug/wot-desktop
 ```
 
-It connects to the daemon over the **Unix socket** (`$WOT_SOCKET`, else
+If `wotd` is not installed it installs `wot` + `wotd` first (the same checksum-verified script as `install.sh` / `install.ps1`), then starts the daemon (`WOT_NO_AUTOSTART=1` turns this off). It connects over the **Unix socket** (Windows: a loopback TCP port named in `<data dir>\\ipc.json`, with the token from that file) (`$WOT_SOCKET`, else
 `$XDG_RUNTIME_DIR/sheys-wot/wotd.sock`, else `<data dir>/wotd.sock` — same
 resolution as `crates/core/src/paths.rs`), speaks `hello → snapshot → deltas`
 exactly like the web UI and CLI client, and reconnects automatically. If `wotd`
@@ -36,6 +36,7 @@ Environment:
 | Var | Effect |
 |---|---|
 | `WOT_SOCKET` | daemon socket path (same as the daemon) |
+| `WOT_NO_AUTOSTART=1` | never install or start `wotd` |
 | `WOT_DESKTOP_DEBUG=1` | log connection + every daemon message type to stderr |
 | `WOT_DESKTOP_NO_DAEMON=1` | never connect; demo seed only |
 
