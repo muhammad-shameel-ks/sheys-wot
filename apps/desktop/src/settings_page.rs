@@ -592,6 +592,44 @@ pub(crate) fn reload_saved_defaults(s: &mut State) {
     sanitize_saved_defaults(s);
 }
 
+/// Open the Settings modal over the current page (the chat stays mounted
+/// underneath instead of being replaced).
+pub(crate) fn open(s: &mut State) {
+    s.settings_open = true;
+}
+
+/// Close any open Settings dropdown/popover. Returns true when one was
+/// open (the modal's Escape preview consumes the key then).
+fn close_dropdowns(s: &mut State) -> bool {
+    let mut closed = false;
+    for key in [
+        MODEL_MENU_OPEN,
+        WOT_MENU_OPEN,
+        EFFORT_MENU_OPEN,
+        WEB_SEARCH_MENU_OPEN,
+        CLI_MODEL_MENU_OPEN,
+    ] {
+        closed |= s.expanded.remove(key);
+    }
+    closed
+}
+
+/// Close the Settings modal and clear transient dropdown state so a reopen
+/// starts clean.
+pub(crate) fn close(s: &mut State) {
+    s.settings_open = false;
+    close_dropdowns(s);
+}
+
+/// Escape preview on the modal card: close an open Settings dropdown first;
+/// otherwise let the modal layer dismiss the whole Settings modal.
+fn modal_escape_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if !matches!(ev.key, Key::Escape) {
+        return false;
+    }
+    close_dropdowns(s)
+}
+
 /// Load `settings.json` into the form fields (see
 /// [`reload_saved_defaults`]).
 pub fn on_open(s: &mut State) {
@@ -1833,7 +1871,7 @@ pub(crate) const MODEL_MENU_OPEN: &str = "settings/model-menu/open";
 pub(crate) const WOT_MENU_OPEN: &str = "settings/wot-menu/open";
 pub(crate) const EFFORT_MENU_OPEN: &str = "settings/effort-menu/open";
 pub(crate) const CLI_MODEL_MENU_OPEN: &str = "settings/cli-model-menu/open";
-const WEB_SEARCH_MENU_OPEN: &str = "settings/web-search-menu/open";
+pub(crate) const WEB_SEARCH_MENU_OPEN: &str = "settings/web-search-menu/open";
 
 pub(crate) fn wrap(key: &str, s: &str) -> El {
     rich_text(s, c(TEXT3), body(13.0, 400.0)).key(key.to_string())
@@ -2623,10 +2661,7 @@ fn rail_link(key: &str, icon: NavIcon, label: &'static str, page: Page) -> El {
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .on_press(move |st: &mut State| {
-            st.expanded.remove(MODEL_MENU_OPEN);
-            st.expanded.remove(WOT_MENU_OPEN);
-            st.expanded.remove(EFFORT_MENU_OPEN);
-            st.expanded.remove(WEB_SEARCH_MENU_OPEN);
+            close(st);
             st.page = page;
         })
         .child(
@@ -3856,9 +3891,7 @@ pub fn view(s: &State) -> El {
                 .press_scale(0.97)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
-                .on_press(|st: &mut State| {
-                    st.page = Page::Chat;
-                })
+                .on_press(|st: &mut State| close(st))
                 .child(icons::icon(
                     "settings-close-icon",
                     icons::Icon::X,
@@ -3944,6 +3977,28 @@ pub fn view(s: &State) -> El {
                 .fill(c(BORDER)),
         )
         .child(pane)
+}
+
+/// Settings as a floating modal card: same rail, pane and pinned save bar
+/// as before, centred over the dimmed app instead of replacing the chat.
+pub(crate) fn modal_view(s: &State, win_w: f32, win_h: f32) -> El {
+    let card_w = (win_w - 64.0).clamp(420.0, 1120.0);
+    let card_h = (win_h - 64.0).max(320.0);
+    col()
+        .key("settings-modal-card")
+        .w(card_w)
+        .h(card_h)
+        .radius(20.0)
+        .fill(c(APP_BG))
+        .border(1.0, c(BORDER2))
+        .shadow(12.0, 40.0, c("#00000088"))
+        .clip_rounded(20.0)
+        .motion(motion::MORPH)
+        .transition(enter_card())
+        .enter_in_instant()
+        .modal(true, |st: &mut State| close(st))
+        .on_key_preview(modal_escape_key)
+        .child(view(s))
 }
 
 #[cfg(test)]

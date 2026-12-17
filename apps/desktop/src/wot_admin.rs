@@ -268,6 +268,7 @@ pub fn modal_view(s: &State) -> El {
         .motion(motion::MORPH)
         .transition(enter_card())
         .enter_in_instant()
+        .modal(true, close)
         .child(
             row()
                 .key("wot-admin-head")

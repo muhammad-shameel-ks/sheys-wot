@@ -881,6 +881,7 @@ pub fn modal_view(s: &State) -> El {
         .motion(motion::MORPH)
         .transition(enter_card())
         .enter_in_instant()
+        .modal(true, |st: &mut State| st.face_editor.open = false)
         .child(
             row()
                 .key("face-head")
