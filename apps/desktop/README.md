@@ -37,6 +37,8 @@ Environment:
 |---|---|
 | `WOT_SOCKET` | daemon socket path (same as the daemon) |
 | `WOT_NO_AUTOSTART=1` | never install or start `wotd` |
+| `WOT_NO_UPDATE_CHECK=1` | skip background update checks (manual Check still works) |
+| `WOT_REPO` / `WOT_BASE_URL` | override the release repo / download root for updates (and inherited by the first-run install script) |
 | `WOT_DESKTOP_DEBUG=1` | log connection + every daemon message type to stderr |
 | `WOT_DESKTOP_NO_DAEMON=1` | never connect; demo seed only |
 
@@ -128,6 +130,10 @@ page title; a bot/chat click returns to Chat):
   delete, run reports, open run transcripts in chat, cancel runs.
 - **Secrets** (`secrets_page.rs`): vault browser — add (masked, write-only),
   shared/autonomous with hosts, two-step delete. Values are never rendered.
+- **Updates** (`updates.rs`, `updates_page.rs`): GitHub release check with the
+  release changelog, in-app install of the desktop app + `wot` + `wotd`
+  (SHA-256 verified), daemon restart and app relaunch, plus an
+  update-available popup (dismissed versions persist in `desktop.json`).
 - **Settings** (`settings_page.rs`): edits the shared `settings.json` directly
   (same file as the CLI): default model/effort/approval mode, default wot,
   passive learning, guard, compaction, embeddings; unknown keys preserved.
@@ -137,7 +143,7 @@ page title; a bot/chat click returns to Chat):
   long-form bodies (headings, bold/italic/code/links, lists, quotes, fences).
 
 Every page seeds demo data when `wotd` is unreachable, so
-`--snap --scene settings|memory|skills|mcp|jobs|secrets|persona` always works.
+`--snap --scene settings|memory|skills|mcp|jobs|secrets|updates|updates-popup|persona` always works.
 
 ## Known gaps
 

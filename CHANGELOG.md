@@ -14,6 +14,11 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 - Windows setup wizard `wot-setup-<version>-x86_64.exe` (per-user install, PATH, Start Menu entry,
   uninstaller; installs Git for Windows via winget if bash is missing).
+- Desktop **Updates** page with an in-app updater: checks GitHub releases, shows the release
+  changelog (falls back to the tag's `CHANGELOG.md`), downloads the desktop app + `wot` + `wotd`
+  with SHA-256 verification, restarts the daemon and reopens the app. A popup announces new
+  releases ("Later" remembers the dismissed version); `WOT_NO_UPDATE_CHECK=1` skips background
+  checks.
 
 ### Changed
 

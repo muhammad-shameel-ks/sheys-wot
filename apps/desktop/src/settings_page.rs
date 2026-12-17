@@ -2689,7 +2689,7 @@ fn rail_link(key: &str, icon: NavIcon, label: &'static str, page: Page) -> El {
 }
 
 /// Full-page destinations listed under the Settings rail's "Pages" caption.
-pub(crate) const RAIL_PAGE_LINKS: [(&str, NavIcon, &str, Page); 5] = [
+pub(crate) const RAIL_PAGE_LINKS: [(&str, NavIcon, &str, Page); 6] = [
     (
         "settings-rail-memory",
         NavIcon::Memory,
@@ -2714,6 +2714,12 @@ pub(crate) const RAIL_PAGE_LINKS: [(&str, NavIcon, &str, Page); 5] = [
         NavIcon::Secrets,
         "Secrets",
         Page::Secrets,
+    ),
+    (
+        "settings-rail-updates",
+        NavIcon::Updates,
+        "Updates",
+        Page::Updates,
     ),
 ];
 

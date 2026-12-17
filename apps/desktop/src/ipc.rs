@@ -112,7 +112,7 @@ pub fn connect(path: &Path) -> io::Result<(Stream, Option<String>)> {
 // ------------------------------------------------------------------ finding / starting wotd
 
 /// Where the installers put `wot` and `wotd`.
-fn bin_dir() -> PathBuf {
+pub fn bin_dir() -> PathBuf {
     #[cfg(windows)]
     {
         non_empty("LOCALAPPDATA")
