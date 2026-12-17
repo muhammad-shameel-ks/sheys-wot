@@ -15,6 +15,11 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 - Windows setup wizard `wot-setup-<version>-x86_64.exe` (per-user install, PATH, Start Menu entry,
   uninstaller; installs Git for Windows via winget if bash is missing).
 
+### Changed
+
+- Desktop Settings now pops out as a centred modal card over the current page (same rail, fields
+  and save bar) instead of replacing the chat; Escape or the X closes it.
+
 ## [0.1.0-beta.2] - 2026-12-16
 
 ### Added

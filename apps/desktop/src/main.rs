@@ -683,6 +683,7 @@ enum Sel {
 
 /// Full-product pages (web-UI parity): the chat column is swapped for a dedicated
 /// page; navigation lives in the sidebar. `Chat` is the conversation view.
+/// Settings is not a page: it opens as a modal over the current page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
     Chat,
@@ -691,7 +692,6 @@ enum Page {
     Mcp,
     Jobs,
     Secrets,
-    Settings,
 }
 
 /// Left-rail destination inside the `/model` (and `/models`) 3-pane picker.
@@ -787,7 +787,6 @@ impl Page {
             Page::Mcp => "MCP Servers",
             Page::Jobs => "Jobs & Runs",
             Page::Secrets => "Secrets",
-            Page::Settings => "Settings",
         }
     }
 }
@@ -1112,6 +1111,10 @@ struct State {
     page: Page,
     last_page: Page,
     last_page_bot: String,
+    /// Settings renders as a modal over the current page (never replaces
+    /// the chat); poll runs its on-open load on the false→true transition.
+    settings_open: bool,
+    last_settings_open: bool,
     settings: settings_page::SettingsState,
     library: library::LibraryState,
     mcp: mcp_page::McpState,
@@ -4017,6 +4020,8 @@ fn demo_state() -> State {
         page: Page::Chat,
         last_page: Page::Chat,
         last_page_bot: String::new(),
+        settings_open: false,
+        last_settings_open: false,
         settings: settings_page::SettingsState::default(),
         library: library::LibraryState::default(),
         mcp: mcp_page::McpState::default(),
@@ -5508,6 +5513,8 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.page = Page::Chat;
     s.last_page = Page::Chat;
     s.last_page_bot = "default".to_string();
+    s.settings_open = false;
+    s.last_settings_open = false;
     s.library = library::LibraryState::default();
     s.mcp = mcp_page::McpState::default();
     s.jobs = jobs_page::JobsState::default();
@@ -6058,11 +6065,11 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if s.page == Page::Jobs || s.jobs.rail_open {
         jobs_page::ensure_jobs_cache(s);
     }
-    if s.page == Page::Settings {
+    if s.settings_open {
         settings_page::ensure_model_options(s);
     }
     wot_admin::sync_starter(s);
-    if s.page == Page::Settings {
+    if s.settings_open {
         wots_page::sync(s);
     }
     face_editor::sync_hex(s);
@@ -6099,7 +6106,6 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             Page::Mcp => mcp_page::on_open(s),
             Page::Jobs => jobs_page::on_open(s),
             Page::Secrets => secrets_page::on_open(s),
-            Page::Settings => settings_page::on_open(s),
             // Bot switch on Chat: the docked rail is scoped to the current
             // wot, so refetch its jobs/runs for the new wot (Jobs page gets
             // the same via `on_open` above).
@@ -6111,6 +6117,15 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
         s.last_page = s.page;
         s.last_page_bot = bot_now;
+        changed = true;
+    }
+    // Settings modal open transition: load settings.json and ask for the
+    // model/provider lists once per open (closing leaves no load work).
+    if s.settings_open != s.last_settings_open {
+        s.last_settings_open = s.settings_open;
+        if s.settings_open {
+            settings_page::on_open(s);
+        }
         changed = true;
     }
     // Sidebar Chats order, recomputed after every fold/flush above (and
@@ -10338,7 +10353,7 @@ fn overflow_menu(persona_bot: &str) -> El {
         ("Secrets", NavIcon::Secrets, Some(Page::Secrets)),
         ("Persona", NavIcon::Persona, None),
         ("Face", NavIcon::Persona, None),
-        ("Settings", NavIcon::Gear, Some(Page::Settings)),
+        ("Settings", NavIcon::Gear, None),
     ];
     let mut menu = col()
         .key("header-menu")
@@ -10357,6 +10372,7 @@ fn overflow_menu(persona_bot: &str) -> El {
         }
         let page = *page;
         let is_face = *label == "Face";
+        let is_settings = *label == "Settings";
         let persona_bot = persona_bot.to_string();
         menu = menu.child(
             el().key(format!("header-menu-{label}"))
@@ -10373,10 +10389,14 @@ fn overflow_menu(persona_bot: &str) -> El {
                 .motion(motion::SNAP)
                 .on_press(move |st: &mut State| {
                     st.expanded.remove(HEADER_MENU_KEY);
-                    match page {
-                        Some(p) => st.page = p,
-                        None if is_face => face_editor::open(st, &persona_bot),
-                        None => wot_admin::open_edit(st, &persona_bot),
+                    if is_settings {
+                        settings_page::open(st);
+                    } else {
+                        match page {
+                            Some(p) => st.page = p,
+                            None if is_face => face_editor::open(st, &persona_bot),
+                            None => wot_admin::open_edit(st, &persona_bot),
+                        }
                     }
                 })
                 .child(nav_icon(*icon, &format!("header-menu-icon-{label}"), TEXT3))
@@ -12490,9 +12510,9 @@ fn composer_preview_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 /// menu, composer popup) it returns false and the innermost handler
 /// keeps its scoped meaning (models step-2 Esc=Back, centre search
 /// Esc closes, popup Esc dismisses). Otherwise it closes the topmost
-/// open header-menu / settings dropdown — page-aware priority: the
-/// visible page's popup first (settings dropdowns on Settings, the
-/// header menu elsewhere). Returns true = consumed.
+/// open header/profile menu. Settings is a modal and handles its own
+/// Escape preview (dropdown first, then modal dismissal). Returns true
+/// = consumed.
 fn root_preview_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if !matches!(ev.key, Key::Escape) {
         return false;
@@ -12502,24 +12522,10 @@ fn root_preview_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     {
         return false;
     }
-    let settings_keys = [
-        settings_page::MODEL_MENU_OPEN,
-        settings_page::WOT_MENU_OPEN,
-        settings_page::EFFORT_MENU_OPEN,
-    ];
-    if s.page == Page::Settings {
-        if settings_keys.iter().any(|k| s.expanded.remove(*k)) {
-            return true;
-        }
-        return s.expanded.remove(HEADER_MENU_KEY) || s.expanded.remove(PROFILE_MENU_KEY);
-    }
     if s.expanded.remove(PROFILE_MENU_KEY) {
         return true;
     }
-    if s.expanded.remove(HEADER_MENU_KEY) {
-        return true;
-    }
-    settings_keys.iter().any(|k| s.expanded.remove(*k))
+    s.expanded.remove(HEADER_MENU_KEY)
 }
 
 /// Composer key interceptor (kit `text_input.on_key`): with the popup
@@ -13172,7 +13178,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
                 .motion(motion::SNAP)
                 .on_press(|st: &mut State| {
                     close_panels(st);
-                    st.page = Page::Settings;
+                    settings_page::open(st);
                     st.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
                     st.expanded.insert("settings-rail/sel/Basics".to_string());
                 })
@@ -14367,7 +14373,6 @@ fn page_view(s: &State, win_w: f32) -> El {
         Page::Mcp => mcp_page::view(s),
         Page::Jobs => jobs_page::view(s, win_w),
         Page::Secrets => secrets_page::view(s),
-        Page::Settings => settings_page::view(s),
         Page::Chat => el().key("page-chat-empty"),
     }
 }
@@ -14894,7 +14899,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .motion(motion::SNAP)
             .on_press(|st: &mut State| {
                 st.expanded.remove(HEADER_MENU_KEY);
-                st.page = Page::Settings;
+                settings_page::open(st);
             })
             .shrink()
             .child(nav_icon(NavIcon::Gear, "settings-btn-icon", TEXT2)),
@@ -14922,7 +14927,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // overflow menu (Memory / Skills / MCP / Persona / Settings). The old
     // permanent header pills are gone. On other pages the header
     // just carries the page title.
-    let header_left: El = if matches!(s.page, Page::Chat | Page::Settings | Page::Memory) {
+    let header_left: El = if matches!(s.page, Page::Chat | Page::Memory) {
         // One title per page (S-B1/B-B7): Settings and Memory render
         // their own 24px pane titles, so the shell header carries no
         // second title; on Chat the floating centre pill is the only
@@ -15436,20 +15441,6 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         // above the transcript, like the centre-pill overlay; closed it
         // is the zero-height slot, so ordering changes no layout.
         main = main.child(header).child(stream).child(menu_slot);
-    } else if s.page == Page::Settings {
-        // Settings owns its shell (200px rail + internally scrolling pane +
-        // pinned footer save bar), so it gets the full remaining height
-        // under the header instead of the outer page scroll — inside
-        // `page-scroll` its `h_full` rail would be unbounded and the
-        // footer would scroll away. Other pages keep the scroll below.
-        let page_col = col()
-            .key("page-settings")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .child(page_view(s, win_w));
-        main = main.child(header).child(page_col);
     } else {
         let page_col = col()
             .key("page-scroll")
@@ -15915,29 +15906,44 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             )
             .child(jobs_page::rail_panel(s));
     }
+    let overlay = |key: &'static str, card: El| {
+        el().key(key)
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .w_full()
+            .h_full()
+            .fill(c("#000000b3"))
+            .center()
+            .child(card)
+    };
+    // Settings is a modal over the current page: the chat (or other page)
+    // stays mounted underneath; the rail, pane and save bar float in a
+    // centred rounded card instead of replacing the chat column.
+    if s.settings_open {
+        root = root.child(overlay(
+            "settings-modal-overlay",
+            settings_page::modal_view(s, win_w, win_h),
+        ));
+    }
+    // Wot-admin / face editor ride above Settings (opened from its Wots
+    // page); page-scoped form modals stay suppressed while Settings is open.
     let modal = if s.face_editor.open {
-        Some(face_editor::modal_view(s))
+        Some(("modal-overlay", face_editor::modal_view(s)))
     } else if s.wot_admin.open {
-        Some(wot_admin::modal_view(s))
-    } else if s.page == Page::Mcp && (s.mcp.show_form || s.mcp.editing.is_some()) {
-        Some(mcp_page::modal_view(s))
-    } else if s.page == Page::Jobs && s.jobs.show_create {
-        Some(jobs_page::modal_view(s))
-    } else if s.page == Page::Secrets && s.secrets_admin.show_form {
-        Some(secrets_page::modal_view(s))
+        Some(("modal-overlay", wot_admin::modal_view(s)))
+    } else if !s.settings_open
+        && s.page == Page::Mcp
+        && (s.mcp.show_form || s.mcp.editing.is_some())
+    {
+        Some(("modal-overlay", mcp_page::modal_view(s)))
+    } else if !s.settings_open && s.page == Page::Jobs && s.jobs.show_create {
+        Some(("modal-overlay", jobs_page::modal_view(s)))
+    } else if !s.settings_open && s.page == Page::Secrets && s.secrets_admin.show_form {
+        Some(("modal-overlay", secrets_page::modal_view(s)))
     } else {
         None
     };
-    if let Some(modal_card) = modal {
-        root = root.child(
-            el().key("modal-overlay")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .w_full()
-                .h_full()
-                .fill(c("#000000b3"))
-                .center()
-                .child(modal_card),
-        );
+    if let Some((key, card)) = modal {
+        root = root.child(overlay(key, card));
     }
     root
 }
@@ -16247,13 +16253,12 @@ fn main() {
                     ];
                 }
             }),
-            ("settings", |s: &mut State| s.page = Page::Settings),
+            ("settings", |s: &mut State| s.settings_open = true),
             // Settings with the agent-model dropdown open (aliases merged,
             // friendly names, search field).
             ("settings-model-menu", |s: &mut State| {
-                s.page = Page::Settings;
-                s.last_page = Page::Settings;
-                s.last_page_bot = s.display_bot();
+                s.settings_open = true;
+                s.last_settings_open = true;
                 s.settings.provider = Some("claude-code".into());
                 s.settings.claude_code_model.text = "sonnet".into();
                 s.providers = vec![ProviderEntry {
@@ -16314,20 +16319,18 @@ fn main() {
             // General tab, confirm panel open with the word typed (armed).
             // last_page bookkeeping stops poll's on-open reset from closing it.
             ("settings-danger", |s: &mut State| {
-                s.page = Page::Settings;
+                s.settings_open = true;
+                s.last_settings_open = true;
                 s.settings.wipe_open = true;
                 s.settings.wipe_text = TextEdit::new("DELETE");
-                s.last_page = Page::Settings;
-                s.last_page_bot = s.display_bot();
             }),
             // Settings > Wots: roster with the second wot selected and an
             // unsaved persona edit (bar shows Revert + its own-colour Save).
             ("settings-wots", |s: &mut State| {
-                s.page = Page::Settings;
+                s.settings_open = true;
+                s.last_settings_open = true;
                 s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
                 s.expanded.insert("settings-rail/sel/Wots".to_string());
-                s.last_page = Page::Settings;
-                s.last_page_bot = s.display_bot();
                 if let Some(id) = s.bots.iter().find(|b| !b.is_default).map(|b| b.id.clone()) {
                     wots_page::select(s, &id);
                     let text = format!("{}\nAlways cite sources.", s.settings.persona_draft.text);
@@ -16760,7 +16763,7 @@ mod tests {
         *s.writer.lock().unwrap() = Some(mine);
         s.settings.wipe_open = true;
         s.settings.wipe_text = TextEdit::new("DELETE");
-        s.page = Page::Settings;
+        s.settings_open = true;
         settings_page::confirm_wipe(&mut s);
         assert!(s.settings.wipe_busy, "confirm marks the wipe in flight");
         assert_eq!(s.pending.len(), 1);
@@ -16900,7 +16903,7 @@ mod tests {
         let mut r = rt();
         r.frame(0.0);
         r.update(|s, _| {
-            s.page = Page::Settings;
+            s.settings_open = true;
             s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
             s.expanded.insert("settings-rail/sel/Wots".to_string());
         });
@@ -16952,7 +16955,7 @@ mod tests {
         let mut r = rt();
         r.frame(0.0);
         r.update(|s, _| {
-            s.page = Page::Settings;
+            s.settings_open = true;
             s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
         });
         for _ in 0..10 {
@@ -17035,7 +17038,7 @@ mod tests {
         // Enter Settings first and let its on-open load settle, then set
         // the fields (the load would otherwise overwrite them from disk).
         r.update(|s, _| {
-            s.page = Page::Settings;
+            s.settings_open = true;
             s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
             s.expanded.insert("settings-rail/sel/Basics".to_string());
         });
@@ -17120,7 +17123,7 @@ mod tests {
         // Enter Settings on Basics first, let the on-open load settle,
         // then set the fields (the load would overwrite them from disk).
         r.update(|s, _| {
-            s.page = Page::Settings;
+            s.settings_open = true;
             s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
             s.expanded.insert("settings-rail/sel/Basics".to_string());
         });
@@ -17219,7 +17222,7 @@ mod tests {
         let mut r = rt();
         r.frame(0.0);
         r.update(|s, _| {
-            s.page = Page::Settings;
+            s.settings_open = true;
             s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
             s.expanded.insert("settings-rail/sel/General".to_string());
         });
@@ -17366,7 +17369,7 @@ mod tests {
         let mut r = rt();
         r.frame(0.0);
         r.update(|s, _| {
-            s.page = Page::Settings;
+            s.settings_open = true;
             s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
             s.expanded.insert("settings-rail/sel/Basics".to_string());
         });
@@ -17434,7 +17437,7 @@ mod tests {
         // Open Settings on General (no rail/sel entry -> General default)
         // and let the on-open load settle.
         r.update(|s, _| {
-            s.page = Page::Settings;
+            s.settings_open = true;
             s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
         });
         for _ in 0..10 {
@@ -17490,10 +17493,13 @@ mod tests {
                     && (q.rect[3] - pill[3] * scale).abs() < 2.0
             })
             .unwrap_or_else(|| panic!("flying pill rect emitted at presented {pill:?}"));
+        // Settings floats as a modal over the chat, so background glyphs
+        // that happen to sit behind the rail are emitted earlier; the
+        // Basics label's own glyphs are the last ones overlapping its rect.
         let glyph_idx = r
             .instances
             .iter()
-            .position(|q| {
+            .rposition(|q| {
                 q.params[1] == KIND_GLYPH
                     && q.rect[0] < (label[0] + label[2]) * scale
                     && q.rect[0] + q.rect[2] > label[0] * scale
@@ -19689,7 +19695,12 @@ mod tests {
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
-        assert_eq!(r.state.page, Page::Settings);
+        assert!(r.state.settings_open);
+        assert_eq!(
+            r.state.page,
+            Page::Chat,
+            "Settings opens as a modal over Chat"
+        );
 
         // Connected has no Retry clutter.
         let mut st = demo_state();
@@ -21292,7 +21303,8 @@ mod tests {
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
-        assert_eq!(r.state.page, Page::Settings, "Settings item navigates");
+        assert!(r.state.settings_open, "Settings item opens Settings");
+        assert_eq!(r.state.page, Page::Chat, "Settings opens over Chat");
         assert!(
             !r.state.expanded.contains("header-menu-open"),
             "Settings press closes the menu"
@@ -21349,7 +21361,7 @@ mod tests {
     fn settings_rail_links_open_full_pages() {
         for (key, _, _, page) in settings_page::RAIL_PAGE_LINKS {
             let mut r = rt();
-            r.update(|s, _| s.page = Page::Settings);
+            r.update(|s, _| s.settings_open = true);
             r.frame(0.0);
             for _ in 0..4 {
                 r.frame(1.0 / 60.0);
@@ -21359,7 +21371,131 @@ mod tests {
             r.pointer_up(x, y);
             r.frame(1.0 / 60.0);
             assert_eq!(r.state.page, page, "{key} navigates");
+            assert!(!r.state.settings_open, "{key} closes the Settings modal");
         }
+    }
+
+    fn rect_of_key(r: &Runtime<State>, key: &str) -> [f32; 4] {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.rect)
+            .unwrap_or_else(|| panic!("element {key} present"))
+    }
+
+    fn tap_key(r: &mut Runtime<State>, key: &str) {
+        let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    /// Settings pops out as a centred modal card over the chat instead of
+    /// replacing the chat column; closing returns to the untouched chat.
+    #[test]
+    fn settings_opens_as_modal_over_chat_and_closes_back() {
+        let mut r = rt();
+        r.frame(0.0);
+        assert!(r.find("composer").is_some(), "chat composer starts mounted");
+        tap_key(&mut r, "settings-btn");
+        assert!(r.state.settings_open, "gear opens Settings");
+        assert_eq!(r.state.page, Page::Chat, "Settings never replaces Chat");
+        assert!(
+            r.find("settings-modal-card").is_some(),
+            "modal card mounted"
+        );
+        assert!(
+            r.find("settings-modal-overlay").is_some(),
+            "dim scrim mounted"
+        );
+        assert!(
+            r.find("settings-page").is_some(),
+            "existing Settings UI kept"
+        );
+        assert!(
+            r.find("composer").is_some(),
+            "chat stays mounted underneath the modal"
+        );
+        assert!(
+            r.find("sidebar").is_some(),
+            "shell stays mounted underneath"
+        );
+        let card = rect_of_key(&r, "settings-modal-card");
+        assert!(
+            card[0] > 0.0 && card[1] > 0.0,
+            "card floats inside window: {card:?}"
+        );
+        assert!(
+            card[0] + card[2] < 1280.0 && card[1] + card[3] < 800.0,
+            "card leaves a visible backdrop margin: {card:?}"
+        );
+        // Close button returns to the same chat page with Settings unmounted.
+        tap_key(&mut r, "settings-close");
+        assert!(!r.state.settings_open, "close button closes Settings");
+        assert!(r.find("settings-modal-card").is_none(), "modal card gone");
+        assert!(r.find("settings-modal-overlay").is_none(), "scrim gone");
+        assert!(r.find("composer").is_some(), "chat still there after close");
+        assert_eq!(r.state.page, Page::Chat, "Chat remained the page");
+    }
+
+    /// Closing Settings from another page leaves that page showing (it was
+    /// never replaced while the modal was open).
+    #[test]
+    fn settings_modal_over_non_chat_page_closes_back_to_it() {
+        let mut r = rt();
+        r.update(|s, _| s.page = Page::Memory);
+        r.frame(0.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        tap_key(&mut r, "settings-btn");
+        assert!(r.state.settings_open);
+        assert_eq!(r.state.page, Page::Memory, "underlying page unchanged");
+        assert!(r.find("settings-modal-card").is_some());
+        tap_key(&mut r, "settings-close");
+        assert!(!r.state.settings_open);
+        assert_eq!(r.state.page, Page::Memory, "returns to the page underneath");
+    }
+
+    /// Wot-admin and Face modals opened from Settings > Wots stack above the
+    /// Settings modal; Escape closes only the top modal each time.
+    #[test]
+    fn settings_modal_nests_wot_admin_and_face_modals() {
+        let mut r = rt();
+        r.frame(0.0);
+        tap_key(&mut r, "settings-btn");
+        tap_key(&mut r, "settings-rail-wots");
+        tap_key(&mut r, "wots-new");
+        assert!(
+            r.state.wot_admin.open,
+            "New wot modal opened above Settings"
+        );
+        assert!(r.find("wot-admin-card").is_some());
+        r.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+        assert!(!r.state.wot_admin.open, "Escape closes the top modal");
+        assert!(r.state.settings_open, "Settings stays open underneath");
+        assert!(r.find("settings-modal-card").is_some());
+
+        tap_key(&mut r, "wots-detail-face");
+        assert!(
+            r.state.face_editor.open,
+            "Face editor opened above Settings"
+        );
+        assert!(r.find("face-editor-card").is_some());
+        r.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+        assert!(!r.state.face_editor.open, "Escape closes the Face editor");
+        assert!(r.state.settings_open, "Settings still open beneath it");
+        assert!(r.find("settings-modal-card").is_some());
     }
 
     #[test]
@@ -21530,7 +21666,7 @@ mod tests {
         let mut r = rt();
         r.frame(0.0);
         r.update(|s, _| {
-            s.page = Page::Settings;
+            s.settings_open = true;
             s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
             s.expanded.insert("settings-rail/sel/Basics".to_string());
         });
@@ -21573,28 +21709,62 @@ mod tests {
             r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
             "dropdown reopened"
         );
-        let mut tx = Tx::default();
-        let consumed = root_preview_key(
-            &mut r.state,
-            &rune::KeyEvent {
-                key: Key::Escape,
-                mods: rune::Mods::default(),
-            },
-            &mut tx,
-        );
-        assert!(consumed, "root Esc consumes for a settings dropdown");
+        // Escape closes the open dropdown first and leaves the Settings
+        // modal open; a second Escape dismisses the modal itself.
+        r.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
         assert!(
             !r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
-            "root Escape closes the settings dropdown"
+            "Escape closes the settings dropdown"
         );
-        // Outside press on a sidebar bot row dismisses and still acts.
+        assert!(r.state.settings_open, "first Escape keeps Settings open");
+        r.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+        assert!(!r.state.settings_open, "second Escape closes Settings");
+
+        // Reopen and open a dropdown; an outside press dismisses the whole
+        // Settings modal and never reaches the sidebar row behind it.
+        r.update(|s, _| s.settings_open = true);
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        r.update(|s, _| {
+            s.settings.default_model.text = "kimi-k3".to_string();
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
         tap(&mut r, "settings-val-model");
-        tap(&mut r, "botrow/data-bot");
+        let bot_before = r.state.draft_bot.clone();
+        // The sidebar row behind the modal card is inert: pressing its
+        // coordinates never switches bots or closes Settings.
+        let (bx, by) = r.find("botrow/data-bot").expect("bot row behind modal");
+        r.pointer_down(bx, by);
+        r.pointer_up(bx, by);
+        r.frame(1.0 / 60.0);
+        assert_eq!(
+            r.state.draft_bot, bot_before,
+            "the modal backdrop swallows the press"
+        );
+        // A press outside the card (window corner) dismisses the modal.
+        r.pointer_down(6.0, 6.0);
+        r.pointer_up(6.0, 6.0);
+        r.frame(1.0 / 60.0);
+        assert!(!r.state.settings_open, "outside press closes Settings");
         assert!(
             !r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
-            "outside press dismisses the dropdown"
+            "closing Settings clears its dropdowns"
         );
-        assert_eq!(r.state.draft_bot, "data-bot", "target below still acted");
+        assert_eq!(
+            r.state.draft_bot, bot_before,
+            "dismissing never leaks the press to the chat behind"
+        );
     }
 
     #[test]
@@ -23630,7 +23800,8 @@ mod tests {
         tap(&mut r, "composer-model-label");
         settle(&mut r);
         tap(&mut r, "model-rail/add-provider");
-        assert_eq!(r.state.page, Page::Settings);
+        assert!(r.state.settings_open, "+ opens Settings");
+        assert_eq!(r.state.page, Page::Chat, "Settings opens over Chat");
     }
 
     /// Focus the composer the way the pointer does, then drive keys
@@ -26954,8 +27125,8 @@ mod tests {
         // F10: with every dropdown closed, no menu elements mount,
         // and the model-options cache is a hit across steady polls.
         let mut s = demo_state();
-        s.page = Page::Settings;
-        s.last_page = Page::Settings;
+        s.settings_open = true;
+        s.last_settings_open = true;
         let bot = s.display_bot();
         s.last_page_bot = bot;
         s.models = vec![ModelEntry {
