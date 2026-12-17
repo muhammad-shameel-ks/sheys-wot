@@ -88,6 +88,11 @@ Spring tokens are `rune::tok::motion` pairs (`SNAP` 250 ms, `SETTLE` 300 ms,
 Reduced Motion is handled by Rune's property classes: spatial lanes snap, opacity
 lanes become a ≤180 ms fade, loops hold their calm pose.
 
+Idle memory: when the window loses focus, decorative loops hold their calm pose
+and Rune caps any remaining unsteered motion at 1 Hz (`ambient_fps(30)` focused,
+`unfocused_fps(1)` unfocused). With nothing drawing, Rune rests after 2 s and
+releases its GPU/text/image caches plus the app caches cleared in `on_rest`.
+
 | Event | Animation |
 |---|---|
 | Message arrives (`user_message`, first `assistant_text_delta`) | Keyed bubble rises 8 pt + fades + scales .98 on `SETTLE`; siblings reflow on `REFLOW`; 30 ms stagger per row |
@@ -102,17 +107,17 @@ lanes become a ≤180 ms fade, loops hold their calm pose.
 | Paused / resumed | Thinking orbit exits, streaming bubble dims to 65%, amber banner springs in with a Resume pill; resume reverses it |
 | Editing your message | Click your bubble: it morphs (`MORPH` — radius + fill spring) into a dark editor with Save/Cancel staggering in 60 ms later; Enter saves via `edit_message` |
 | Switching wots / chats | Selection background is a `matched` element that **flies** between tiles/rows on `MORPH`; header pill morphs per bot |
-| Bot avatars (always) | Breathing (`looping` scale, staggered per bot), pill-eye blinks (repeating keyframe sequence, staggered), eyes widen and glance while that bot is running; status dots pulse (teal running / amber awaiting / red paused) |
+| Bot avatars (focused) | Breathing (`looping` scale, staggered per bot), pill-eye blinks (repeating keyframe sequence, staggered), eyes widen and glance while that bot is running; status dots pulse (teal running / amber awaiting / red paused). Decorative loops pause while the window is unfocused so Rune can rest. |
 | Composer | Mic button morphs into a send arrow with a `POP` scale the moment the draft is non-empty; border+glow spring on `SETTLE`; text is vertically centred (`align_y`) |
 | Sending | Bubble enters on `SNAP`, scroll sticks to bottom (`stick_bottom`), thinking orbit is delayed 120 ms so instant replies don't flash it |
 
 ## Updating the Rune pin
 
-Rune is pre-release: pin a `dev` rev (never rewritten) and move **all nine**
-`[patch.crates-io]` entries + the `rune` dependency to the same rev in
-`apps/desktop/Cargo.toml`, using the patch list from `git show <rev>:Cargo.toml`
-in the Rune repo (`scripts/check_rune_pins.py` there verifies). Then
-`cargo test` + a `--snap` pass. Current pin: `6603d736f71f92c900622c5b8fc2d890fa336496`.
+Rune is pre-release: pin a `dev` rev (never rewritten) in
+`apps/desktop/Cargo.toml` and mirror the `[patch.crates-io]` list from
+`git show <rev>:Cargo.toml` in the Rune repo (`scripts/check_rune_pins.py` there
+verifies; the current rev has no patches). Then `cargo test` + a `--snap` pass.
+Current pin: `5def4f51c184f010bc15037ec72091bea1b1b0df`.
 
 ## Pages (full web-UI parity + product surfaces)
 

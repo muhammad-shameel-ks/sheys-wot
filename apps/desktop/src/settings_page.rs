@@ -3731,7 +3731,7 @@ fn save_pill(s: &State, dirty: bool) -> El {
     let mut label_el = text(label.to_string())
         .font(body(13.5, 600.0))
         .color(c(label_colour));
-    if state == "saving" {
+    if state == "saving" && crate::ambient_animations() {
         label_el = label_el.looping(LoopSpec::opacity(1.2, 0.0, 0.35, 1.0).fps(30.0));
     }
     btn.child(label_el)

@@ -8,22 +8,31 @@ description = "wot desktop app — Grok-bot-inspired multi-wot chat, built with 
 [workspace]
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "6603d736f71f92c900622c5b8fc2d890fa336496", default-features = true }
+rune = { git = "https://github.com/anomalyco/rune", rev = "5def4f51c184f010bc15037ec72091bea1b1b0df", default-features = false, features = [
+    "accessibility",
+    "cpu-boot",
+    "devtools",
+    "embedded-sans",
+    "full-runtime",
+    "macos-standard-menus",
+    "metal-backend",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "text-edit",
+    "text-full",
+    "virtual-list",
+    "x11",
+] }
 serde_json = "1"
-
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "6603d736f71f92c900622c5b8fc2d890fa336496" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "6603d736f71f92c900622c5b8fc2d890fa336496" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "6603d736f71f92c900622c5b8fc2d890fa336496" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "6603d736f71f92c900622c5b8fc2d890fa336496" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "6603d736f71f92c900622c5b8fc2d890fa336496" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "6603d736f71f92c900622c5b8fc2d890fa336496" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "6603d736f71f92c900622c5b8fc2d890fa336496" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "6603d736f71f92c900622c5b8fc2d890fa336496" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "6603d736f71f92c900622c5b8fc2d890fa336496" }
 
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
