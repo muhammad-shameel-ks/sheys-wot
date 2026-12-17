@@ -10,6 +10,8 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ## [Unreleased]
 
+## [0.1.0-beta.3] - 2026-12-17
+
 ### Added
 
 - Linux AppImages of the desktop app (`wot-desktop-v<version>-<target>.AppImage`, x86_64 and aarch64)
@@ -91,6 +93,7 @@ First tagged release. Everything built so far:
 - Desktop: frees its markdown cache when the window goes idle and no longer keeps a multi-MB read
   buffer after a large session snapshot.
 
-[Unreleased]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.2...HEAD
+[Unreleased]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.3...HEAD
+[0.1.0-beta.3]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.2...v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/muhammad-shameel-ks/sheys-wot/releases/tag/v0.1.0-beta.1
