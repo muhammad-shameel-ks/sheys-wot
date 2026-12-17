@@ -13,7 +13,7 @@
 //! on the job/run and shown here. The daemon keeps the last 30 runs per job.
 use crate::*;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// One scheduled job, as delivered in a `jobs` reply (`JobInfo`).
 #[derive(Clone, Debug)]
@@ -110,6 +110,18 @@ pub struct JobsState {
     /// poll-cached derived indices below.
     pub jobs_gen: u64,
     pub runs_gen: u64,
+    /// Jobs page selected wot override (empty = the displayed wot). The
+    /// docked rail always stays scoped to the displayed wot.
+    pub loaded_bot: String,
+    /// Bot the open create-job card creates for (empty = the Jobs page bot).
+    /// Captured when opening so create-from-rail targets the rail's wot.
+    pub create_bot: String,
+    /// Bot scope of in-flight bot-scoped `list_jobs`/`create_job`/`run_job`
+    /// replies keyed by request id, so replies for the Jobs page bot merge
+    /// without clobbering the docked rail's wot (and vice versa).
+    pub jobs_reqs: HashMap<String, String>,
+    /// Bot scope of in-flight `list_runs` replies keyed by request id.
+    pub runs_reqs: HashMap<String, String>,
     /// Poll-cached table filter (indices into `jobs` matching
     /// `query`), computed by `ensure_jobs_cache` — the view no longer
     /// clones every job (task/script text included) or lowercases
@@ -133,6 +145,7 @@ pub struct JobsState {
     pub cache_filter_kind: Option<String>,
     pub cache_filter_enabled: Option<bool>,
     pub cache_owner: String,
+    pub cache_page_bot: String,
     pub cache_armed: Vec<String>,
     pub cache_valid: bool,
     /// Bumped on every cache recompute; the table's virtual-rows
@@ -166,6 +179,10 @@ impl Default for JobsState {
             seeded: false,
             jobs_gen: 0,
             runs_gen: 0,
+            loaded_bot: String::new(),
+            create_bot: String::new(),
+            jobs_reqs: HashMap::new(),
+            runs_reqs: HashMap::new(),
             filtered_idx: Vec::new(),
             running_jobs: HashSet::new(),
             rail_job_idx: Vec::new(),
@@ -179,6 +196,7 @@ impl Default for JobsState {
             cache_filter_kind: None,
             cache_filter_enabled: None,
             cache_owner: String::new(),
+            cache_page_bot: String::new(),
             cache_armed: Vec::new(),
             cache_valid: false,
             filtered_gen: 0,
@@ -193,13 +211,40 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// The wot new jobs are created for: the currently displayed wot.
+/// The wot the docked rail and its preview belong to: the currently
+/// displayed wot. Create-from-rail and rail refreshes use this.
 fn owner_bot(s: &State) -> String {
     let b = s.display_bot();
     if b.trim().is_empty() {
         s.default_bot()
     } else {
         b
+    }
+}
+
+/// The wot the Jobs settings section shows: a selected bot-chip override
+/// (`loaded_bot`), else the displayed wot. Table/search/create-from-page
+/// use this; the docked rail stays on `owner_bot`.
+fn page_bot(s: &State) -> String {
+    let b = if s.jobs.loaded_bot.trim().is_empty() {
+        s.display_bot()
+    } else {
+        s.jobs.loaded_bot.trim().to_string()
+    };
+    if b.trim().is_empty() {
+        s.default_bot()
+    } else {
+        b
+    }
+}
+
+/// The wot the open create-job card creates for: captured bot (rail vs
+/// page) when set, else the Jobs page bot.
+fn create_owner_bot(s: &State) -> String {
+    if s.jobs.create_bot.trim().is_empty() {
+        page_bot(s)
+    } else {
+        s.jobs.create_bot.trim().to_string()
     }
 }
 
@@ -217,14 +262,38 @@ pub(crate) fn runs_list_op(bot: &str) -> Value {
     serde_json::json!({ "type": "list_runs", "job": null, "bot": bot, "limit": 30 })
 }
 
-fn refresh(s: &mut State) {
+fn refresh_with_bots(s: &mut State, extra: &[String]) {
     s.jobs.last_refresh_t = s.clock_t;
     if !s.connected {
         return;
     }
-    let bot = owner_bot(s);
-    let _ = send_op(s, jobs_list_op(&bot));
-    let _ = send_op(s, runs_list_op(&bot));
+    let mut bots: Vec<String> = Vec::new();
+    let push = |bots: &mut Vec<String>, bot: String| {
+        if !bot.is_empty() && !bots.iter().any(|b| b == &bot) {
+            bots.push(bot);
+        }
+    };
+    push(&mut bots, owner_bot(s));
+    if settings_page::on_page(s, settings_page::RailDest::Jobs) {
+        push(&mut bots, page_bot(s));
+    }
+    for bot in extra {
+        push(&mut bots, bot.clone());
+    }
+    for bot in bots {
+        let jobs_req = s.next_req();
+        if send_op_with_id(s, jobs_req.clone(), jobs_list_op(&bot)) {
+            s.jobs.jobs_reqs.insert(jobs_req, bot.clone());
+        }
+        let runs_req = s.next_req();
+        if send_op_with_id(s, runs_req.clone(), runs_list_op(&bot)) {
+            s.jobs.runs_reqs.insert(runs_req, bot);
+        }
+    }
+}
+
+fn refresh(s: &mut State) {
+    refresh_with_bots(s, &[]);
 }
 
 /// Clear the rail drill selection back to L1. Called on every display-bot
@@ -357,6 +426,7 @@ pub fn refresh_now(s: &mut State) {
 }
 
 pub fn on_open(s: &mut State) {
+    s.jobs.loaded_bot = s.display_bot();
     if !s.connected {
         if !s.jobs.seeded {
             seed_demo(&mut s.jobs);
@@ -434,10 +504,23 @@ pub fn handle_jobs(s: &mut State, msg: &Value) -> bool {
     if get_str(msg, "type") != "jobs" {
         return false;
     }
-    s.jobs.jobs = get(msg, "jobs")
+    let req = get_str(msg, "req_id");
+    let scoped = if req.is_empty() {
+        None
+    } else {
+        s.jobs.jobs_reqs.remove(&req)
+    };
+    let rows: Vec<JobRow> = get(msg, "jobs")
         .as_array()
         .map(|a| a.iter().map(parse_job).collect())
         .unwrap_or_default();
+    match scoped {
+        Some(bot) if !bot.is_empty() => {
+            s.jobs.jobs.retain(|j| j.bot != bot);
+            s.jobs.jobs.extend(rows);
+        }
+        _ => s.jobs.jobs = rows,
+    }
     s.jobs.jobs_gen = s.jobs.jobs_gen.wrapping_add(1);
     let ids: HashSet<String> = s.jobs.jobs.iter().map(|j| j.id.clone()).collect();
     s.jobs.armed_delete.retain(|id| ids.contains(id));
@@ -449,10 +532,23 @@ pub fn handle_runs(s: &mut State, msg: &Value) -> bool {
     if get_str(msg, "type") != "runs" {
         return false;
     }
-    s.jobs.runs = get(msg, "runs")
+    let req = get_str(msg, "req_id");
+    let scoped = if req.is_empty() {
+        None
+    } else {
+        s.jobs.runs_reqs.remove(&req)
+    };
+    let rows: Vec<RunRow> = get(msg, "runs")
         .as_array()
         .map(|a| a.iter().map(parse_run).collect())
         .unwrap_or_default();
+    match scoped {
+        Some(bot) if !bot.is_empty() => {
+            s.jobs.runs.retain(|r| r.bot != bot);
+            s.jobs.runs.extend(rows);
+        }
+        _ => s.jobs.runs = rows,
+    }
     s.jobs.runs_gen = s.jobs.runs_gen.wrapping_add(1);
     let ids: HashSet<String> = s.jobs.runs.iter().map(|r| r.id.clone()).collect();
     s.jobs.expanded.retain(|id| ids.contains(id));
@@ -461,7 +557,7 @@ pub fn handle_runs(s: &mut State, msg: &Value) -> bool {
 }
 
 fn submit_create(s: &mut State) {
-    let bot = owner_bot(s);
+    let bot = create_owner_bot(s);
     let kind = if s.jobs.form_kind == "script" {
         "script".to_string()
     } else {
@@ -503,17 +599,21 @@ fn submit_create(s: &mut State) {
         (body_text, String::new())
     };
     if s.connected {
-        let _ = send_op(
+        let req_id = s.next_req();
+        if send_op_with_id(
             s,
+            req_id.clone(),
             serde_json::json!({
-                "type": "create_job", "bot": bot, "name": name, "kind": kind,
+                "type": "create_job", "bot": bot.clone(), "name": name, "kind": kind,
                 "cron": cron, "task": task, "script": script, "secrets": secrets
             }),
-        );
+        ) {
+            s.jobs.jobs_reqs.insert(req_id, bot.clone());
+        }
     } else {
         s.jobs.jobs.push(JobRow {
             id: format!("job-{}", now_ms()),
-            bot,
+            bot: bot.clone(),
             name,
             kind,
             cron,
@@ -530,14 +630,11 @@ fn submit_create(s: &mut State) {
     if !s.connected {
         s.jobs.jobs_gen = s.jobs.jobs_gen.wrapping_add(1);
     }
-    s.jobs.form_name.clear();
-    s.jobs.form_cron.clear();
-    s.jobs.form_body.clear();
-    s.jobs.form_secrets.clear();
-    s.jobs.status.clear();
     s.jobs.show_create = false;
+    s.jobs.create_bot.clear();
+    reset_create_form(s);
     if s.connected {
-        refresh(s);
+        refresh_with_bots(s, &[bot]);
     }
 }
 
@@ -784,6 +881,7 @@ pub(crate) static JOBS_CACHE_RECOMPUTES: std::sync::atomic::AtomicU64 =
 /// not per view.
 pub fn ensure_jobs_cache(s: &mut State) {
     let owner = owner_bot(s);
+    let page = page_bot(s);
     let armed_hit = s.jobs.cache_armed.len() == s.jobs.armed_delete.len()
         && s.jobs
             .cache_armed
@@ -798,6 +896,7 @@ pub fn ensure_jobs_cache(s: &mut State) {
         && s.jobs.cache_filter_kind == s.jobs.filter_kind
         && s.jobs.cache_filter_enabled == s.jobs.filter_enabled
         && s.jobs.cache_owner == owner
+        && s.jobs.cache_page_bot == page
         && armed_hit
     {
         s.jobs.cache_fresh = true;
@@ -814,6 +913,7 @@ pub fn ensure_jobs_cache(s: &mut State) {
         .iter()
         .enumerate()
         .filter(|(_, j)| {
+            let bot_ok = j.bot == page;
             let kind_ok = fk.is_none_or(|k| j.kind == k);
             let enabled_ok = fe.is_none_or(|e| j.enabled == e);
             let q_ok = q.is_empty()
@@ -822,7 +922,7 @@ pub fn ensure_jobs_cache(s: &mut State) {
                 || j.script.to_lowercase().contains(&q)
                 || j.bot.to_lowercase().contains(&q)
                 || j.kind.to_lowercase().contains(&q);
-            kind_ok && enabled_ok && q_ok
+            bot_ok && kind_ok && enabled_ok && q_ok
         })
         .map(|(i, _)| i)
         .collect();
@@ -866,6 +966,7 @@ pub fn ensure_jobs_cache(s: &mut State) {
     j.cache_filter_kind = j.filter_kind.clone();
     j.cache_filter_enabled = j.filter_enabled;
     j.cache_owner = owner;
+    j.cache_page_bot = page;
     j.cache_armed = armed;
     j.cache_valid = true;
     j.cache_fresh = true;
@@ -926,7 +1027,14 @@ fn run_job_now(s: &mut State, job: &JobRow) {
         );
         s.jobs.runs_gen = s.jobs.runs_gen.wrapping_add(1);
     } else {
-        let _ = send_op(s, serde_json::json!({ "type": "run_job", "id": id }));
+        let req_id = s.next_req();
+        if send_op_with_id(
+            s,
+            req_id.clone(),
+            serde_json::json!({ "type": "run_job", "id": id }),
+        ) {
+            s.jobs.jobs_reqs.insert(req_id, bot);
+        }
         refresh(s);
     }
 }
@@ -985,9 +1093,16 @@ pub fn open_rail(s: &mut State) {
     }
 }
 
+/// Close the docked rail and reset its drill selection so reopening starts
+/// at L1 (no stale L2/L3 from the previous wot/inspection).
+pub fn close_rail(s: &mut State) {
+    s.jobs.rail_open = false;
+    reset_rail_selection(s);
+}
+
 pub fn toggle_rail(s: &mut State) {
     if s.jobs.rail_open {
-        s.jobs.rail_open = false;
+        close_rail(s);
     } else {
         open_rail(s);
     }
@@ -1018,25 +1133,17 @@ fn rail_close_btn(key: &str) -> El {
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .shrink()
-        .on_press(|st: &mut State| {
-            st.jobs.rail_open = false;
-        })
+        .on_press(|st: &mut State| close_rail(st))
         .child(delete_icon(&format!("{key}-x"), TEXT2))
 }
 
-/// Rail-header gear: toggles between the Jobs page and closing the rail.
-/// From any other page it navigates to Jobs (the management surface for
-/// this wot's jobs/table/create) and the rail stays docked beside it;
-/// pressed again while already on Jobs it closes the rail (staying on
-/// Jobs). The a11y label names the action for the current page.
-fn rail_gear_btn(key: &str, on_jobs: bool) -> El {
+/// Rail-header gear: opens the Jobs section of Settings (the management
+/// surface for this wot's jobs/table/create). Unlike the X it never closes
+/// the rail; pressing it again keeps Settings open on Jobs.
+fn rail_gear_btn(key: &str) -> El {
     el().key(key.to_string())
         .role("button")
-        .label(if on_jobs {
-            "Close routines".to_string()
-        } else {
-            "Open Jobs".to_string()
-        })
+        .label("Open Jobs in Settings".to_string())
         .size(32.0, 32.0)
         .center()
         .radius(16.0)
@@ -1048,11 +1155,7 @@ fn rail_gear_btn(key: &str, on_jobs: bool) -> El {
         .motion(motion::SNAP)
         .shrink()
         .on_press(|st: &mut State| {
-            if st.page == Page::Jobs {
-                st.jobs.rail_open = false;
-            } else {
-                st.page = Page::Jobs;
-            }
+            settings_page::open_at(st, settings_page::RailDest::Jobs);
         })
         .child(settings_gear(&format!("{key}-icon"), TEXT2))
 }
@@ -1975,7 +2078,7 @@ pub fn rail_panel(s: &State) -> El {
                         .truncate(),
                     ),
             )
-            .child(rail_gear_btn("jobs-rail-gear", s.page == Page::Jobs))
+            .child(rail_gear_btn("jobs-rail-gear"))
             .child(rail_close_btn("jobs-rail-close")),
     };
     let content = match level {
@@ -2021,9 +2124,12 @@ pub fn rail_panel(s: &State) -> El {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .on_press(|st: &mut State| {
-                    // Navigate to the Jobs page (create card is there);
-                    // the docked rail stays open beside it.
-                    st.page = Page::Jobs;
+                    // Open the create-job modal for the rail's wot
+                    // directly (Settings Jobs stays underneath so the
+                    // created routine's table is there after submit).
+                    let bot = owner_bot(st);
+                    open_create_for(st, bot);
+                    settings_page::open_at(st, settings_page::RailDest::Jobs);
                 })
                 .child(
                     row()
@@ -2058,7 +2164,7 @@ pub fn rail_panel(s: &State) -> El {
         .child(footer)
 }
 
-fn table_status_cell(s: &State, job: &JobRow) -> El {
+fn table_status_cell(s: &State, job: &JobRow, width: f32) -> El {
     let running = job_is_running(s, &job.id);
     let (word, dot): (&str, El) = if running {
         ("Running", status_dot("running"))
@@ -2073,7 +2179,7 @@ fn table_status_cell(s: &State, job: &JobRow) -> El {
     };
     row()
         .key(format!("jobs-row-status/{}", job.id))
-        .w(if s.jobs.rail_open { 80.0 } else { 88.0 })
+        .w(width)
         .shrink()
         .min_w(0.0)
         .gap(6.0)
@@ -2089,23 +2195,32 @@ fn table_status_cell(s: &State, job: &JobRow) -> El {
         )
 }
 
-/// Table column widths `(gap, status, kind, schedule, actions)`. The
-/// docked rail (300px in flow) and narrow windows squeeze the fixed
-/// columns so the growing Name column keeps a nonzero share: at a 900pt
-/// window the pane inside the table is ~559pt, and the wide set's fixed
-/// sum (644pt) starved Name to zero width.
-fn jobs_columns(s: &State, win_w: f32) -> (f32, f32, f32, f32, f32) {
-    if s.jobs.rail_open {
-        (8.0, 80.0, 68.0, 136.0, 200.0)
-    } else if win_w < 1100.0 {
-        (8.0, 76.0, 64.0, 124.0, 200.0)
+/// Table column widths `(gap, status, kind, schedule, actions)` for the
+/// Settings pane width `pane_w` (not the window width). A zero width hides
+/// that column; Name always grows in the remaining space. The Jobs page
+/// carries a 24pt gutter and the table 16pt, so usable width is
+/// `pane_w - 80`: at 900x600 the modal pane is ~390 (Name + Actions, hidden
+/// sides stay readable) and at 1280x800 ~770 (all columns, tight).
+fn jobs_columns(_s: &State, pane_w: f32) -> (f32, f32, f32, f32, f32) {
+    if pane_w < 520.0 {
+        // Minimal: Name + Actions only (e.g. 900px window modal pane ~390,
+        // or 1280px with the docked rail narrowing the modal).
+        (8.0, 0.0, 0.0, 0.0, 200.0)
+    } else if pane_w < 640.0 {
+        // Compact: Status + Name + Actions.
+        (8.0, 68.0, 0.0, 0.0, 200.0)
+    } else if pane_w < 860.0 {
+        // Medium (~770 at 1280x800): all columns with tight budgets.
+        (8.0, 76.0, 60.0, 112.0, 200.0)
     } else {
-        (12.0, 88.0, 76.0, 168.0, 232.0)
+        // Wide (large windows): all columns with room to breathe.
+        (12.0, 88.0, 76.0, 160.0, 220.0)
     }
 }
 
-fn jobs_table(s: &State, win_w: f32) -> El {
-    let (gap_w, status_w, kind_w, sched_w, actions_w) = jobs_columns(s, win_w);
+fn jobs_table(s: &State, pane_w: f32) -> El {
+    let (gap_w, status_w, kind_w, sched_w, actions_w) = jobs_columns(s, pane_w);
+    let page = page_bot(s);
     // F7: poll-cached filtered indices when fresh; otherwise the
     // same filter over references (indices only, never cloned rows)
     // for a view rendered before any poll.
@@ -2120,6 +2235,7 @@ fn jobs_table(s: &State, win_w: f32) -> El {
             .iter()
             .enumerate()
             .filter(|(_, j)| {
+                let bot_ok = j.bot == page;
                 let kind_ok = fk.is_none_or(|k| j.kind == k);
                 let enabled_ok = fe.is_none_or(|e| j.enabled == e);
                 let q_ok = q.is_empty()
@@ -2128,7 +2244,7 @@ fn jobs_table(s: &State, win_w: f32) -> El {
                     || j.script.to_lowercase().contains(&q)
                     || j.bot.to_lowercase().contains(&q)
                     || j.kind.to_lowercase().contains(&q);
-                kind_ok && enabled_ok && q_ok
+                bot_ok && kind_ok && enabled_ok && q_ok
             })
             .map(|(i, _)| i)
             .collect()
@@ -2145,77 +2261,84 @@ fn jobs_table(s: &State, win_w: f32) -> El {
         .radius(12.0)
         .fill(c(SURFACE))
         .border(1.0, c(BORDER2))
-        .px(16.0)
-        .child(
-            row()
-                .key("jobs-table-head")
-                .w_full()
-                .h(36.0)
-                .gap(gap_w)
-                .center_y()
+        .px(16.0);
+    let mut head = row()
+        .key("jobs-table-head")
+        .w_full()
+        .h(36.0)
+        .gap(gap_w)
+        .center_y();
+    if status_w > 0.0 {
+        head = head.child(
+            text("Status".to_string())
+                .key("jobs-th-status")
+                .w(status_w)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+                .font(body(13.0, 600.0))
+                .color(c(TEXT3)),
+        );
+    }
+    head = head.child(
+        text("Name".to_string())
+            .key("jobs-th-name")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate()
+            .font(body(13.0, 600.0))
+            .color(c(TEXT3)),
+    );
+    if kind_w > 0.0 {
+        head = head.child(
+            el().key("jobs-th-kind-slot")
+                .w(kind_w)
+                .shrink()
+                .min_w(0.0)
                 .child(
-                    text("Status".to_string())
-                        .key("jobs-th-status")
-                        .w(status_w)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate()
+                    text("Kind".to_string())
+                        .key("jobs-th-kind")
                         .font(body(13.0, 600.0))
-                        .color(c(TEXT3)),
-                )
-                .child(
-                    text("Name".to_string())
-                        .key("jobs-th-name")
-                        .grow(1.0)
+                        .color(c(TEXT3))
                         .shrink()
                         .min_w(0.0)
-                        .truncate()
-                        .font(body(13.0, 600.0))
-                        .color(c(TEXT3)),
-                )
-                .child(
-                    el().key("jobs-th-kind-slot")
-                        .w(kind_w)
-                        .shrink()
-                        .min_w(0.0)
-                        .child(
-                            text("Kind".to_string())
-                                .key("jobs-th-kind")
-                                .font(body(13.0, 600.0))
-                                .color(c(TEXT3))
-                                .shrink()
-                                .min_w(0.0)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    text("Schedule".to_string())
-                        .key("jobs-th-schedule")
-                        .w(sched_w)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(body(13.0, 600.0))
-                        .color(c(TEXT3)),
-                )
-                .child(
-                    row()
-                        .key("jobs-th-actions")
-                        .w(actions_w)
-                        .shrink()
-                        .min_w(0.0)
-                        .justify_end()
-                        .child(
-                            text("Actions".to_string())
-                                .key("jobs-th-actions-label")
-                                .font(body(13.0, 600.0))
-                                .color(c(TEXT3)),
-                        ),
+                        .truncate(),
                 ),
-        )
+        );
+    }
+    if sched_w > 0.0 {
+        head = head.child(
+            text("Schedule".to_string())
+                .key("jobs-th-schedule")
+                .w(sched_w)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+                .font(body(13.0, 600.0))
+                .color(c(TEXT3)),
+        );
+    }
+    head = head.child(
+        row()
+            .key("jobs-th-actions")
+            .w(actions_w)
+            .shrink()
+            .min_w(0.0)
+            .justify_end()
+            .child(
+                text("Actions".to_string())
+                    .key("jobs-th-actions-label")
+                    .font(body(13.0, 600.0))
+                    .color(c(TEXT3)),
+            ),
+    );
+    table = table
+        .child(head)
         .child(hairline_el("jobs-table-div-head", BORDER));
     if filtered_len == 0 {
-        if s.jobs.jobs.is_empty() {
+        let page_has_jobs = s.jobs.jobs.iter().any(|j| j.bot == page);
+        if !page_has_jobs {
             table = table.child(
                 row().key("jobs-table-empty").w_full().py(16.0).child(
                     text("No jobs yet. Click + Add job above to schedule one.".to_string())
@@ -2268,7 +2391,13 @@ fn jobs_table(s: &State, win_w: f32) -> El {
         // mounted window is built; the header stays a sibling above
         // the list and each row carries its top hairline. The row
         // height estimate covers the two-line name column + py-12.
-        let version = (s.jobs.filtered_gen, s.jobs.rail_open as u64);
+        // Pane width is part of the version: resizing swaps the
+        // responsive column set, invalidating cached row elements.
+        let version = (
+            s.jobs.filtered_gen,
+            s.jobs.rail_open as u64,
+            pane_w.to_bits() as u64,
+        );
         let rows = col()
             .key("jobs-table-rows")
             .w_full()
@@ -2295,7 +2424,7 @@ fn jobs_table(s: &State, win_w: f32) -> El {
                         if i > 0 {
                             wrap = wrap.child(hairline_el(&format!("jobs-table-div-{i}"), BORDER));
                         }
-                        wrap.child(job_table_row(s, job, i, win_w))
+                        wrap.child(job_table_row(s, job, i, pane_w))
                     }
                     None => el().key(format!("jobs-row-missing/{i}")).h(70.0),
                 },
@@ -2310,15 +2439,17 @@ fn jobs_table(s: &State, win_w: f32) -> El {
             table = table.child(hairline_el(&format!("jobs-table-div-{i}"), BORDER));
         }
         let job = &s.jobs.jobs[ji];
-        table = table.child(job_table_row(s, job, i, win_w));
+        table = table.child(job_table_row(s, job, i, pane_w));
     }
     table
 }
 
-fn job_table_row(s: &State, job: &JobRow, i: usize, win_w: f32) -> El {
-    let (gap_w, _, kind_w, sched_w, actions_w) = jobs_columns(s, win_w);
+fn job_table_row(s: &State, job: &JobRow, i: usize, pane_w: f32) -> El {
+    let (gap_w, status_w, kind_w, sched_w, actions_w) = jobs_columns(s, pane_w);
+    let owner = owner_bot(s);
     let armed = s.jobs.armed_delete.contains(&job.id);
     let jid_name = job.id.clone();
+    let job_bot = job.bot.clone();
     let jid_run = job.id.clone();
     let job_run = job.clone();
     let jid_toggle = job.id.clone();
@@ -2357,7 +2488,7 @@ fn job_table_row(s: &State, job: &JobRow, i: usize, win_w: f32) -> El {
         }
     };
     let row_label = format!("{} \u{2014} {}", job.name, nextlast_full);
-    let row_el = row()
+    let mut row_el = row()
         .key(format!("jobs-row/{}", job.id))
         .w_full()
         .gap(gap_w)
@@ -2366,61 +2497,72 @@ fn job_table_row(s: &State, job: &JobRow, i: usize, win_w: f32) -> El {
         .motion(motion::SNAP)
         .transition(enter_snap())
         .enter_in_instant()
-        .enter_delay(((i.min(8)) as f32) * 0.04)
-        .child(table_status_cell(s, job))
-        .child(
-            el().key(format!("jobs-row-name/{}", job.id))
-                .role("button")
-                .label(row_label)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .center_y()
-                .radius(8.0)
-                .hover_fill(c(SURFACE2))
-                .press_scale(0.97)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .on_press(move |st: &mut State| {
-                    st.jobs.selected_job = Some(jid_name.clone());
-                    st.jobs.selected_run = None;
-                    st.jobs.rail_level = 2;
-                    st.jobs.rail_open = true;
-                    if !st.connected && !st.jobs.seeded {
-                        seed_demo(&mut st.jobs);
-                    }
-                })
-                .child(
-                    col()
-                        .key(format!("jobs-row-name-col/{}", job.id))
-                        .w_full()
-                        .gap(2.0)
-                        .child(
-                            text(job.name.clone())
-                                .key(format!("jobs-row-name-text/{}", job.id))
-                                .font(body(14.5, 600.0))
-                                .color(c(TEXT))
-                                .w_full()
-                                .truncate(),
-                        )
-                        .child(
-                            text(nextlast)
-                                .key(format!("jobs-row-nextlast/{}", job.id))
-                                .font(body(12.5, 400.0).mono())
-                                .color(c(TEXT3))
-                                .w_full()
-                                .truncate(),
-                        ),
-                ),
-        )
-        .child(
+        .enter_delay(((i.min(8)) as f32) * 0.04);
+    if status_w > 0.0 {
+        row_el = row_el.child(table_status_cell(s, job, status_w));
+    }
+    row_el = row_el.child(
+        el().key(format!("jobs-row-name/{}", job.id))
+            .role("button")
+            .label(row_label)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .center_y()
+            .radius(8.0)
+            .hover_fill(c(SURFACE2))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .on_press(move |st: &mut State| {
+                // The docked drill belongs to the displayed wot only; a
+                // row for another wot shown via the Jobs bot-chip filter
+                // must not mount a stale empty L2 for the rail's owner.
+                if job_bot != owner {
+                    return;
+                }
+                st.jobs.selected_job = Some(jid_name.clone());
+                st.jobs.selected_run = None;
+                st.jobs.rail_level = 2;
+                st.jobs.rail_open = true;
+                if !st.connected && !st.jobs.seeded {
+                    seed_demo(&mut st.jobs);
+                }
+            })
+            .child(
+                col()
+                    .key(format!("jobs-row-name-col/{}", job.id))
+                    .w_full()
+                    .gap(2.0)
+                    .child(
+                        text(job.name.clone())
+                            .key(format!("jobs-row-name-text/{}", job.id))
+                            .font(body(14.5, 600.0))
+                            .color(c(TEXT))
+                            .w_full()
+                            .truncate(),
+                    )
+                    .child(
+                        text(nextlast)
+                            .key(format!("jobs-row-nextlast/{}", job.id))
+                            .font(body(12.5, 400.0).mono())
+                            .color(c(TEXT3))
+                            .w_full()
+                            .truncate(),
+                    ),
+            ),
+    );
+    if kind_w > 0.0 {
+        row_el = row_el.child(
             el().key(format!("jobs-row-kind-slot/{}", job.id))
                 .w(kind_w)
                 .shrink()
                 .min_w(0.0)
                 .child(kind_pill(&job.kind, format!("jobs-row-kind/{}", job.id))),
-        )
-        .child(
+        );
+    }
+    if sched_w > 0.0 {
+        row_el = row_el.child(
             col()
                 .key(format!("jobs-row-schedule/{}", job.id))
                 .w(sched_w)
@@ -2443,42 +2585,69 @@ fn job_table_row(s: &State, job: &JobRow, i: usize, win_w: f32) -> El {
                         .w_full()
                         .truncate(),
                 ),
-        )
-        .child(
-            row()
-                .key(format!("jobs-row-actions/{}", job.id))
-                .w(actions_w)
-                .shrink()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .justify_end()
-                .child(mini_pill(
-                    &format!("jobs-row-run/{}", job.id),
-                    "Run",
-                    false,
-                    move |st: &mut State| run_job_now(st, &job_run),
-                ))
-                .child(mini_pill(
-                    &format!("jobs-row-toggle/{}", job.id),
-                    if enabled_now { "Pause" } else { "Resume" },
-                    false,
-                    move |st: &mut State| set_job_enabled(st, &jid_toggle, !enabled_now),
-                ))
-                .child(mini_pill(
-                    &format!("jobs-row-delete/{}", job.id),
-                    if armed { "Confirm?" } else { "Delete" },
-                    false,
-                    move |st: &mut State| delete_job_armed(st, &jid_del),
-                )),
         );
+    }
+    row_el = row_el.child(
+        row()
+            .key(format!("jobs-row-actions/{}", job.id))
+            .w(actions_w)
+            .shrink()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .justify_end()
+            .child(mini_pill(
+                &format!("jobs-row-run/{}", job.id),
+                "Run",
+                false,
+                move |st: &mut State| run_job_now(st, &job_run),
+            ))
+            .child(mini_pill(
+                &format!("jobs-row-toggle/{}", job.id),
+                if enabled_now { "Pause" } else { "Resume" },
+                false,
+                move |st: &mut State| set_job_enabled(st, &jid_toggle, !enabled_now),
+            ))
+            .child(mini_pill(
+                &format!("jobs-row-delete/{}", job.id),
+                if armed { "Confirm?" } else { "Delete" },
+                false,
+                move |st: &mut State| delete_job_armed(st, &jid_del),
+            )),
+    );
     let _ = jid_run;
     row_el
 }
 
+/// Discard the create-job draft and its inline validation/status.
+fn reset_create_form(s: &mut State) {
+    s.jobs.status.clear();
+    s.jobs.form_kind = "agent".to_string();
+    s.jobs.form_name.clear();
+    s.jobs.form_cron.clear();
+    s.jobs.form_body.clear();
+    s.jobs.form_secrets.clear();
+}
+
+/// Open a clean create-job card for `bot` (page bot or rail wot).
+fn open_create_for(s: &mut State, bot: String) {
+    reset_create_form(s);
+    s.jobs.create_bot = bot;
+    s.jobs.show_create = true;
+}
+
+/// Close the create-job form modal (shared by Cancel, the top-right X,
+/// Escape and backdrop dismissal): discards the draft so reopening starts
+/// clean.
+fn close_create(s: &mut State) {
+    s.jobs.show_create = false;
+    s.jobs.create_bot.clear();
+    reset_create_form(s);
+}
+
 pub fn modal_view(s: &State) -> El {
     let j = &s.jobs;
-    let bot = owner_bot(s);
+    let bot = create_owner_bot(s);
     let is_script = j.form_kind == "script";
     let body_label = if is_script { "Script" } else { "Task" };
     let body_placeholder = if is_script {
@@ -2499,11 +2668,13 @@ pub fn modal_view(s: &State) -> El {
         .motion(motion::MORPH)
         .transition(enter_card())
         .enter_in_instant()
+        .modal(true, close_create)
         .child(
             row()
                 .key("job-create-head")
                 .w_full()
                 .center_y()
+                .gap(8.0)
                 .child(
                     text("Create job".to_string())
                         .key("job-create-title")
@@ -2516,11 +2687,30 @@ pub fn modal_view(s: &State) -> El {
                     "job-create-cancel".to_string(),
                     "Cancel".to_string(),
                     false,
-                    |st: &mut State| {
-                        st.jobs.show_create = false;
-                        st.jobs.status.clear();
-                    },
-                )),
+                    |st: &mut State| close_create(st),
+                ))
+                .child(
+                    el().key("job-create-close")
+                        .role("button")
+                        .label("Close".to_string())
+                        .size(30.0, 30.0)
+                        .center()
+                        .radius(15.0)
+                        .fill(c("#1a1a1a"))
+                        .border(1.0, c(BORDER3))
+                        .hover_fill(c("#2a2a2a"))
+                        .press_scale(0.96)
+                        .token_press_motion(motion::INSTANT, motion::SNAP)
+                        .motion(motion::SNAP)
+                        .on_press(|st: &mut State| close_create(st))
+                        .shrink()
+                        .child(icons::icon(
+                            "job-create-close-icon",
+                            icons::Icon::X,
+                            14.0,
+                            c(TEXT2),
+                        )),
+                ),
         )
         .child(
             text(format!("for @{bot}"))
@@ -2547,6 +2737,7 @@ pub fn modal_view(s: &State) -> El {
                             !is_script,
                             |st: &mut State| {
                                 st.jobs.form_kind = "agent".to_string();
+                                st.jobs.status.clear();
                             },
                         ))
                         .child(mini_pill(
@@ -2555,6 +2746,7 @@ pub fn modal_view(s: &State) -> El {
                             is_script,
                             |st: &mut State| {
                                 st.jobs.form_kind = "script".to_string();
+                                st.jobs.status.clear();
                             },
                         )),
                 ),
@@ -2573,6 +2765,7 @@ pub fn modal_view(s: &State) -> El {
                         .color(c(TEXT))
                         .align_y(Align::Center)
                         .on_edit(|st: &mut State| &mut st.jobs.form_name)
+                        .on_input_change(|st: &mut State, _tx: &mut Tx| st.jobs.status.clear())
                         .mt(6.0)
                         .w_full()
                         .h(40.0)
@@ -2600,6 +2793,7 @@ pub fn modal_view(s: &State) -> El {
                         .color(c(TEXT))
                         .align_y(Align::Center)
                         .on_edit(|st: &mut State| &mut st.jobs.form_cron)
+                        .on_input_change(|st: &mut State, _tx: &mut Tx| st.jobs.status.clear())
                         .mt(6.0)
                         .w_full()
                         .h(40.0)
@@ -2624,6 +2818,7 @@ pub fn modal_view(s: &State) -> El {
                         .color(c(TEXT))
                         .align_y(Align::Center)
                         .on_edit(|st: &mut State| &mut st.jobs.form_body)
+                        .on_input_change(|st: &mut State, _tx: &mut Tx| st.jobs.status.clear())
                         .mt(6.0)
                         .w_full()
                         .h(90.0)
@@ -2654,6 +2849,7 @@ pub fn modal_view(s: &State) -> El {
                         .color(c(TEXT))
                         .align_y(Align::Center)
                         .on_edit(|st: &mut State| &mut st.jobs.form_secrets)
+                        .on_input_change(|st: &mut State, _tx: &mut Tx| st.jobs.status.clear())
                         .mt(6.0)
                         .w_full()
                         .h(40.0)
@@ -2693,8 +2889,49 @@ pub fn modal_view(s: &State) -> El {
     )
 }
 
-pub fn view(s: &State, win_w: f32) -> El {
+fn jobs_bot_chips(s: &State, active: &str) -> El {
+    let mut r = row()
+        .key("jobs-bots")
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .center_y();
+    for b in &s.bots {
+        let id = b.id.clone();
+        r = r.child(mini_pill(
+            &format!("jobs-bot/{}", b.id),
+            &prettify(&b.id),
+            active == b.id,
+            move |st: &mut State| select_page_bot(st, &id),
+        ));
+    }
+    if s.bots.is_empty() && !active.is_empty() {
+        r = r.child(mini_pill(
+            "jobs-bot/current",
+            &prettify(active),
+            true,
+            |_st: &mut State| {},
+        ));
+    }
+    r
+}
+
+/// Switch the Jobs page bot-chip override; refresh that bot (plus the
+/// rail's displayed wot). Never touches the docked rail's drill/purpose.
+fn select_page_bot(s: &mut State, id: &str) {
+    if page_bot(s) == id {
+        return;
+    }
+    s.jobs.loaded_bot = id.to_string();
+    s.jobs.query.clear();
+    s.jobs.query.focused = false;
+    s.jobs.create_bot.clear();
+    refresh_with_bots(s, &[id.to_string()]);
+}
+
+pub fn view(s: &State, pane_w: f32) -> El {
     let j = &s.jobs;
+    let bot = page_bot(s);
 
     let mut page = col()
         .key("jobs-page")
@@ -2702,24 +2939,25 @@ pub fn view(s: &State, win_w: f32) -> El {
         .px(24.0)
         .pt(16.0)
         .pb(24.0)
-        .gap(14.0)
-        .child(
-            text(
-                "Scheduled jobs and the runs they produce. Agent jobs hand each run to a \
-                 sub-agent;\nscript jobs run shell commands with no AI. Results are recorded \
-                 here, not sent to the wot (newest runs first, up to 30)."
-                    .to_string(),
-            )
-            .key("jobs-intro")
-            .font(body(12.5, 400.0))
-            .color(c(TEXT3))
-            .w_full()
-            .wrap()
-            .shrink()
-            .min_w(0.0),
-        );
+        .gap(14.0);
+    page = page.child(jobs_bot_chips(s, &bot));
+    page = page.child(
+        text(
+            "Scheduled jobs and the runs they produce. Agent jobs hand each run to a \
+             sub-agent;\nscript jobs run shell commands with no AI. Results are recorded \
+             here, not sent to the wot (newest runs first, up to 30)."
+                .to_string(),
+        )
+        .key("jobs-intro")
+        .font(body(12.5, 400.0))
+        .color(c(TEXT3))
+        .w_full()
+        .wrap()
+        .shrink()
+        .min_w(0.0),
+    );
 
-    // ---- toolbar: live search + rail toggle (V3)
+    // ---- toolbar: live search + Add job
     let search_field = text_input(&j.query, body(13.5, 400.0))
         .key("jobs-search")
         .label("Search jobs")
@@ -2744,17 +2982,16 @@ pub fn view(s: &State, win_w: f32) -> El {
             .center_y()
             .child(search_field)
             .child(pill_button(
-                "jobs-rail-toggle-btn".to_string(),
-                "Routines".to_string(),
-                j.rail_open,
-                |st: &mut State| toggle_rail(st),
-            ))
-            .child(pill_button(
                 "jobs-open-add".to_string(),
-                if j.show_create { "Close" } else { "+ Add job" }.to_string(),
+                (if j.show_create { "Close" } else { "+ Add job" }).to_string(),
                 !j.show_create,
                 |st: &mut State| {
-                    st.jobs.show_create = !st.jobs.show_create;
+                    if st.jobs.show_create {
+                        close_create(st);
+                    } else {
+                        let bot = page_bot(st);
+                        open_create_for(st, bot);
+                    }
                 },
             )),
     );
@@ -2834,7 +3071,7 @@ pub fn view(s: &State, win_w: f32) -> El {
     );
 
     // ---- jobs table (management surface; runs live in the rail drill)
-    page.child(jobs_table(s, win_w))
+    page.child(jobs_table(s, pane_w))
 }
 
 #[cfg(test)]
@@ -3047,6 +3284,14 @@ mod tests {
         ));
     }
 
+    /// Render only the Jobs page at the full 900px width for the
+    /// page-internal narrow-layout test (the Settings modal shell has its
+    /// own 200px rail plus the sidebar; shell integration has runtime
+    /// tests in main.rs).
+    fn jobs_table_view_900(s: &crate::State, _cx: &mut rune::Cx<crate::State>) -> El {
+        view(s, 900.0)
+    }
+
     #[test]
     fn jobs_table_name_column_visible_at_900() {
         // UI-wave-B item 2: at 900x600 the fixed columns sum past the
@@ -3054,14 +3299,16 @@ mod tests {
         // set keeps Name + header + first cell inside the table, and
         // the intro wraps inside its box.
         let mut s = crate::demo_state();
-        s.page = Page::Jobs;
-        s.last_page = Page::Jobs;
+        s.settings_open = true;
+        s.last_settings_open = true;
+        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Jobs);
         let bot = s.display_bot();
-        s.last_page_bot = bot.clone();
+        s.last_display_bot = bot.clone();
+        s.last_settings_rail = Some(crate::settings_page::RailDest::Jobs);
         seed_demo(&mut s.jobs);
         let mut r = rune::Runtime::new(
             s,
-            crate::view,
+            jobs_table_view_900,
             (900.0, 600.0),
             rune::Env {
                 system_dark: true,
@@ -3146,10 +3393,12 @@ mod tests {
         // window (not 2000 elements), the poll cache holds every
         // filtered index, and the running set is queryable.
         let mut s = crate::demo_state();
-        s.page = Page::Jobs;
-        s.last_page = Page::Jobs;
+        s.settings_open = true;
+        s.last_settings_open = true;
+        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Jobs);
         let bot = s.display_bot();
-        s.last_page_bot = bot.clone();
+        s.last_display_bot = bot.clone();
+        s.last_settings_rail = Some(crate::settings_page::RailDest::Jobs);
         s.jobs.seeded = true;
         s.jobs.jobs = (0..2000)
             .map(|i| JobRow {
@@ -3231,6 +3480,522 @@ mod tests {
         assert_eq!(
             r.state.jobs.filtered_gen, g,
             "unchanged Jobs polls skip the cache recompute"
+        );
+    }
+
+    fn jobs_runtime_at(s: crate::State, w: f32, h: f32) -> rune::Runtime<crate::State> {
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (w, h),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        r
+    }
+
+    fn jobs_press(r: &mut rune::Runtime<crate::State>, key: &str) {
+        let (x, y) = r.find(key).unwrap_or_else(|| panic!("press {key} present"));
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    fn jobs_settle(r: &mut rune::Runtime<crate::State>) {
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    fn jobs_type_text(r: &mut rune::Runtime<crate::State>, text: &str) {
+        for ch in text.chars() {
+            r.key(rune::KeyEvent {
+                key: rune::Key::Text(ch.to_string()),
+                mods: rune::Mods::default(),
+            });
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    fn jobs_text_of(r: &rune::Runtime<crate::State>, key: &str) -> Option<String> {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .and_then(|e| e.text)
+    }
+
+    fn jobs_rect_of(r: &rune::Runtime<crate::State>, key: &str) -> Option<[f32; 4]> {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.rect)
+    }
+
+    /// Jobs page bot-chip inside Settings > Jobs: table + search + create
+    /// modal follow the selected wot; the docked Chat rail stays on the
+    /// display bot. Also covers on_open resetting the chip override.
+    #[test]
+    fn jobs_page_bot_switcher_scopes_page_and_keeps_rail_on_display_bot() {
+        let mut s = crate::demo_state();
+        seed_demo(&mut s.jobs);
+        s.jobs.jobs.push(JobRow {
+            id: "d1".into(),
+            bot: "data-bot".into(),
+            name: "Weekly numbers".into(),
+            kind: "agent".into(),
+            cron: "0 7 * * *".into(),
+            task: "Refresh the weekly numbers".into(),
+            script: String::new(),
+            secrets: Vec::new(),
+            enabled: true,
+            next_run_ms: Some(1_700_086_400_000),
+            last_status: Some("succeeded".into()),
+            last_run_ms: Some(1_699_913_600_000),
+            last_summary: Some("Numbers refreshed".into()),
+        });
+        s.jobs.jobs_gen = s.jobs.jobs_gen.wrapping_add(1);
+        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Jobs);
+        show_rail_scene(&mut s, 1, None, None);
+        let mut r = jobs_runtime_at(s, 1280.0, 800.0);
+        assert!(r.find("jobs-page").is_some(), "Jobs settings page mounted");
+        assert!(r.find("jobs-bots").is_some(), "bot chips row rendered");
+        assert!(r.find("jobs-bot/launch-bot").is_some());
+        assert!(r.find("jobs-bot/data-bot").is_some());
+        assert_eq!(
+            r.state.jobs.loaded_bot, "launch-bot",
+            "on_open selects the displayed wot"
+        );
+        assert!(
+            r.state
+                .jobs
+                .filtered_idx
+                .iter()
+                .all(|&i| r.state.jobs.jobs[i].bot == "launch-bot"),
+            "initial page table is scoped to the displayed wot"
+        );
+        assert!(r.find("jobs-row/j1").is_some(), "launch-bot row rendered");
+        assert!(
+            r.find("jobs-row/d1").is_none(),
+            "other wot job filtered out"
+        );
+        assert!(
+            r.find("jobs-rail-job/j1").is_some(),
+            "rail shows display wot job"
+        );
+        assert!(r.find("jobs-rail-job/d1").is_none());
+        assert_eq!(
+            jobs_text_of(&r, "jobs-rail-preview-name").as_deref(),
+            Some("Daily briefing"),
+            "rail preview stays on the display bot"
+        );
+        // Switch the Jobs page to data-bot via its chip.
+        jobs_press(&mut r, "jobs-bot/data-bot");
+        assert_eq!(r.state.jobs.loaded_bot, "data-bot");
+        assert_eq!(r.state.jobs.filtered_idx.len(), 1);
+        assert_eq!(
+            r.state.jobs.jobs[r.state.jobs.filtered_idx[0]].bot,
+            "data-bot"
+        );
+        assert!(r.find("jobs-row/d1").is_some(), "data-bot row rendered");
+        assert!(
+            r.find("jobs-row/j1").is_none(),
+            "launch-bot row gone from table"
+        );
+        // Search is scoped to the selected bot: a launch-bot-only query
+        // finds nothing in data-bot's jobs.
+        r.update(|st, _| st.jobs.query = TextEdit::new("Daily briefing"));
+        jobs_settle(&mut r);
+        assert!(r.state.jobs.filtered_idx.is_empty());
+        assert!(r.find("jobs-row/d1").is_none());
+        r.update(|st, _| st.jobs.query.clear());
+        jobs_settle(&mut r);
+        assert!(r.find("jobs-row/d1").is_some());
+        // Rail still shows the display bot's data, untouched by the chip.
+        assert!(
+            r.find("jobs-rail-job/j1").is_some(),
+            "rail keeps display wot"
+        );
+        assert!(
+            r.find("jobs-rail-job/d1").is_none(),
+            "rail never shows page wot"
+        );
+        assert_eq!(
+            jobs_text_of(&r, "jobs-rail-preview-name").as_deref(),
+            Some("Daily briefing")
+        );
+        // Create modal follows the selected page bot.
+        jobs_press(&mut r, "jobs-open-add");
+        assert!(r.find("job-create-card").is_some());
+        assert_eq!(r.state.jobs.create_bot, "data-bot");
+        assert_eq!(
+            jobs_text_of(&r, "job-create-owner").as_deref(),
+            Some("for @data-bot")
+        );
+        r.update(|st, _| {
+            st.jobs.form_name = TextEdit::new("Data check");
+            st.jobs.form_cron = TextEdit::new("0 6 * * *");
+            st.jobs.form_body = TextEdit::new("check numbers");
+        });
+        jobs_settle(&mut r);
+        jobs_press(&mut r, "job-create-btn");
+        assert!(r.find("job-create-card").is_none(), "submit closes modal");
+        let created = r
+            .state
+            .jobs
+            .jobs
+            .iter()
+            .find(|j| j.name == "Data check")
+            .expect("offline create added row");
+        assert_eq!(created.bot, "data-bot", "created for the selected page wot");
+        // Create-from-rail still targets the rail's display wot (close
+        // Settings first so the docked rail is directly pressable).
+        jobs_press(&mut r, "settings-close");
+        assert!(!r.state.settings_open);
+        jobs_press(&mut r, "jobs-rail-new");
+        assert!(r.find("job-create-card").is_some());
+        assert_eq!(r.state.jobs.create_bot, "launch-bot");
+        assert_eq!(
+            jobs_text_of(&r, "job-create-owner").as_deref(),
+            Some("for @launch-bot")
+        );
+    }
+
+    #[test]
+    fn jobs_on_open_resets_page_bot_to_display_bot() {
+        let mut s = crate::demo_state();
+        s.jobs.loaded_bot = "data-bot".into();
+        on_open(&mut s);
+        assert_eq!(s.jobs.loaded_bot, s.display_bot());
+    }
+
+    /// Issue 8: docked rail footer + New routine opens the create-job modal
+    /// directly (no dead-end Settings navigation only).
+    #[test]
+    fn jobs_rail_new_opens_create_card() {
+        let s = crate::demo_state();
+        let mut r = jobs_runtime_at(s, 1280.0, 800.0);
+        jobs_press(&mut r, "jobs-rail-toggle");
+        assert!(r.state.jobs.rail_open, "rail opened");
+        r.state.jobs.status = "stale validation".into();
+        jobs_press(&mut r, "jobs-rail-new");
+        assert!(r.state.jobs.show_create, "rail new opens create modal");
+        assert!(r.find("job-create-card").is_some(), "create card mounted");
+        assert_eq!(r.state.jobs.status, "", "stale status cleared");
+        assert_eq!(r.state.jobs.create_bot, "launch-bot");
+        assert_eq!(
+            jobs_text_of(&r, "job-create-owner").as_deref(),
+            Some("for @launch-bot")
+        );
+    }
+
+    /// Issue 19: closing the rail via X or the Chat header toggle resets
+    /// the drill so reopening starts at L1.
+    #[test]
+    fn rail_close_resets_drill_and_reopen_lands_at_l1() {
+        let mut s = crate::demo_state();
+        show_rail_scene(&mut s, 3, Some("j1"), Some("r3"));
+        let mut r = jobs_runtime_at(s, 1280.0, 800.0);
+        assert_eq!(r.state.jobs.rail_level, 3);
+        assert!(r.find("jobs-rail-l3").is_some());
+        jobs_press(&mut r, "jobs-rail-close-l3");
+        assert!(!r.state.jobs.rail_open, "X closes the rail");
+        assert_eq!(r.state.jobs.rail_level, 1, "X reset drill to L1");
+        assert_eq!(r.state.jobs.selected_job, None);
+        assert_eq!(r.state.jobs.selected_run, None);
+        jobs_press(&mut r, "jobs-rail-toggle");
+        assert!(r.state.jobs.rail_open, "header toggle reopens");
+        assert_eq!(r.state.jobs.rail_level, 1, "reopen lands at L1");
+        assert!(r.find("jobs-rail-l1").is_some());
+        assert!(r.find("jobs-rail-l3").is_none());
+        // Drill back to L3, then close via the Chat header toggle.
+        jobs_press(&mut r, "jobs-rail-job/j1");
+        jobs_press(&mut r, "jobs-rail-run/r3");
+        assert_eq!(r.state.jobs.rail_level, 3);
+        jobs_press(&mut r, "jobs-rail-toggle");
+        assert!(!r.state.jobs.rail_open, "header toggle closes the rail");
+        assert_eq!(r.state.jobs.rail_level, 1, "header close resets drill");
+        assert_eq!(r.state.jobs.selected_job, None);
+        assert_eq!(r.state.jobs.selected_run, None);
+        jobs_press(&mut r, "jobs-rail-toggle");
+        assert_eq!(r.state.jobs.rail_level, 1);
+        assert!(r.find("jobs-rail-l1").is_some(), "reopened at L1");
+    }
+
+    /// Issue 17: Cancel/X/Esc/backdrop discard the create draft and editing
+    /// fields or kind clears the inline validation status.
+    #[test]
+    fn jobs_create_close_discards_draft_and_edit_clears_status() {
+        let mut s = crate::demo_state();
+        seed_demo(&mut s.jobs);
+        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Jobs);
+        let mut r = jobs_runtime_at(s, 1280.0, 800.0);
+        jobs_press(&mut r, "jobs-open-add");
+        jobs_settle(&mut r);
+        assert!(r.find("job-create-card").is_some());
+        // Empty submit reports inside the modal.
+        jobs_press(&mut r, "job-create-btn");
+        jobs_settle(&mut r);
+        assert!(r.find("job-create-card").is_some());
+        assert_eq!(r.state.jobs.status, "Give the job a name.");
+        assert!(r.find("job-create-status").is_some());
+        // Typing a name clears the status.
+        jobs_press(&mut r, "job-name-input");
+        r.update(|st, _| st.jobs.form_name.focused = true);
+        r.frame(1.0 / 60.0);
+        jobs_type_text(&mut r, "Nightly");
+        assert_eq!(r.state.jobs.form_name.text, "Nightly");
+        assert_eq!(r.state.jobs.status, "");
+        assert!(r.find("job-create-status").is_none());
+        // Missing cron errors again; switching kind clears it.
+        jobs_press(&mut r, "job-create-btn");
+        assert!(r.state.jobs.status.contains("schedule"));
+        jobs_press(&mut r, "job-kind-script");
+        assert_eq!(r.state.jobs.form_kind, "script");
+        assert_eq!(r.state.jobs.status, "");
+        assert!(r.find("job-create-status").is_none());
+        // Fill fields then Cancel: everything discarded.
+        r.update(|st, _| {
+            st.jobs.form_cron = TextEdit::new("0 9 * * *");
+            st.jobs.form_body = TextEdit::new("echo hi");
+            st.jobs.form_secrets = TextEdit::new("TOKEN");
+        });
+        jobs_settle(&mut r);
+        jobs_press(&mut r, "job-create-cancel");
+        assert!(!r.state.jobs.show_create);
+        assert!(r.state.jobs.status.is_empty());
+        assert_eq!(r.state.jobs.form_kind, "agent");
+        assert!(r.state.jobs.form_name.text.is_empty());
+        assert!(r.state.jobs.form_cron.text.is_empty());
+        assert!(r.state.jobs.form_body.text.is_empty());
+        assert!(r.state.jobs.form_secrets.text.is_empty());
+        assert!(r.state.jobs.create_bot.is_empty());
+        // Reopening starts clean.
+        jobs_press(&mut r, "jobs-open-add");
+        jobs_settle(&mut r);
+        assert!(r.find("job-create-card").is_some());
+        assert_eq!(r.state.jobs.form_kind, "agent");
+        assert!(r.state.jobs.form_name.text.is_empty());
+        assert!(r.state.jobs.form_cron.text.is_empty());
+        assert!(r.state.jobs.form_body.text.is_empty());
+        assert!(r.state.jobs.form_secrets.text.is_empty());
+        assert!(r.state.jobs.status.is_empty());
+        // Escape also discards a draft.
+        r.update(|st, _| {
+            st.jobs.form_name = TextEdit::new("Draft");
+            st.jobs.form_cron = TextEdit::new("0 1 * * *");
+            st.jobs.form_body = TextEdit::new("task");
+        });
+        jobs_settle(&mut r);
+        r.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+        jobs_settle(&mut r);
+        assert!(!r.state.jobs.show_create, "Escape closes the modal");
+        assert!(
+            r.state.jobs.form_name.text.is_empty(),
+            "Escape discards draft"
+        );
+        assert!(r.state.jobs.form_cron.text.is_empty());
+        // X close discards too.
+        jobs_press(&mut r, "jobs-open-add");
+        r.update(|st, _| {
+            st.jobs.form_name = TextEdit::new("Draft 2");
+            st.jobs.form_body = TextEdit::new("task");
+        });
+        jobs_settle(&mut r);
+        jobs_press(&mut r, "job-create-close");
+        assert!(!r.state.jobs.show_create, "X closes the modal");
+        assert!(r.state.jobs.form_name.text.is_empty(), "X discards draft");
+        // Backdrop click discards too.
+        jobs_press(&mut r, "jobs-open-add");
+        r.update(|st, _| {
+            st.jobs.form_name = TextEdit::new("Draft 3");
+            st.jobs.form_body = TextEdit::new("task");
+        });
+        jobs_settle(&mut r);
+        r.pointer_down(4.0, 4.0);
+        r.pointer_up(4.0, 4.0);
+        jobs_settle(&mut r);
+        assert!(!r.state.jobs.show_create, "backdrop closes the modal");
+        assert!(
+            r.state.jobs.form_name.text.is_empty(),
+            "backdrop discards draft"
+        );
+    }
+
+    #[test]
+    fn jobs_columns_fit_at_modal_pane_widths() {
+        let s = crate::demo_state();
+        for pane_w in [390.0_f32, 469.0, 640.0, 770.0, 919.0] {
+            let (gap, status, kind, sched, actions) = jobs_columns(&s, pane_w);
+            let mut fixed = actions;
+            let mut gaps = 1.0;
+            for w in [status, kind, sched] {
+                if w > 0.0 {
+                    fixed += w;
+                    gaps += 1.0;
+                }
+            }
+            let name_w = (pane_w - 80.0) - fixed - gaps * gap;
+            assert!(
+                name_w >= 40.0,
+                "pane {pane_w}: Name has real width {name_w} (cols {status}/{kind}/{sched}/{actions})"
+            );
+        }
+        let (_, status, kind, sched, actions) = jobs_columns(&s, 390.0);
+        assert_eq!(
+            (status, kind, sched),
+            (0.0, 0.0, 0.0),
+            "compact drops sides"
+        );
+        assert!(
+            actions >= 190.0,
+            "actions keep room for three pills: {actions}"
+        );
+        let (_, status, kind, sched, _) = jobs_columns(&s, 770.0);
+        assert!(
+            status > 0.0 && kind > 0.0 && sched > 0.0,
+            "1280 modal pane keeps all columns"
+        );
+    }
+
+    /// Issue 11: at the 900x600 minimum window the Settings > Jobs table
+    /// still shows Name + Actions and nothing overflows the window.
+    #[test]
+    fn jobs_table_fits_settings_modal_at_900x600() {
+        let mut s = crate::demo_state();
+        seed_demo(&mut s.jobs);
+        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Jobs);
+        let r = jobs_runtime_at(s, 900.0, 600.0);
+        assert!(r.find("jobs-page").is_some(), "Jobs settings pane mounted");
+        assert!(r.find("jobs-bots").is_some(), "bot chips row present");
+        let inside_window = |rect: [f32; 4], label: &str| {
+            assert!(
+                rect[0] >= -1.0
+                    && rect[1] >= -1.0
+                    && rect[0] + rect[2] <= 901.0
+                    && rect[1] + rect[3] <= 601.0,
+                "{label} inside 900x600 window: {rect:?}"
+            );
+        };
+        let card = jobs_rect_of(&r, "settings-modal-card").expect("modal card");
+        inside_window(card, "settings modal card");
+        // Toolbar at the 900x600 modal pane: search + Add job fit without
+        // the removed in-page Routines pill.
+        assert!(
+            r.find("jobs-rail-toggle-btn").is_none(),
+            "Jobs toolbar has no rail toggle"
+        );
+        let toolbar = jobs_rect_of(&r, "jobs-toolbar").expect("jobs toolbar");
+        assert!(
+            toolbar[0] >= 0.0 && toolbar[0] + toolbar[2] <= 901.0,
+            "toolbar inside window: {toolbar:?}"
+        );
+        let search = jobs_rect_of(&r, "jobs-search").expect("jobs search");
+        assert!(search[2] >= 80.0, "search keeps usable width: {search:?}");
+        inside_window(search, "jobs search");
+        let add = jobs_rect_of(&r, "jobs-open-add").expect("Add job pill");
+        assert!(add[2] >= 60.0, "Add job pill visible: {add:?}");
+        inside_window(add, "Add job pill");
+        let table = jobs_rect_of(&r, "jobs-table").expect("jobs table");
+        assert!(
+            table[0] >= 0.0 && table[0] + table[2] <= 901.0,
+            "table width inside window: {table:?}"
+        );
+        let name_th = jobs_rect_of(&r, "jobs-th-name").expect("Name header");
+        assert!(
+            name_th[2] >= 24.0,
+            "Name header has real width at 900: {name_th:?}"
+        );
+        inside_window(name_th, "Name header");
+        let actions_th = jobs_rect_of(&r, "jobs-th-actions").expect("Actions header");
+        assert!(
+            actions_th[2] >= 24.0,
+            "Actions header visible: {actions_th:?}"
+        );
+        inside_window(actions_th, "Actions header");
+        let name_cell = jobs_rect_of(&r, "jobs-row-name-text/j1").expect("first row name cell");
+        assert!(
+            name_cell[2] >= 24.0,
+            "first row Name cell real width: {name_cell:?}"
+        );
+        inside_window(name_cell, "first row Name cell");
+        for key in [
+            "jobs-row/j1",
+            "jobs-row-actions/j1",
+            "jobs-row-run/j1",
+            "jobs-row-toggle/j1",
+            "jobs-row-delete/j1",
+        ] {
+            let rect = jobs_rect_of(&r, key).unwrap_or_else(|| panic!("{key} mounted"));
+            inside_window(rect, key);
+        }
+        // Nothing on the Jobs page paints past the window's horizontal edges.
+        for e in r.elements() {
+            if e.exiting
+                || !e
+                    .key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("jobs-") || k.starts_with("job-"))
+            {
+                continue;
+            }
+            assert!(
+                e.rect[0] >= -1.0 && e.rect[0] + e.rect[2] <= 901.0,
+                "element past horizontal window edge: key={:?} rect={:?}",
+                e.key,
+                e.rect
+            );
+        }
+    }
+
+    /// Multi-bot replies merge by requested bot so fetching the Jobs page
+    /// bot never wipes the docked rail's wot (or vice versa).
+    #[test]
+    fn bot_scoped_jobs_replies_merge_without_clobbering_other_bot() {
+        let mut s = crate::demo_state();
+        seed_demo(&mut s.jobs);
+        let before_launch = s.jobs.jobs.iter().filter(|j| j.bot == "launch-bot").count();
+        s.jobs
+            .jobs_reqs
+            .insert("req-data".into(), "data-bot".into());
+        let msg = serde_json::json!({
+            "type": "jobs", "req_id": "req-data",
+            "jobs": [{
+                "id": "d9", "bot": "data-bot", "name": "Data refresh", "kind": "agent",
+                "cron": "0 7 * * *", "task": "refresh", "script": "", "secrets": [],
+                "enabled": true, "next_run_ms": null, "last_status": null,
+                "last_run_ms": null, "last_summary": null
+            }]
+        });
+        assert!(handle_jobs(&mut s, &msg));
+        assert_eq!(
+            s.jobs.jobs.iter().filter(|j| j.bot == "launch-bot").count(),
+            before_launch,
+            "display wot rows survive a page-wot reply"
+        );
+        assert!(s.jobs.jobs.iter().any(|j| j.id == "d9"));
+        // A second scoped reply for data-bot replaces only data-bot rows.
+        s.jobs
+            .jobs_reqs
+            .insert("req-data2".into(), "data-bot".into());
+        let empty = serde_json::json!({ "type": "jobs", "req_id": "req-data2", "jobs": [] });
+        assert!(handle_jobs(&mut s, &empty));
+        assert!(!s.jobs.jobs.iter().any(|j| j.bot == "data-bot"));
+        assert_eq!(
+            s.jobs.jobs.iter().filter(|j| j.bot == "launch-bot").count(),
+            before_launch
         );
     }
 }

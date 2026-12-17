@@ -178,25 +178,133 @@ pub fn handle_mcp(s: &mut State, msg: &Value) -> bool {
     }
 }
 
-/// Reset the add/edit form's text fields (the toggles stay put, as
-/// they always have after a successful add).
-fn reset_form_texts(s: &mut State) {
+/// Reset the add/edit form to its defaults: empty text fields and
+/// This wot / OAuth off.
+fn reset_form(s: &mut State) {
     s.mcp.form_name = TextEdit::new("");
     s.mcp.form_target = TextEdit::new("");
     s.mcp.form_args = TextEdit::new("");
+    s.mcp.form_global = false;
+    s.mcp.form_oauth = false;
+}
+
+fn clear_form_status(s: &mut State) {
+    s.mcp.status.clear();
+    s.mcp.status_error = false;
+}
+
+/// Close the add/edit form modal, clearing drafts and status (shared by
+/// Cancel, the top-right X and modal dismissal).
+fn close_form(s: &mut State) {
+    s.mcp.editing = None;
+    s.mcp.show_form = false;
+    reset_form(s);
+    clear_form_status(s);
+}
+
+/// Split an args string into argv tokens on whitespace, respecting
+/// single/double quotes and backslash escapes (the quotes themselves are
+/// stripped, shell-style).
+fn split_args(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    if matches!(chars.peek(), Some('"') | Some('\\')) {
+                        cur.push(chars.next().unwrap_or_default());
+                    } else {
+                        cur.push(ch);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => {
+                if ch.is_whitespace() {
+                    if in_token {
+                        out.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else if ch == '\'' || ch == '"' {
+                    in_token = true;
+                    quote = Some(ch);
+                } else if ch == '\\' {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    in_token = true;
+                    cur.push(ch);
+                }
+            }
+        }
+    }
+    if in_token {
+        out.push(cur);
+    }
+    out
+}
+
+fn quote_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".into();
+    }
+    let needs_quote = arg
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '\'' | '"' | '\\'));
+    if !needs_quote {
+        return arg.to_string();
+    }
+    if !arg.contains('"') && !arg.contains('\\') {
+        return format!("\"{arg}\"");
+    }
+    if !arg.contains('\'') {
+        return format!("'{arg}'");
+    }
+    let mut out = String::from("\"");
+    for ch in arg.chars() {
+        if ch == '"' || ch == '\\' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+/// Join argv tokens back into a shell-like string so `split_args` can
+/// recover the original tokens (tokens with spaces or quotes are quoted).
+fn join_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| quote_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Load a server into the add form for editing. The daemon reports a
 /// local target as `command + args` joined with spaces (`describe`),
-/// so the first token goes back to Target and the rest to Args; an
-/// http target is a URL and Args stays empty.
+/// so the first token goes back to Target and the rest (quote-aware) to
+/// Args; an http target is a URL and Args stays empty.
 fn start_edit(s: &mut State, name: &str, scope: &str, target: &str, oauth: bool) {
     let (target_text, args_text) = if target.starts_with("http") {
         (target.to_string(), String::new())
     } else {
-        let mut parts = target.split_whitespace();
-        let first = parts.next().unwrap_or_default().to_string();
-        (first, parts.collect::<Vec<_>>().join(" "))
+        let tokens = split_args(target);
+        let first = tokens.first().cloned().unwrap_or_default();
+        let rest = if tokens.len() > 1 {
+            join_args(&tokens[1..])
+        } else {
+            String::new()
+        };
+        (first, rest)
     };
     s.mcp.form_name = TextEdit::new(name);
     s.mcp.form_target = TextEdit::new(&target_text);
@@ -224,13 +332,7 @@ fn add_server(s: &mut State) {
         s.mcp.status_error = true;
         return;
     }
-    let args: Vec<String> = s
-        .mcp
-        .form_args
-        .text
-        .split_whitespace()
-        .map(|a| a.to_string())
-        .collect();
+    let args = split_args(&s.mcp.form_args.text);
     let bot = s.mcp.loaded_bot.clone();
     let scope = if s.mcp.form_global { "global" } else { "wot" };
     let spec = if target.starts_with("http") {
@@ -264,10 +366,10 @@ fn add_server(s: &mut State) {
             "spec": spec,
         }),
     );
-    reset_form_texts(s);
+    reset_form(s);
+    s.mcp.editing = None;
     s.mcp.show_form = false;
     s.mcp.status = if editing.is_some() {
-        s.mcp.editing = None;
         format!("Updated {name}.")
     } else {
         format!("Added {name}.")
@@ -402,11 +504,21 @@ fn mcp_filtered_indices(
         .collect()
 }
 
-const COL_NAME_W: f32 = 148.0;
-const COL_SCOPE_W: f32 = 92.0;
-const COL_STATUS_W: f32 = 112.0;
-const COL_TOOLS_W: f32 = 84.0;
-const COL_ACTIONS_W: f32 = 250.0;
+/// Column specs `(width fraction, min width)` shared by the header and
+/// every row. Fractional widths keep the wide layout roomy; min widths
+/// make the flex-wrap row break onto aligned lines inside the narrow
+/// Settings pane instead of collapsing columns to zero width.
+const MCP_COL_NAME: (f32, f32) = (0.16, 100.0);
+const MCP_COL_SCOPE: (f32, f32) = (0.11, 76.0);
+const MCP_COL_STATUS: (f32, f32) = (0.14, 96.0);
+const MCP_COL_TOOLS: (f32, f32) = (0.10, 64.0);
+const MCP_COL_TARGET: (f32, f32) = (0.17, 100.0);
+const MCP_COL_ACTIONS: (f32, f32) = (0.22, 132.0);
+const MCP_TABLE_GAP: f32 = 8.0;
+
+fn mcp_cell(spec: (f32, f32)) -> El {
+    row().w_frac(spec.0).min_w(spec.1).center_y()
+}
 
 fn th_label(key: &str, label: &str) -> El {
     text(label.to_string())
@@ -420,52 +532,20 @@ fn table_header() -> El {
     row()
         .key("mcp-table-head")
         .w_full()
-        .h(38.0)
+        .min_h(38.0)
         .px(14.0)
-        .gap(10.0)
+        .py(6.0)
+        .gap(MCP_TABLE_GAP)
+        .flex_wrap()
         .center_y()
+        .child(mcp_cell(MCP_COL_NAME).child(th_label("mcp-th-name", "Name").truncate()))
+        .child(mcp_cell(MCP_COL_SCOPE).child(th_label("mcp-th-scope", "Scope")))
+        .child(mcp_cell(MCP_COL_STATUS).child(th_label("mcp-th-status", "Status")))
+        .child(mcp_cell(MCP_COL_TOOLS).child(th_label("mcp-th-tools", "Tools")))
+        .child(mcp_cell(MCP_COL_TARGET).child(th_label("mcp-th-target", "Target").truncate()))
         .child(
-            row()
-                .w(COL_NAME_W)
-                .shrink()
-                .center_y()
-                .child(th_label("mcp-th-name", "Name").truncate()),
-        )
-        .child(
-            row()
-                .w(COL_SCOPE_W)
-                .shrink()
-                .center_y()
-                .child(th_label("mcp-th-scope", "Scope")),
-        )
-        .child(
-            row()
-                .w(COL_STATUS_W)
-                .shrink()
-                .center_y()
-                .child(th_label("mcp-th-status", "Status")),
-        )
-        .child(
-            row()
-                .w(COL_TOOLS_W)
-                .shrink()
-                .center_y()
-                .child(th_label("mcp-th-tools", "Tools")),
-        )
-        .child(
-            row()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .center_y()
-                .child(th_label("mcp-th-target", "Target").truncate()),
-        )
-        .child(
-            row()
-                .w(COL_ACTIONS_W)
-                .shrink()
+            mcp_cell(MCP_COL_ACTIONS)
                 .justify_end()
-                .center_y()
                 .child(th_label("mcp-th-actions", "Actions")),
         )
 }
@@ -490,38 +570,29 @@ fn server_row(s: &State, srv: &McpServer, idx: usize) -> El {
         .min_h(48.0)
         .px(14.0)
         .py(6.0)
-        .gap(10.0)
+        .gap(MCP_TABLE_GAP)
+        .flex_wrap()
         .center_y()
         .child(
-            row().w(COL_NAME_W).shrink().center_y().child(
+            mcp_cell(MCP_COL_NAME).child(
                 text(srv.name.clone())
                     .key(format!("mcp-server-name/{}", srv.name))
                     .font(body(14.0, 600.0))
                     .color(c(TEXT))
+                    .w_full()
+                    .shrink()
                     .min_w(0.0)
                     .truncate(),
             ),
         )
-        .child(
-            row()
-                .w(COL_SCOPE_W)
-                .shrink()
-                .center_y()
-                .child(scope_pill(srv)),
-        )
-        .child(
-            row()
-                .w(COL_STATUS_W)
-                .shrink()
-                .center_y()
-                .child(status_pill(srv)),
-        );
+        .child(mcp_cell(MCP_COL_SCOPE).child(scope_pill(srv)))
+        .child(mcp_cell(MCP_COL_STATUS).child(status_pill(srv)));
     let tools_cell = if srv.tools.is_empty() {
-        row().w(COL_TOOLS_W).shrink().center_y().child(count_text)
+        mcp_cell(MCP_COL_TOOLS).child(count_text)
     } else {
         let toggle_name = srv.name.clone();
         let chevron_key = format!("mcp-tools-chevron/{toggle_name}");
-        row().w(COL_TOOLS_W).shrink().center_y().child(
+        mcp_cell(MCP_COL_TOOLS).child(
             row()
                 .key(format!("mcp-tools-toggle/{toggle_name}"))
                 .role("button")
@@ -541,20 +612,22 @@ fn server_row(s: &State, srv: &McpServer, idx: usize) -> El {
     };
     head = head.child(tools_cell);
     head = head.child(
-        row().grow(1.0).shrink().min_w(0.0).center_y().child(
+        mcp_cell(MCP_COL_TARGET).child(
             text(srv.target.clone())
                 .key(format!("mcp-server-target/{}", srv.name))
                 .font(body(12.0, 400.0).mono())
                 .color(c(TEXT3))
+                .w_full()
+                .shrink()
                 .min_w(0.0)
-                .truncate(),
+                .wrap_anywhere(),
         ),
     );
 
     let mut actions = row()
         .key(format!("mcp-actions/{}", srv.name))
-        .w(COL_ACTIONS_W)
-        .shrink()
+        .w_frac(MCP_COL_ACTIONS.0)
+        .min_w(MCP_COL_ACTIONS.1)
         .flex_wrap()
         .justify_end()
         .gap(6.0)
@@ -895,7 +968,8 @@ pub fn modal_view(s: &State) -> El {
         .fill(c("#101010"))
         .border(1.0, c(BORDER2))
         .motion(motion::SNAP)
-        .on_edit(|st: &mut State| &mut st.mcp.form_name);
+        .on_edit(|st: &mut State| &mut st.mcp.form_name)
+        .on_input_change(|st, _tx| clear_form_status(st));
     let target_field = text_input(&s.mcp.form_target, body(13.5, 400.0))
         .key("mcp-form-target")
         .label("Server target")
@@ -912,7 +986,8 @@ pub fn modal_view(s: &State) -> El {
         .fill(c("#101010"))
         .border(1.0, c(BORDER2))
         .motion(motion::SNAP)
-        .on_edit(|st: &mut State| &mut st.mcp.form_target);
+        .on_edit(|st: &mut State| &mut st.mcp.form_target)
+        .on_input_change(|st, _tx| clear_form_status(st));
     let args_field = text_input(&s.mcp.form_args, body(13.5, 400.0))
         .key("mcp-form-args")
         .label("Server args")
@@ -926,7 +1001,8 @@ pub fn modal_view(s: &State) -> El {
         .fill(c("#101010"))
         .border(1.0, c(BORDER2))
         .motion(motion::SNAP)
-        .on_edit(|st: &mut State| &mut st.mcp.form_args);
+        .on_edit(|st: &mut State| &mut st.mcp.form_args)
+        .on_input_change(|st, _tx| clear_form_status(st));
 
     let oauth_label = if s.mcp.form_oauth {
         "OAuth: on"
@@ -945,6 +1021,7 @@ pub fn modal_view(s: &State) -> El {
             !s.mcp.form_global,
             |st: &mut State| {
                 st.mcp.form_global = false;
+                clear_form_status(st);
             },
         ))
         .child(mini_pill(
@@ -953,6 +1030,7 @@ pub fn modal_view(s: &State) -> El {
             s.mcp.form_global,
             |st: &mut State| {
                 st.mcp.form_global = true;
+                clear_form_status(st);
             },
         ))
         .child(mini_pill(
@@ -961,6 +1039,7 @@ pub fn modal_view(s: &State) -> El {
             s.mcp.form_oauth,
             |st: &mut State| {
                 st.mcp.form_oauth = !st.mcp.form_oauth;
+                clear_form_status(st);
             },
         ));
 
@@ -1001,15 +1080,7 @@ pub fn modal_view(s: &State) -> El {
         cancel_key.into(),
         "Cancel".into(),
         false,
-        |st: &mut State| {
-            st.mcp.editing = None;
-            st.mcp.show_form = false;
-            reset_form_texts(st);
-            st.mcp.form_global = false;
-            st.mcp.form_oauth = false;
-            st.mcp.status.clear();
-            st.mcp.status_error = false;
-        },
+        |st: &mut State| close_form(st),
     );
     let add_row = row()
         .key("mcp-add-row")
@@ -1023,7 +1094,7 @@ pub fn modal_view(s: &State) -> El {
             |st: &mut State| add_server(st),
         ));
 
-    col()
+    let mut card = col()
         .key("mcp-add")
         .w(560.0)
         .max_w(560.0)
@@ -1037,11 +1108,13 @@ pub fn modal_view(s: &State) -> El {
         .motion(motion::MORPH)
         .transition(enter_card())
         .enter_in_instant()
+        .modal(true, close_form)
         .child(
             row()
                 .key("mcp-add-head")
                 .w_full()
                 .center_y()
+                .gap(8.0)
                 .child(
                     text(title_text)
                         .key("mcp-add-title")
@@ -1050,7 +1123,29 @@ pub fn modal_view(s: &State) -> El {
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .child(cancel_btn),
+                .child(cancel_btn)
+                .child(
+                    el().key("mcp-form-close")
+                        .role("button")
+                        .label("Close".to_string())
+                        .size(30.0, 30.0)
+                        .center()
+                        .radius(15.0)
+                        .fill(c("#1a1a1a"))
+                        .border(1.0, c(BORDER3))
+                        .hover_fill(c("#2a2a2a"))
+                        .press_scale(0.96)
+                        .token_press_motion(motion::INSTANT, motion::SNAP)
+                        .motion(motion::SNAP)
+                        .on_press(|st: &mut State| close_form(st))
+                        .shrink()
+                        .child(icons::icon(
+                            "mcp-form-close-icon",
+                            icons::Icon::X,
+                            14.0,
+                            c(TEXT2),
+                        )),
+                ),
         )
         .child(field_label("mcp-form-name-label", "Name"))
         .child(name_el)
@@ -1059,17 +1154,26 @@ pub fn modal_view(s: &State) -> El {
         .child(field_label("mcp-form-args-label", "Args"))
         .child(args_field)
         .child(options)
-        .child(add_row)
-        .child(
-            text(
-                "Credentials go in the vault as {{secret:NAME}} — literal keys are refused."
-                    .to_string(),
-            )
-            .key("mcp-add-note")
-            .font(body(12.0, 400.0))
-            .color(c(MUTED))
-            .w_full(),
+        .child(add_row);
+    if s.mcp.status_error && !s.mcp.status.is_empty() {
+        card = card.child(
+            text(s.mcp.status.clone())
+                .key("mcp-form-status")
+                .font(body(12.5, 500.0))
+                .color(c(RED))
+                .w_full(),
+        );
+    }
+    card.child(
+        text(
+            "Credentials go in the vault as {{secret:NAME}} — literal keys are refused."
+                .to_string(),
         )
+        .key("mcp-add-note")
+        .font(body(12.0, 400.0))
+        .color(c(MUTED))
+        .w_full(),
+    )
 }
 
 fn callback_card(s: &State) -> El {
@@ -1187,7 +1291,7 @@ pub fn view(s: &State) -> El {
         .align_y(Align::Center)
         .grow(1.0)
         .shrink()
-        .min_w(0.0)
+        .min_w(160.0)
         .h(36.0)
         .px(14.0)
         .radius(18.0)
@@ -1198,6 +1302,7 @@ pub fn view(s: &State) -> El {
     let toolbar = row()
         .key("mcp-toolbar")
         .w_full()
+        .flex_wrap()
         .gap(8.0)
         .center_y()
         .transition(enter_snap())
@@ -1243,12 +1348,11 @@ pub fn view(s: &State) -> El {
             !(s.mcp.show_form && s.mcp.editing.is_none()),
             |st: &mut State| {
                 if st.mcp.show_form && st.mcp.editing.is_none() {
-                    st.mcp.show_form = false;
+                    close_form(st);
                 } else {
                     st.mcp.editing = None;
-                    reset_form_texts(st);
-                    st.mcp.form_global = false;
-                    st.mcp.form_oauth = false;
+                    reset_form(st);
+                    clear_form_status(st);
                     st.mcp.show_form = true;
                 }
             },
@@ -1490,11 +1594,11 @@ mod tests {
         }
     }
 
-    fn mcp_runtime(s: State) -> rune::Runtime<State> {
+    fn mcp_runtime_at(s: State, w: f32, h: f32) -> rune::Runtime<State> {
         let mut r = rune::Runtime::new(
             s,
             crate::view,
-            (1280.0, 800.0),
+            (w, h),
             rune::Env {
                 system_dark: true,
                 scale: 2.0,
@@ -1508,12 +1612,18 @@ mod tests {
         r
     }
 
+    fn mcp_runtime(s: State) -> rune::Runtime<State> {
+        mcp_runtime_at(s, 1280.0, 800.0)
+    }
+
     fn mcp_state() -> State {
         let mut s = crate::demo_state();
-        s.page = Page::Mcp;
-        s.last_page = Page::Mcp;
+        s.settings_open = true;
+        s.last_settings_open = true;
+        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Mcp);
         let bot = s.display_bot();
-        s.last_page_bot = bot.clone();
+        s.last_display_bot = bot.clone();
+        s.last_settings_rail = Some(crate::settings_page::RailDest::Mcp);
         s.mcp.loaded_bot = bot;
         seed_demo(&mut s);
         s
@@ -1753,5 +1863,196 @@ mod tests {
         let ops = drain_ops(&mut reader);
         assert_eq!(op_types(&ops), vec!["set_mcp", "list_mcp"], "ops: {ops:?}");
         assert_eq!(s.mcp.status, "Added time.");
+    }
+
+    #[test]
+    fn mcp_validation_error_shows_in_modal_and_clears_on_edit() {
+        let mut r = mcp_runtime(mcp_state());
+        press_key(&mut r, "mcp-open-add");
+        assert!(r.find("mcp-add").is_some(), "add modal opens");
+        press_key(&mut r, "mcp-add-btn");
+        assert!(
+            r.find("mcp-add").is_some(),
+            "empty submit keeps the modal mounted"
+        );
+        assert!(
+            r.find("mcp-form-status").is_some(),
+            "validation error renders inside the modal"
+        );
+        assert!(r.state.mcp.status_error);
+        assert!(r.state.mcp.status.contains("Give the server a name"));
+        let status_text = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("mcp-form-status") && !e.exiting)
+            .and_then(|e| e.text)
+            .unwrap_or_default();
+        assert!(
+            status_text.contains("Give the server a name"),
+            "modal status text: {status_text:?}"
+        );
+        // Editing the name clears the error line.
+        press_key(&mut r, "mcp-form-name");
+        r.update(|s, _| s.mcp.form_name.focused = true);
+        r.frame(1.0 / 60.0);
+        type_text(&mut r, "time");
+        assert_eq!(r.state.mcp.form_name.text, "time");
+        assert!(!r.state.mcp.status_error);
+        assert!(r.state.mcp.status.is_empty());
+        assert!(
+            r.find("mcp-form-status").is_none(),
+            "error line gone after editing"
+        );
+        // Submitting with the target still empty errors again; toggling an
+        // option clears it too.
+        press_key(&mut r, "mcp-add-btn");
+        assert!(r.find("mcp-form-status").is_some());
+        press_key(&mut r, "mcp-form-scope-global");
+        assert!(r.state.mcp.form_global);
+        assert!(!r.state.mcp.status_error);
+        assert!(r.find("mcp-form-status").is_none());
+    }
+
+    #[test]
+    fn mcp_form_resets_scope_and_oauth_after_success() {
+        let mut r = mcp_runtime(mcp_state());
+        press_key(&mut r, "mcp-open-add");
+        press_key(&mut r, "mcp-form-scope-global");
+        press_key(&mut r, "mcp-form-oauth");
+        assert!(r.state.mcp.form_global && r.state.mcp.form_oauth);
+        r.update(|s, _| {
+            s.mcp.form_name = TextEdit::new("time");
+            s.mcp.form_target = TextEdit::new("https://example.com/time");
+        });
+        r.frame(1.0 / 60.0);
+        press_key(&mut r, "mcp-add-btn");
+        assert!(!r.state.mcp.show_form, "success closes the modal");
+        assert_eq!(r.state.mcp.status, "Added time.");
+        assert!(!r.state.mcp.form_global, "scope reset after success");
+        assert!(!r.state.mcp.form_oauth, "OAuth reset after success");
+        press_key(&mut r, "mcp-open-add");
+        assert!(
+            !r.state.mcp.form_global && !r.state.mcp.form_oauth,
+            "reopened add form starts on This wot / OAuth off"
+        );
+    }
+
+    #[test]
+    fn mcp_args_quote_aware_split_and_join_round_trip() {
+        let args = split_args(r#"--path "/tmp/my dir" --name 'a b' plain"#);
+        assert_eq!(
+            args,
+            vec![
+                "--path".to_string(),
+                "/tmp/my dir".to_string(),
+                "--name".to_string(),
+                "a b".to_string(),
+                "plain".to_string()
+            ]
+        );
+        let joined = join_args(&[
+            "--path".to_string(),
+            "/tmp/my dir".to_string(),
+            "--name".to_string(),
+            "a b".to_string(),
+            "plain".to_string(),
+        ]);
+        assert_eq!(joined, r#"--path "/tmp/my dir" --name "a b" plain"#);
+        assert_eq!(split_args(&joined), args);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_quoted_args_round_trip_through_edit_and_submit() {
+        let mut s = mcp_state();
+        let mut reader = captured_ops(&mut s);
+        start_edit(
+            &mut s,
+            "files",
+            "wot",
+            r#"node server.js --path "/tmp/my dir""#,
+            false,
+        );
+        assert_eq!(s.mcp.form_target.text, "node");
+        assert_eq!(s.mcp.form_args.text, r#"server.js --path "/tmp/my dir""#);
+        add_server(&mut s);
+        let ops = drain_ops(&mut reader);
+        assert_eq!(op_types(&ops), vec!["set_mcp", "list_mcp"], "ops: {ops:?}");
+        assert_eq!(ops[0]["op"]["spec"]["command"], "node");
+        assert_eq!(
+            ops[0]["op"]["spec"]["args"],
+            serde_json::json!(["server.js", "--path", "/tmp/my dir"])
+        );
+    }
+
+    #[test]
+    fn mcp_table_fits_narrow_settings_modal_at_900() {
+        let r = mcp_runtime_at(mcp_state(), 900.0, 600.0);
+        let elems = r.elements();
+        let rect_of = |key: &str| {
+            elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("{key} present"))
+        };
+        let table = rect_of("mcp-table");
+        assert!(
+            rect_of("mcp-search")[2] >= 140.0,
+            "search field stays usable at 900: {:?}",
+            rect_of("mcp-search")
+        );
+        for key in [
+            "mcp-th-name",
+            "mcp-th-scope",
+            "mcp-th-status",
+            "mcp-th-tools",
+            "mcp-th-target",
+            "mcp-th-actions",
+            "mcp-server-name/filesystem",
+            "mcp-server-target/github",
+            "mcp-actions/filesystem",
+            "mcp-edit/filesystem",
+            "mcp-toggle/filesystem",
+            "mcp-remove/legacy-weather",
+        ] {
+            let rect = rect_of(key);
+            assert!(rect[2] > 1.0, "{key} has positive width: {rect:?}");
+        }
+        assert!(
+            rect_of("mcp-server-name/filesystem")[2] >= 60.0,
+            "Name column has real width: {:?}",
+            rect_of("mcp-server-name/filesystem")
+        );
+        assert!(
+            rect_of("mcp-server-target/github")[2] >= 90.0,
+            "Target column remains readable at 900: {:?}",
+            rect_of("mcp-server-target/github")
+        );
+        assert!(
+            rect_of("mcp-actions/filesystem")[2] >= 60.0,
+            "Actions column has real width: {:?}",
+            rect_of("mcp-actions/filesystem")
+        );
+        let btn = rect_of("mcp-edit/filesystem");
+        assert!(
+            btn[0] >= table[0] - 1.0 && btn[0] + btn[2] <= table[0] + table[2] + 1.0,
+            "edit button inside table: {btn:?} vs {table:?}"
+        );
+        for e in &elems {
+            if e.exiting {
+                continue;
+            }
+            let Some(key) = e.key.as_deref() else {
+                continue;
+            };
+            if key.starts_with("mcp-") {
+                assert!(
+                    e.rect[0] + e.rect[2] <= 901.0,
+                    "element past window right edge: {key} rect={:?}",
+                    e.rect
+                );
+            }
+        }
     }
 }

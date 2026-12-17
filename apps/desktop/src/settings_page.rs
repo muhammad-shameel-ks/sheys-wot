@@ -351,6 +351,9 @@ pub struct SettingsState {
     pub model_opts_key_current: String,
     pub model_opts_valid: bool,
     pub model_opts_cache_gen: u64,
+    /// Last selected non-page settings section, so the page back arrow
+    /// returns there (defaults to General).
+    pub last_section: String,
 }
 
 impl Default for SettingsState {
@@ -408,6 +411,7 @@ impl Default for SettingsState {
             model_opts_key_current: String::new(),
             model_opts_valid: false,
             model_opts_cache_gen: 0,
+            last_section: "General".to_string(),
         }
     }
 }
@@ -592,10 +596,26 @@ pub(crate) fn reload_saved_defaults(s: &mut State) {
     sanitize_saved_defaults(s);
 }
 
-/// Open the Settings modal over the current page (the chat stays mounted
-/// underneath instead of being replaced).
+/// Open the Settings modal over Chat (the chat stays mounted underneath
+/// instead of being replaced).
 pub(crate) fn open(s: &mut State) {
     s.settings_open = true;
+}
+
+/// Open the Settings modal on a specific rail destination.
+pub(crate) fn open_at(s: &mut State, dest: RailDest) {
+    select_dest(s, dest);
+    s.settings_open = true;
+}
+
+/// Toggle the Settings modal (sidebar gear): open when closed, close when
+/// already open.
+pub(crate) fn toggle(s: &mut State) {
+    if s.settings_open {
+        close(s);
+    } else {
+        open(s);
+    }
 }
 
 /// Close any open Settings dropdown/popover. Returns true when one was
@@ -630,18 +650,29 @@ fn modal_escape_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     close_dropdowns(s)
 }
 
-/// Load `settings.json` into the form fields (see
-/// [`reload_saved_defaults`]).
-pub fn on_open(s: &mut State) {
+/// Open hook with an injectable saved-file loader: refresh the form from
+/// disk only while it is clean, so a dirty draft survives closing and
+/// reopening the Settings modal (closing never discards unsaved
+/// `settings.json` edits). Split from [`on_open`] so tests can supply a
+/// saved document without touching the real config dir.
+fn on_open_with(s: &mut State, reload: impl FnOnce(&mut State)) {
     s.settings.saved_flash = false;
     // The danger zone always starts closed and untyped on a fresh open.
     s.settings.wipe_open = false;
     s.settings.wipe_text = TextEdit::new("");
     s.settings.wipe_busy = false;
     cancel_delete_wot(s);
-    reload_saved_defaults(s);
+    if !is_dirty(s) {
+        reload(s);
+    }
     request_models(s);
     request_providers(s);
+}
+
+/// Load `settings.json` into the form fields (see
+/// [`reload_saved_defaults`]) when the form has no unsaved draft.
+pub fn on_open(s: &mut State) {
+    on_open_with(s, reload_saved_defaults);
 }
 
 /// Validate the form and atomically write the patched document. Invalid
@@ -1579,11 +1610,18 @@ fn cli_model_menu(
                 .autofocus()
                 .on_edit(|st: &mut State| &mut st.settings.cli_model_query),
         );
+    let list_h = if shown.is_empty() {
+        36.0
+    } else {
+        (shown.len() as f32 * 38.0 - 2.0).min(DROPDOWN_MENU_LIST_MAX_H)
+    };
     let mut list = col()
         .key(format!("{key}/list"))
         .w_full()
         .gap(2.0)
-        .max_h(280.0)
+        .min_h(0.0)
+        .h(list_h)
+        .max_h(DROPDOWN_MENU_LIST_MAX_H)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -1857,7 +1895,102 @@ fn set_vision(s: &mut State, v: &str) {
 //   floating popover menu, neutral switches on `super::SWITCH_ON_TRACK`,
 //   hairline groups, and a pinned footer save bar (status / Revert / Save).
 
-const RAIL_LABELS: [&str; 7] = [
+/// Every selectable Settings rail destination, in rail order. Settings
+/// sections come first; the six product pages live under the Pages caption.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RailDest {
+    General,
+    Wots,
+    Basics,
+    Learning,
+    Guard,
+    Compaction,
+    Embeddings,
+    Memory,
+    Skills,
+    Mcp,
+    Jobs,
+    Secrets,
+    Updates,
+}
+
+impl RailDest {
+    const ALL: [RailDest; 13] = [
+        RailDest::General,
+        RailDest::Wots,
+        RailDest::Basics,
+        RailDest::Learning,
+        RailDest::Guard,
+        RailDest::Compaction,
+        RailDest::Embeddings,
+        RailDest::Memory,
+        RailDest::Skills,
+        RailDest::Mcp,
+        RailDest::Jobs,
+        RailDest::Secrets,
+        RailDest::Updates,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            RailDest::General => "General",
+            RailDest::Wots => "Wots",
+            RailDest::Basics => "Basics",
+            RailDest::Learning => "Learning",
+            RailDest::Guard => "Guard",
+            RailDest::Compaction => "Compaction",
+            RailDest::Embeddings => "Embeddings",
+            RailDest::Memory => "Memory",
+            RailDest::Skills => "Skills",
+            RailDest::Mcp => "MCP Servers",
+            RailDest::Jobs => "Jobs & Runs",
+            RailDest::Secrets => "Secrets",
+            RailDest::Updates => "Updates",
+        }
+    }
+
+    pub(crate) fn from_label(label: &str) -> RailDest {
+        Self::ALL
+            .into_iter()
+            .find(|d| d.label() == label)
+            .unwrap_or(RailDest::General)
+    }
+
+    pub(crate) fn is_page(self) -> bool {
+        matches!(
+            self,
+            RailDest::Memory
+                | RailDest::Skills
+                | RailDest::Mcp
+                | RailDest::Jobs
+                | RailDest::Secrets
+                | RailDest::Updates
+        )
+    }
+
+    pub(crate) fn sel_key(self) -> String {
+        format!("settings-rail/sel/{}", self.label())
+    }
+}
+
+const RAIL_LABELS: [&str; 13] = [
+    "General",
+    "Wots",
+    "Basics",
+    "Learning",
+    "Guard",
+    "Compaction",
+    "Embeddings",
+    "Memory",
+    "Skills",
+    "MCP Servers",
+    "Jobs & Runs",
+    "Secrets",
+    "Updates",
+];
+
+#[cfg(test)]
+const SETTINGS_RAIL_LABELS: [&str; 7] = [
     "General",
     "Wots",
     "Basics",
@@ -2354,6 +2487,11 @@ fn menu_option(
     opt.child(inner)
 }
 
+/// Tallest option list a Settings dropdown shows before scrolling (about
+/// seven 32 px rows): long model/wot/effort lists stay capped so the fields
+/// below and the pinned Save bar remain reachable.
+const DROPDOWN_MENU_LIST_MAX_H: f32 = 240.0;
+
 /// Floating pill menu: raised SURFACE2 card, radius 12, hairline border.
 fn dropdown_menu(
     key: &str,
@@ -2362,18 +2500,19 @@ fn dropdown_menu(
     pick: fn(&mut State, &str),
     close_key: &str,
 ) -> El {
-    let mut menu = col()
-        .key(key.to_string())
+    let list_h = (options.len() as f32 * 34.0 - 2.0).clamp(0.0, DROPDOWN_MENU_LIST_MAX_H);
+    let mut list = col()
+        .key(format!("{key}/list"))
         .w_full()
-        .radius(12.0)
-        .fill(c(SURFACE2))
-        .border(1.0, c(BORDER2))
-        .px(6.0)
-        .py(6.0)
         .gap(2.0)
-        .transition(enter_snap());
+        .min_h(0.0)
+        .h(list_h)
+        .max_h(DROPDOWN_MENU_LIST_MAX_H)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
     for (i, (value, label)) in options.iter().enumerate() {
-        menu = menu.child(menu_option(
+        list = list.child(menu_option(
             &format!("{key}/opt-{i}"),
             label,
             value == selected,
@@ -2382,6 +2521,16 @@ fn dropdown_menu(
             close_key,
         ));
     }
+    let menu = col()
+        .key(key.to_string())
+        .w_full()
+        .radius(12.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .px(6.0)
+        .py(6.0)
+        .transition(enter_snap())
+        .child(list);
     // Outside press closes this dropdown (non-blocking: the press
     // below still acts). The pill trigger sits above the card (menu
     // floats 40px under the pill's top; pill is 36 tall): exempt the
@@ -2518,12 +2667,50 @@ fn rail_icon(key: &str, kind: &str, colour: &str, _bg: &str) -> El {
     icons::icon(key, glyph, 16.0, c(colour))
 }
 
-fn rail_selected(s: &State) -> &'static str {
+fn rail_selected_dest(s: &State) -> RailDest {
     RAIL_LABELS
         .iter()
         .find(|l| s.expanded.contains(&format!("settings-rail/sel/{l}")))
-        .copied()
-        .unwrap_or("General")
+        .map(|l| RailDest::from_label(l))
+        .unwrap_or(RailDest::General)
+}
+
+/// Currently selected Settings rail destination (defaults to General).
+pub(crate) fn selected_dest(s: &State) -> RailDest {
+    rail_selected_dest(s)
+}
+
+/// True while Settings is open and showing `dest` (a page destination).
+pub(crate) fn on_page(s: &State, dest: RailDest) -> bool {
+    s.settings_open && rail_selected_dest(s) == dest
+}
+
+/// Make `dest` the one and only selected rail destination. Remembers the
+/// last non-page settings section so the page back arrow can return to it.
+pub(crate) fn select_dest(s: &mut State, dest: RailDest) {
+    let current = rail_selected_dest(s);
+    if dest.is_page() {
+        if !current.is_page() {
+            s.settings.last_section = current.label().to_string();
+        }
+    } else {
+        s.settings.last_section = dest.label().to_string();
+    }
+    for label in RAIL_LABELS {
+        s.expanded.remove(&format!("settings-rail/sel/{label}"));
+    }
+    s.expanded.insert(dest.sel_key());
+    close_dropdowns(s);
+}
+
+/// Back from a page destination to the last settings section (General if
+/// none was recorded), keeping Settings open.
+fn back_to_settings(s: &mut State) {
+    let mut dest = RailDest::from_label(&s.settings.last_section);
+    if dest.is_page() {
+        dest = RailDest::General;
+    }
+    select_dest(s, dest);
 }
 
 /// Rail destination -> pane group ids (S-B5). Pure so the mapping (and its
@@ -2580,10 +2767,9 @@ fn general_default_values(
     ]
 }
 
-fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
+fn rail_item(key: &str, kind: &str, label: &'static str, dest: RailDest, selected: bool) -> El {
     let icon_colour = if selected { TEXT } else { TEXT3 };
     let icon_bg = if selected { BUBBLE_BOT } else { SIDEBAR_BG };
-    let sel_key = format!("settings-rail/sel/{label}");
     let mut item = el()
         .key(key.to_string())
         .role("button")
@@ -2599,15 +2785,8 @@ fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .on_press(move |st: &mut State| {
-            for l in RAIL_LABELS.iter() {
-                st.expanded.remove(&format!("settings-rail/sel/{l}"));
-            }
-            st.expanded.insert(sel_key.clone());
-            st.expanded.remove(MODEL_MENU_OPEN);
-            st.expanded.remove(WOT_MENU_OPEN);
-            st.expanded.remove(EFFORT_MENU_OPEN);
-            st.expanded.remove(WEB_SEARCH_MENU_OPEN);
-            if label == "Basics" || label == "General" {
+            select_dest(st, dest);
+            if matches!(dest, RailDest::Basics | RailDest::General) {
                 request_models(st);
                 request_providers(st);
             }
@@ -2643,83 +2822,92 @@ fn rail_item(key: &str, kind: &str, label: &'static str, selected: bool) -> El {
     )
 }
 
-/// Rail link to a full page (Memory, Skills, MCP, Jobs, Secrets): same
-/// look as a rail item, but pressing leaves Settings for that page (the
-/// page's own `on_open` runs on the page switch). Never "selected".
-fn rail_link(key: &str, icon: NavIcon, label: &'static str, page: Page) -> El {
-    el().key(key.to_string())
+/// Rail link to a page destination (Memory, Skills, MCP, Jobs, Secrets,
+/// Updates): same look and single-selection pill as a settings rail item,
+/// but the page renders in the right pane inside the Settings modal.
+fn rail_link(key: &str, icon: NavIcon, label: &'static str, dest: RailDest, selected: bool) -> El {
+    let icon_colour = if selected { TEXT } else { TEXT3 };
+    let mut item = el()
+        .key(key.to_string())
         .role("button")
-        .label(format!("Open {label}"))
+        .label(label.to_string())
         .focus_ring(1.5, 2.0, c(TEXT))
         .w_full()
         .h(34.0)
         .px(10.0)
         .center_y()
         .radius(10.0)
-        .hover_fill(c(SURFACE2))
+        .hover_fill(c(if selected { BUBBLE_BOT } else { SURFACE2 }))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
-        .on_press(move |st: &mut State| {
-            close(st);
-            st.page = page;
-        })
-        .child(
-            row()
-                .key(format!("{key}/inner"))
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(nav_icon(icon, &format!("{key}/icon"), TEXT3))
-                .child(
-                    text(label.to_string())
-                        .font(body(13.5, 500.0))
-                        .color(c(TEXT2))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(icons::icon(
-                    &format!("{key}/go"),
-                    icons::Icon::ChevronRight,
-                    14.0,
-                    c(TEXT3),
-                )),
-        )
+        .on_press(move |st: &mut State| select_dest(st, dest));
+    if selected {
+        item = item.child(
+            el().key("sel-pill")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(10.0)
+                .fill(c(BUBBLE_BOT))
+                .matched("settings-rail-selection")
+                .matched_in_place()
+                .matched_motion(motion::SNAP),
+        );
+    }
+    item.child(
+        row()
+            .key(format!("{key}/inner"))
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(nav_icon(icon, &format!("{key}/icon"), icon_colour))
+            .child(
+                text(label.to_string())
+                    .font(body(13.5, if selected { 600.0 } else { 500.0 }))
+                    .color(c(if selected { TEXT } else { TEXT2 }))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            ),
+    )
 }
 
-/// Full-page destinations listed under the Settings rail's "Pages" caption.
-pub(crate) const RAIL_PAGE_LINKS: [(&str, NavIcon, &str, Page); 6] = [
+/// Page destinations listed under the Settings rail's "Pages" caption.
+pub(crate) const RAIL_PAGE_LINKS: [(&str, NavIcon, &str, RailDest); 6] = [
     (
         "settings-rail-memory",
         NavIcon::Memory,
         "Memory",
-        Page::Memory,
+        RailDest::Memory,
     ),
     (
         "settings-rail-skills",
         NavIcon::Skills,
         "Skills",
-        Page::Skills,
+        RailDest::Skills,
     ),
-    ("settings-rail-mcp", NavIcon::Mcp, "MCP Servers", Page::Mcp),
+    (
+        "settings-rail-mcp",
+        NavIcon::Mcp,
+        "MCP Servers",
+        RailDest::Mcp,
+    ),
     (
         "settings-rail-jobs",
         NavIcon::Jobs,
         "Jobs & Runs",
-        Page::Jobs,
+        RailDest::Jobs,
     ),
     (
         "settings-rail-secrets",
         NavIcon::Secrets,
         "Secrets",
-        Page::Secrets,
+        RailDest::Secrets,
     ),
     (
         "settings-rail-updates",
         NavIcon::Updates,
         "Updates",
-        Page::Updates,
+        RailDest::Updates,
     ),
 ];
 
@@ -3520,7 +3708,21 @@ fn general_group(s: &State) -> El {
             value_el,
         )
     }));
+    rows.push(row_control(
+        "settings-setup-row",
+        "Setup wizard",
+        "Reopen the welcome wizard to add or replace your API key, name your default wot and choose global prefs.",
+        mini_pill("settings-run-setup", "Run setup again", false, run_setup_again),
+    ));
     group("settings-general", "General", 0, rows)
+}
+
+/// "Run setup again": close Settings and reopen the welcome wizard so
+/// anyone who skipped setup can add an API key or reconfigure without the
+/// CLI.
+fn run_setup_again(s: &mut State) {
+    close(s);
+    crate::onboarding::open(s);
 }
 
 fn global_group() -> El {
@@ -3827,16 +4029,28 @@ fn footer(s: &State, dirty: bool) -> El {
 
 // ---------------------------------------------------------------- page
 
-pub fn view(s: &State) -> El {
-    let rail_sel = rail_selected(s);
-    let rail_items: [(&str, &str, &'static str); 7] = [
-        ("settings-rail-general", "gear", "General"),
-        ("settings-rail-wots", "user", "Wots"),
-        ("settings-rail-basics", "sliders", "Basics"),
-        ("settings-rail-learning", "book", "Learning"),
-        ("settings-rail-guard", "shield", "Guard"),
-        ("settings-rail-compaction", "stack", "Compaction"),
-        ("settings-rail-embeddings", "dots", "Embeddings"),
+fn page_view(s: &State, dest: RailDest, pane_w: f32) -> El {
+    match dest {
+        RailDest::Memory => library::memory_view(s),
+        RailDest::Skills => library::skills_view(s),
+        RailDest::Mcp => mcp_page::view(s),
+        RailDest::Jobs => jobs_page::view(s, pane_w),
+        RailDest::Secrets => secrets_page::view(s),
+        RailDest::Updates => updates_page::view(s),
+        _ => el().key("settings-page-empty"),
+    }
+}
+
+pub(crate) fn view(s: &State, pane_w: f32) -> El {
+    let rail_sel = rail_selected_dest(s);
+    let rail_items: [(&str, &str, RailDest); 7] = [
+        ("settings-rail-general", "gear", RailDest::General),
+        ("settings-rail-wots", "user", RailDest::Wots),
+        ("settings-rail-basics", "sliders", RailDest::Basics),
+        ("settings-rail-learning", "book", RailDest::Learning),
+        ("settings-rail-guard", "shield", RailDest::Guard),
+        ("settings-rail-compaction", "stack", RailDest::Compaction),
+        ("settings-rail-embeddings", "dots", RailDest::Embeddings),
     ];
     let mut rail = col()
         .key("settings-rail")
@@ -3847,8 +4061,8 @@ pub fn view(s: &State) -> El {
         .px(12.0)
         .pt(20.0)
         .gap(2.0);
-    for (key, kind, label) in rail_items.iter() {
-        rail = rail.child(rail_item(key, kind, label, *label == rail_sel));
+    for (key, kind, dest) in rail_items.iter() {
+        rail = rail.child(rail_item(key, kind, dest.label(), *dest, *dest == rail_sel));
     }
     rail = rail
         .child(
@@ -3864,19 +4078,50 @@ pub fn view(s: &State) -> El {
                 .px(10.0)
                 .pb(4.0),
         );
-    for (key, icon, label, page) in RAIL_PAGE_LINKS {
-        rail = rail.child(rail_link(key, icon, label, page));
+    for (key, icon, label, dest) in RAIL_PAGE_LINKS {
+        rail = rail.child(rail_link(key, icon, label, dest, dest == rail_sel));
     }
 
-    let header = row()
-        .key("settings-header")
-        .w_full()
-        .center_y()
+    let page_active = rail_sel.is_page();
+    let title = if page_active {
+        rail_sel.label()
+    } else {
+        "Settings"
+    };
+    let mut header = row().key("settings-header").w_full().center_y().gap(8.0);
+    if page_active {
+        header = header.child(
+            el().key("settings-back")
+                .role("button")
+                .label("Back to settings".to_string())
+                .size(30.0, 30.0)
+                .center()
+                .radius(15.0)
+                .fill(c(SURFACE2))
+                .border(1.0, c(BORDER2))
+                .hover_fill(c(BUBBLE_BOT))
+                .press_scale(0.97)
+                .token_press_motion(motion::INSTANT, motion::SNAP)
+                .motion(motion::SNAP)
+                .shrink()
+                .on_press(|st: &mut State| back_to_settings(st))
+                .child(icons::icon(
+                    "settings-back-icon",
+                    icons::Icon::ChevronLeft,
+                    16.0,
+                    c(TEXT2),
+                )),
+        );
+    }
+    let header = header
         .child(
-            text("Settings".to_string())
+            text(title.to_string())
                 .key("settings-title")
                 .font(body(24.0, 600.0))
-                .color(c(TEXT)),
+                .color(c(TEXT))
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
         )
         .child(
             el().key("settings-header-spacer")
@@ -3906,68 +4151,103 @@ pub fn view(s: &State) -> El {
                 )),
         );
 
-    // Filter mode: the selected rail item's group fills the one scroll.
-    let mut inner = col()
-        .key("settings-inner")
-        .w_full()
-        .max_w(720.0)
-        .px(24.0)
-        .pt(16.0)
-        .pb(16.0)
-        .child(header)
-        .child(
-            text(settings_path().display().to_string())
-                .key("settings-path")
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .truncate()
-                .mt(4.0),
-        );
-    // General shows its own content (shared model/wot controls +
-    // read-only effort/approval values + Global prompt); Basics holds
-    // the same model/wot fields plus editable effort/approval. No
-    // *group* renders under two destinations.
-    for gid in rail_groups(rail_sel).iter() {
-        inner = match *gid {
-            "learning" => inner.child(learning_group(s).mt(16.0)),
-            "guard" => inner.child(guard_group(s).mt(16.0)),
-            "compaction" => inner.child(compaction_group(s).mt(16.0)),
-            "embeddings" => inner.child(embeddings_group(s).mt(16.0)),
-            "basics" => inner.child(basics_group(s).mt(16.0)),
-            "wots" => inner.child(crate::wots_page::view(s).mt(16.0)),
-            // General: defaults summary, the Global prompt editor, then
-            // the danger zone at the very bottom.
-            _ => inner
-                .child(general_group(s).mt(16.0))
-                .child(global_group().mt(20.0))
-                .child(danger_group(s).mt(20.0)),
-        };
-    }
-
-    let dirty = is_dirty(s);
-    let pane = col()
-        .key("settings-pane")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .child(
-            col()
-                .key("settings-scroll")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_edge_fade(16.0)
-                .child(inner),
-        );
-    // The Wots page saves personas with its own bar; the settings.json
-    // bar only stays there while it still has unsaved changes to show.
-    let pane = if rail_sel == "Wots" && !dirty {
-        pane
+    let pane = if page_active {
+        // Product pages render in the pane below the header at full usable
+        // width (never squeezed by the 720 px settings-group column); the
+        // page roots carry their own 24 px horizontal gutter.
+        col()
+            .key("settings-pane")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .child(
+                col()
+                    .key("settings-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .scroll_edge_fade(16.0)
+                    .child(
+                        col()
+                            .key("settings-page-scroll")
+                            .w_full()
+                            .px(24.0)
+                            .pt(16.0)
+                            .pb(16.0)
+                            .child(header),
+                    )
+                    .child(page_view(s, rail_sel, pane_w)),
+            )
     } else {
-        pane.child(footer(s, dirty))
+        // Filter mode: the selected rail item's group fills the one scroll.
+        let mut inner = col()
+            .key("settings-inner")
+            .w_full()
+            .max_w(720.0)
+            .px(24.0)
+            .pt(16.0)
+            .pb(16.0)
+            .child(header)
+            .child(
+                text(settings_path().display().to_string())
+                    .key("settings-path")
+                    .font(body(13.0, 400.0))
+                    .color(c(TEXT3))
+                    .truncate()
+                    .mt(4.0),
+            );
+        // General shows its own content (shared model/wot controls +
+        // read-only effort/approval values + Global prompt); Basics holds
+        // the same model/wot fields plus editable effort/approval. No
+        // *group* renders under two destinations.
+        for gid in rail_groups(rail_sel.label()).iter() {
+            inner = match *gid {
+                "learning" => inner.child(learning_group(s).mt(16.0)),
+                "guard" => inner.child(guard_group(s).mt(16.0)),
+                "compaction" => inner.child(compaction_group(s).mt(16.0)),
+                "embeddings" => inner.child(embeddings_group(s).mt(16.0)),
+                "basics" => inner.child(basics_group(s).mt(16.0)),
+                "wots" => inner.child(crate::wots_page::view(s).mt(16.0)),
+                // General: defaults summary, the Global prompt editor, then
+                // the danger zone at the very bottom.
+                _ => inner
+                    .child(general_group(s).mt(16.0))
+                    .child(global_group().mt(20.0))
+                    .child(danger_group(s).mt(20.0)),
+            };
+        }
+
+        let dirty = is_dirty(s);
+        let pane = col()
+            .key("settings-pane")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .child(
+                col()
+                    .key("settings-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .scroll_edge_fade(16.0)
+                    .child(inner),
+            );
+        // The Wots page saves personas with its own bar; the settings.json
+        // bar only stays there while it still has unsaved changes or an
+        // action status (Make default / deleted feedback) to show.
+        if rail_sel == RailDest::Wots && !dirty && s.settings.status.is_empty() {
+            pane
+        } else {
+            pane.child(footer(s, dirty))
+        }
     };
 
     row()
@@ -3985,10 +4265,38 @@ pub fn view(s: &State) -> El {
         .child(pane)
 }
 
-/// Settings as a floating modal card: same rail, pane and pinned save bar
-/// as before, centred over the dimmed app instead of replacing the chat.
+/// Left edge of the main area (sidebar 260 + 1 px divider); the Settings
+/// modal card centres in the main area right of the sidebar so the sidebar
+/// (and its gear) stays uncovered while the scrim still covers it.
+pub(crate) const MODAL_LEFT_OFFSET: f32 = 261.0;
+/// Width of the docked routines rail + its divider when it is open.
+pub(crate) const DOCKED_RAIL_SPACE: f32 = 301.0;
+/// Below this window width the modal leaves the sidebar uncovered only at
+/// the cost of a crushed pane, so it uses the full window instead.
+const MODAL_SIDEBAR_MIN_W: f32 = 1200.0;
+
+/// Left offset reserved for the Settings modal: keep the sidebar uncovered
+/// at normal widths, but use the whole window below ~1200px so the modal
+/// card and its pane stay usable at the 900x600 minimum.
+pub(crate) fn modal_left_offset(win_w: f32) -> f32 {
+    if win_w >= MODAL_SIDEBAR_MIN_W {
+        MODAL_LEFT_OFFSET
+    } else {
+        0.0
+    }
+}
+
+/// Settings as a floating modal card centred in the main area right of the
+/// sidebar; same rail, pane and pinned save bar as before.
 pub(crate) fn modal_view(s: &State, win_w: f32, win_h: f32) -> El {
-    let card_w = (win_w - 64.0).clamp(420.0, 1120.0);
+    let left_offset = modal_left_offset(win_w);
+    let right_reserve = if left_offset > 0.0 && s.jobs.rail_open {
+        DOCKED_RAIL_SPACE
+    } else {
+        0.0
+    };
+    let avail_w = (win_w - left_offset - right_reserve).max(320.0);
+    let card_w = (avail_w - 48.0).clamp(320.0, 1120.0);
     let card_h = (win_h - 64.0).max(320.0);
     col()
         .key("settings-modal-card")
@@ -4004,13 +4312,387 @@ pub(crate) fn modal_view(s: &State, win_w: f32, win_h: f32) -> El {
         .enter_in_instant()
         .modal(true, |st: &mut State| close(st))
         .on_key_preview(modal_escape_key)
-        .child(view(s))
+        .child(view(s, card_w - 201.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn settle(r: &mut rune::Runtime<State>, frames: usize) {
+        for _ in 0..frames {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    fn tap(r: &mut rune::Runtime<State>, key: &str) {
+        let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} pressable"));
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        settle(r, 4);
+    }
+
+    fn rect_of(r: &rune::Runtime<State>, key: &str) -> [f32; 4] {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.rect)
+            .unwrap_or_else(|| panic!("element {key} present"))
+    }
+
+    fn element_text(r: &rune::Runtime<State>, key: &str) -> Option<String> {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .and_then(|e| e.text)
+    }
+
+    fn rt_with(s: State, size: (f32, f32)) -> rune::Runtime<State> {
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            size,
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r
+    }
+
+    fn many_models(n: usize) -> Vec<ModelEntry> {
+        (0..n)
+            .map(|i| ModelEntry {
+                id: format!("model-{i:02}"),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clean_reopen_reloads_saved_values_while_dirty_draft_survives() {
+        let mut s = crate::demo_state();
+        let saved = json!({ "default_model": "saved-model" });
+        let on_disk = json!({ "default_model": "disk-model" });
+        reload_saved_defaults_from_doc(&mut s, &saved);
+        assert_eq!(s.settings.default_model.text, "saved-model");
+
+        // Edit a field, then close and reopen: the dirty draft stays.
+        s.settings.default_model.text = "draft-model".to_string();
+        assert!(is_dirty(&s));
+        close(&mut s);
+        on_open_with(&mut s, |st| reload_saved_defaults_from_doc(st, &on_disk));
+        assert_eq!(
+            s.settings.default_model.text, "draft-model",
+            "dirty draft survives reopen instead of being reloaded"
+        );
+        assert!(is_dirty(&s), "draft stays dirty so Save/Revert still work");
+
+        // Revert restores the loaded document and clears dirty.
+        revert_settings(&mut s);
+        assert_eq!(s.settings.default_model.text, "saved-model");
+        assert!(!is_dirty(&s));
+
+        // A clean close/reopen reloads the saved file.
+        on_open_with(&mut s, |st| reload_saved_defaults_from_doc(st, &on_disk));
+        assert_eq!(s.settings.default_model.text, "disk-model");
+        assert_eq!(s.settings.doc["default_model"], json!("disk-model"));
+
+        // open/toggle/open_at only flip visibility/rail; none touch the draft.
+        s.settings.default_model.text = "next-draft".to_string();
+        open(&mut s);
+        assert_eq!(s.settings.default_model.text, "next-draft");
+        toggle(&mut s);
+        assert!(!s.settings_open, "toggle closes an open Settings modal");
+        assert_eq!(s.settings.default_model.text, "next-draft");
+        toggle(&mut s);
+        assert!(s.settings_open, "toggle reopens Settings");
+        assert_eq!(s.settings.default_model.text, "next-draft");
+        close(&mut s);
+        open_at(&mut s, RailDest::Basics);
+        assert_eq!(s.settings.default_model.text, "next-draft");
+        assert_eq!(selected_dest(&s), RailDest::Basics);
+    }
+
+    #[test]
+    fn dirty_settings_draft_survives_x_escape_and_backdrop_reopen() {
+        let mut r = rt_with(crate::demo_state(), (1280.0, 800.0));
+        r.frame(0.0);
+        settle(&mut r, 4);
+
+        // Open via the sidebar gear, then edit an unsaved field.
+        tap(&mut r, "settings-btn");
+        settle(&mut r, 10);
+        assert!(r.state.settings_open, "gear opens Settings");
+        r.update(|s, _| {
+            s.settings.default_model.text = "draft-model".to_string();
+        });
+        settle(&mut r, 4);
+        assert!(is_dirty(&r.state), "edited field is dirty");
+
+        // Close via X; then reopen keeps the draft.
+        tap(&mut r, "settings-close");
+        assert!(!r.state.settings_open, "X closes Settings");
+        assert_eq!(r.state.settings.default_model.text, "draft-model");
+        settle(&mut r, 4);
+        tap(&mut r, "settings-btn");
+        settle(&mut r, 10);
+        assert!(r.state.settings_open, "gear reopens Settings");
+        assert_eq!(
+            r.state.settings.default_model.text, "draft-model",
+            "dirty draft survives close -> reopen (X)"
+        );
+
+        // Escape dismisses the modal; open() keeps the draft on reopen.
+        r.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        settle(&mut r, 4);
+        assert!(!r.state.settings_open, "Escape closes Settings");
+        assert_eq!(r.state.settings.default_model.text, "draft-model");
+        r.update(|s, _| open(s));
+        settle(&mut r, 10);
+        assert!(r.state.settings_open, "open() reopens Settings");
+        assert_eq!(
+            r.state.settings.default_model.text, "draft-model",
+            "dirty draft survives close -> reopen (Escape)"
+        );
+
+        // Backdrop press dismisses; toggle() keeps the draft on reopen.
+        r.pointer_down(6.0, 6.0);
+        r.pointer_up(6.0, 6.0);
+        settle(&mut r, 4);
+        assert!(!r.state.settings_open, "backdrop press closes Settings");
+        assert_eq!(r.state.settings.default_model.text, "draft-model");
+        r.update(|s, _| toggle(s));
+        settle(&mut r, 10);
+        assert!(r.state.settings_open, "toggle() reopens Settings");
+        assert_eq!(
+            r.state.settings.default_model.text, "draft-model",
+            "dirty draft survives close -> reopen (backdrop)"
+        );
+    }
+
+    #[test]
+    fn long_dropdown_menu_is_height_capped_and_scrolls() {
+        let mut s = crate::demo_state();
+        s.settings_open = true;
+        s.last_settings_open = true;
+        s.models = many_models(40);
+        s.settings.default_model.text = "model-00".to_string();
+        let mut r = rt_with(s, (1280.0, 800.0));
+        r.frame(0.0);
+        settle(&mut r, 4);
+
+        tap(&mut r, "settings-val-model");
+        assert!(
+            r.state.expanded.contains(MODEL_MENU_OPEN),
+            "model dropdown opens"
+        );
+        let menu = rect_of(&r, "settings-model-menu");
+        assert!(
+            menu[3] <= 300.0,
+            "long model menu stays capped, height {}: {menu:?}",
+            menu[3]
+        );
+        let list = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-model-menu/list") && !e.exiting)
+            .expect("model menu options list mounted");
+        assert!(
+            list.scroll_axes[1],
+            "model menu options scroll vertically: {:?}",
+            list.scroll_axes
+        );
+        assert!(
+            list.rect[3] <= DROPDOWN_MENU_LIST_MAX_H + 0.5,
+            "option list height bounded: {:?}",
+            list.rect
+        );
+        assert!(
+            r.elements()
+                .into_iter()
+                .any(|e| { e.key.as_deref() == Some("settings-model-menu/opt-39") && !e.exiting }),
+            "all options stay built for scrolling"
+        );
+        // The pinned Save bar stays visible inside the window.
+        let bar = rect_of(&r, "settings-savebar");
+        assert!(
+            bar[1] >= 0.0 && bar[1] + bar[3] <= 800.0 + 0.5,
+            "save bar remains reachable: {bar:?}"
+        );
+    }
+
+    #[test]
+    fn cli_model_menu_is_capped_and_rail_switch_closes_it() {
+        let mut s = crate::demo_state();
+        s.settings_open = true;
+        s.last_settings_open = true;
+        s.settings.provider = Some("claude-code".to_string());
+        s.providers = vec![ProviderEntry {
+            id: "claude-code".to_string(),
+            name: "Claude Code".to_string(),
+            kind: "agent".to_string(),
+            installed: true,
+            ready: true,
+            status: "authenticated".to_string(),
+            models: (0..40)
+                .map(|i| ModelEntry {
+                    id: format!("claude-model-{i:02}"),
+                    provider: Some("claude-code".to_string()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }];
+        s.settings.claude_code_model.text = "claude-model-00".to_string();
+        let mut r = rt_with(s, (1280.0, 800.0));
+        r.frame(0.0);
+        settle(&mut r, 4);
+
+        tap(&mut r, "settings-val-claude-code-model");
+        assert!(
+            r.state.expanded.contains(CLI_MODEL_MENU_OPEN),
+            "CLI model dropdown opens"
+        );
+        let menu = rect_of(&r, "settings-claude-code-model-menu");
+        assert!(
+            menu[3] <= 300.5,
+            "long CLI model menu stays capped, height {}: {menu:?}",
+            menu[3]
+        );
+        let list = r
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.key.as_deref() == Some("settings-claude-code-model-menu/list") && !e.exiting
+            })
+            .expect("CLI model menu options list mounted");
+        assert!(
+            list.scroll_axes[1],
+            "CLI model menu options scroll vertically: {:?}",
+            list.scroll_axes
+        );
+        assert!(
+            list.rect[3] <= DROPDOWN_MENU_LIST_MAX_H + 0.5,
+            "CLI option list height bounded: {:?}",
+            list.rect
+        );
+
+        // Switching rail destination closes the CLI menu and unmounts it.
+        tap(&mut r, "settings-rail-basics");
+        assert_eq!(selected_dest(&r.state), RailDest::Basics);
+        assert!(
+            !r.state.expanded.contains(CLI_MODEL_MENU_OPEN),
+            "rail switch closes CLI model menu"
+        );
+        assert!(
+            r.find("settings-claude-code-model-menu").is_none(),
+            "CLI menu unmounted after rail switch"
+        );
+    }
+
+    #[test]
+    fn select_dest_closes_every_dropdown_key() {
+        let keys = [
+            MODEL_MENU_OPEN,
+            WOT_MENU_OPEN,
+            EFFORT_MENU_OPEN,
+            WEB_SEARCH_MENU_OPEN,
+            CLI_MODEL_MENU_OPEN,
+        ];
+        let mut s = crate::demo_state();
+        for key in keys {
+            s.expanded.insert(key.to_string());
+        }
+        select_dest(&mut s, RailDest::General);
+        for key in keys {
+            assert!(!s.expanded.contains(key), "{key} must close on rail switch");
+        }
+    }
+
+    #[test]
+    fn run_setup_again_closes_settings_and_opens_onboarding() {
+        let mut r = rt_with(crate::demo_state(), (1400.0, 1100.0));
+        r.frame(0.0);
+        settle(&mut r, 4);
+        tap(&mut r, "settings-btn");
+        settle(&mut r, 10);
+        assert!(r.state.settings_open, "Settings opens on General");
+        assert!(!r.state.onboarding.active, "wizard closed initially");
+        let setup = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-run-setup") && !e.exiting)
+            .expect("Run setup again button in General");
+        assert_eq!(
+            setup.label.as_deref(),
+            Some("Run setup again"),
+            "button label"
+        );
+        tap(&mut r, "settings-run-setup");
+        settle(&mut r, 6);
+        assert!(!r.state.settings_open, "Run setup again closes Settings");
+        assert!(
+            r.state.onboarding.active,
+            "Run setup again starts onboarding"
+        );
+        assert_eq!(r.state.onboarding.step, 0, "wizard starts at step one");
+        assert!(
+            r.find("settings-modal-card").is_none(),
+            "Settings modal unmounted"
+        );
+    }
+
+    #[test]
+    fn wots_shows_action_status_and_hides_clean_footer() {
+        fn wots_state() -> State {
+            let mut s = crate::demo_state();
+            s.settings_open = true;
+            s.last_settings_open = true;
+            s.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
+            s.expanded.insert("settings-rail/sel/Wots".to_string());
+            s
+        }
+
+        // Clean Wots: the settings.json footer stays hidden as before.
+        let mut r = rt_with(wots_state(), (1280.0, 800.0));
+        r.frame(0.0);
+        settle(&mut r, 4);
+        assert!(r.find("wots-page").is_some(), "Wots pane mounted");
+        assert!(r.state.settings.status.is_empty());
+        assert!(
+            r.find("settings-savebar").is_none(),
+            "clean Wots hides the settings footer"
+        );
+
+        // Failed Make default offline: status error must be visible on Wots.
+        let mut s = wots_state();
+        pick_wot(&mut s, "data-bot");
+        assert!(
+            s.settings.status_error,
+            "offline Make default reports error"
+        );
+        let msg = s.settings.status.clone();
+        assert!(msg.contains("Couldn't reach wotd"), "status: {msg}");
+        let mut r = rt_with(s, (1280.0, 800.0));
+        r.frame(0.0);
+        settle(&mut r, 4);
+        assert!(r.find("wots-page").is_some(), "Wots pane mounted");
+        assert!(
+            r.find("settings-savebar").is_some(),
+            "status keeps the footer visible on Wots"
+        );
+        assert_eq!(
+            element_text(&r, "settings-savebar-status"),
+            Some(msg),
+            "Wots shows the settings action status inline"
+        );
+    }
 
     #[test]
     fn apply_preserves_unknown_keys_and_drops_unset() {
@@ -4268,7 +4950,7 @@ mod tests {
         // S-B5: every destination owns distinct groups; General never
         // renders the Basics group (and vice versa).
         let mut seen: Vec<&'static str> = Vec::new();
-        for label in RAIL_LABELS {
+        for label in SETTINGS_RAIL_LABELS {
             for gid in rail_groups(label) {
                 assert!(!seen.contains(gid), "{gid} rendered by two rail sections");
                 seen.push(gid);
