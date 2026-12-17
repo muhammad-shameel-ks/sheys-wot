@@ -25,6 +25,9 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Changed
 
+- Desktop app: leaner Rune build (unused media/image/spell/WebGPU features dropped, thin LTO and
+  stripped release), idle caches trimmed on rest, and unsteered motion capped at 30 fps focused /
+  1 Hz unfocused with decorative loops paused in the background so idle memory and CPU drop.
 - Desktop Settings now pops out as a centred modal card over the current page (same rail, fields
   and save bar) instead of replacing the chat; Escape or the X closes it.
 - Desktop chat: the transcript sits in a centred 720 pt column matching the composer, and sending a

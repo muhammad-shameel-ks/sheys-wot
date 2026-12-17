@@ -21,6 +21,7 @@
 #![allow(clippy::collapsible_if, clippy::field_reassign_with_default)]
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +52,24 @@ mod updates;
 mod updates_page;
 mod wot_admin;
 mod wots_page;
+
+// Decorative loops (avatar breathing/blink, thinking dots, shimmer, carets,
+// empty-state float) pause while the window is unfocused. Rune only releases
+// its GPU/malloc caches after a window draws nothing for `REST_AFTER`; a
+// continuous loop would keep it warm forever, including on a waiting
+// approval. Headless/tests stay animated so snapshots and animation tests
+// are unchanged.
+thread_local! {
+    static AMBIENT_ANIMATION: Cell<bool> = const { Cell::new(true) };
+}
+
+pub(crate) fn ambient_animations() -> bool {
+    AMBIENT_ANIMATION.with(Cell::get)
+}
+
+fn set_ambient_animation(on: bool) {
+    AMBIENT_ANIMATION.with(|a| a.set(on));
+}
 
 // ---------------------------------------------------------------- tokens
 
@@ -1744,7 +1763,7 @@ fn avatar(bot: &Bot, size: f32, idx: usize, running: bool) -> El {
 fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, settle: u32) -> El {
     let look = &bot.look;
     let (light, base) = (look.light.as_str(), look.base.as_str());
-    let animate = avatar_animated(size, running, expr);
+    let animate = ambient_animations() && avatar_animated(size, running, expr);
     let breathe =
         LoopSpec::scale(3.2 + (idx % 3) as f64 * 0.4, idx as f64 * 0.37, 0.99, 1.015).fps(30.0);
     let blink_delay = (idx as f64 * 0.53) % 2.4;
@@ -3156,7 +3175,14 @@ fn memory_v3_scene(s: &mut State, selected: Option<i64>) {
 }
 
 fn prop_loop(beats: &'static [Beat]) -> Sequence {
-    Sequence::new(beats).fps(30.0).repeating()
+    // Unfocused: play the sequence once and settle at its calm pose instead of
+    // repeating forever (Rune's rest timer needs draws to stop).
+    let seq = Sequence::new(beats).fps(30.0);
+    if ambient_animations() {
+        seq.repeating()
+    } else {
+        seq
+    }
 }
 
 /// Ring just outside the face (`pad` = 12% of size), shared by the
@@ -8230,13 +8256,15 @@ fn hairline_el(key: &str, colour: &str) -> El {
 fn working_dots(hex: &str) -> El {
     let mut r = row().key("think-dots").gap(3.0).center_y().shrink();
     for i in 0..3 {
-        r = r.child(
-            el().key(format!("think-dot/{i}"))
-                .size(4.0, 4.0)
-                .radius(2.0)
-                .fill(c(hex))
-                .looping(LoopSpec::opacity(1.2, i as f64 * 0.2, 0.45, 1.0).fps(30.0)),
-        );
+        let mut dot = el()
+            .key(format!("think-dot/{i}"))
+            .size(4.0, 4.0)
+            .radius(2.0)
+            .fill(c(hex));
+        if ambient_animations() {
+            dot = dot.looping(LoopSpec::opacity(1.2, i as f64 * 0.2, 0.45, 1.0).fps(30.0));
+        }
+        r = r.child(dot);
     }
     r
 }
@@ -8273,16 +8301,22 @@ fn status_dot(status: &str) -> El {
         // No bot in context here (identity law): the running dot is neutral
         // brightest text, never the global teal `ACCENTS[0]`. Rows that do
         // name a wot paint that wot's own accent instead (sidebar bot rows).
-        "running" => el()
-            .size(8.0, 8.0)
-            .radius(4.0)
-            .fill(c(TEXT))
-            .looping(LoopSpec::opacity(1.6, 0.0, 0.35, 1.0).fps(30.0)),
-        "awaiting_approval" => el()
-            .size(8.0, 8.0)
-            .radius(4.0)
-            .fill(c(AMBER))
-            .looping(LoopSpec::opacity(1.1, 0.0, 0.3, 1.0).fps(30.0)),
+        "running" => {
+            let dot = el().size(8.0, 8.0).radius(4.0).fill(c(TEXT));
+            if ambient_animations() {
+                dot.looping(LoopSpec::opacity(1.6, 0.0, 0.35, 1.0).fps(30.0))
+            } else {
+                dot
+            }
+        }
+        "awaiting_approval" => {
+            let dot = el().size(8.0, 8.0).radius(4.0).fill(c(AMBER));
+            if ambient_animations() {
+                dot.looping(LoopSpec::opacity(1.1, 0.0, 0.3, 1.0).fps(30.0))
+            } else {
+                dot
+            }
+        }
         "paused" => el().size(8.0, 8.0).radius(4.0).fill(c(RED)),
         _ => el().size(8.0, 8.0).radius(4.0).fill(c("#3a3a3a")),
     }
@@ -8574,7 +8608,7 @@ fn tool_group_view(s: &State, ses: &Session, start: usize, end: usize, accent_he
             .shrink()
             .min_w(0.0)
             .truncate();
-        if any_running {
+        if any_running && ambient_animations() {
             // Shimmer only while a step runs. Low/high are swapped so
             // phase 0 — the first beat, and the Reduce Motion hold —
             // is opacity 1.0, dipping to 0.55 mid-cycle.
@@ -9206,14 +9240,16 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                     markdown::render_markdown_parsed(&s.md_parsed(key, txt), Some(&s.bots), key)
                 });
             if streaming {
-                body_col = body_col.child(
-                    el().key("stream-caret")
-                        .mt(6.0)
-                        .size(2.0, 14.0)
-                        .radius(1.0)
-                        .fill(c(TEXT3))
-                        .looping(LoopSpec::opacity(1.06, 0.0, 0.15, 1.0).fps(30.0)),
-                );
+                let mut caret = el()
+                    .key("stream-caret")
+                    .mt(6.0)
+                    .size(2.0, 14.0)
+                    .radius(1.0)
+                    .fill(c(TEXT3));
+                if ambient_animations() {
+                    caret = caret.looping(LoopSpec::opacity(1.06, 0.0, 0.15, 1.0).fps(30.0));
+                }
+                body_col = body_col.child(caret);
             }
             inner = inner.child(body_col);
             if let Some(worked) = worked_s {
@@ -9827,13 +9863,18 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
     // blink/breathe loop phase) when the row turns active or idle; only
     // the active breathe loop toggles on it.
     let mut face = el().key("botrow-face-breathe").size(28.0, 28.0).shrink();
-    if matches!(
-        activity,
-        Some((
-            BotActivity::Thinking | BotActivity::Tool | BotActivity::Editing | BotActivity::Memory,
-            _
-        ))
-    ) {
+    if ambient_animations()
+        && matches!(
+            activity,
+            Some((
+                BotActivity::Thinking
+                    | BotActivity::Tool
+                    | BotActivity::Editing
+                    | BotActivity::Memory,
+                _
+            ))
+        )
+    {
         face = face.looping(LoopSpec::scale(1.6, idx as f64 * 0.2, 0.95, 1.06).fps(30.0));
     }
     let face = face.child(avatar_with(
@@ -10091,7 +10132,7 @@ fn close_centre_menu(s: &mut State) {
 /// `TextEdit.focused`, the kit's proven focus path — the field mounts
 /// already focused so typing searches at once) or close and hand
 /// typing back to the composer.
-fn toggle_centre_menu(s: &mut State) {
+fn toggle_centre_menu(s: &mut State, tx: &mut Tx) {
     // Defence in depth: the pill is interactive only in a draft (a
     // started session's bot is fixed), so a stray press there is a no-op.
     if !matches!(s.sel, Sel::Draft) {
@@ -10100,11 +10141,16 @@ fn toggle_centre_menu(s: &mut State) {
     if s.expanded.contains(CENTRE_BOT_MENU_KEY) {
         close_centre_menu(s);
         s.draft.focused = true;
+        tx.focus("composer", false);
     } else {
         s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
         s.centre_query.clear();
         s.centre_sel = None;
         s.centre_query.focused = true;
+        // Explicit focus: Rune remembers this TextEdit model as an unmounted
+        // focused field after the menu closes, so the model flag alone does
+        // not steal focus back from the composer on reopen.
+        tx.focus("centre-bot-search", false);
     }
 }
 
@@ -11815,14 +11861,19 @@ fn subagent_strip(s: &State) -> Option<El> {
             .radius(18.0)
             .fill(c(SURFACE))
             .border(1.0, c(BORDER2))
-            .child(
-                el().key(format!("subagent-strip-dot/{id}"))
+            .child({
+                let dot = el()
+                    .key(format!("subagent-strip-dot/{id}"))
                     .size(8.0, 8.0)
                     .radius(4.0)
                     .fill(c(accent_hex))
-                    .shrink_by(0.0)
-                    .looping(LoopSpec::opacity(1.6, 0.0, 0.35, 1.0).fps(30.0)),
-            )
+                    .shrink_by(0.0);
+                if ambient_animations() {
+                    dot.looping(LoopSpec::opacity(1.6, 0.0, 0.35, 1.0).fps(30.0))
+                } else {
+                    dot
+                }
+            })
             .child(
                 text(subagent_run_title(run))
                     .key(format!("subagent-strip-title/{id}"))
@@ -13919,7 +13970,7 @@ fn centre_bot_pill(s: &State) -> Option<El> {
             .press_scale(0.97)
             .token_press_motion(motion::INSTANT, motion::SNAP)
             .preserve_focus_on_press(true)
-            .on_press(move |st: &mut State| toggle_centre_menu(st))
+            .on_press(move |st: &mut State, tx: &mut Tx| toggle_centre_menu(st, tx))
             .child(centre_chevron("centre-bot-chevron", open));
     }
     // The pill hugs its content and the menu card sits under it in-flow.
@@ -14276,11 +14327,14 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
     r
 }
 
-fn view(s: &State, _cx: &mut Cx<State>) -> El {
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // Pause decorative loops while unfocused so Rune can enter its idle rest.
+    // Headless runs (--snap/--script) and tests stay animated.
+    set_ambient_animation(cfg!(test) || rune::is_headless() || cx.window_focused());
     if s.onboarding.active {
         return onboarding::view(s);
     }
-    let (win_w, win_h) = _cx.window_size();
+    let (win_w, win_h) = cx.window_size();
     // F11: lowered query from the poll cache (recomputed only on edit);
     // bot rows iterate the roster directly below — no `Vec<&Bot>`
     // collect per view.
@@ -15404,7 +15458,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // Tabbing off the field to a bar button blurs it and bar + ring
     // rest.
     let composer_focused = s.draft.focused;
-    let reduced_motion = _cx.is_reduced_motion();
+    let reduced_motion = cx.is_reduced_motion();
     let mut composer = row()
         .key("composer-bar")
         .w_full()
@@ -15756,14 +15810,20 @@ fn tools_detail_scene(s: &mut State) {
     s.expanded.insert("tool-group/tool/td-edit".into());
 }
 
-/// Window rested (Rune: 10 s with no frame, or hidden/covered): drop
+/// Window rested (Rune: 2 s with no frame, or hidden/covered): drop
 /// app caches of what isn't on screen. Rune has already released its own
-/// GPU/text/image caches. Only visible messages re-parse on the next
-/// frame. Nothing the view shows changes, so no redraw.
+/// GPU/text/image caches. Poll rebuilds the derived transcript/popup
+/// caches before the next view. Nothing the view shows changes, so no
+/// redraw.
 fn on_rest(s: &mut State, _tx: &mut Tx) -> bool {
     if let Ok(mut m) = s.md_cache.lock() {
         *m = HashMap::new();
     }
+    for ses in s.sessions.iter_mut() {
+        ses.tool_cache = None;
+    }
+    s.popup_cache = None;
+    s.popup_cache_key = 0;
     false
 }
 
@@ -16288,6 +16348,11 @@ fn main() {
         ..AppSpec::new("wot", (1280.0, 800.0), init, view)
     })
     .on_rest(on_rest)
+    // Focused: only unsteered motion is paced (our loops already run at 30 fps).
+    // Unfocused: any unsteered animation/stream commit is capped at 1 Hz;
+    // decorative loops are paused in `view` so the window can actually rest.
+    .ambient_fps(30.0)
+    .unfocused_fps(1.0)
     .chrome(rune::Chrome {
         full_size_content: true,
         traffic_lights: Some((18.0, 16.0)),
@@ -18132,6 +18197,12 @@ mod tests {
             full,
             "chunked plain path concatenates losslessly"
         );
+        // Let the streaming bubble's SETTLE entrance finish: its 0.98→1
+        // scale shrinks the reported rect relative to the unscaled text size.
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        let els = r.elements();
         for e in els
             .iter()
             .filter(|e| !e.exiting && e.path.contains("msg%2Flive"))
@@ -20739,7 +20810,7 @@ mod tests {
             "the started session keeps its bot"
         );
         // Toggle is likewise a no-op outside a draft.
-        toggle_centre_menu(&mut s);
+        toggle_centre_menu(&mut s, &mut Tx::default());
         assert!(
             !s.expanded.contains(CENTRE_BOT_MENU_KEY),
             "pill toggle cannot open the menu in a session"
@@ -20993,23 +21064,39 @@ mod tests {
         assert!(r.find("header-menu").is_none(), "menu card gone");
     }
 
-    /// Resting drops the parsed-markdown cache (memory not on screen)
-    /// without asking for a redraw; the next parse repopulates it.
+    /// Resting drops the parsed-markdown and derived transcript caches
+    /// (memory not on screen) without asking for a redraw; the next
+    /// frame/poll repopulates them.
     #[test]
     fn on_rest_clears_markdown_cache_without_redraw() {
         let mut r = rt();
         r.update(|s, _| {
+            ensure_transcript_tool_cache(s);
             let _ = s.md_parsed("msg/x", "**hi** there");
         });
         assert_eq!(r.state.md_cache.lock().unwrap().len(), 1);
+        assert!(
+            r.state.sessions.iter().all(|s| s.tool_cache.is_some()),
+            "derived cache built"
+        );
         let mut changed = true;
         r.update(|s, tx| changed = on_rest(s, tx));
         assert!(!changed, "rest never asks for a redraw");
         assert!(r.state.md_cache.lock().unwrap().is_empty(), "cache freed");
+        assert!(
+            r.state.sessions.iter().all(|s| s.tool_cache.is_none()),
+            "derived transcript caches freed"
+        );
+        assert!(r.state.popup_cache.is_none(), "popup cache freed");
         r.update(|s, _| {
+            ensure_transcript_tool_cache(s);
             let _ = s.md_parsed("msg/x", "**hi** there");
         });
         assert_eq!(r.state.md_cache.lock().unwrap().len(), 1, "repopulates");
+        assert!(
+            r.state.sessions.iter().all(|s| s.tool_cache.is_some()),
+            "derived cache repopulates"
+        );
     }
 
     /// The `…` menu is the only header way into Memory/Skills/MCP/Jobs/
@@ -26919,6 +27006,61 @@ mod tests {
         assert!(
             step > 0.01 && step < 0.9,
             "running eye phase should advance, stepped {step}"
+        );
+    }
+
+    /// Unfocused: the same running/needs-approval view carries no
+    /// perpetual loops, so Rune can enter its 2 s idle rest (the one-shot
+    /// prop sequence finishes and stops drawing).
+    #[test]
+    fn unfocused_ambient_loops_are_static() {
+        fn loop_view(_: &(), _: &mut Cx<()>) -> El {
+            let bot = Bot {
+                id: "launch-bot".into(),
+                preview: String::new(),
+                status: "idle".into(),
+                is_default: false,
+                look: Look::derived("launch-bot"),
+                agents_md: String::new(),
+                model_role_default: String::new(),
+            };
+            col().child(working_dots(TEXT3)).child(avatar_with(
+                &bot,
+                28.0,
+                0,
+                false,
+                Expr::NeedsApproval,
+                0,
+            ))
+        }
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        set_ambient_animation(false);
+        let mut r = Runtime::new((), loop_view, (160.0, 80.0), env);
+        r.frame(0.0);
+        // One-shot prop plays once (~1.2 s); after it settles nothing
+        // should schedule loop-rate wakes.
+        for _ in 0..70 {
+            r.frame(1.0 / 30.0);
+        }
+        let unfocused_wake = r.next_wake();
+        set_ambient_animation(true);
+        match unfocused_wake {
+            None => {}
+            Some(w) => assert!(
+                w.as_secs_f64() > 1.0 / 30.0 + 1e-6,
+                "unfocused view still wakes at loop pace: {w:?}"
+            ),
+        }
+        // Regaining focus rebuilds with the loops mounted again.
+        r.update(|_, _| {});
+        r.frame(1.0 / 30.0);
+        let wake = r.next_wake().expect("focused loops schedule wakes");
+        assert!(
+            wake.as_secs_f64() <= 1.0 / 30.0 + 1e-6,
+            "focused wake {wake:?}"
         );
     }
 
