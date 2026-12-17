@@ -54,3 +54,43 @@ jobs:
       - if: runner.os == 'macOS'
         run: cargo clippy --manifest-path apps/desktop/Cargo.toml --all-targets --locked -- -D warnings
       - run: cargo test --manifest-path apps/desktop/Cargo.toml --locked
+
+  appimage:
+    name: Linux AppImage
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Linux build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends pkg-config patchelf file \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev \
+            libxrandr-dev libfontconfig1-dev libvulkan-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop
+          key: appimage
+      - run: cargo build --release --locked --manifest-path apps/desktop/Cargo.toml
+      - name: Build the AppImage
+        run: |
+          version="$(scripts/release.sh version)"
+          apps/desktop/scripts/build-appimage.sh \
+            apps/desktop/target/release/wot-desktop \
+            "dist/wot-desktop-v$version-x86_64-unknown-linux-gnu.AppImage" "$version"
+      - name: Check the AppImage
+        run: |
+          set -euo pipefail
+          appimage="$PWD/$(ls dist/*.AppImage)"
+          tmp="$(mktemp -d)"
+          (cd "$tmp" && "$appimage" --appimage-extract >/dev/null)
+          test -x "$tmp/squashfs-root/AppRun"
+          test -x "$tmp/squashfs-root/usr/bin/wot-desktop"
+          LD_LIBRARY_PATH="$tmp/squashfs-root/usr/lib:$tmp/squashfs-root/usr/lib64" \
+            ldd "$tmp/squashfs-root/usr/bin/wot-desktop" >"$tmp/ldd.txt" || true
+          if grep -q "not found" "$tmp/ldd.txt"; then
+            echo "::error::AppImage has unresolved shared libraries"
+            cat "$tmp/ldd.txt"
+            exit 1
+          fi

@@ -247,7 +247,9 @@ It installs the newest release (pre-releases included) into `~/.local/bin` (Wind
 `%LOCALAPPDATA%\wot\bin`); pin one with `WOT_VERSION=0.1.0-beta.1`. Add `WOT_DESKTOP=1` to install the
 desktop app too. **Or just download the desktop app** from the
 [Releases](https://github.com/muhammad-shameel-ks/sheys-wot/releases) page: on first launch it
-installs `wot` + `wotd` itself and starts the daemon.
+installs `wot` + `wotd` itself and starts the daemon. On Linux, grab the self-contained
+`wot-desktop-v<version>-<target>.AppImage` (x86_64 or aarch64; `chmod +x` and run — works on Arch,
+Fedora, Debian and other glibc ≥ 2.35 distros).
 
 Windows also has a regular setup wizard, `wot-setup-<version>-x86_64.exe` on the
 [Releases](https://github.com/muhammad-shameel-ks/sheys-wot/releases) page (per-user, no admin rights,

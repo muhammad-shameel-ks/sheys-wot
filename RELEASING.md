@@ -40,8 +40,9 @@ When the merge lands on `main`, `.github/workflows/release.yml`:
 3. **Publish**: tag `vX.Y.Z` on the merge commit, create the GitHub release with the changelog
    section as notes, `sheys-wot-vX.Y.Z-<target>.tar.gz` archives and `SHA256SUMS`.
 4. **Desktop** (best effort, one build per platform): `wot-desktop` for Apple Silicon and Intel macOS,
-   `x86_64`/`aarch64` Linux and `x86_64` Windows, attached afterwards with refreshed `SHA256SUMS`. A
-   failure here does not undo the release.
+   `x86_64`/`aarch64` Linux (a tarball plus a self-contained `wot-desktop-<tag>-<target>.AppImage`
+   built on Ubuntu 22.04 for glibc ≥ 2.35) and `x86_64` Windows, attached afterwards with refreshed
+   `SHA256SUMS`. A failure here does not undo the release.
 
 You can also push a `vX.Y.Z` tag on a `main` commit whose version and CHANGELOG match. To retry a
 failed release, run the **Release** workflow by hand on `main`; it skips anything already
@@ -68,7 +69,7 @@ To test one without publishing, serve a directory holding the archive + `SHA256S
 | Workflow | When | What |
 |---|---|---|
 | `ci.yml` | PRs, `main` | fmt (root + desktop), version/changelog check, clippy `-D warnings`, tests (Linux and Windows on PRs, plus a Windows daemon smoke test and an `install.ps1` run; Linux, macOS and Windows on `main`), generated TS bindings committed. `CI OK` is the one check to require in branch protection. |
-| `desktop.yml` | changes under `apps/desktop/` | desktop tests on macOS, Linux, Windows; clippy on macOS |
+| `desktop.yml` | changes under `apps/desktop/` | desktop tests on macOS, Linux, Windows; clippy on macOS; builds and smoke-checks the Linux AppImage (`apps/desktop/scripts/build-appimage.sh`) |
 | `changelog.yml` | PRs | `CHANGELOG.md` touched, unless labelled `no-changelog` (skips `release/*` and Dependabot) |
 | `release.yml` | `main`, `v*` tags | the release pipeline above |
 
@@ -77,5 +78,5 @@ To test one without publishing, serve a directory holding the archive + `SHA256S
 ## Not done yet
 
 Code signing and notarization (macOS binaries need `xattr -d com.apple.quarantine`, Windows shows
-SmartScreen), a `.app` bundle / MSI / AppImage for the desktop app, Windows on ARM builds, package
-managers (Homebrew, winget, apt), and a self-update command.
+SmartScreen), a `.app` bundle / MSI for the desktop app, Windows on ARM builds, package managers
+(Homebrew, winget, apt), and a self-update command.
