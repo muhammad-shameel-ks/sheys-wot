@@ -134,6 +134,12 @@ pub struct MemoryState {
     /// Bumped on every filter recompute; doubles as the virtual
     /// list's `virtual_rows_version` input (with the selection).
     pub filtered_gen: u64,
+    /// Measured width of the `memory-panes` container (reported by its
+    /// `on_layout_tx`). Below `MEM_PANES_WIDE_MIN_W` the list and detail
+    /// stack vertically so the narrow Settings-modal pane never crushes
+    /// the detail to zero. `0.0` (not measured yet) renders the safe
+    /// stacked layout for one frame.
+    pub panes_w: f32,
 }
 
 impl Default for MemoryState {
@@ -171,6 +177,7 @@ impl Default for MemoryState {
             filtered_key_pending: Vec::new(),
             filtered_key_valid: false,
             filtered_gen: 0,
+            panes_w: 0.0,
         }
     }
 }
@@ -485,6 +492,11 @@ pub struct SkillsState {
     pub expanded_fp: u64,
     /// Same over `change/` keys (change-card expanded state, F8).
     pub changes_expanded_fp: u64,
+    /// Measured width of the `skills-table` card (reported by its
+    /// `on_layout_tx`). Narrow Settings-modal panes switch rows to the
+    /// stacked compact layout instead of starving Name/Actions.
+    /// `0.0` (not measured yet) renders the safe compact layout.
+    pub table_w: f32,
 }
 
 impl Default for SkillsState {
@@ -515,6 +527,7 @@ impl Default for SkillsState {
             visible_gen: 0,
             expanded_fp: 0,
             changes_expanded_fp: 0,
+            table_w: 0.0,
         }
     }
 }
@@ -917,6 +930,7 @@ fn seed_memory_demo(s: &mut State) {
         },
     ];
     m.facts_gen = m.facts_gen.wrapping_add(1);
+    m.filtered_fresh = false;
     m.history = vec![HistoryHit {
         session: "demo-launch".into(),
         role: "user".into(),
@@ -1006,6 +1020,7 @@ fn seed_skills_demo(s: &mut State) {
     ];
     s.library.skills.skills_gen = s.library.skills.skills_gen.wrapping_add(1);
     s.library.skills.changes_gen = s.library.skills.changes_gen.wrapping_add(1);
+    s.library.skills.visible_fresh = false;
     s.library.skills.status = "Demo data — wotd not connected.".into();
 }
 
@@ -1041,6 +1056,7 @@ fn bot_chips(s: &State, prefix: &str, active: &str, memory: bool) -> El {
     let mut r = row()
         .key(format!("{prefix}-bots"))
         .w_full()
+        .flex_wrap()
         .gap(8.0)
         .center_y();
     for b in &s.bots {
@@ -1064,7 +1080,14 @@ fn bot_chips(s: &State, prefix: &str, active: &str, memory: bool) -> El {
                     st.library.memory.loaded_bot = id.clone();
                     st.library.memory.drafts_for_bot.clear();
                     st.library.memory.block_drafts.clear();
-                    refresh_memory(st);
+                    if st.connected {
+                        refresh_memory(st);
+                    } else {
+                        // Offline/demo has no list_memory reply: re-seed
+                        // the demo rows for the newly picked wot so the
+                        // head, facts and drafts all belong to it.
+                        seed_memory_demo(st);
+                    }
                 } else {
                     st.library.skills.loaded_bot = id.clone();
                     st.library.skills.query.clear();
@@ -1213,6 +1236,21 @@ const MEM_PAGE_MAX_W: f32 = 980.0;
 const MEM_PAGE_PX: f32 = 24.0;
 /// Narrower framed tier the clamp budget holds 3 lines at.
 const MEM_NARROW_TIER_W: f32 = 800.0;
+/// Width below which the master-detail panes stack vertically. The
+/// Settings modal pane is ~342 px of content at the older 900x600
+/// geometry (~603 px now that the modal is wider); 680 keeps the detail
+/// pane to a comfortable >= ~300 px beside the fixed 340 px list.
+const MEM_PANES_WIDE_MIN_W: f32 = 680.0;
+/// Fixed list width in the side-by-side (wide) layout.
+const MEM_LIST_W: f32 = 340.0;
+/// Heights of the stacked panes in the narrow layout (each scrolls).
+const MEM_NARROW_LIST_H: f32 = 240.0;
+const MEM_NARROW_DETAIL_H: f32 = 320.0;
+/// Minimum widths in the Memory head row so flex_wrap moves the search
+/// pill + Dream now onto their own line instead of crushing the pill
+/// (its placeholder then wraps) in the narrow Settings-modal pane.
+const MEM_HEAD_COL_MIN_W: f32 = 150.0;
+const MEM_SEARCH_MIN_W: f32 = 160.0;
 
 /// B17b/B-D2 clamp budget in characters for a row of the given width
 /// at `font_px`: ~0.55*font_px per char average, 3 lines. The width is
@@ -1854,7 +1892,9 @@ fn memory_segmented(s: &State) -> El {
                 text(label.to_string())
                     .font(body(13.0, if is_selected { 600.0 } else { 500.0 }))
                     .color(c(if is_selected { TEXT } else { TEXT3 }))
-                    .shrink(),
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
             )
     };
     let mut pill_row = row()
@@ -2618,7 +2658,7 @@ fn memory_empty_state(s: &State, bot_name: &str) -> El {
                     c(TEXT2),
                     false,
                     |st: &mut State| {
-                        st.page = Page::Chat;
+                        settings_page::close(st);
                     },
                 )),
         )
@@ -2643,7 +2683,7 @@ pub fn memory_view(s: &State) -> El {
         .px(24.0)
         .pt(16.0)
         .pb(24.0)
-        .gap(14.0);
+        .gap(12.0);
 
     let bot_name = prettify(&bot);
     let face = match s.bot(&bot) {
@@ -2667,6 +2707,7 @@ pub fn memory_view(s: &State) -> El {
         .placeholder("Search facts", c(TEXT3))
         .color(c(TEXT))
         .align_y(Align::Center)
+        .single_line()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
@@ -2700,15 +2741,8 @@ pub fn memory_view(s: &State) -> El {
                 .key("memory-head-col")
                 .grow(1.0)
                 .shrink()
-                .min_w(0.0)
+                .min_w(MEM_HEAD_COL_MIN_W)
                 .gap(4.0)
-                .child(
-                    text("Memory")
-                        .key("memory-title")
-                        .font(body(24.0, 600.0))
-                        .color(c(TEXT))
-                        .shrink(),
-                )
                 .child(
                     row()
                         .key("memory-subtitle")
@@ -2736,13 +2770,14 @@ pub fn memory_view(s: &State) -> El {
                 ),
         )
         .child(
-            // Search grows to the 240px cap at wide widths and shrinks
-            // (min_w 0) instead of squeezing the title out when narrow.
+            // Search grows to the 240px cap at wide widths and keeps a
+            // usable floor below that (flex_wrap moves it + Dream now to
+            // the next line when the narrow pane cannot fit both).
             col()
                 .key("memory-search-box")
                 .grow(1.0)
                 .shrink()
-                .min_w(0.0)
+                .min_w(MEM_SEARCH_MIN_W)
                 .max_w(240.0)
                 .child(search_pill),
         );
@@ -2777,6 +2812,11 @@ pub fn memory_view(s: &State) -> El {
         },
     ));
     page = page.child(head_row);
+    // Wot switcher inside Settings > Memory (the sidebar is behind the
+    // modal scrim, so this is the only in-place way to read another wot's
+    // memory). Same row Skills/MCP/Secrets use; the memory branch resets
+    // selection/drafts for the picked wot.
+    page = page.child(bot_chips(s, "memory", &bot, true));
 
     if !m.status.is_empty() {
         page = page.child(
@@ -2797,7 +2837,10 @@ pub fn memory_view(s: &State) -> El {
             .key("memory-stats")
             .font(body(13.0, 400.0))
             .color(c(TEXT3))
-            .w_full(),
+            .w_full()
+            .wrap()
+            .shrink()
+            .min_w(0.0),
         );
     }
 
@@ -3020,10 +3063,12 @@ pub fn memory_view(s: &State) -> El {
             }
             list
         };
-        let list_pane = col()
+        // Responsive master-detail: side-by-side when the pane is wide
+        // enough, stacked (each pane full-width and its own scroll) when
+        // the Settings modal leaves a narrow content column.
+        let wide_panes = m.panes_w >= MEM_PANES_WIDE_MIN_W;
+        let mut list_pane = col()
             .key("memory-list-pane")
-            .w(340.0)
-            .h_full()
             .shrink()
             .min_h(0.0)
             .radius(12.0)
@@ -3033,6 +3078,11 @@ pub fn memory_view(s: &State) -> El {
                 stick_bottom: false,
             })
             .child(list);
+        list_pane = if wide_panes {
+            list_pane.w(MEM_LIST_W).h_full()
+        } else {
+            list_pane.w_full().h(MEM_NARROW_LIST_H)
+        };
         let detail_scroll = col()
             .key("memory-detail-scroll")
             .w_full()
@@ -3059,15 +3109,23 @@ pub fn memory_view(s: &State) -> El {
             });
         let mut detail_pane = col()
             .key("memory-detail-pane")
-            .grow(1.0)
             .shrink()
-            .min_w(0.0)
-            .h_full()
             .min_h(0.0)
             .radius(12.0)
             .fill(c(SURFACE))
-            .border(1.0, c(BORDER2))
-            .child(detail_scroll);
+            .border(1.0, c(BORDER2));
+        detail_pane = if wide_panes {
+            detail_pane
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .child(detail_scroll)
+        } else {
+            detail_pane
+                .w_full()
+                .h(MEM_NARROW_DETAIL_H)
+                .child(detail_scroll)
+        };
         // Pinned undo bar: while any forget for this wot is pending it
         // stays at the pane bottom with its countdown + Undo, surviving
         // selection and filter changes (the soonest-expiring wins).
@@ -3116,14 +3174,32 @@ pub fn memory_view(s: &State) -> El {
                         )),
                 );
         }
-        page = page.child(
+        let panes = if wide_panes {
             row()
                 .key("memory-panes")
                 .w_full()
-                .h(440.0)
+                .h(400.0)
                 .gap(16.0)
                 .child(list_pane)
-                .child(detail_pane),
+                .child(detail_pane)
+        } else {
+            col()
+                .key("memory-panes")
+                .w_full()
+                .gap(16.0)
+                .child(list_pane)
+                .child(detail_pane)
+        };
+        page = page.child(
+            panes.on_layout_tx(|st: &mut State, rect: [f32; 4], tx: &mut Tx| {
+                let w = rect[2];
+                let old = st.library.memory.panes_w;
+                if old > 0.0 && (old - w).abs() <= 0.5 {
+                    tx.live_only();
+                } else {
+                    st.library.memory.panes_w = w;
+                }
+            }),
         );
     }
 
@@ -3392,9 +3468,19 @@ fn skill_filtered_indices(
         .collect()
 }
 
-const SKILL_COL_SCOPE_W: f32 = 172.0;
-const SKILL_COL_STATS_W: f32 = 175.0;
-const SKILL_COL_ACTIONS_W: f32 = 248.0;
+// Fixed column bases are sized so the four-column row fits inside the
+// 1280px Settings-modal pane (~722 px table width) with a real Name
+// column; narrower tables switch to the stacked compact row below.
+const SKILL_COL_SCOPE_W: f32 = 84.0;
+const SKILL_COL_STATS_W: f32 = 152.0;
+const SKILL_COL_ACTIONS_W: f32 = 300.0;
+/// Table width at/above which the four-column row layout is used.
+/// Below this (e.g. 342 px at a 900x600 window) rows stack.
+const SKILLS_WIDE_MIN_W: f32 = 700.0;
+
+fn skills_table_wide(s: &State) -> bool {
+    s.library.skills.table_w >= SKILLS_WIDE_MIN_W
+}
 
 fn skill_th_label(key: &str, label: &str) -> El {
     text(label.to_string())
@@ -3404,8 +3490,8 @@ fn skill_th_label(key: &str, label: &str) -> El {
         .shrink()
 }
 
-fn skills_table_header() -> El {
-    row()
+fn skills_table_header(narrow: bool) -> El {
+    let mut head = row()
         .key("skills-table-head")
         .w_full()
         .h(38.0)
@@ -3419,7 +3505,11 @@ fn skills_table_header() -> El {
                 .min_w(0.0)
                 .center_y()
                 .child(skill_th_label("skills-th-name", "Name").truncate()),
-        )
+        );
+    if narrow {
+        return head;
+    }
+    head = head
         .child(
             row()
                 .w(SKILL_COL_SCOPE_W)
@@ -3441,27 +3531,30 @@ fn skills_table_header() -> El {
                 .justify_end()
                 .center_y()
                 .child(skill_th_label("skills-th-actions", "Actions")),
-        )
+        );
+    head
 }
 
 fn skill_row(s: &State, sk: &SkillInfo, idx: usize) -> El {
+    let wide = skills_table_wide(s);
     let is_shared = sk.scope == "shared";
     let expanded = s.expanded.contains(&format!("skill/{}", sk.name));
     let armed = s.expanded.contains(&format!("delskill/{}", sk.name));
     let name = sk.name.clone();
 
-    let mut scope_cell = row()
-        .w(SKILL_COL_SCOPE_W)
-        .shrink()
-        .flex_wrap()
-        .gap(6.0)
-        .center_y();
+    let mut scope_cell = row().flex_wrap().gap(6.0).center_y();
+    if wide {
+        scope_cell = scope_cell.w(SKILL_COL_SCOPE_W).shrink();
+    } else {
+        scope_cell = scope_cell.w_full();
+    }
     if is_shared {
+        // Design lock: "Shared" is a neutral state word/chip, never green.
         scope_cell = scope_cell.child(static_tag(
             &format!("skill-shared/{}", sk.name),
             "Shared",
-            GREEN_OK,
-            "#12251a",
+            TEXT2,
+            SURFACE2,
         ));
     } else {
         scope_cell = scope_cell.child(static_tag(
@@ -3487,37 +3580,71 @@ fn skill_row(s: &State, sk: &SkillInfo, idx: usize) -> El {
             SURFACE2,
         ));
     }
-    let mut head = row()
-        .key(format!("skill-head/{}", sk.name))
-        .w_full()
-        .min_h(48.0)
-        .px(14.0)
-        .py(6.0)
-        .gap(10.0)
-        .center_y()
-        .child(
-            row().grow(1.0).shrink().min_w(0.0).center_y().child(
-                text(sk.name.clone())
-                    .key(format!("skill-name/{}", sk.name))
-                    .font(body(14.0, 600.0))
-                    .color(c(TEXT))
-                    .min_w(0.0)
-                    .truncate(),
-            ),
-        )
-        .child(scope_cell)
-        .child(
-            row().w(SKILL_COL_STATS_W).shrink().center_y().child(
-                text(format!(
-                    "loads {} \u{b7} wins {} \u{b7} fails {}",
-                    sk.loads, sk.wins, sk.fails
-                ))
-                .key(format!("skill-stats/{}", sk.name))
-                .font(body(12.0, 400.0))
-                .color(c(TEXT3))
-                .truncate(),
-            ),
-        );
+    let stats_text = text(format!(
+        "loads {} \u{b7} wins {} \u{b7} fails {}",
+        sk.loads, sk.wins, sk.fails
+    ))
+    .key(format!("skill-stats/{}", sk.name))
+    .font(body(13.0, 400.0))
+    .color(c(TEXT3))
+    .grow(1.0)
+    .shrink()
+    .min_w(0.0)
+    .truncate();
+    let stats_cell = if wide {
+        row()
+            .w(SKILL_COL_STATS_W)
+            .shrink()
+            .center_y()
+            .child(stats_text)
+    } else {
+        row().w_full().center_y().child(stats_text)
+    };
+
+    let mut head = if wide {
+        row()
+            .key(format!("skill-head/{}", sk.name))
+            .w_full()
+            .min_h(48.0)
+            .px(14.0)
+            .py(6.0)
+            .gap(10.0)
+            .center_y()
+            .child(
+                row().grow(1.0).shrink().min_w(0.0).center_y().child(
+                    text(sk.name.clone())
+                        .key(format!("skill-name/{}", sk.name))
+                        .font(body(14.0, 600.0))
+                        .color(c(TEXT))
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+            )
+            .child(scope_cell)
+            .child(stats_cell)
+    } else {
+        col()
+            .key(format!("skill-head/{}", sk.name))
+            .w_full()
+            .min_h(48.0)
+            .px(14.0)
+            .py(10.0)
+            .gap(8.0)
+            .child(
+                row().w_full().gap(8.0).center_y().child(
+                    text(sk.name.clone())
+                        .key(format!("skill-name/{}", sk.name))
+                        .font(body(14.0, 600.0))
+                        .color(c(TEXT))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+            )
+            .child(scope_cell)
+            .child(stats_cell)
+    };
 
     // actions
     let pinned = sk.pinned;
@@ -3526,11 +3653,15 @@ fn skill_row(s: &State, sk: &SkillInfo, idx: usize) -> El {
     let nm_del = name.clone();
     let mut actions = row()
         .key(format!("skill-actions/{}", sk.name))
-        .w(SKILL_COL_ACTIONS_W)
+        .flex_wrap()
         .gap(6.0)
         .center_y()
-        .justify_end()
-        .shrink();
+        .justify_end();
+    if wide {
+        actions = actions.w(SKILL_COL_ACTIONS_W).shrink();
+    } else {
+        actions = actions.w_full();
+    }
     {
         let view_key = format!("skill/{name}");
         let chevron_key = format!("skill-chevron/{}", sk.name);
@@ -3801,53 +3932,50 @@ fn change_card(s: &State, ch: &SkillChange, idx: usize) -> El {
     let fg = if ch.reverted { MUTED } else { TEXT };
     let sub_fg = if ch.reverted { MUTED } else { TEXT3 };
 
-    let mut head = row()
-        .key(format!("change-head/{}", ch.id))
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(static_tag(
-            &format!("change-kind/{}", ch.id),
-            &ch.kind,
-            TEXT2,
-            SURFACE2,
-        ))
-        .child(
-            text(ch.name.clone())
-                .key(format!("change-name/{}", ch.id))
-                .font(body(13.5, 600.0))
-                .color(c(fg))
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        );
-    if ch.reverted {
-        head = head.child(static_tag(
+    let wide = skills_table_wide(s);
+    let kind_tag = static_tag(&format!("change-kind/{}", ch.id), &ch.kind, TEXT2, SURFACE2);
+    let name_text = || {
+        text(ch.name.clone())
+            .key(format!("change-name/{}", ch.id))
+            .font(body(13.5, 600.0))
+            .color(c(fg))
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate()
+    };
+    let reverted_tag = if ch.reverted {
+        Some(static_tag(
             &format!("change-reverted/{}", ch.id),
             "Reverted",
             MUTED,
             SURFACE2,
-        ));
-    }
-    if ch.scope == "shared" {
-        head = head.child(static_tag(
+        ))
+    } else {
+        None
+    };
+    let shared_tag = if ch.scope == "shared" {
+        // Neutral state chip (design lock: "Shared" is never green).
+        Some(static_tag(
             &format!("change-shared/{}", ch.id),
             "Shared",
-            GREEN_OK,
-            "#12251a",
-        ));
-    }
-    head = head.child(
+            TEXT2,
+            SURFACE2,
+        ))
+    } else {
+        None
+    };
+    let source_text = || {
         text(change_source_label(ch))
             .key(format!("change-source/{}", ch.id))
             .font(body(11.5, 400.0))
-            .color(c(sub_fg)),
-    );
-    if !ch.reverted {
+            .color(c(sub_fg))
+            .shrink()
+    };
+    let revert_pill = if !ch.reverted {
         let cid = ch.id;
         let cname = ch.name.clone();
-        head = head.child(mini_pill(
+        Some(mini_pill(
             &format!("change-revert/{cid}"),
             "Revert",
             false,
@@ -3874,8 +4002,55 @@ fn change_card(s: &State, ch: &SkillChange, idx: usize) -> El {
                 st.library.skills.status = format!("Reverted #{cid} ({cname}).");
                 refresh_skills(st);
             },
-        ));
-    }
+        ))
+    } else {
+        None
+    };
+    let head = if wide {
+        let mut h = row()
+            .key(format!("change-head/{}", ch.id))
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(kind_tag)
+            .child(name_text());
+        if let Some(t) = reverted_tag {
+            h = h.child(t);
+        }
+        if let Some(t) = shared_tag {
+            h = h.child(t);
+        }
+        h = h.child(source_text());
+        if let Some(p) = revert_pill {
+            h = h.child(p);
+        }
+        h
+    } else {
+        let mut meta = row().w_full().flex_wrap().gap(6.0).center_y();
+        if let Some(t) = reverted_tag {
+            meta = meta.child(t);
+        }
+        if let Some(t) = shared_tag {
+            meta = meta.child(t);
+        }
+        meta = meta.child(source_text());
+        if let Some(p) = revert_pill {
+            meta = meta.child(p);
+        }
+        col()
+            .key(format!("change-head/{}", ch.id))
+            .w_full()
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(kind_tag)
+                    .child(name_text()),
+            )
+            .child(meta)
+    };
 
     let mut card = col()
         .key(format!("change/{}", ch.id))
@@ -4105,6 +4280,7 @@ pub fn skills_view(s: &State) -> El {
     } else {
         visible_fallback.len()
     };
+    let narrow_table = !skills_table_wide(s);
     let mut table = col()
         .key("skills-table")
         .w_full()
@@ -4113,7 +4289,16 @@ pub fn skills_view(s: &State) -> El {
         .border(1.0, c(BORDER2))
         .transition(enter_snap())
         .enter_in_instant()
-        .child(skills_table_header());
+        .on_layout_tx(|st: &mut State, rect: [f32; 4], tx: &mut Tx| {
+            let w = rect[2];
+            let old = st.library.skills.table_w;
+            if old > 0.0 && (old - w).abs() <= 0.5 {
+                tx.live_only();
+            } else {
+                st.library.skills.table_w = w;
+            }
+        })
+        .child(skills_table_header(narrow_table));
     if k.skills.is_empty() {
         table = table
             .child(hairline_el("skills-table-div-empty", BORDER))
@@ -4265,6 +4450,17 @@ pub fn skills_view(s: &State) -> El {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Put the runtime in the Settings > Page destination fixture state
+    /// without letting poll rerun the page's on_open over manual seeds.
+    fn open_test_dest(s: &mut State, dest: crate::settings_page::RailDest) {
+        s.settings_open = true;
+        s.last_settings_open = true;
+        crate::settings_page::open_at(s, dest);
+        let bot = s.display_bot();
+        s.last_display_bot = bot;
+        s.last_settings_rail = Some(dest);
+    }
 
     #[test]
     fn handle_memory_parses_reply() {
@@ -4595,16 +4791,22 @@ mod tests {
         assert_eq!(memory_segment_counts(&[]), [0, 0, 0, 0]);
     }
 
+    /// Render only the Memory page at the full 900px width for the
+    /// page-internal narrow-layout test (the Settings modal shell has its
+    /// own 200px rail plus the sidebar, so page chrome geometry is tested
+    /// directly here while the shell has runtime tests in main.rs).
+    fn memory_page_view(s: &crate::State, _cx: &mut rune::Cx<crate::State>) -> El {
+        memory_view(s)
+    }
+
     #[test]
     fn memory_meta_and_long_tokens_stay_inside_cells_at_900() {
         // UI-wave-B items 3/4/10/11: at 900 the detail meta cells, the
         // list-row micro line and long detail tokens ellipsise/wrap
         // inside their cells instead of overprinting neighbours.
         let mut s = crate::demo_state();
-        s.page = Page::Memory;
-        s.last_page = Page::Memory;
+        open_test_dest(&mut s, crate::settings_page::RailDest::Memory);
         let bot = s.display_bot();
-        s.last_page_bot = bot.clone();
         s.library.memory.loaded_bot = bot;
         seed_memory_demo(&mut s);
         s.library.memory.facts.push(MemoryFact {
@@ -4621,10 +4823,9 @@ mod tests {
             score: None,
         });
         s.library.memory.selected_fact = Some(99);
-        s.last_page = Page::Memory;
         let mut r = rune::Runtime::new(
             s,
-            crate::view,
+            memory_page_view,
             (900.0, 600.0),
             rune::Env {
                 system_dark: true,
@@ -4699,13 +4900,10 @@ mod tests {
         // the detail pane (large kind chip + full content + actions)
         // switches to that fact.
         let mut s = crate::demo_state();
-        s.page = Page::Memory;
-        s.last_page = Page::Memory;
+        open_test_dest(&mut s, crate::settings_page::RailDest::Memory);
         let bot = s.display_bot();
-        s.last_page_bot = bot.clone();
         s.library.memory.loaded_bot = bot;
         seed_memory_demo(&mut s);
-        s.last_page = Page::Memory;
         let mut r = rune::Runtime::new(
             s,
             crate::view,
@@ -4790,13 +4988,10 @@ mod tests {
 
     fn mem_runtime() -> rune::Runtime<State> {
         let mut s = crate::demo_state();
-        s.page = Page::Memory;
-        s.last_page = Page::Memory;
+        open_test_dest(&mut s, crate::settings_page::RailDest::Memory);
         let bot = s.display_bot();
-        s.last_page_bot = bot.clone();
         s.library.memory.loaded_bot = bot;
         seed_memory_demo(&mut s);
-        s.last_page = Page::Memory;
         let mut r = rune::Runtime::new(
             s,
             crate::view,
@@ -4901,13 +5096,10 @@ mod tests {
         // small window (not 2000), while selection, related jumps and
         // the pinned undo bar (outside the virtual list) still work.
         let mut s = crate::demo_state();
-        s.page = Page::Memory;
-        s.last_page = Page::Memory;
+        open_test_dest(&mut s, crate::settings_page::RailDest::Memory);
         let bot = s.display_bot();
-        s.last_page_bot = bot.clone();
         s.library.memory.loaded_bot = bot;
         seed_memory_demo(&mut s);
-        s.last_page = Page::Memory;
         s.library.memory.facts = (1..=2000)
             .map(|id| MemoryFact {
                 id,
@@ -5334,12 +5526,10 @@ mod tests {
         }
         let name = "python-package-scaffold";
         let mut s = crate::demo_state();
-        s.page = Page::Skills;
         // Keep poll from treating this as a page transition, which would
         // re-seed the demo skills over the fixture below.
-        s.last_page = Page::Skills;
+        open_test_dest(&mut s, crate::settings_page::RailDest::Skills);
         let bot = s.display_bot();
-        s.last_page_bot = bot.clone();
         s.library.skills.loaded_bot = bot;
         s.library.skills.changes.clear();
         s.library.skills.skills = vec![SkillInfo {
@@ -5473,10 +5663,8 @@ mod tests {
 
     fn skills_fixture_state() -> State {
         let mut s = crate::demo_state();
-        s.page = Page::Skills;
-        s.last_page = Page::Skills;
+        open_test_dest(&mut s, crate::settings_page::RailDest::Skills);
         let bot = s.display_bot();
-        s.last_page_bot = bot.clone();
         s.library.skills.loaded_bot = bot;
         s.library.skills.changes.clear();
         s.library.skills.skills = vec![
@@ -5675,6 +5863,475 @@ mod tests {
         assert!(
             r.state.library.skills.query.text.is_empty(),
             "query cleared on bot switch"
+        );
+    }
+
+    fn test_rect_of(r: &rune::Runtime<State>, key: &str) -> [f32; 4] {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("element {key} present"))
+            .rect
+    }
+
+    fn test_text_of(r: &rune::Runtime<State>, key: &str) -> Option<String> {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .and_then(|e| e.text)
+    }
+
+    fn test_horizontal_overflow(
+        r: &rune::Runtime<State>,
+        subtree_key: &str,
+        bounds: [f32; 4],
+    ) -> Vec<String> {
+        let left = bounds[0] - 1.0;
+        let right = bounds[0] + bounds[2] + 1.0;
+        r.elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.path.replace("%2F", "/").contains(subtree_key))
+            .filter(|e| e.rect[2] > 0.0 && (e.rect[0] < left || e.rect[0] + e.rect[2] > right))
+            .map(|e| {
+                format!(
+                    "{} {:?} rect {:?}",
+                    e.key.unwrap_or_default(),
+                    e.path,
+                    e.rect
+                )
+            })
+            .collect()
+    }
+
+    fn test_inside(inner: [f32; 4], outer: [f32; 4]) -> bool {
+        inner[0] >= outer[0] - 1.0
+            && inner[0] + inner[2] <= outer[0] + outer[2] + 1.0
+            && inner[1] >= outer[1] - 1.0
+            && inner[1] + inner[3] <= outer[1] + outer[3] + 1.0
+    }
+
+    fn test_inside_h(inner: [f32; 4], outer: [f32; 4]) -> bool {
+        inner[0] >= outer[0] - 1.0 && inner[0] + inner[2] <= outer[0] + outer[2] + 1.0
+    }
+
+    fn test_overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    fn test_check_memory_head(r: &rune::Runtime<State>, outer: [f32; 4], what: &str) {
+        let page = test_rect_of(r, "memory-page");
+        let pill = test_rect_of(r, "memory-search-pill");
+        let field = test_rect_of(r, "memory-search");
+        let dream = test_rect_of(r, "memory-dream");
+        let stats = test_rect_of(r, "memory-stats");
+        assert!(
+            pill[2] >= 140.0,
+            "{what}: search pill has usable width: {pill:?}"
+        );
+        assert!(
+            field[2] >= 85.0,
+            "{what}: search field keeps placeholder room: {field:?}"
+        );
+        assert!(
+            pill[3] <= 35.0,
+            "{what}: search pill stays one line: {pill:?}"
+        );
+        let field_el = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("memory-search") && !e.exiting)
+            .expect("memory-search field");
+        assert!(
+            !field_el.wrap,
+            "{what}: search placeholder stays on one line (single_line field)"
+        );
+        assert!(
+            !field_el.text_cut,
+            "{what}: search placeholder is not clipped"
+        );
+        assert!(
+            !test_overlaps(field, dream) && !test_overlaps(pill, dream),
+            "{what}: search does not overlap Dream now: pill {pill:?} field {field:?} dream {dream:?}"
+        );
+        assert!(
+            test_inside_h(stats, page),
+            "{what}: stats inside page bounds: stats {stats:?} page {page:?}"
+        );
+        assert!(
+            test_inside_h(stats, outer),
+            "{what}: stats inside outer bounds: stats {stats:?} outer {outer:?}"
+        );
+        let stats_el = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("memory-stats") && !e.exiting)
+            .expect("memory-stats element");
+        assert!(!stats_el.text_cut, "{what}: stats text not clipped");
+    }
+
+    #[test]
+    fn memory_bot_chips_switch_wot_inside_settings_modal() {
+        let mut s = crate::demo_state();
+        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Memory);
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.state.settings_open, "Settings modal open");
+        assert_eq!(r.state.library.memory.loaded_bot, r.state.display_bot());
+        let bot = r.state.library.memory.loaded_bot.clone();
+        assert!(r.find("memory-bots").is_some(), "memory bot chips row");
+        // Fixture: a launch-bot-only fact selected in the detail pane.
+        r.update(|st, _| {
+            st.library.memory.facts = vec![MemoryFact {
+                id: 77,
+                kind: "fact".into(),
+                text: "Launch-only fixture fact.".into(),
+                importance: 3,
+                updated_at_ms: now_ms(),
+                ..Default::default()
+            }];
+            st.library.memory.selected_fact = Some(77);
+            st.library.memory.facts_gen = st.library.memory.facts_gen.wrapping_add(1);
+            st.library.memory.filtered_fresh = false;
+        });
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("memrow/77").is_some(), "fixture row mounted");
+        assert!(
+            r.find("memdetail-text/77").is_some(),
+            "fixture detail mounted"
+        );
+        let other = r
+            .state
+            .bots
+            .iter()
+            .find(|b| b.id != bot)
+            .map(|b| b.id.clone())
+            .expect("a second demo bot");
+        assert!(
+            r.find(&format!("memory-bot/{other}")).is_some(),
+            "memory bot chip for {other}"
+        );
+        skills_press_key(&mut r, &format!("memory-bot/{other}"));
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            r.state.library.memory.loaded_bot, other,
+            "tap switches loaded_bot"
+        );
+        assert_eq!(
+            r.state.library.memory.selected_fact, None,
+            "selection cleared for new wot"
+        );
+        assert_eq!(
+            r.state.library.memory.drafts_for_bot, other,
+            "core-note drafts rebuilt for new wot"
+        );
+        assert!(!r.state.library.memory.block_drafts.is_empty());
+        assert!(
+            r.find("memrow/77").is_none(),
+            "old wot's fixture fact is gone"
+        );
+        assert!(r.find("memrow/12").is_some(), "new wot's facts loaded");
+        assert!(
+            r.find("memdetail-text/12").is_some(),
+            "detail follows the new wot's facts"
+        );
+        let expected_name = prettify(&other);
+        assert_eq!(
+            test_text_of(&r, "memory-head-name").as_deref(),
+            Some(expected_name.as_str()),
+            "head names the picked wot"
+        );
+        // Staying on Settings > Memory must not let poll/memory_on_open
+        // snap loaded_bot back to the display wot.
+        for _ in 0..60 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.state.settings_open, "modal stays open");
+        assert!(crate::settings_page::on_page(
+            &r.state,
+            crate::settings_page::RailDest::Memory
+        ));
+        assert_eq!(
+            r.state.library.memory.loaded_bot, other,
+            "poll keeps the picked wot"
+        );
+        assert!(
+            r.find("memrow/12").is_some(),
+            "picked wot's facts still shown"
+        );
+    }
+
+    #[test]
+    fn memory_panes_stack_inside_settings_modal_at_900() {
+        let mut s = crate::demo_state();
+        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Memory);
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (900.0, 600.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..40 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.state.settings_open);
+        assert!(r.find("memory-page").is_some(), "Memory pane mounted");
+        let card = test_rect_of(&r, "settings-modal-card");
+        let list = test_rect_of(&r, "memory-list-pane");
+        let detail = test_rect_of(&r, "memory-detail-pane");
+        assert!(list[2] >= 240.0, "list meaningful width: {:?}", list);
+        assert!(detail[2] >= 240.0, "detail meaningful width: {:?}", detail);
+        assert!(
+            test_inside_h(list, card),
+            "list horizontally inside modal: {list:?} {card:?}"
+        );
+        assert!(
+            test_inside_h(detail, card),
+            "detail horizontally inside modal: {detail:?} {card:?}"
+        );
+        assert!(
+            list[1] >= card[1] && detail[1] >= card[1],
+            "panes begin inside the modal scroll: list {list:?} detail {detail:?} card {card:?}"
+        );
+        assert!(
+            detail[1] >= list[1] + list[3] - 1.0,
+            "narrow panes stack vertically: list {list:?} detail {detail:?}"
+        );
+        assert!(r.find("memrow/12").is_some(), "fact rows visible");
+        assert!(
+            r.find("memdetail-text/12").is_some(),
+            "detail content visible"
+        );
+        assert!(
+            r.find("memory-bots").is_some(),
+            "memory wot chips visible in modal"
+        );
+        test_check_memory_head(&r, card, "900x600 modal");
+        let overflow = test_horizontal_overflow(&r, "memory-page", card);
+        assert!(
+            overflow.is_empty(),
+            "memory page overflows modal horizontally: {overflow:?}"
+        );
+
+        // Wide modal (1280x800): master-detail stays side-by-side with a
+        // usable detail pane and no horizontal overflow.
+        let mut s = crate::demo_state();
+        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Memory);
+        let mut wide = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        wide.poll = Some(crate::poll);
+        wide.frame(0.0);
+        for _ in 0..40 {
+            wide.frame(1.0 / 60.0);
+        }
+        let wide_card = test_rect_of(&wide, "settings-modal-card");
+        let wide_list = test_rect_of(&wide, "memory-list-pane");
+        let wide_detail = test_rect_of(&wide, "memory-detail-pane");
+        assert!(
+            wide_list[2] >= 300.0 && wide_detail[2] >= 300.0,
+            "wide panes both usable: list {wide_list:?} detail {wide_detail:?}"
+        );
+        assert!(
+            (wide_detail[1] - wide_list[1]).abs() <= 1.0,
+            "wide panes sit side-by-side: list {wide_list:?} detail {wide_detail:?}"
+        );
+        assert!(
+            test_inside_h(wide_list, wide_card) && test_inside_h(wide_detail, wide_card),
+            "wide panes horizontally inside modal"
+        );
+        test_check_memory_head(&wide, wide_card, "1280x800 modal");
+        let overflow = test_horizontal_overflow(&wide, "memory-page", wide_card);
+        assert!(
+            overflow.is_empty(),
+            "wide memory page overflows modal horizontally: {overflow:?}"
+        );
+    }
+
+    #[test]
+    fn memory_head_fits_direct_view_at_450() {
+        // ~450 px pane/direct view (~402 px content after the 24 px
+        // gutters): search + Dream wrap onto their own line with a usable
+        // pill and the stats line wraps inside the page.
+        let mut s = crate::demo_state();
+        open_test_dest(&mut s, crate::settings_page::RailDest::Memory);
+        let bot = s.display_bot();
+        s.library.memory.loaded_bot = bot;
+        seed_memory_demo(&mut s);
+        let mut r = rune::Runtime::new(
+            s,
+            memory_page_view,
+            (450.0, 600.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..40 {
+            r.frame(1.0 / 60.0);
+        }
+        let page = test_rect_of(&r, "memory-page");
+        assert!(page[2] >= 440.0, "direct view page width: {page:?}");
+        test_check_memory_head(&r, page, "450 direct view");
+        let overflow = test_horizontal_overflow(&r, "memory-page", page);
+        assert!(
+            overflow.is_empty(),
+            "direct 450 memory page overflows horizontally: {overflow:?}"
+        );
+    }
+
+    #[test]
+    fn skills_table_compact_rows_fit_inside_settings_modal_at_900() {
+        let mut s = crate::demo_state();
+        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Skills);
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (900.0, 600.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..40 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.state.settings_open);
+        assert!(r.find("skills-page").is_some(), "Skills pane mounted");
+        let card = test_rect_of(&r, "settings-modal-card");
+        let table = test_rect_of(&r, "skills-table");
+        assert!(
+            test_inside_h(table, card),
+            "table horizontally inside modal: {table:?} {card:?}"
+        );
+        for name in ["launch-email", "weekly-digest"] {
+            let name_rect = test_rect_of(&r, &format!("skill-name/{name}"));
+            assert!(
+                name_rect[2] >= 180.0,
+                "{name} Name cell has meaningful width: {name_rect:?}"
+            );
+            assert!(
+                test_inside(name_rect, table),
+                "{name} Name inside table: {name_rect:?}"
+            );
+            for action in [
+                format!("skill-view/{name}"),
+                format!("skill-pin/{name}"),
+                format!("skill-share/{name}"),
+                format!("skill-delete/{name}"),
+            ] {
+                let rct = test_rect_of(&r, &action);
+                assert!(rct[2] >= 24.0, "{action} not collapsed: {rct:?}");
+                assert!(
+                    test_inside(rct, table),
+                    "{action} stays inside the table: {rct:?} {table:?}"
+                );
+                assert!(
+                    test_inside_h(rct, card),
+                    "{action} stays horizontally inside the modal: {rct:?} {card:?}"
+                );
+            }
+        }
+        assert!(
+            r.find("skills-th-name").is_some(),
+            "Name header stays visible"
+        );
+        let head_a = test_rect_of(&r, "skill-head/launch-email");
+        let head_b = test_rect_of(&r, "skill-head/weekly-digest");
+        assert!(
+            head_a[3] >= 70.0 && head_b[3] >= 70.0,
+            "compact rows keep their stacked height: {head_a:?} {head_b:?}"
+        );
+        assert!(
+            head_b[1] >= head_a[1] + head_a[3] - 1.0,
+            "compact rows do not overlap: {head_a:?} {head_b:?}"
+        );
+        let overflow = test_horizontal_overflow(&r, "skills-page", card);
+        assert!(
+            overflow.is_empty(),
+            "skills page overflows modal horizontally: {overflow:?}"
+        );
+
+        // Wide modal (1280x800) keeps the four-column row layout with a
+        // usable Name column and actions inside the table card.
+        let mut s = crate::demo_state();
+        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Skills);
+        let mut wide = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        wide.poll = Some(crate::poll);
+        wide.frame(0.0);
+        for _ in 0..40 {
+            wide.frame(1.0 / 60.0);
+        }
+        let wide_card = test_rect_of(&wide, "settings-modal-card");
+        let wide_table = test_rect_of(&wide, "skills-table");
+        let wide_name = test_rect_of(&wide, "skill-name/launch-email");
+        assert!(
+            wide_name[2] >= 80.0,
+            "wide Name column shows the full skill name: {wide_name:?}"
+        );
+        let wide_name_el = wide
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("skill-name/launch-email") && !e.exiting)
+            .expect("wide name element");
+        assert!(!wide_name_el.text_cut, "wide Name not truncated");
+        assert!(test_inside(wide_name, wide_table));
+        assert!(test_inside_h(wide_table, wide_card));
+        for action in [
+            "skill-view/launch-email",
+            "skill-pin/launch-email",
+            "skill-share/launch-email",
+            "skill-delete/launch-email",
+        ] {
+            let rct = test_rect_of(&wide, action);
+            assert!(
+                test_inside(rct, wide_table),
+                "{action} inside wide table: {rct:?} {wide_table:?}"
+            );
+            assert!(test_inside_h(rct, wide_card));
+        }
+        let overflow = test_horizontal_overflow(&wide, "skills-page", wide_card);
+        assert!(
+            overflow.is_empty(),
+            "wide skills page overflows modal horizontally: {overflow:?}"
         );
     }
 }

@@ -218,7 +218,8 @@ where
         .fill(c("#101010"))
         .border(1.0, c(BORDER3))
         .motion(motion::SNAP)
-        .on_edit(on_edit);
+        .on_edit(on_edit)
+        .on_input_change(|st, _tx| clear_form_error(st));
     if secure {
         field = field.secure();
     }
@@ -282,11 +283,21 @@ fn secrets_visible_indices(
         .collect()
 }
 
-const SEC_COL_NAME_W: f32 = 180.0;
-const SEC_COL_SCOPE_W: f32 = 84.0;
-const SEC_COL_MODE_W: f32 = 122.0;
-const SEC_COL_USED_W: f32 = 104.0;
-const SEC_COL_ACTIONS_W: f32 = 136.0;
+/// Column specs `(width fraction, min width)` shared by the header and
+/// every row. Fractional widths keep the wide layout roomy; min widths
+/// make the flex-wrap row break onto aligned lines inside the narrow
+/// Settings pane instead of collapsing Name/Hosts to zero width.
+const SEC_COL_NAME: (f32, f32) = (0.175, 108.0);
+const SEC_COL_SCOPE: (f32, f32) = (0.095, 74.0);
+const SEC_COL_MODE: (f32, f32) = (0.135, 92.0);
+const SEC_COL_HOSTS: (f32, f32) = (0.16, 100.0);
+const SEC_COL_USED: (f32, f32) = (0.165, 96.0);
+const SEC_COL_ACTIONS: (f32, f32) = (0.155, 128.0);
+const SEC_TABLE_GAP: f32 = 8.0;
+
+fn sec_cell(spec: (f32, f32)) -> El {
+    row().w_frac(spec.0).min_w(spec.1).center_y()
+}
 
 fn secrets_th(key: &str, label: &str) -> El {
     text(label.to_string())
@@ -300,54 +311,60 @@ fn secrets_table_header() -> El {
     row()
         .key("secrets-table-head")
         .w_full()
-        .h(38.0)
+        .min_h(38.0)
         .px(14.0)
-        .gap(10.0)
+        .py(6.0)
+        .gap(SEC_TABLE_GAP)
+        .flex_wrap()
         .center_y()
+        .child(sec_cell(SEC_COL_NAME).child(secrets_th("secrets-th-name", "Name").truncate()))
+        .child(sec_cell(SEC_COL_SCOPE).child(secrets_th("secrets-th-scope", "Scope")))
+        .child(sec_cell(SEC_COL_MODE).child(secrets_th("secrets-th-mode", "Mode")))
+        .child(sec_cell(SEC_COL_HOSTS).child(secrets_th("secrets-th-hosts", "Hosts").truncate()))
+        .child(sec_cell(SEC_COL_USED).child(secrets_th("secrets-th-used", "Used / Added")))
         .child(
-            row()
-                .w(SEC_COL_NAME_W)
-                .shrink()
-                .center_y()
-                .child(secrets_th("secrets-th-name", "Name").truncate()),
-        )
-        .child(
-            row()
-                .w(SEC_COL_SCOPE_W)
-                .shrink()
-                .center_y()
-                .child(secrets_th("secrets-th-scope", "Scope")),
-        )
-        .child(
-            row()
-                .w(SEC_COL_MODE_W)
-                .shrink()
-                .center_y()
-                .child(secrets_th("secrets-th-mode", "Mode")),
-        )
-        .child(
-            row()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .center_y()
-                .child(secrets_th("secrets-th-hosts", "Hosts").truncate()),
-        )
-        .child(
-            row()
-                .w(SEC_COL_USED_W)
-                .shrink()
-                .center_y()
-                .child(secrets_th("secrets-th-used", "Added / Used")),
-        )
-        .child(
-            row()
-                .w(SEC_COL_ACTIONS_W)
-                .shrink()
+            sec_cell(SEC_COL_ACTIONS)
                 .justify_end()
-                .center_y()
                 .child(secrets_th("secrets-th-actions", "Actions")),
         )
+}
+
+/// Reset the add form to its defaults: empty fields, Private and
+/// autonomous off.
+fn reset_form(s: &mut State) {
+    s.secrets_admin.form_value.clear();
+    s.secrets_admin.form_name.clear();
+    s.secrets_admin.form_description.clear();
+    s.secrets_admin.form_hosts.clear();
+    s.secrets_admin.form_shared = false;
+    s.secrets_admin.form_autonomous = false;
+}
+
+fn clear_form_error(s: &mut State) {
+    if s.secrets_admin.status_error {
+        s.secrets_admin.status.clear();
+        s.secrets_admin.status_error = false;
+    }
+}
+
+/// Close the add-secret form modal, clearing drafts and status (shared by
+/// Cancel, the top-right X and modal dismissal).
+fn close_form(s: &mut State) {
+    s.secrets_admin.show_form = false;
+    reset_form(s);
+    s.secrets_admin.status.clear();
+    s.secrets_admin.status_error = false;
+}
+
+/// Two labelled date lines for a secret row: whether/when it was last
+/// used and when it was added, so the header never promises an ambiguous
+/// single date.
+fn secret_date_lines(sec: &SecretRow) -> (String, String) {
+    let used = match sec.last_used_ms {
+        Some(ms) => format!("Used {}", fmt_ms(ms)),
+        None => "Never used".to_string(),
+    };
+    (used, format!("Added {}", fmt_ms(sec.created_ms)))
 }
 
 pub fn modal_view(s: &State) -> El {
@@ -370,11 +387,13 @@ pub fn modal_view(s: &State) -> El {
         .motion(motion::MORPH)
         .transition(enter_card())
         .enter_in_instant()
+        .modal(true, close_form)
         .child(
             row()
                 .key("secrets-add-head")
                 .w_full()
                 .center_y()
+                .gap(8.0)
                 .child(
                     text("Store a secret".to_string())
                         .font(body(15.0, 600.0))
@@ -386,16 +405,30 @@ pub fn modal_view(s: &State) -> El {
                     "secrets-form-cancel".into(),
                     "Cancel".into(),
                     false,
-                    |st: &mut State| {
-                        st.secrets_admin.show_form = false;
-                        st.secrets_admin.form_value.clear();
-                        st.secrets_admin.form_name.clear();
-                        st.secrets_admin.form_description.clear();
-                        st.secrets_admin.form_hosts.clear();
-                        st.secrets_admin.status.clear();
-                        st.secrets_admin.status_error = false;
-                    },
-                )),
+                    |st: &mut State| close_form(st),
+                ))
+                .child(
+                    el().key("secrets-form-close")
+                        .role("button")
+                        .label("Close".to_string())
+                        .size(30.0, 30.0)
+                        .center()
+                        .radius(15.0)
+                        .fill(c("#1a1a1a"))
+                        .border(1.0, c(BORDER3))
+                        .hover_fill(c("#2a2a2a"))
+                        .press_scale(0.96)
+                        .token_press_motion(motion::INSTANT, motion::SNAP)
+                        .motion(motion::SNAP)
+                        .on_press(|st: &mut State| close_form(st))
+                        .shrink()
+                        .child(icons::icon(
+                            "secrets-form-close-icon",
+                            icons::Icon::X,
+                            14.0,
+                            c(TEXT2),
+                        )),
+                ),
         )
         .child(
             text("Stored encrypted. You will never see the value again — only its name.")
@@ -462,6 +495,7 @@ pub fn modal_view(s: &State) -> El {
                     s.secrets_admin.form_shared,
                     |st: &mut State| {
                         st.secrets_admin.form_shared = !st.secrets_admin.form_shared;
+                        clear_form_error(st);
                     },
                 ))
                 .child(mini_pill(
@@ -470,6 +504,7 @@ pub fn modal_view(s: &State) -> El {
                     s.secrets_admin.form_autonomous,
                     |st: &mut State| {
                         st.secrets_admin.form_autonomous = !st.secrets_admin.form_autonomous;
+                        clear_form_error(st);
                     },
                 )),
         )
@@ -553,10 +588,7 @@ pub fn modal_view(s: &State) -> El {
                                 last_used_ms: None,
                             });
                         }
-                        st.secrets_admin.form_value.clear();
-                        st.secrets_admin.form_name.clear();
-                        st.secrets_admin.form_description.clear();
-                        st.secrets_admin.form_hosts.clear();
+                        reset_form(st);
                         st.secrets_admin.show_form = false;
                         st.secrets_admin.status =
                             format!("Stored {name} — write-only from here on.");
@@ -611,7 +643,8 @@ pub fn view(s: &State) -> El {
                 .color(c(TEXT2))
                 .w_full()
                 .shrink()
-                .min_w(0.0),
+                .min_w(0.0)
+                .wrap(),
             ),
     );
 
@@ -653,7 +686,7 @@ pub fn view(s: &State) -> El {
         .align_y(Align::Center)
         .grow(1.0)
         .shrink()
-        .min_w(0.0)
+        .min_w(160.0)
         .h(36.0)
         .px(14.0)
         .radius(18.0)
@@ -665,6 +698,7 @@ pub fn view(s: &State) -> El {
         row()
             .key("secrets-toolbar")
             .w_full()
+            .flex_wrap()
             .gap(8.0)
             .center_y()
             .child(search_field)
@@ -678,7 +712,13 @@ pub fn view(s: &State) -> El {
                 .into(),
                 !s.secrets_admin.show_form,
                 |st: &mut State| {
-                    st.secrets_admin.show_form = !st.secrets_admin.show_form;
+                    if st.secrets_admin.show_form {
+                        close_form(st);
+                    } else {
+                        reset_form(st);
+                        clear_form_error(st);
+                        st.secrets_admin.show_form = true;
+                    }
                 },
             )),
     );
@@ -842,26 +882,31 @@ pub fn view(s: &State) -> El {
             } else {
                 sec.hosts.join(", ")
             };
-            let date_line = if let Some(used) = sec.last_used_ms {
-                fmt_ms(used)
-            } else {
-                fmt_ms(sec.created_ms)
-            };
+            let (used_line, added_line) = secret_date_lines(sec);
             let del_name = sec.name.clone();
             let del_shared = sec.shared;
             let del_key = arm_key;
-            let mut name_col = col().w(SEC_COL_NAME_W).shrink().gap(2.0).child(
-                text(sec.name.clone())
-                    .font(body(13.5, 600.0).mono())
-                    .color(c(TEXT))
-                    .min_w(0.0)
-                    .truncate(),
-            );
+            let mut name_col = col()
+                .key(format!("{row_key}-name"))
+                .w_frac(SEC_COL_NAME.0)
+                .min_w(SEC_COL_NAME.1)
+                .gap(2.0)
+                .child(
+                    text(sec.name.clone())
+                        .font(body(13.5, 600.0).mono())
+                        .color(c(TEXT))
+                        .w_full()
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                );
             if !sec.description.is_empty() {
                 name_col = name_col.child(
                     text(sec.description.clone())
                         .font(body(11.5, 400.0))
                         .color(c(TEXT3))
+                        .w_full()
+                        .shrink()
                         .min_w(0.0)
                         .truncate(),
                 );
@@ -876,6 +921,11 @@ pub fn view(s: &State) -> El {
             } else {
                 passive_pill(format!("{row_key}-ask"), "Ask", c(TEXT3), c(BORDER3))
             };
+            let used_color = if sec.last_used_ms.is_some() {
+                TEXT2
+            } else {
+                TEXT3
+            };
             table = table.child(
                 row()
                     .key(row_key.clone())
@@ -883,48 +933,65 @@ pub fn view(s: &State) -> El {
                     .min_h(48.0)
                     .px(14.0)
                     .py(8.0)
-                    .gap(10.0)
+                    .gap(SEC_TABLE_GAP)
+                    .flex_wrap()
                     .center_y()
                     .transition(enter_snap())
                     .enter_in_instant()
                     .enter_delay(pos as f32 * 0.03)
                     .child(name_col)
+                    .child(sec_cell(SEC_COL_SCOPE).child(passive_pill(
+                        format!("{row_key}-scope"),
+                        if sec.shared { "Shared" } else { "Private" },
+                        if sec.shared { c(TEXT) } else { c(TEXT3) },
+                        c(BORDER3),
+                    )))
+                    .child(sec_cell(SEC_COL_MODE).child(mode_cell))
                     .child(
-                        row()
-                            .w(SEC_COL_SCOPE_W)
-                            .shrink()
-                            .center_y()
-                            .child(passive_pill(
-                                format!("{row_key}-scope"),
-                                if sec.shared { "Shared" } else { "Private" },
-                                if sec.shared { c(TEXT) } else { c(TEXT3) },
-                                c(BORDER3),
-                            )),
+                        sec_cell(SEC_COL_HOSTS)
+                            .key(format!("{row_key}-hosts"))
+                            .child(
+                                text(hosts_line)
+                                    .font(body(12.0, 400.0).mono())
+                                    .color(c(MUTED))
+                                    .w_full()
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .wrap_anywhere(),
+                            ),
                     )
-                    .child(row().w(SEC_COL_MODE_W).shrink().center_y().child(mode_cell))
                     .child(
-                        row().grow(1.0).shrink().min_w(0.0).center_y().child(
-                            text(hosts_line)
-                                .font(body(12.0, 400.0).mono())
-                                .color(c(MUTED))
+                        sec_cell(SEC_COL_USED).child(
+                            col()
+                                .key(format!("{row_key}-dates"))
+                                .w_full()
+                                .shrink()
                                 .min_w(0.0)
-                                .truncate(),
+                                .gap(2.0)
+                                .child(
+                                    text(used_line)
+                                        .key(format!("{row_key}-used"))
+                                        .font(body(11.5, 400.0))
+                                        .color(c(used_color))
+                                        .w_full()
+                                        .min_w(0.0)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(added_line)
+                                        .key(format!("{row_key}-added"))
+                                        .font(body(11.5, 400.0))
+                                        .color(c(TEXT3))
+                                        .w_full()
+                                        .min_w(0.0)
+                                        .truncate(),
+                                ),
                         ),
                     )
                     .child(
-                        row().w(SEC_COL_USED_W).shrink().center_y().child(
-                            text(date_line)
-                                .font(body(12.0, 400.0).mono())
-                                .color(c(TEXT3))
-                                .truncate(),
-                        ),
-                    )
-                    .child(
-                        row()
-                            .w(SEC_COL_ACTIONS_W)
-                            .shrink()
+                        sec_cell(SEC_COL_ACTIONS)
+                            .key(format!("{row_key}-actions"))
                             .justify_end()
-                            .center_y()
                             .child(pill_button(
                                 format!("secret-delete/{scope}-{}", sec.name),
                                 if armed {
@@ -1033,5 +1100,238 @@ mod tests {
             &mut s,
             &serde_json::json!({ "type": "bots", "bots": [] })
         ));
+    }
+
+    fn press_key(r: &mut rune::Runtime<State>, key: &str) {
+        let (x, y) = r.find(key).unwrap_or_else(|| panic!("press {key} present"));
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    fn type_text(r: &mut rune::Runtime<State>, text: &str) {
+        for ch in text.chars() {
+            r.key(rune::KeyEvent {
+                key: rune::Key::Text(ch.to_string()),
+                mods: rune::Mods::default(),
+            });
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    fn secrets_runtime_at(s: State, w: f32, h: f32) -> rune::Runtime<State> {
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (w, h),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        r
+    }
+
+    fn secrets_state() -> State {
+        let mut s = crate::demo_state();
+        s.settings_open = true;
+        s.last_settings_open = true;
+        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Secrets);
+        let bot = s.display_bot();
+        s.last_display_bot = bot.clone();
+        s.last_settings_rail = Some(crate::settings_page::RailDest::Secrets);
+        s.secrets_admin.loaded_bot = bot;
+        s.secrets_admin.secrets = demo_seed();
+        s
+    }
+
+    #[test]
+    fn secrets_form_resets_toggles_after_cancel_and_success() {
+        let mut r = secrets_runtime_at(secrets_state(), 1280.0, 800.0);
+        press_key(&mut r, "secrets-open-add");
+        assert!(r.find("secrets-add").is_some(), "add modal opens");
+        press_key(&mut r, "secrets-form-shared");
+        press_key(&mut r, "secrets-form-autonomous");
+        assert!(r.state.secrets_admin.form_shared);
+        assert!(r.state.secrets_admin.form_autonomous);
+        press_key(&mut r, "secrets-form-cancel");
+        assert!(!r.state.secrets_admin.show_form);
+        assert!(!r.state.secrets_admin.form_shared, "shared reset on cancel");
+        assert!(
+            !r.state.secrets_admin.form_autonomous,
+            "autonomous reset on cancel"
+        );
+        press_key(&mut r, "secrets-open-add");
+        assert!(
+            !r.state.secrets_admin.form_shared && !r.state.secrets_admin.form_autonomous,
+            "reopened form is Private + autonomous off after cancel"
+        );
+        assert!(r.state.secrets_admin.form_name.text.is_empty());
+
+        // Toggle both on again, fill valid fields, store; defaults return.
+        press_key(&mut r, "secrets-form-shared");
+        press_key(&mut r, "secrets-form-autonomous");
+        r.update(|s, _| {
+            s.secrets_admin.form_name = TextEdit::new("TOKEN");
+            s.secrets_admin.form_value = TextEdit::new("v");
+            s.secrets_admin.form_hosts = TextEdit::new("example.com");
+        });
+        for _ in 0..3 {
+            r.frame(1.0 / 60.0);
+        }
+        press_key(&mut r, "secrets-store");
+        assert!(!r.state.secrets_admin.show_form, "store closes the modal");
+        assert!(r.state.secrets_admin.status.starts_with("Stored TOKEN"));
+        assert!(
+            !r.state.secrets_admin.form_shared && !r.state.secrets_admin.form_autonomous,
+            "toggles reset after successful store"
+        );
+        press_key(&mut r, "secrets-open-add");
+        assert!(
+            !r.state.secrets_admin.form_shared && !r.state.secrets_admin.form_autonomous,
+            "reopened form is Private + autonomous off after store"
+        );
+        assert!(r.state.secrets_admin.form_name.text.is_empty());
+        assert!(r.state.secrets_admin.form_value.text.is_empty());
+    }
+
+    #[test]
+    fn secrets_validation_error_clears_on_edit() {
+        let mut r = secrets_runtime_at(secrets_state(), 1280.0, 800.0);
+        press_key(&mut r, "secrets-open-add");
+        press_key(&mut r, "secrets-store");
+        assert!(r.find("secrets-add").is_some());
+        assert!(r.find("secrets-modal-status").is_some());
+        assert!(r.state.secrets_admin.status_error);
+        press_key(&mut r, "secrets-form-name");
+        r.update(|s, _| s.secrets_admin.form_name.focused = true);
+        r.frame(1.0 / 60.0);
+        type_text(&mut r, "TOKEN");
+        assert_eq!(r.state.secrets_admin.form_name.text, "TOKEN");
+        assert!(!r.state.secrets_admin.status_error);
+        assert!(r.state.secrets_admin.status.is_empty());
+        assert!(r.find("secrets-modal-status").is_none());
+
+        // Autonomous without hosts errors; toggling clears it.
+        r.update(|s, _| {
+            s.secrets_admin.form_value = TextEdit::new("v");
+            s.secrets_admin.form_autonomous = true;
+        });
+        r.frame(1.0 / 60.0);
+        press_key(&mut r, "secrets-store");
+        assert!(r.state.secrets_admin.status.contains("allowed host"));
+        assert!(r.find("secrets-modal-status").is_some());
+        press_key(&mut r, "secrets-form-autonomous");
+        assert!(!r.state.secrets_admin.status_error);
+        assert!(r.find("secrets-modal-status").is_none());
+    }
+
+    #[test]
+    fn secrets_used_added_header_and_cell_dates_are_truthful() {
+        let rows = demo_seed();
+        let (used, added) = secret_date_lines(&rows[0]);
+        assert_eq!(used, format!("Used {}", fmt_ms(1_755_000_000_000)));
+        assert_eq!(added, format!("Added {}", fmt_ms(1_720_000_000_000)));
+        let (used2, added2) = secret_date_lines(&rows[1]);
+        assert_eq!(used2, "Never used");
+        assert_eq!(added2, format!("Added {}", fmt_ms(1_700_000_000_000)));
+
+        let r = secrets_runtime_at(secrets_state(), 1280.0, 800.0);
+        let text_of = |r: &rune::Runtime<State>, key: &str| {
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .and_then(|e| e.text)
+                .unwrap_or_else(|| panic!("{key} has text"))
+        };
+        assert_eq!(text_of(&r, "secrets-th-used"), "Used / Added");
+        assert_eq!(
+            text_of(&r, "secret-row/shared-GEONAMES_USER-used"),
+            format!("Used {}", fmt_ms(1_755_000_000_000))
+        );
+        assert_eq!(
+            text_of(&r, "secret-row/shared-GEONAMES_USER-added"),
+            format!("Added {}", fmt_ms(1_720_000_000_000))
+        );
+        assert_eq!(
+            text_of(&r, "secret-row/private-bank-feedable-api-key-used"),
+            "Never used"
+        );
+        assert_eq!(
+            text_of(&r, "secret-row/private-bank-feedable-api-key-added"),
+            format!("Added {}", fmt_ms(1_700_000_000_000))
+        );
+    }
+
+    #[test]
+    fn secrets_table_fits_narrow_settings_modal_at_900() {
+        let r = secrets_runtime_at(secrets_state(), 900.0, 600.0);
+        let elems = r.elements();
+        let rect_of = |key: &str| {
+            elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("{key} present"))
+        };
+        let table = rect_of("secrets-table");
+        assert!(
+            rect_of("secrets-search")[2] >= 140.0,
+            "search field stays usable at 900: {:?}",
+            rect_of("secrets-search")
+        );
+        for key in [
+            "secrets-th-name",
+            "secrets-th-scope",
+            "secrets-th-mode",
+            "secrets-th-hosts",
+            "secrets-th-used",
+            "secrets-th-actions",
+            "secret-row/private-bank-feedable-api-key-name",
+            "secret-row/private-bank-feedable-api-key-hosts",
+            "secret-row/shared-GEONAMES_USER-dates",
+            "secret-row/private-bank-feedable-api-key-actions",
+            "secret-delete/private-bank-feedable-api-key",
+        ] {
+            let rect = rect_of(key);
+            assert!(rect[2] > 1.0, "{key} has positive width: {rect:?}");
+        }
+        assert!(
+            rect_of("secret-row/private-bank-feedable-api-key-name")[2] >= 60.0,
+            "Name column has real width: {:?}",
+            rect_of("secret-row/private-bank-feedable-api-key-name")
+        );
+        assert!(
+            rect_of("secret-row/private-bank-feedable-api-key-hosts")[2] >= 90.0,
+            "Hosts column remains readable at 900: {:?}",
+            rect_of("secret-row/private-bank-feedable-api-key-hosts")
+        );
+        let btn = rect_of("secret-delete/private-bank-feedable-api-key");
+        assert!(
+            btn[0] >= table[0] - 1.0 && btn[0] + btn[2] <= table[0] + table[2] + 1.0,
+            "delete button inside table: {btn:?} vs {table:?}"
+        );
+        for e in &elems {
+            if e.exiting {
+                continue;
+            }
+            let Some(key) = e.key.as_deref() else {
+                continue;
+            };
+            if key.starts_with("secret") {
+                assert!(
+                    e.rect[0] + e.rect[2] <= 901.0,
+                    "element past window right edge: {key} rect={:?}",
+                    e.rect
+                );
+            }
+        }
     }
 }

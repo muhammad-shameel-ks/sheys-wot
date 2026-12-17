@@ -132,17 +132,27 @@ pub fn dismiss_popup(s: &mut State) {
     }
 }
 
-/// Popup "View details": close the popup and open the Updates page.
-pub fn view_details(s: &mut State) {
+/// Close the popup for this session only (Escape / outside press): it
+/// never writes `dismissed_version`, so the release is offered again next
+/// launch; the session's `popup_seen` keeps a re-check from nagging.
+pub fn hide_popup(s: &mut State) {
     s.updates.popup_open = false;
-    s.page = Page::Updates;
+    if let Some(ver) = s.updates.release.as_ref().map(|r| r.version.clone()) {
+        s.updates.popup_seen = Some(ver);
+    }
 }
 
-/// Popup "Install update": open the Updates page so progress is visible and
-/// start the installer.
+/// Popup "View details": close the popup and open Settings on Updates.
+pub fn view_details(s: &mut State) {
+    s.updates.popup_open = false;
+    settings_page::open_at(s, settings_page::RailDest::Updates);
+}
+
+/// Popup "Install update": open Settings on Updates so progress is visible
+/// and start the installer.
 pub fn install_from_popup(s: &mut State) {
     s.updates.popup_open = false;
-    s.page = Page::Updates;
+    settings_page::open_at(s, settings_page::RailDest::Updates);
     start_install(s);
 }
 
@@ -231,7 +241,7 @@ pub fn handle_update(s: &mut State, msg: &Value) -> bool {
                 let dismissed = s.updates.dismissed_version.as_deref() == Some(version.as_str());
                 let seen = s.updates.popup_seen.as_deref() == Some(version.as_str());
                 if !dismissed && !seen {
-                    if s.page != Page::Updates {
+                    if !settings_page::on_page(s, settings_page::RailDest::Updates) {
                         s.updates.popup_open = true;
                     }
                     s.updates.popup_seen = Some(version);
@@ -514,6 +524,7 @@ pub fn view(s: &State) -> El {
             row()
                 .key("updates-version-row")
                 .w_full()
+                .flex_wrap()
                 .gap(12.0)
                 .center_y()
                 .child(
@@ -536,7 +547,7 @@ pub fn view(s: &State) -> El {
                         .key("updates-version-texts")
                         .grow(1.0)
                         .shrink()
-                        .min_w(0.0)
+                        .min_w(120.0)
                         .gap(1.0)
                         .child(
                             text("Wot Desktop".to_string())
@@ -585,9 +596,10 @@ pub fn view(s: &State) -> El {
                         .key("updates-runtime-note")
                         .font(body(13.0, 400.0))
                         .color(c(TEXT3))
+                        .grow(1.0)
+                        .wrap()
                         .shrink()
-                        .min_w(0.0)
-                        .truncate(),
+                        .min_w(0.0),
                 ),
         );
 
@@ -678,7 +690,10 @@ pub fn view(s: &State) -> El {
                 .key("updates-available-summary")
                 .font(body(13.0, 400.0))
                 .color(c(TEXT2))
-                .w_full(),
+                .w_full()
+                .wrap()
+                .shrink()
+                .min_w(0.0),
             );
         if !rel.published_at.is_empty() {
             card = card.child(
@@ -747,7 +762,10 @@ pub fn view(s: &State) -> El {
         .key("updates-footnote")
         .font(body(13.0, 400.0))
         .color(c(TEXT3))
-        .w_full(),
+        .w_full()
+        .wrap()
+        .shrink()
+        .min_w(0.0),
     );
     page
 }
@@ -763,10 +781,12 @@ fn demo_release() -> Release {
     }
 }
 
-/// `--scene updates`: the Updates page showing an available release.
+/// `--scene updates`: Settings open on the Updates rail destination showing
+/// an available release.
 pub fn demo_scene(s: &mut State) {
-    s.page = Page::Updates;
-    s.last_page = Page::Updates;
+    s.settings_open = true;
+    s.last_settings_open = true;
+    settings_page::select_dest(s, settings_page::RailDest::Updates);
     s.updates.phase = Phase::Available;
     s.updates.release = Some(demo_release());
     s.updates.status.clear();
@@ -775,8 +795,8 @@ pub fn demo_scene(s: &mut State) {
 
 /// `--scene updates-popup`: the update-available popup over the chat.
 pub fn demo_popup_scene(s: &mut State) {
-    s.page = Page::Chat;
-    s.last_page = Page::Chat;
+    s.settings_open = false;
+    s.last_settings_open = false;
     s.updates.phase = Phase::Available;
     s.updates.release = Some(demo_release());
     s.updates.popup_open = true;
@@ -789,11 +809,11 @@ pub fn demo_popup_scene(s: &mut State) {
 mod tests {
     use super::*;
 
-    fn rt_with(state: State) -> rune::Runtime<State> {
+    fn rt_at(state: State, w: f32, h: f32) -> rune::Runtime<State> {
         let mut r = rune::Runtime::new(
             state,
             crate::view,
-            (1280.0, 800.0),
+            (w, h),
             rune::Env {
                 system_dark: true,
                 scale: 2.0,
@@ -801,6 +821,10 @@ mod tests {
         );
         r.poll = Some(crate::poll);
         r
+    }
+
+    fn rt_with(state: State) -> rune::Runtime<State> {
+        rt_at(state, 1280.0, 800.0)
     }
 
     fn available_msg() -> Value {
@@ -957,11 +981,100 @@ mod tests {
             "release changelog rendered"
         );
         assert!(r.find("updates-changelog-title").is_some());
-        assert_eq!(r.state.page, Page::Updates);
+        assert!(r.state.settings_open, "Updates lives inside Settings");
+        assert_eq!(
+            settings_page::selected_dest(&r.state),
+            settings_page::RailDest::Updates
+        );
     }
 
     #[test]
-    fn update_popup_shows_over_chat_and_details_opens_updates_page() {
+    fn updates_text_wraps_inside_modal_card_at_1280_and_900() {
+        for (w, h) in [(1280.0f32, 800.0f32), (900.0, 600.0)] {
+            let mut s = crate::demo_state();
+            demo_scene(&mut s);
+            let mut r = rt_at(s, w, h);
+            r.frame(0.0);
+            for _ in 0..8 {
+                r.frame(1.0 / 60.0);
+            }
+            let card = r
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("settings-modal-card"))
+                .map(|e| e.rect)
+                .expect("settings modal card");
+            for key in [
+                "updates-available-summary",
+                "updates-footnote",
+                "updates-runtime-note",
+            ] {
+                let e = r
+                    .elements()
+                    .into_iter()
+                    .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} mounted at {w}x{h}"));
+                assert!(e.wrap, "{key} wraps at {w}x{h}");
+                assert!(
+                    e.rect[0] >= card[0] - 1.0 && e.rect[0] + e.rect[2] <= card[0] + card[2] + 1.0,
+                    "{key} stays within the modal card width at {w}x{h}: {:?} vs {:?}",
+                    e.rect,
+                    card
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn updates_version_row_no_overlap_at_900_and_1280() {
+        for (w, h) in [(900.0f32, 600.0f32), (1280.0, 800.0)] {
+            let mut s = crate::demo_state();
+            demo_scene(&mut s);
+            let mut r = rt_at(s, w, h);
+            r.frame(0.0);
+            for _ in 0..8 {
+                r.frame(1.0 / 60.0);
+            }
+            let card = r
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("settings-modal-card"))
+                .map(|e| e.rect)
+                .expect("settings modal card");
+            let version = r
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("updates-version"))
+                .map(|e| e.rect)
+                .expect("updates version");
+            let button = r
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("updates-check-btn"))
+                .map(|e| e.rect)
+                .expect("updates check button");
+            let overlaps = version[0] < button[0] + button[2]
+                && button[0] < version[0] + version[2]
+                && version[1] < button[1] + button[3]
+                && button[1] < version[1] + version[3];
+            assert!(
+                !overlaps,
+                "version {version:?} and check button {button:?} overlap at {w}x{h}"
+            );
+            for (name, rect) in [("updates-version", version), ("updates-check-btn", button)] {
+                assert!(
+                    rect[0] >= card[0] - 1.0
+                        && rect[1] >= card[1] - 1.0
+                        && rect[0] + rect[2] <= card[0] + card[2] + 1.0
+                        && rect[1] + rect[3] <= card[1] + card[3] + 1.0,
+                    "{name} stays inside the modal card at {w}x{h}: {rect:?} vs {card:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn update_popup_shows_over_chat_and_details_opens_updates_section() {
         let mut s = crate::demo_state();
         demo_popup_scene(&mut s);
         let mut r = rt_with(s);
@@ -976,9 +1089,144 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("update-popup-whatsnew"));
         assert!(preview.is_some());
         tap(&mut r, "update-popup-details");
-        assert_eq!(r.state.page, Page::Updates, "details opens Updates page");
+        assert!(r.state.settings_open, "details opens Settings");
+        assert_eq!(
+            settings_page::selected_dest(&r.state),
+            settings_page::RailDest::Updates,
+            "Settings opens on Updates"
+        );
         assert!(!r.state.updates.popup_open);
-        assert!(r.find("updates-page").is_some());
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("updates-page").is_some(), "Updates pane mounted");
+        assert!(r.find("settings-modal-card").is_some());
+        assert!(
+            r.find("update-popup").is_none(),
+            "popup suppressed under Settings"
+        );
+    }
+
+    #[test]
+    fn update_popup_install_closes_popup_and_opens_settings_on_updates() {
+        let mut s = crate::demo_state();
+        demo_popup_scene(&mut s);
+        let mut r = rt_with(s);
+        r.frame(0.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("update-popup").is_some());
+        tap(&mut r, "update-popup-install");
+        assert!(
+            r.state.settings_open,
+            "Install update opens Settings on Updates"
+        );
+        assert_eq!(
+            settings_page::selected_dest(&r.state),
+            settings_page::RailDest::Updates
+        );
+        assert!(!r.state.updates.popup_open, "popup closed");
+        assert!(
+            r.state.updates.status_error,
+            "headless start_install reports unavailable and keeps Updates open"
+        );
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("updates-page").is_some(), "Updates pane mounted");
+    }
+
+    #[test]
+    fn update_popup_escape_dismisses_for_session_without_persisting() {
+        let mut s = crate::demo_state();
+        demo_popup_scene(&mut s);
+        let mut r = rt_with(s);
+        r.frame(0.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("update-popup").is_some(), "popup mounted");
+        r.update(|s, _| s.draft.focused = true);
+        r.frame(1.0 / 60.0);
+        r.key(rune::KeyEvent {
+            key: crate::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(!r.state.updates.popup_open, "Escape closes the popup");
+        assert!(
+            r.state.updates.dismissed_version.is_none(),
+            "session-only Escape does not persist a dismissed version"
+        );
+        assert_eq!(
+            r.state.updates.popup_seen.as_deref(),
+            Some("0.2.0"),
+            "still remembered for this session"
+        );
+        assert!(r.find("update-popup").is_none(), "popup unmounted");
+    }
+
+    #[test]
+    fn update_popup_outside_press_dismisses_for_session_without_persisting() {
+        let mut s = crate::demo_state();
+        demo_popup_scene(&mut s);
+        let mut r = rt_with(s);
+        r.frame(0.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.find("update-popup").is_some(), "popup mounted");
+        // Empty header strip well left of the top-right popup card.
+        r.pointer_down(500.0, 28.0);
+        r.pointer_up(500.0, 28.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(!r.state.updates.popup_open, "outside press closes popup");
+        assert!(
+            r.state.updates.dismissed_version.is_none(),
+            "outside press does not persist a dismissed version"
+        );
+        assert!(r.find("update-popup").is_none(), "popup unmounted");
+    }
+
+    #[test]
+    fn update_popup_escape_defers_to_open_header_menu_first() {
+        let mut s = crate::demo_state();
+        demo_popup_scene(&mut s);
+        let mut r = rt_with(s);
+        r.frame(0.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        r.update(|s, _| {
+            s.draft.focused = true;
+            s.expanded.insert(crate::HEADER_MENU_KEY.to_string());
+        });
+        r.frame(1.0 / 60.0);
+        r.key(rune::KeyEvent {
+            key: crate::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+        assert!(
+            !r.state.expanded.contains(crate::HEADER_MENU_KEY),
+            "first Escape closes the header menu"
+        );
+        assert!(
+            r.state.updates.popup_open,
+            "update popup stays open while the menu closes"
+        );
+        r.key(rune::KeyEvent {
+            key: crate::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+        assert!(!r.state.updates.popup_open, "second Escape closes popup");
+        assert!(r.state.updates.dismissed_version.is_none());
     }
 
     #[test]
@@ -997,21 +1245,28 @@ mod tests {
     }
 
     #[test]
-    fn popup_hidden_on_updates_page_and_under_settings_modal() {
+    fn popup_hidden_under_settings_and_any_modal_or_onboarding() {
+        // Settings on Updates with a popup state still mounted: hidden.
         let mut s = crate::demo_state();
         demo_popup_scene(&mut s);
-        s.page = Page::Updates;
+        settings_page::open_at(&mut s, settings_page::RailDest::Updates);
         s.updates.popup_open = true;
         let mut r = rt_with(s);
         r.frame(0.0);
         for _ in 0..4 {
             r.frame(1.0 / 60.0);
         }
-        assert!(r.find("update-popup").is_none(), "not on Updates page");
+        assert!(
+            r.find("update-popup").is_none(),
+            "suppressed under Settings on Updates"
+        );
+        assert!(r.find("updates-page").is_some());
 
+        // Settings open on a non-Update section: hidden too.
         let mut s2 = crate::demo_state();
         demo_popup_scene(&mut s2);
         s2.settings_open = true;
+        s2.updates.popup_open = true;
         let mut r2 = rt_with(s2);
         r2.frame(0.0);
         for _ in 0..4 {
@@ -1021,6 +1276,36 @@ mod tests {
             r2.find("update-popup").is_none(),
             "suppressed under the Settings modal"
         );
+
+        // Any form modal / wot-admin / face editor / onboarding hides it.
+        for (label, mutate) in [
+            ("mcp form", 0),
+            ("job create", 1),
+            ("secrets form", 2),
+            ("wot admin", 3),
+            ("face editor", 4),
+            ("onboarding", 5),
+        ] {
+            let mut s3 = crate::demo_state();
+            demo_popup_scene(&mut s3);
+            match mutate {
+                0 => s3.mcp.show_form = true,
+                1 => s3.jobs.show_create = true,
+                2 => s3.secrets_admin.show_form = true,
+                3 => s3.wot_admin.open = true,
+                4 => s3.face_editor.open = true,
+                _ => crate::onboarding::open(&mut s3),
+            }
+            let mut r3 = rt_with(s3);
+            r3.frame(0.0);
+            for _ in 0..4 {
+                r3.frame(1.0 / 60.0);
+            }
+            assert!(
+                r3.find("update-popup").is_none(),
+                "popup suppressed under {label}"
+            );
+        }
     }
 
     #[test]

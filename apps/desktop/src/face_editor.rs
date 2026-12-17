@@ -54,6 +54,9 @@ pub struct FaceEditorState {
     pub open: bool,
     pub bot: String,
     pub draft: Look,
+    /// The look loaded when the editor opened; the draft is dirty when it
+    /// differs (blocks Escape/backdrop/X discard).
+    pub original: Look,
     /// Colour sliders (drive `draft.light`/`base`): hue 0–360, saturation
     /// and lightness 0–1, gradient spread (lightness gap) and hue shift of
     /// the light stop.
@@ -78,6 +81,7 @@ impl Default for FaceEditorState {
             open: false,
             bot: String::new(),
             draft: Look::derived("default"),
+            original: Look::derived("default"),
             hue: 0.0,
             sat: 0.0,
             lum: 0.0,
@@ -206,6 +210,7 @@ pub fn open(s: &mut State, bot: &str) {
     s.face_editor = FaceEditorState {
         open: true,
         bot: bot.to_string(),
+        original: draft.clone(),
         draft,
         seed,
         ..FaceEditorState::default()
@@ -264,6 +269,20 @@ fn randomize(f: &mut FaceEditorState) {
     f.spread = spread;
     f.shift = shift;
     recolor(f);
+}
+
+/// Whether the face editor holds unsaved look edits.
+fn is_dirty(s: &State) -> bool {
+    s.face_editor.open && s.face_editor.draft != s.face_editor.original
+}
+
+/// Modal dismissal (Escape / backdrop / top-right X): keep an edited look
+/// open so an accidental outside press cannot discard it; Cancel still
+/// closes explicitly.
+fn dismiss_if_clean(s: &mut State) {
+    if !is_dirty(s) {
+        s.face_editor.open = false;
+    }
 }
 
 fn save(s: &mut State) {
@@ -448,6 +467,10 @@ fn preview_panel(s: &State) -> El {
         .key("face-preview")
         .w(272.0)
         .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .radius(14.0)
         .fill(c("#101010"))
         .border(1.0, c(BORDER2))
@@ -870,8 +893,10 @@ pub fn modal_view(s: &State) -> El {
     let f = &s.face_editor;
     col()
         .key("face-editor-card")
-        .w(880.0)
-        .max_w(880.0)
+        .w(840.0)
+        .max_w(840.0)
+        .h_frac(0.90)
+        .max_h(690.0)
         .radius(20.0)
         .fill(c("#171717"))
         .border(1.0, c(BORDER2))
@@ -881,7 +906,7 @@ pub fn modal_view(s: &State) -> El {
         .motion(motion::MORPH)
         .transition(enter_card())
         .enter_in_instant()
-        .modal(true, |st: &mut State| st.face_editor.open = false)
+        .modal(true, dismiss_if_clean)
         .child(
             row()
                 .key("face-head")
@@ -926,6 +951,9 @@ pub fn modal_view(s: &State) -> El {
             row()
                 .key("face-body")
                 .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
                 .mt(14.0)
                 .gap(20.0)
                 .child(preview_panel(s))
@@ -935,7 +963,7 @@ pub fn modal_view(s: &State) -> El {
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
-                        .h(520.0)
+                        .min_h(0.0)
                         .scroll(ScrollSpec {
                             stick_bottom: false,
                         })
@@ -1076,6 +1104,146 @@ mod tests {
             assert_eq!(f.draft.clone().clamped(), f.draft);
             assert!(norm_hex(&f.draft.light).is_some() && norm_hex(&f.draft.base).is_some());
         }
+    }
+
+    fn rect_of(r: &rune::Runtime<State>, key: &str) -> [f32; 4] {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.rect)
+            .unwrap_or_else(|| panic!("element {key} present"))
+    }
+
+    fn inside(rect: [f32; 4], w: f32, h: f32, what: &str) {
+        assert!(
+            rect[0] >= -0.5
+                && rect[1] >= -0.5
+                && rect[0] + rect[2] <= w + 0.5
+                && rect[1] + rect[3] <= h + 0.5,
+            "{what} inside {w}x{h}: {rect:?}"
+        );
+    }
+
+    #[test]
+    fn modal_fits_minimum_900x600_window() {
+        let mut s = crate::demo_state();
+        open(&mut s, "launch-bot");
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (900.0, 600.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        let card = rect_of(&r, "face-editor-card");
+        inside(card, 900.0, 600.0, "face card");
+        assert!(
+            card[0] + card[2] <= 900.0 + 0.5 && card[1] + card[3] <= 600.0 + 0.5,
+            "card fits window: {card:?}"
+        );
+        for key in ["face-close", "face-cancel", "face-save", "face-actions"] {
+            let rect = rect_of(&r, key);
+            inside(rect, 900.0, 600.0, key);
+        }
+        let controls = rect_of(&r, "face-controls");
+        assert!(
+            controls[3] > 40.0,
+            "controls panel has a positive visible height: {controls:?}"
+        );
+        inside(controls, 900.0, 600.0, "face controls");
+        assert!(
+            controls[0] >= card[0] - 0.5 && controls[0] + controls[2] <= card[0] + card[2] + 0.5,
+            "controls stay inside the card horizontally: {controls:?} card {card:?}"
+        );
+        let body = rect_of(&r, "face-body");
+        let actions = rect_of(&r, "face-actions");
+        assert!(
+            body[1] + body[3] <= actions[1] + 0.5,
+            "action row sits below the bounded body: body {body:?} actions {actions:?}"
+        );
+        let inner = rect_of(&r, "face-controls-inner");
+        assert!(
+            inner[3] > controls[3],
+            "controls content is taller than its viewport and scrolls: inner {inner:?} viewport {controls:?}"
+        );
+    }
+
+    #[test]
+    fn dirty_face_blocks_implicit_dismiss_but_cancel_closes() {
+        let mut s = crate::demo_state();
+        open(&mut s, "launch-bot");
+        assert!(!is_dirty(&s));
+        dismiss_if_clean(&mut s);
+        assert!(!s.face_editor.open, "clean face closes on dismiss");
+
+        open(&mut s, "launch-bot");
+        s.face_editor.draft.mood = 2;
+        assert!(is_dirty(&s));
+        dismiss_if_clean(&mut s);
+        assert!(s.face_editor.open, "dirty face survives dismiss");
+
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        r.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+        assert!(r.state.face_editor.open, "Escape keeps dirty face open");
+        // Backdrop click outside the card keeps dirty face open too.
+        r.pointer_down(4.0, 4.0);
+        r.pointer_up(4.0, 4.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.state.face_editor.open, "backdrop keeps dirty face open");
+        // X explicitly closes and discards, like Cancel.
+        let (cx, cy) = r.find("face-close").expect("close button");
+        r.pointer_down(cx, cy);
+        r.pointer_up(cx, cy);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(!r.state.face_editor.open, "X closes the dirty face editor");
+        r.update(|s, _| open(s, "launch-bot"));
+        assert_eq!(
+            r.state.face_editor.draft, r.state.face_editor.original,
+            "X discards the unsaved edit"
+        );
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        // Cancel also explicitly discards.
+        r.update(|s, _| s.face_editor.draft.mood = 3);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        let (x, y) = r.find("face-cancel").expect("cancel button");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(!r.state.face_editor.open, "Cancel discards and closes");
     }
 
     #[test]

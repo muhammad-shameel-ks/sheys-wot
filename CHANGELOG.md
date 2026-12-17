@@ -22,8 +22,17 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Changed
 
-- Desktop Settings now pops out as a centred modal card over the current page (same rail, fields
-  and save bar) instead of replacing the chat; Escape or the X closes it.
+- Desktop Settings is the single overlay hub: Memory, Skills, MCP Servers, Jobs & Runs, Secrets and
+  Updates open inside its rail (Updates is no longer full-screen) with a back arrow to the prior
+  settings section and a close X; the sidebar gear toggles Settings closed. The modal expands to
+  full width on narrow windows, Memory and Jobs get a wot switcher, and the form modals (MCP, Jobs,
+  Secrets, Wot admin, Face) stack above it and close on Escape, backdrop or their top-right X.
+- Desktop UX polish: the update popup closes on Escape/outside click; sidebar search autofocuses,
+  closes on Escape and says when nothing matches; `/models` has a close X; Escape cancels message
+  editing; onboarding accepts Enter and shows Back on every step; Settings keeps unsaved drafts and
+  offers "Run setup again"; the face editor fits the 900x600 window; MCP/Secrets show validation
+  errors and reset form toggles; Secrets list real Used/Added dates; Jobs rail "+ New routine" opens
+  the create modal and closing the rail resets the drill; Wots action errors stay visible.
 - Desktop chat: the transcript sits in a centred 720 pt column matching the composer, and sending a
   message keeps the view pinned at the bottom instead of scrolling the new message to the top.
 

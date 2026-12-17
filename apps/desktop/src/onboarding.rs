@@ -444,6 +444,19 @@ fn passive_set(s: &mut State, on: bool) {
     s.onboarding.passive = on;
 }
 
+/// Escape on a later step returns to the previous step (step 0 stays put).
+fn onboarding_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if !matches!(ev.key, Key::Escape) {
+        return false;
+    }
+    if s.onboarding.step > 0 {
+        back(s);
+        true
+    } else {
+        false
+    }
+}
+
 pub fn view(s: &State) -> El {
     let o = &s.onboarding;
     let (title, lead): (String, &str) = match o.step {
@@ -481,8 +494,10 @@ pub fn view(s: &State) -> El {
                     "OpenCode Go API key",
                     "key",
                     input_box(&o.key, "onb-key", "OpenCode Go API key", "Paste your key (Enter skips)", 44.0)
+                        .single_line()
                         .secure()
-                        .on_edit(|st: &mut State| &mut st.onboarding.key),
+                        .on_edit(|st: &mut State| &mut st.onboarding.key)
+                        .on_submit(|st: &mut State, _tx: &mut Tx| next(st)),
                 ))
                 .child(
                     text("Get one at opencode.ai/console/go (API tab). It's stored only in your config folder.")
@@ -511,7 +526,9 @@ pub fn view(s: &State) -> El {
                     "Name (empty keeps the built-in \"default\")",
                     "name",
                     input_box(&o.name, "onb-name", "Wot name", "default", 44.0)
-                        .on_edit(|st: &mut State| &mut st.onboarding.name),
+                        .single_line()
+                        .on_edit(|st: &mut State| &mut st.onboarding.name)
+                        .on_submit(|st: &mut State, _tx: &mut Tx| next(st)),
                 ))
                 .child(field(
                     "Persona (AGENTS.md)",
@@ -564,7 +581,7 @@ pub fn view(s: &State) -> El {
             let key_line = if o.has_key {
                 "Signed in".to_string()
             } else {
-                "Not signed in yet (run `wot login` or add a key in Settings)".to_string()
+                "Not signed in yet (run `wot login` or Run setup again from Settings)".to_string()
             };
             content = content.child(
                 col()
@@ -613,7 +630,7 @@ pub fn view(s: &State) -> El {
 
     let last = o.step == STEP_DONE;
     let mut actions = row().key("onb-actions").w_full().gap(8.0).center_y();
-    if o.step > 0 && !last {
+    if o.step > 0 {
         actions = actions.child(pill_button(
             "onb-back".into(),
             "Back".into(),
@@ -676,6 +693,7 @@ pub fn view(s: &State) -> El {
         .w_full()
         .h_full()
         .fill(c(APP_BG))
+        .on_key_preview(onboarding_key)
         .child(el().key("onb-drag").h(40.0).w_full().window_drag())
         .child(
             row()
@@ -809,6 +827,158 @@ mod tests {
         assert!(!s.onboarding.active);
         crate::reset_after_wipe(&mut s);
         assert!(s.onboarding.active && s.onboarding.step == 0);
+    }
+
+    fn runtime_at(s: crate::State, w: f32, h: f32) -> rune::Runtime<crate::State> {
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (w, h),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        r
+    }
+
+    fn focus_and_enter(r: &mut rune::Runtime<crate::State>, key: &str) {
+        let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} field"));
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        for _ in 0..2 {
+            r.frame(1.0 / 60.0);
+        }
+        r.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn enter_on_key_and_name_fields_advances_like_continue() {
+        let mut s = crate::demo_state();
+        open(&mut s);
+        let mut r = runtime_at(s, 1280.0, 800.0);
+        assert_eq!(r.state.onboarding.step, 0);
+        // Empty key + Enter skips to the wot step.
+        focus_and_enter(&mut r, "onb-key");
+        assert_eq!(r.state.onboarding.step, 1, "empty key Enter advances");
+
+        // Invalid name + Enter stays on the wot step with an error.
+        r.update(|s, _| {
+            s.onboarding.name = TextEdit::new("Bad Name");
+        });
+        r.frame(1.0 / 60.0);
+        for _ in 0..2 {
+            r.frame(1.0 / 60.0);
+        }
+        focus_and_enter(&mut r, "onb-name");
+        assert_eq!(r.state.onboarding.step, 1);
+        assert!(r.state.onboarding.error);
+        assert!(r.state.onboarding.status.contains("Name"));
+
+        // Valid name + Enter continues.
+        r.update(|s, _| {
+            s.onboarding.name = TextEdit::new("scout");
+        });
+        r.frame(1.0 / 60.0);
+        for _ in 0..2 {
+            r.frame(1.0 / 60.0);
+        }
+        focus_and_enter(&mut r, "onb-name");
+        assert_eq!(r.state.onboarding.step, 2, "name Enter continues");
+        assert_eq!(r.state.onboarding.chosen, "scout");
+    }
+
+    #[test]
+    fn enter_on_valid_key_saves_and_advances() {
+        let mut s = crate::demo_state();
+        open(&mut s);
+        s.onboarding.key = TextEdit::new("sk-testkey123");
+        let mut r = runtime_at(s, 1280.0, 800.0);
+        focus_and_enter(&mut r, "onb-key");
+        assert_eq!(r.state.onboarding.step, 1);
+        assert!(r.state.onboarding.key_saved);
+        assert!(r.state.onboarding.has_key);
+        assert!(r.state.onboarding.key.text.is_empty());
+        assert!(!r.state.onboarding.error);
+    }
+
+    #[test]
+    fn final_step_has_back_and_settings_copy() {
+        let mut s = crate::demo_state();
+        open(&mut s);
+        s.onboarding.step = STEP_DONE;
+        s.onboarding.has_key = false;
+        s.onboarding.chosen = "scout".into();
+        let mut r = runtime_at(s, 1280.0, 800.0);
+        assert!(r.find("onb-back").is_some(), "Back shown on final step");
+        assert!(r.find("onb-next").is_some(), "primary action shown");
+        let next = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("onb-next") && !e.exiting)
+            .expect("next button");
+        assert_eq!(next.label.as_deref(), Some("Start chatting"));
+        let summary = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("onb-sum-key") && !e.exiting)
+            .expect("summary key line");
+        let line = summary.text.unwrap_or_default();
+        assert!(
+            line.contains("Run setup again from Settings"),
+            "final copy points at Settings setup entry: {line:?}"
+        );
+        assert!(
+            !line.contains("add a key in Settings"),
+            "outdated copy gone: {line:?}"
+        );
+        // Back returns to prefs while Start chatting stays the primary action.
+        let (x, y) = r.find("onb-back").expect("back");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.onboarding.step, STEP_PREFS);
+        assert!(r.find("onb-back").is_some());
+        assert!(r.find("onb-next").is_some());
+    }
+
+    #[test]
+    fn escape_from_a_focused_later_step_goes_back_and_step_zero_stays() {
+        let mut s = crate::demo_state();
+        open_at(&mut s, 1);
+        let mut r = runtime_at(s, 1280.0, 800.0);
+        let (x, y) = r.find("onb-name").expect("name field");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        for _ in 0..2 {
+            r.frame(1.0 / 60.0);
+        }
+        r.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.onboarding.step, 0, "Esc goes back");
+        r.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.onboarding.step, 0, "Esc on step 0 stays put");
+        assert!(r.state.onboarding.active, "wizard stays open");
     }
 
     #[test]

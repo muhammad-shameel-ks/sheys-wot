@@ -22,6 +22,10 @@ pub struct WotAdminState {
     pub bot: String,
     pub name_draft: TextEdit,
     pub body_draft: TextEdit,
+    /// The body text last loaded from the daemon (Global) or seeded for
+    /// the mode; a dirty draft differs from it. Late `global_prompt`
+    /// replies only fill an untouched draft.
+    pub loaded_body: String,
     pub status: String,
     pub error: bool,
     /// New mode: the starter text last seeded while the persona is
@@ -37,6 +41,7 @@ impl Default for WotAdminState {
             bot: String::new(),
             name_draft: TextEdit::new(""),
             body_draft: TextEdit::new(""),
+            loaded_body: String::new(),
             status: String::new(),
             error: false,
             auto_text: None,
@@ -103,6 +108,7 @@ pub fn open_new(s: &mut State) {
     s.wot_admin.name_draft = TextEdit::new("");
     let starter = starter_for("");
     s.wot_admin.body_draft = TextEdit::new(starter.clone());
+    s.wot_admin.loaded_body = starter.clone();
     s.wot_admin.auto_text = Some(starter);
     s.wot_admin.status.clear();
     s.wot_admin.error = false;
@@ -119,10 +125,12 @@ pub fn open_edit(s: &mut State, bot: &str) {
     match s.bots.iter().find(|b| b.id == bot) {
         Some(b) => {
             let agents_md = b.agents_md.clone();
-            s.wot_admin.body_draft = TextEdit::new(agents_md);
+            s.wot_admin.body_draft = TextEdit::new(agents_md.clone());
+            s.wot_admin.loaded_body = agents_md;
         }
         None => {
             s.wot_admin.body_draft = TextEdit::new("");
+            s.wot_admin.loaded_body.clear();
             s.wot_admin.status = format!("Unknown wot @{bot}");
             s.wot_admin.error = true;
         }
@@ -136,6 +144,7 @@ pub fn open_global(s: &mut State) {
     s.wot_admin.auto_text = None;
     s.wot_admin.name_draft = TextEdit::new("");
     s.wot_admin.body_draft = TextEdit::new("");
+    s.wot_admin.loaded_body.clear();
     s.wot_admin.status.clear();
     s.wot_admin.error = false;
     let _ = send_op(s, serde_json::json!({ "type": "get_global_prompt" }));
@@ -145,13 +154,16 @@ pub fn handle_global(s: &mut State, msg: &Value) -> bool {
     if msg.get("type").and_then(|v| v.as_str()) != Some("global_prompt") {
         return false;
     }
-    if s.wot_admin.mode == AdminMode::Global {
+    if s.wot_admin.mode == AdminMode::Global
+        && s.wot_admin.body_draft.text == s.wot_admin.loaded_body
+    {
         let prompt = msg
             .get("prompt")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        s.wot_admin.body_draft = TextEdit::new(prompt);
+        s.wot_admin.body_draft = TextEdit::new(prompt.clone());
+        s.wot_admin.loaded_body = prompt;
     }
     true
 }
@@ -160,6 +172,32 @@ fn close(s: &mut State) {
     s.wot_admin.open = false;
     s.wot_admin.status.clear();
     s.wot_admin.error = false;
+}
+
+/// Whether the open editor has edits the user would lose by dismissing it.
+fn is_dirty(s: &State) -> bool {
+    let a = &s.wot_admin;
+    if !a.open {
+        return false;
+    }
+    a.body_draft.text != a.loaded_body
+        || (a.mode == AdminMode::New && !a.name_draft.text.trim().is_empty())
+}
+
+/// Implicit dismissal (Escape / backdrop / top-right X): keep a dirty draft
+/// open; Cancel closes explicitly.
+fn dismiss(s: &mut State) {
+    if is_dirty(s) {
+        s.wot_admin.status = "Unsaved changes — Save or Cancel".to_string();
+        s.wot_admin.error = false;
+    } else {
+        close(s);
+    }
+}
+
+fn fail_send(s: &mut State, message: &str) {
+    s.wot_admin.status = format!("Couldn't reach wotd — {message}");
+    s.wot_admin.error = true;
 }
 
 fn save(s: &mut State) {
@@ -190,10 +228,13 @@ fn save(s: &mut State) {
                     });
                 }
             }
-            let _ = send_op(
-                s,
-                serde_json::json!({ "type": "create_bot", "name": name, "agents_md": body }),
-            );
+            let op = serde_json::json!({
+                "type": "create_bot", "name": name, "agents_md": body
+            });
+            if !send_op(s, op) {
+                fail_send(s, "wot not created.");
+                return;
+            }
             close(s);
             let _ = send_op(s, serde_json::json!({ "type": "list_bots" }));
         }
@@ -205,19 +246,23 @@ fn save(s: &mut State) {
                     b.agents_md = body.clone();
                 }
             }
-            let _ = send_op(
-                s,
-                serde_json::json!({ "type": "update_bot", "bot": bot, "agents_md": body }),
-            );
+            let op = serde_json::json!({
+                "type": "update_bot", "bot": bot, "agents_md": body
+            });
+            if !send_op(s, op) {
+                fail_send(s, "persona not saved.");
+                return;
+            }
             close(s);
             let _ = send_op(s, serde_json::json!({ "type": "list_bots" }));
         }
         AdminMode::Global => {
             let prompt = s.wot_admin.body_draft.text.trim().to_string();
-            let _ = send_op(
-                s,
-                serde_json::json!({ "type": "set_global_prompt", "prompt": prompt }),
-            );
+            let op = serde_json::json!({ "type": "set_global_prompt", "prompt": prompt });
+            if !send_op(s, op) {
+                fail_send(s, "prompt not saved.");
+                return;
+            }
             close(s);
         }
     }
@@ -268,7 +313,7 @@ pub fn modal_view(s: &State) -> El {
         .motion(motion::MORPH)
         .transition(enter_card())
         .enter_in_instant()
-        .modal(true, close)
+        .modal(true, dismiss)
         .child(
             row()
                 .key("wot-admin-head")
@@ -296,9 +341,7 @@ pub fn modal_view(s: &State) -> El {
                         .press_scale(0.96)
                         .token_press_motion(motion::INSTANT, motion::SNAP)
                         .motion(motion::SNAP)
-                        .on_press(|st: &mut State| {
-                            st.wot_admin.open = false;
-                        })
+                        .on_press(|st: &mut State| close(st))
                         .shrink()
                         .child(icons::icon(
                             "wot-admin-close-icon",
@@ -391,9 +434,7 @@ pub fn modal_view(s: &State) -> El {
                 "wot-admin-cancel".to_string(),
                 "Cancel".to_string(),
                 false,
-                |st: &mut State| {
-                    st.wot_admin.open = false;
-                },
+                |st: &mut State| close(st),
             ))
             .child(pill_button(
                 "wot-admin-save".to_string(),
@@ -534,29 +575,160 @@ mod tests {
     }
 
     #[test]
-    fn save_new_in_demo_adds_bot_and_closes() {
+    fn save_new_in_demo_adds_bot_and_surfaces_offline_error() {
         let mut s = crate::demo_state();
         open_new(&mut s);
         s.wot_admin.name_draft = TextEdit::new("test-bot");
         save(&mut s);
-        assert!(!s.wot_admin.open);
+        assert!(
+            s.wot_admin.open,
+            "offline save keeps the modal open so the draft is not lost"
+        );
+        assert!(s.wot_admin.error);
+        assert!(s.wot_admin.status.contains("Couldn't reach wotd"));
         let created = s
             .bots
             .iter()
             .find(|b| b.id == "test-bot")
-            .expect("demo bot added");
+            .expect("demo local behavior still adds the bot");
         assert!(created.agents_md.contains("dependable"));
     }
 
     #[test]
-    fn save_edit_in_demo_updates_agents_md() {
+    fn handle_global_does_not_clobber_a_dirty_draft() {
+        let mut s = crate::demo_state();
+        open_global(&mut s);
+        s.wot_admin.body_draft = TextEdit::new("Typed before the reply");
+        assert!(handle_global(
+            &mut s,
+            &serde_json::json!({ "type": "global_prompt", "prompt": "From daemon" })
+        ));
+        assert_eq!(
+            s.wot_admin.body_draft.text, "Typed before the reply",
+            "late reply never overwrites user text"
+        );
+        assert!(is_dirty(&s));
+        // Another reply still must not clobber it.
+        let _ = handle_global(
+            &mut s,
+            &serde_json::json!({ "type": "global_prompt", "prompt": "Second" }),
+        );
+        assert_eq!(s.wot_admin.body_draft.text, "Typed before the reply");
+    }
+
+    #[test]
+    fn offline_save_keeps_modal_open_with_error() {
+        let mut s = crate::demo_state();
+        open_global(&mut s);
+        s.wot_admin.body_draft = TextEdit::new("Be terse.");
+        save(&mut s);
+        assert!(s.wot_admin.open, "failed global save keeps modal open");
+        assert!(s.wot_admin.error, "error flag set");
+        assert!(
+            s.wot_admin.status.contains("Couldn't reach wotd"),
+            "status explains offline failure: {}",
+            s.wot_admin.status
+        );
+        assert_eq!(
+            s.wot_admin.body_draft.text, "Be terse.",
+            "draft preserved for retry"
+        );
+
+        // Live/offline New mode surfaces the failure too and does not close.
+        let mut s = crate::demo_state();
+        s.demo = false;
+        open_new(&mut s);
+        s.wot_admin.name_draft = TextEdit::new("offline-bot");
+        save(&mut s);
+        assert!(s.wot_admin.open, "failed create keeps modal open");
+        assert!(s.wot_admin.error);
+        assert!(s.bots.iter().all(|b| b.id != "offline-bot"));
+    }
+
+    #[test]
+    fn dirty_admin_draft_blocks_implicit_dismiss() {
+        let mut s = crate::demo_state();
+        open_new(&mut s);
+        assert!(!is_dirty(&s));
+        dismiss(&mut s);
+        assert!(!s.wot_admin.open, "clean New closes on dismiss");
+
+        open_new(&mut s);
+        s.wot_admin.body_draft = TextEdit::new("# Mine\n");
+        assert!(is_dirty(&s));
+        dismiss(&mut s);
+        assert!(s.wot_admin.open, "dirty New survives dismiss");
+        assert_eq!(
+            s.wot_admin.status, "Unsaved changes — Save or Cancel",
+            "blocked dismiss explains why"
+        );
+
+        let bot = s.bots[0].id.clone();
+        open_edit(&mut s, &bot);
+        assert!(!is_dirty(&s));
+        s.wot_admin.body_draft = TextEdit::new("# Edited\n");
+        assert!(is_dirty(&s));
+        dismiss(&mut s);
+        assert!(s.wot_admin.open, "dirty Edit survives dismiss");
+
+        open_global(&mut s);
+        assert!(!is_dirty(&s));
+        s.wot_admin.body_draft = TextEdit::new("Typed");
+        dismiss(&mut s);
+        assert!(s.wot_admin.open, "dirty Global survives dismiss");
+    }
+
+    #[test]
+    fn dirty_admin_x_closes_while_escape_keeps_open_with_status() {
+        let mut s = crate::demo_state();
+        open_new(&mut s);
+        s.wot_admin.body_draft = TextEdit::new("# Mine\n");
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        for _ in 0..10 {
+            r.frame(1.0 / 60.0);
+        }
+        r.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+        assert!(r.state.wot_admin.open, "Escape keeps dirty draft open");
+        assert_eq!(
+            r.state.wot_admin.status, "Unsaved changes — Save or Cancel",
+            "status explains blocked Escape"
+        );
+        let (x, y) = r.find("wot-admin-close").expect("close X");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(!r.state.wot_admin.open, "X explicitly closes dirty editor");
+    }
+
+    #[test]
+    fn save_edit_in_demo_updates_agents_md_and_surfaces_offline_error() {
         let mut s = crate::demo_state();
         let bot_id = s.bots[0].id.clone();
         open_edit(&mut s, &bot_id);
         s.wot_admin.body_draft = TextEdit::new("# Updated persona\n");
         save(&mut s);
-        assert!(!s.wot_admin.open);
+        assert!(s.wot_admin.open, "offline save keeps the editor open");
+        assert!(s.wot_admin.error);
         let bot = s.bots.iter().find(|b| b.id == bot_id).expect("bot exists");
-        assert_eq!(bot.agents_md, "# Updated persona\n");
+        assert_eq!(
+            bot.agents_md, "# Updated persona\n",
+            "demo local behavior still applies the edit"
+        );
     }
 }

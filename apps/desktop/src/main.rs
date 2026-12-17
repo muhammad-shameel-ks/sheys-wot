@@ -683,20 +683,6 @@ enum Sel {
     Session(String),
 }
 
-/// Full-product pages (web-UI parity): the chat column is swapped for a dedicated
-/// page; navigation lives in the sidebar. `Chat` is the conversation view.
-/// Settings is not a page: it opens as a modal over the current page.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Page {
-    Chat,
-    Memory,
-    Skills,
-    Mcp,
-    Jobs,
-    Secrets,
-    Updates,
-}
-
 /// Left-rail destination inside the `/model` (and `/models`) 3-pane picker.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum ModelRailTab {
@@ -779,20 +765,6 @@ struct SessionModelState {
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
-}
-
-impl Page {
-    fn title(self) -> &'static str {
-        match self {
-            Page::Chat => "Chat",
-            Page::Memory => "Memory",
-            Page::Skills => "Skills",
-            Page::Mcp => "MCP Servers",
-            Page::Jobs => "Jobs & Runs",
-            Page::Secrets => "Secrets",
-            Page::Updates => "Updates",
-        }
-    }
 }
 
 /// Precomputed sidebar activity for one wot (MED 5): computed in
@@ -1059,11 +1031,12 @@ struct State {
     demo_reply: Option<(f64, String)>,
     demo_turn: u64,
     demo_reply_idx: usize,
-    page: Page,
-    last_page: Page,
-    last_page_bot: String,
-    /// Settings renders as a modal over the current page (never replaces
-    /// the chat); poll runs its on-open load on the false→true transition.
+    /// Display bot last seen by poll (docked rail refresh + page hooks).
+    last_display_bot: String,
+    /// Settings rail destination whose page hook last ran while open.
+    last_settings_rail: Option<settings_page::RailDest>,
+    /// Settings renders as a modal over Chat (never replaces the chat);
+    /// poll runs its on-open load on the false→true transition.
     settings_open: bool,
     last_settings_open: bool,
     settings: settings_page::SettingsState,
@@ -1199,6 +1172,25 @@ fn sidebar_query(s: &State) -> String {
     } else {
         s.search.text.trim().to_lowercase()
     }
+}
+
+/// Close the sidebar search, clear its query and drop the field's focus.
+fn close_sidebar_search(s: &mut State) {
+    s.search_open = false;
+    s.search.clear();
+    s.search.focused = false;
+}
+
+/// Sidebar-search field keys (`text_input.on_input_key`): Escape closes
+/// the search, clears the query and hands typing back to the composer.
+fn sidebar_search_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Escape) {
+        close_sidebar_search(s);
+        s.draft.focused = true;
+        tx.focus("composer", false);
+        return true;
+    }
+    false
 }
 
 /// Fingerprint of everything the chat order can depend on (F6): per
@@ -3142,17 +3134,26 @@ fn expressions_scene_set(s: &mut State, chat: Option<&str>, set: usize) {
     }
 }
 
+/// Demo scene helper: open Settings on a rail page destination without
+/// re-running the settings.json load (page on_open still runs via poll).
+fn open_settings_scene(s: &mut State, dest: settings_page::RailDest) {
+    settings_page::open_at(s, dest);
+    s.last_settings_open = true;
+}
+
 /// Demo scene helper for the Memory M3 master-detail variant: open the
 /// Memory page on the demo seed, mark demo fact #14 pending-forgotten
 /// (demo-only), select `selected` (None = the first filtered fact), and
 /// stamp the page-transition bookkeeping so `poll` does not re-seed.
 fn memory_v3_scene(s: &mut State, selected: Option<i64>) {
-    s.page = Page::Memory;
+    s.settings_open = true;
+    s.last_settings_open = true;
+    settings_page::select_dest(s, settings_page::RailDest::Memory);
     library::memory_on_open(s);
     library::demo_mark_pending_forget(s, 14);
     s.library.memory.selected_fact = selected;
-    s.last_page = Page::Memory;
-    s.last_page_bot = s.display_bot();
+    s.last_settings_rail = Some(settings_page::RailDest::Memory);
+    s.last_display_bot = s.display_bot();
 }
 
 fn prop_loop(beats: &'static [Beat]) -> Sequence {
@@ -3963,9 +3964,8 @@ fn demo_state() -> State {
         demo_reply: None,
         demo_turn: 100,
         demo_reply_idx: 0,
-        page: Page::Chat,
-        last_page: Page::Chat,
-        last_page_bot: String::new(),
+        last_display_bot: String::new(),
+        last_settings_rail: None,
         settings_open: false,
         last_settings_open: false,
         settings: settings_page::SettingsState::default(),
@@ -5451,9 +5451,9 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.selected_bot = "default".to_string();
     s.draft_bot = "default".to_string();
     s.sel = Sel::Draft;
-    s.page = Page::Chat;
-    s.last_page = Page::Chat;
-    s.last_page_bot = "default".to_string();
+    s.last_display_bot = "default".to_string();
+    s.last_settings_rail = None;
+    s.settings.last_section = "General".to_string();
     s.settings_open = false;
     s.last_settings_open = false;
     s.library = library::LibraryState::default();
@@ -5842,13 +5842,13 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         s.last_list_t = t;
     }
     // Jobs freshness (~10s): there is no jobs/runs broadcast, so while the
-    // docked rail is open (Chat/Jobs) or the Jobs page is visible, re-list
+    // docked rail is open or the Jobs settings section is visible, re-list
     // jobs/runs periodically — a run finishing behind the chat clears its
     // pulse without a page revisit. Guarded offline: `refresh_now` no-ops
     // when disconnected (demo seed stays local).
     if s.connected
         && t - s.jobs.last_refresh_t >= 10.0
-        && ((s.jobs.rail_open && matches!(s.page, Page::Chat | Page::Jobs)) || s.page == Page::Jobs)
+        && (s.jobs.rail_open || settings_page::on_page(s, settings_page::RailDest::Jobs))
     {
         jobs_page::refresh_now(s);
     }
@@ -5896,10 +5896,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                 && x.status != "running"
                 && x.status != "paused")
         });
-        let jump_visible = s.page == Page::Chat
-            && has_transcript
-            && pos.max[1] > 0.0
-            && pos.offset[1] < pos.max[1] - 1.5;
+        let jump_visible = has_transcript && pos.max[1] > 0.0 && pos.offset[1] < pos.max[1] - 1.5;
         if jump_visible != s.jump_latest_visible {
             s.jump_latest_visible = jump_visible;
             changed = true;
@@ -5936,13 +5933,13 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // facts/skills on every Chat poll was pure waste at streaming
     // rates. Each ensure is itself generation-keyed (no O(N) work
     // when its inputs are unchanged).
-    if s.page == Page::Memory {
+    if settings_page::on_page(s, settings_page::RailDest::Memory) {
         library::ensure_memory_filtered(s);
     }
-    if s.page == Page::Skills {
+    if settings_page::on_page(s, settings_page::RailDest::Skills) {
         library::ensure_skills_visible(s);
     }
-    if s.page == Page::Jobs || s.jobs.rail_open {
+    if settings_page::on_page(s, settings_page::RailDest::Jobs) || s.jobs.rail_open {
         jobs_page::ensure_jobs_cache(s);
     }
     if s.settings_open {
@@ -5969,46 +5966,62 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // delegate call in this transcript, and ~2s while a matching run shows
     // as running (see `maybe_refresh_subagent_strip`).
     maybe_refresh_subagent_strip(s, t);
-    // Page/bot transitions fetch their data (on_open sends the list ops, or
-    // seeds demo rows when offline).
-    let bot_now = s.display_bot();
-    if s.page != s.last_page || bot_now != s.last_page_bot {
-        // Display-bot change (sidebar/centre-pill/draft/session switches
-        // all funnel through `display_bot`): the rail drill belongs to the
-        // previous wot, so reset it before the refetch below. The empty
-        // initial `last_page_bot` is first-poll bookkeeping, not a switch.
-        if !s.last_page_bot.is_empty() && bot_now != s.last_page_bot {
-            jobs_page::reset_rail_selection(s);
-        }
-        match s.page {
-            Page::Memory => library::memory_on_open(s),
-            Page::Skills => library::skills_on_open(s),
-            Page::Mcp => mcp_page::on_open(s),
-            Page::Jobs => jobs_page::on_open(s),
-            Page::Secrets => secrets_page::on_open(s),
-            Page::Updates => updates_page::on_open(s),
-            // Bot switch on Chat: the docked rail is scoped to the current
-            // wot, so refetch its jobs/runs for the new wot (Jobs page gets
-            // the same via `on_open` above).
-            Page::Chat => {
-                if s.jobs.rail_open {
-                    jobs_page::refresh_now(s);
-                }
-            }
-        }
-        s.last_page = s.page;
-        s.last_page_bot = bot_now;
-        changed = true;
-    }
     // Settings modal open transition: load settings.json and ask for the
     // model/provider lists once per open (closing leaves no load work).
     if s.settings_open != s.last_settings_open {
         s.last_settings_open = s.settings_open;
         if s.settings_open {
             settings_page::on_open(s);
+        } else {
+            s.last_settings_rail = None;
         }
         changed = true;
     }
+    // Rail destination / display-bot transitions fetch their data
+    // (on_open sends the list ops, or seeds demo rows when offline).
+    let bot_now = s.display_bot();
+    let bot_changed = !s.last_display_bot.is_empty() && bot_now != s.last_display_bot;
+    if bot_changed {
+        // Display-bot change (sidebar/centre-pill/draft/session switches
+        // all funnel through `display_bot`): the rail drill belongs to the
+        // previous wot, so reset it before the refetch below.
+        jobs_page::reset_rail_selection(s);
+        changed = true;
+    }
+    let rail_dest = settings_page::selected_dest(s);
+    if s.settings_open {
+        if !rail_dest.is_page() {
+            s.settings.last_section = rail_dest.label().to_string();
+        }
+        let rail_changed = s.last_settings_rail != Some(rail_dest);
+        if rail_changed || (bot_changed && rail_dest.is_page()) {
+            if rail_dest.is_page() {
+                match rail_dest {
+                    settings_page::RailDest::Memory => library::memory_on_open(s),
+                    settings_page::RailDest::Skills => library::skills_on_open(s),
+                    settings_page::RailDest::Mcp => mcp_page::on_open(s),
+                    settings_page::RailDest::Jobs => jobs_page::on_open(s),
+                    settings_page::RailDest::Secrets => secrets_page::on_open(s),
+                    settings_page::RailDest::Updates => updates_page::on_open(s),
+                    _ => {}
+                }
+            } else if bot_changed && s.jobs.rail_open {
+                jobs_page::refresh_now(s);
+            }
+            s.last_settings_rail = Some(rail_dest);
+            changed = true;
+        } else if bot_changed && s.jobs.rail_open {
+            // Bot switch with a settings section open: Chat is mounted
+            // underneath, so refetch the docked rail for the new wot.
+            jobs_page::refresh_now(s);
+        }
+    } else {
+        s.last_settings_rail = None;
+        if bot_changed && s.jobs.rail_open {
+            jobs_page::refresh_now(s);
+        }
+    }
+    s.last_display_bot = bot_now;
     // Sidebar Chats order, recomputed after every fold/flush above (and
     // after handler-side search edits / send stamps): a changed order
     // rekeys the virtual row list in place and flags this frame.
@@ -6076,7 +6089,6 @@ fn open_bot(s: &mut State, bot_id: &str) {
     s.selected_bot = bot_id.to_string();
     s.draft_bot = bot_id.to_string();
     s.editing = None;
-    s.page = Page::Chat;
     close_centre_menu(s);
     close_panels(s);
     s.popup_sel = None;
@@ -6141,7 +6153,6 @@ fn new_chat(s: &mut State) {
     // "+ New chat" is always a quick chat, never the persistent one.
     s.draft_persistent = false;
     s.editing = None;
-    s.page = Page::Chat;
     close_centre_menu(s);
     close_panels(s);
     clear_session_model_override(s);
@@ -6172,7 +6183,6 @@ fn open_session_by_id(s: &mut State, id: &str) {
     refetch_evicted_session(s, id);
     s.sel = Sel::Session(id.to_string());
     s.draft_persistent = false;
-    s.page = Page::Chat;
     s.editing = None;
     close_centre_menu(s);
     close_panels(s);
@@ -6593,9 +6603,6 @@ fn expand_earlier(s: &mut State, tx: &mut Tx) {
 /// programmatic offsets, and the latch clears only once the reported
 /// offset leaves the band. Returns true when the window moved.
 fn maybe_auto_expand_earlier(s: &mut State, tx: &mut Tx) -> bool {
-    if s.page != Page::Chat {
-        return false;
-    }
     let Some(cur_id) = s.cur().map(|x| x.id.clone()) else {
         return false;
     };
@@ -6760,6 +6767,19 @@ fn begin_edit(s: &mut State, item_key: &str) {
             }
         }
     }
+}
+
+/// Message-edit field keys: Escape cancels the edit and hands typing back
+/// to the composer (the root preview handles the same while the edit field
+/// is not focused; this covers the composer-popup deferral path).
+fn edit_message_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Escape) {
+        s.editing = None;
+        s.draft.focused = true;
+        tx.focus("composer", false);
+        return true;
+    }
+    false
 }
 
 fn save_edit(s: &mut State, session_id: &str, item_key: &str) {
@@ -8110,6 +8130,7 @@ enum NavIcon {
     Secrets,
     Updates,
     Persona,
+    Face,
     Search,
     Plus,
     Overflow,
@@ -8128,6 +8149,7 @@ impl NavIcon {
             Self::Secrets => icons::Icon::KeyRound,
             Self::Updates => icons::Icon::ArrowUp,
             Self::Persona => icons::Icon::UserRound,
+            Self::Face => icons::Icon::CircleFilled,
             Self::Search => icons::Icon::Search,
             Self::Plus => icons::Icon::Plus,
             Self::Overflow => icons::Icon::Ellipsis,
@@ -9046,6 +9068,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                     .grow(1.0)
                     .h(34.0)
                     .on_edit(|st: &mut State| &mut st.edit_draft)
+                    .on_input_key(edit_message_on_key)
                     .on_submit(|st: &mut State, _tx: &mut Tx| {
                         let (sid, k) = (
                             current_session_id(st),
@@ -9992,15 +10015,31 @@ where
 /// the menu and acts: pages navigate, Persona opens the existing
 /// wot-admin modal flow.
 fn overflow_menu(persona_bot: &str) -> El {
-    let items: [(&str, NavIcon, Option<Page>); 9] = [
-        ("Memory", NavIcon::Memory, Some(Page::Memory)),
-        ("Skills", NavIcon::Skills, Some(Page::Skills)),
-        ("MCP", NavIcon::Mcp, Some(Page::Mcp)),
-        ("Jobs", NavIcon::Jobs, Some(Page::Jobs)),
-        ("Secrets", NavIcon::Secrets, Some(Page::Secrets)),
-        ("Updates", NavIcon::Updates, Some(Page::Updates)),
+    let items: [(&str, NavIcon, Option<settings_page::RailDest>); 9] = [
+        (
+            "Memory",
+            NavIcon::Memory,
+            Some(settings_page::RailDest::Memory),
+        ),
+        (
+            "Skills",
+            NavIcon::Skills,
+            Some(settings_page::RailDest::Skills),
+        ),
+        ("MCP", NavIcon::Mcp, Some(settings_page::RailDest::Mcp)),
+        ("Jobs", NavIcon::Jobs, Some(settings_page::RailDest::Jobs)),
+        (
+            "Secrets",
+            NavIcon::Secrets,
+            Some(settings_page::RailDest::Secrets),
+        ),
+        (
+            "Updates",
+            NavIcon::Updates,
+            Some(settings_page::RailDest::Updates),
+        ),
         ("Persona", NavIcon::Persona, None),
-        ("Face", NavIcon::Persona, None),
+        ("Face", NavIcon::Face, None),
         ("Settings", NavIcon::Gear, None),
     ];
     let mut menu = col()
@@ -10014,11 +10053,11 @@ fn overflow_menu(persona_bot: &str) -> El {
         .transition(enter_snap())
         .motion(motion::POP)
         .enter_in_instant();
-    for (i, (label, icon, page)) in items.iter().enumerate() {
+    for (i, (label, icon, dest)) in items.iter().enumerate() {
         if i > 0 {
             menu = menu.child(hairline_el(&format!("header-menu-div-{i}"), BORDER));
         }
-        let page = *page;
+        let dest = *dest;
         let is_face = *label == "Face";
         let is_settings = *label == "Settings";
         let persona_bot = persona_bot.to_string();
@@ -10040,8 +10079,8 @@ fn overflow_menu(persona_bot: &str) -> El {
                     if is_settings {
                         settings_page::open(st);
                     } else {
-                        match page {
-                            Some(p) => st.page = p,
+                        match dest {
+                            Some(d) => settings_page::open_at(st, d),
                             None if is_face => face_editor::open(st, &persona_bot),
                             None => wot_admin::open_edit(st, &persona_bot),
                         }
@@ -11726,7 +11765,7 @@ fn last_delegate_tool(ses: &Session) -> Option<(String, bool)> {
 /// call is still in flight, covering a fetch that raced the spawn).
 /// Nothing polls while no run is shown and no delegate is in flight.
 fn maybe_refresh_subagent_strip(s: &mut State, t: f64) {
-    if s.page != Page::Chat || !s.connected || s.demo {
+    if !s.connected || s.demo {
         return;
     }
     let Some(cur) = s.cur() else {
@@ -11767,9 +11806,6 @@ fn maybe_refresh_subagent_strip(s: &mut State, t: f64) {
 /// The strip itself: `None` (no element, no layout reservation) when no
 /// running run was spawned from the active session.
 fn subagent_strip(s: &State) -> Option<El> {
-    if s.page != Page::Chat {
-        return None;
-    }
     let ses = s.cur()?;
     let runs = subagent_strip_runs(s, &ses.id);
     if runs.is_empty() {
@@ -12188,6 +12224,28 @@ fn composer_preview_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
 }
 
+/// Any form modal (MCP add/edit, Jobs create, Secrets add) mounted above
+/// the page; used to hide the update popup and to keep root Escape
+/// fallbacks from stealing the modal's own dismissal.
+fn any_form_modal_open(s: &State) -> bool {
+    s.mcp.show_form || s.mcp.editing.is_some() || s.jobs.show_create || s.secrets_admin.show_form
+}
+
+/// Settings, a form modal, wot-admin/face editor or onboarding is open.
+fn modal_overlay_open(s: &State) -> bool {
+    s.settings_open
+        || s.face_editor.open
+        || s.wot_admin.open
+        || any_form_modal_open(s)
+        || s.onboarding.active
+}
+
+/// The "Update available" popup is mounted only when no modal/onboarding
+/// covers it (Settings on Updates included).
+fn update_popup_visible(s: &State) -> bool {
+    s.updates.popup_open && !modal_overlay_open(s)
+}
+
 /// App-root Esc fallback (kit `on_key_preview` on the root ancestor;
 /// previews run outermost-first, so this handler sees Esc before the
 /// innermost ones and must defer to them): while a more specific
@@ -12195,22 +12253,57 @@ fn composer_preview_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 /// menu, composer popup) it returns false and the innermost handler
 /// keeps its scoped meaning (models step-2 Esc=Back, centre search
 /// Esc closes, popup Esc dismisses). Otherwise it closes the topmost
-/// open header/profile menu. Settings is a modal and handles its own
-/// Escape preview (dropdown first, then modal dismissal). Returns true
-/// = consumed.
-fn root_preview_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+/// open header/profile menu, the sidebar search, a message edit or
+/// the session-only update popup. Settings is a modal and handles its
+/// own Escape preview (dropdown first, then modal dismissal). Returns
+/// true = consumed.
+fn root_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !matches!(ev.key, Key::Escape) {
         return false;
     }
-    if s.page == Page::Chat
-        && (panel_is_open(s) || s.expanded.contains(CENTRE_BOT_MENU_KEY) || popup_open(s).is_some())
-    {
+    let modal_open = modal_overlay_open(s);
+    if !modal_open {
+        // Sidebar search is an open field: Escape closes it and clears
+        // the query. Its field handler covers the case where the composer
+        // deferral below returns false first.
+        if s.search_open && s.search.focused {
+            close_sidebar_search(s);
+            s.draft.focused = true;
+            tx.focus("composer", false);
+            return true;
+        }
+        // Editing a user message: Escape cancels the edit and returns
+        // focus to the composer rather than falling through to the
+        // composer's stop/recall Escape semantics.
+        if s.editing.is_some() {
+            s.editing = None;
+            s.draft.focused = true;
+            tx.focus("composer", false);
+            return true;
+        }
+    }
+    if panel_is_open(s) || s.expanded.contains(CENTRE_BOT_MENU_KEY) || popup_open(s).is_some() {
         return false;
     }
     if s.expanded.remove(PROFILE_MENU_KEY) {
         return true;
     }
-    s.expanded.remove(HEADER_MENU_KEY)
+    if s.expanded.remove(HEADER_MENU_KEY) {
+        return true;
+    }
+    if !modal_open {
+        if s.search_open {
+            close_sidebar_search(s);
+            s.draft.focused = true;
+            tx.focus("composer", false);
+            return true;
+        }
+        if update_popup_visible(s) {
+            updates_page::hide_popup(s);
+            return true;
+        }
+    }
+    false
 }
 
 /// Composer key interceptor (kit `text_input.on_key`): with the popup
@@ -12590,8 +12683,9 @@ fn composer_popup(s: &State) -> Option<El> {
     )
 }
 
-/// Panel close button (drawn × in a 28px hit slot).
-fn panel_close_btn(key: &str, icon_key: &str, panel_key: &'static str) -> El {
+/// Panel close button (drawn × in a 28px hit slot): closes both composer
+/// panels and hands typing back to the composer, like the Esc path.
+fn panel_close_btn(key: &str, icon_key: &str) -> El {
     el().key(key.to_string())
         .role("button")
         .label("Close".to_string())
@@ -12603,9 +12697,10 @@ fn panel_close_btn(key: &str, icon_key: &str, panel_key: &'static str) -> El {
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .preserve_focus_on_press(true)
-        .on_press(move |st: &mut State| {
-            st.expanded.remove(panel_key);
-            reset_model_search(st);
+        .on_press(|st: &mut State, tx: &mut Tx| {
+            close_panels(st);
+            st.draft.focused = true;
+            tx.focus("composer", false);
         })
         .shrink()
         .child(delete_icon(icon_key, TEXT3))
@@ -12863,9 +12958,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
                 .motion(motion::SNAP)
                 .on_press(|st: &mut State| {
                     close_panels(st);
-                    settings_page::open(st);
-                    st.expanded.retain(|k| !k.starts_with("settings-rail/sel/"));
-                    st.expanded.insert("settings-rail/sel/Basics".to_string());
+                    settings_page::open_at(st, settings_page::RailDest::Basics);
                 })
                 .child(icons::icon(
                     "model-rail/add-provider-icon",
@@ -13238,6 +13331,10 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
                         .min_w(0.0)
                         .align(Align::End)
                         .truncate(),
+                )
+                .child(
+                    panel_close_btn("models-close", "models-close-icon")
+                        .label("Close models".to_string()),
                 ),
         )
         .child(
@@ -13703,11 +13800,7 @@ fn usage_panel(s: &State, win_h: f32) -> Option<El> {
                         .color(c(TEXT))
                         .grow(1.0),
                 )
-                .child(panel_close_btn(
-                    "usage-close",
-                    "usage-close-icon",
-                    USAGE_PANEL_KEY,
-                )),
+                .child(panel_close_btn("usage-close", "usage-close-icon")),
         );
     // Scrolling body under the pinned header: the card is capped at
     // `panel_max_h`, so at short windows the Weekly/Monthly Go rows stay
@@ -14051,18 +14144,6 @@ fn centre_bot_pill(s: &State) -> Option<El> {
     Some(wrap)
 }
 
-fn page_view(s: &State, win_w: f32) -> El {
-    match s.page {
-        Page::Memory => library::memory_view(s),
-        Page::Skills => library::skills_view(s),
-        Page::Mcp => mcp_page::view(s),
-        Page::Jobs => jobs_page::view(s, win_w),
-        Page::Secrets => secrets_page::view(s),
-        Page::Updates => updates_page::view(s),
-        Page::Chat => el().key("page-chat-empty"),
-    }
-}
-
 /// One sidebar Chats row, built by the `virtual_rows` list in `view`
 /// for index `i` of `State::chat_order` (kept current by
 /// `refresh_chat_order` in poll). Handlers key by session id, never
@@ -14175,7 +14256,6 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
                 st.confirm_delete = None;
             }
             st.sel = Sel::Session(cid.clone());
-            st.page = Page::Chat;
             st.selected_bot = st.session(&cid).map(|x| x.bot.clone()).unwrap_or_default();
             // Evicted history (MED 8): reopening refetches the
             // full snapshot; badges already kept working.
@@ -14352,17 +14432,29 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     .press_scale(0.97)
                     .token_press_motion(motion::INSTANT, motion::SNAP)
                     .motion(motion::SNAP)
-                    .on_press(|st: &mut State| {
-                        st.search_open = !st.search_open;
-                        if !st.search_open {
-                            st.search.clear();
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        if st.search_open {
+                            close_sidebar_search(st);
+                            st.draft.focused = true;
+                            tx.focus("composer", false);
+                        } else {
+                            st.search_open = true;
+                            st.search.focused = true;
                         }
                     })
+                    .preserve_focus_on_press(true)
                     .shrink()
                     .child(nav_icon(NavIcon::Search, "search-icon", TEXT2)),
             ),
     );
     if s.search_open {
+        // Focus ring mirrors the centre-menu search pill: 1.5px brightest
+        // while the field is focused, 1px hairline otherwise.
+        let (search_bw, search_bc) = if s.search.focused {
+            (1.5, TEXT)
+        } else {
+            (1.0, BORDER2)
+        };
         let field = text_input(&s.search, body(13.0, 400.0))
             .key("search-input")
             .label("Search")
@@ -14374,9 +14466,11 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .px(12.0)
             .radius(18.0)
             .fill(c(SURFACE2))
-            .border(1.0, c(BORDER2))
+            .border(search_bw, c(search_bc))
             .motion(motion::SNAP)
-            .on_edit(|st: &mut State| &mut st.search);
+            .autofocus()
+            .on_edit(|st: &mut State| &mut st.search)
+            .on_input_key(sidebar_search_on_key);
         side = side.child(
             row()
                 .key("search-row")
@@ -14430,6 +14524,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // the number of wots a user creates; virtualize this list if a
     // realistic roster exceeds ~100 wots (each row is ~30 elements).
     // Until then the Chats list below carries the virtualization.
+    let mut bot_rows = 0usize;
     for (i, b) in s
         .bots
         .iter()
@@ -14437,14 +14532,32 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .enumerate()
     {
         bot_list = bot_list.child(bot_row(s, b, i));
+        bot_rows += 1;
+    }
+    if bot_rows == 0 && !q.is_empty() {
+        bot_list = bot_list.child(
+            text("No wots match".to_string())
+                .key("wots-empty")
+                .ml(10.0)
+                .mt(2.0)
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3)),
+        );
     }
     middle = middle.child(bot_list);
     // The "Chats" label always renders (SB-B3); with no chats a
-    // one-line guide keeps first-run users off a bare void.
+    // one-line guide keeps first-run users off a bare void. A non-empty
+    // search that filters every chat says so instead of claiming none
+    // exist.
     middle = middle.child(section_label("chats-label", "Chats"));
     if s.chat_order.is_empty() {
+        let empty_copy = if q.is_empty() {
+            "No chats yet"
+        } else {
+            "No chats match"
+        };
         middle = middle.child(
-            text("No chats yet".to_string())
+            text(empty_copy.to_string())
                 .key("chats-empty")
                 .ml(10.0)
                 .mt(2.0)
@@ -14585,7 +14698,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .motion(motion::SNAP)
             .on_press(|st: &mut State| {
                 st.expanded.remove(HEADER_MENU_KEY);
-                settings_page::open(st);
+                settings_page::toggle(st);
             })
             .shrink()
             .child(nav_icon(NavIcon::Gear, "settings-btn-icon", TEXT2)),
@@ -14606,47 +14719,26 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let ses = s.cur();
 
     // Chat header (Sidebar/Messages winners, centre-only identity):
-    // NO avatar blob and NO bot name/status at the left edge in any
-    // chat view — header-left is intentionally empty on Chat; bot
-    // identity lives only in the floating centre pill over the
-    // transcript. The single trailing `…` button at right opens the
-    // overflow menu (Memory / Skills / MCP / Persona / Settings). The old
-    // permanent header pills are gone. On other pages the header
-    // just carries the page title.
-    let header_left: El = if matches!(s.page, Page::Chat | Page::Memory) {
-        // One title per page (S-B1/B-B7): Settings and Memory render
-        // their own 24px pane titles, so the shell header carries no
-        // second title; on Chat the floating centre pill is the only
-        // identity. The 56px header bar (and its window drag) stays;
-        // no back/breadcrumb lived here to preserve.
-        row()
-            .key("header-left")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .center_y()
-    } else {
-        row()
-            .key("header-left")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .center_y()
-            .child(
-                text(s.page.title().to_string())
-                    .font(body(14.0, 600.0))
-                    .color(c(TEXT)),
-            )
-    };
+    // NO avatar blob and NO bot name/status at the left edge — header-left
+    // is intentionally empty on Chat; bot identity lives only in the
+    // floating centre pill over the transcript. The single trailing `…`
+    // button at right opens the overflow menu (Memory / Skills / MCP /
+    // Jobs / Secrets / Updates / Persona / Face / Settings).
+    let header_left: El = row()
+        .key("header-left")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .center_y();
 
     let mut right_head = row().key("head-right").gap(8.0).center_y();
     let menu_open = s.expanded.contains(HEADER_MENU_KEY);
     let mut menu_slot = el().key("header-menu-slot").w_full().h(0.0);
     // Docked routines rail toggle: the monitor icon at the chat header's
-    // right (reference "{Bot}'s computer"), also present on the Jobs page.
-    // Same 32px slot/size in both states, left of the overflow button
-    // (which stays pinned at the right edge), so opening never shifts it.
-    if matches!(s.page, Page::Chat | Page::Jobs) {
+    // right (reference "{Bot}'s computer"). Same 32px slot/size in both
+    // states, left of the overflow button (which stays pinned at the right
+    // edge), so opening never shifts it.
+    {
         let rail_open = s.jobs.rail_open;
         right_head = right_head.child(
             el().key("jobs-rail-toggle")
@@ -14674,7 +14766,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 )),
         );
     }
-    if s.page == Page::Chat {
+    {
         if let Some(x) = ses {
             if x.status == "paused" {
                 let sid = x.id.clone();
@@ -14954,14 +15046,13 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // Empty transcript (draft or a session with nothing in it): no
     // scroller and no hero — the floating centre pill sits vertically
     // centred between header and composer.
-    let show_empty = s.page == Page::Chat
-        && ses.is_none_or(|x| {
-            x.items.is_empty()
-                && x.approvals.is_empty()
-                && x.secrets.is_empty()
-                && x.status != "running"
-                && x.status != "paused"
-        });
+    let show_empty = ses.is_none_or(|x| {
+        x.items.is_empty()
+            && x.approvals.is_empty()
+            && x.secrets.is_empty()
+            && x.status != "running"
+            && x.status != "paused"
+    });
     let stream = if show_empty {
         col()
             .key("messages")
@@ -15030,7 +15121,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // name/status text. Empty transcripts centre the same pill in-flow.
     // The jump-to-latest button pins to the stream wrap's bottom-right
     // corner under the same gate.
-    let stream = if s.page == Page::Chat && !show_empty {
+    let stream = if !show_empty {
         let mut wrap = col()
             .key("stream-wrap")
             .w_full()
@@ -15091,38 +15182,16 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     } else {
         stream
     };
-    if s.page == Page::Chat {
-        // Header first (SB-C1): the draggable h56 header tops the main
-        // column in every mode; bot identity floats in the centre of
-        // the transcript below, never in the header. The menu slot is
-        // last (after the stream) so the pinned card paints and hits
-        // above the transcript, like the centre-pill overlay; closed it
-        // is the zero-height slot, so ordering changes no layout.
-        main = main.child(header).child(stream).child(menu_slot);
-    } else {
-        let page_col = col()
-            .key("page-scroll")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .scroll_edge_fade(16.0)
-            // Cap the measure so long page texts wrap instead of measuring at
-            // intrinsic single-line width (same reason chat bubbles wrap).
-            .child(
-                col()
-                    .key("page-width")
-                    .w_full()
-                    .max_w(980.0)
-                    .child(page_view(s, win_w)),
-            );
-        main = main.child(header).child(page_col);
-    }
+    // Header first (SB-C1): the draggable h56 header tops the main
+    // column; bot identity floats in the centre of the transcript below,
+    // never in the header. The menu slot is last (after the stream) so the
+    // pinned card paints and hits above the transcript, like the
+    // centre-pill overlay; closed it is the zero-height slot, so ordering
+    // changes no layout.
+    main = main.child(header).child(stream).child(menu_slot);
 
     // ---- queue + error (above composer)
-    if s.page == Page::Chat {
+    {
         if let Some(x) = ses {
             if !x.queue.is_empty() {
                 // Composer-anchored queue rows: one compact 36px row per
@@ -15212,7 +15281,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             }
         }
     }
-    if s.page == Page::Chat && !s.error_note.is_empty() {
+    if !s.error_note.is_empty() {
         main = main.child(
             row().key("error-note").w_full().px(24.0).pb(4.0).child(
                 text(format!("wotd: {}", s.error_note))
@@ -15229,9 +15298,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     // ---- live sub-agents (below the queue rows, directly above the
     // composer bar): running runs spawned from this session. Absent
     // entirely (no box, no reservation) when none match.
-    if s.page == Page::Chat
-        && let Some(strip) = subagent_strip(s)
-    {
+    if let Some(strip) = subagent_strip(s) {
         main = main.child(strip);
     }
 
@@ -15514,7 +15581,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         }
         composer = composer.child(ring);
     }
-    if s.page == Page::Chat {
+    {
         let mut zone = col()
             .key("composer-zone")
             .w_full()
@@ -15553,7 +15620,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .child(side)
         .child(el().key("divider").w(1.0).h_full().fill(c(BORDER)))
         .child(main);
-    if s.jobs.rail_open && matches!(s.page, Page::Chat | Page::Jobs) {
+    if s.jobs.rail_open {
         root = root
             .child(
                 el().key("jobs-rail-divider")
@@ -15565,24 +15632,21 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .child(jobs_page::rail_panel(s));
     }
     // "Update available" popup: pinned under the header at the right, above
-    // the current page but below modal scrims. Suppressed where a modal or
-    // the Updates page itself already covers the subject.
-    let page_form_open = (s.page == Page::Mcp && (s.mcp.show_form || s.mcp.editing.is_some()))
-        || (s.page == Page::Jobs && s.jobs.show_create)
-        || (s.page == Page::Secrets && s.secrets_admin.show_form);
-    if s.updates.popup_open
-        && s.page != Page::Updates
-        && !s.settings_open
-        && !s.face_editor.open
-        && !s.wot_admin.open
-        && !s.onboarding.active
-        && !page_form_open
-    {
+    // the chat but below modal scrims. Hidden whenever Settings or any
+    // modal/onboarding is open. Escape (root_preview_key) and outside
+    // presses close it for this session only; the popup's X/Later button
+    // persists the dismissed version.
+    if update_popup_visible(s) {
+        let card = dismiss_outside(
+            updates_page::popup_view(s),
+            |_p: PointerEvent| false,
+            |st: &mut State| updates_page::hide_popup(st),
+        );
         root = root.child(
             row()
                 .key("update-popup-layer")
                 .pin(None, Some(64.0), Some(24.0), None)
-                .child(updates_page::popup_view(s)),
+                .child(card),
         );
     }
     let overlay = |key: &'static str, card: El| {
@@ -15594,29 +15658,40 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .center()
             .child(card)
     };
-    // Settings is a modal over the current page: the chat (or other page)
-    // stays mounted underneath; the rail, pane and save bar float in a
-    // centred rounded card instead of replacing the chat column.
+    // Settings is a modal over Chat: the chat stays mounted underneath; the
+    // rail, pane and save bar float in a rounded card centred in the main
+    // area right of the sidebar, so the sidebar (and its gear) stays
+    // uncovered while the scrim still covers it.
     if s.settings_open {
-        root = root.child(overlay(
-            "settings-modal-overlay",
-            settings_page::modal_view(s, win_w, win_h),
-        ));
+        let left_offset = settings_page::modal_left_offset(win_w);
+        let mut settings_overlay = el()
+            .key("settings-modal-overlay")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .w_full()
+            .h_full()
+            .fill(c("#000000b3"))
+            .pl(left_offset);
+        if left_offset > 0.0 && s.jobs.rail_open {
+            settings_overlay = settings_overlay.pr(settings_page::DOCKED_RAIL_SPACE);
+        }
+        root = root.child(
+            settings_overlay
+                .center()
+                .child(settings_page::modal_view(s, win_w, win_h)),
+        );
     }
-    // Wot-admin / face editor ride above Settings (opened from its Wots
-    // page); page-scoped form modals stay suppressed while Settings is open.
+    // MCP add/edit, Jobs create, Secrets add, Wot-admin and Face editor form
+    // modals ride above Settings (they are opened from inside it). Only the
+    // topmost modal in this priority chain is mounted/interactive.
     let modal = if s.face_editor.open {
         Some(("modal-overlay", face_editor::modal_view(s)))
     } else if s.wot_admin.open {
         Some(("modal-overlay", wot_admin::modal_view(s)))
-    } else if !s.settings_open
-        && s.page == Page::Mcp
-        && (s.mcp.show_form || s.mcp.editing.is_some())
-    {
+    } else if s.mcp.show_form || s.mcp.editing.is_some() {
         Some(("modal-overlay", mcp_page::modal_view(s)))
-    } else if !s.settings_open && s.page == Page::Jobs && s.jobs.show_create {
+    } else if s.jobs.show_create {
         Some(("modal-overlay", jobs_page::modal_view(s)))
-    } else if !s.settings_open && s.page == Page::Secrets && s.secrets_admin.show_form {
+    } else if s.secrets_admin.show_form {
         Some(("modal-overlay", secrets_page::modal_view(s)))
     } else {
         None
@@ -15996,7 +16071,7 @@ fn main() {
             }),
             // Danger-zone proof frame (docs/built-wipe/settings-danger.png):
             // General tab, confirm panel open with the word typed (armed).
-            // last_page bookkeeping stops poll's on-open reset from closing it.
+            // last_settings_open bookkeeping stops poll's on-open reset from closing it.
             ("settings-danger", |s: &mut State| {
                 s.settings_open = true;
                 s.last_settings_open = true;
@@ -16016,7 +16091,9 @@ fn main() {
                     s.settings.persona_draft = TextEdit::new(text);
                 }
             }),
-            ("memory", |s: &mut State| s.page = Page::Memory),
+            ("memory", |s: &mut State| {
+                open_settings_scene(s, settings_page::RailDest::Memory);
+            }),
             // Memory variant M3 (master-detail) proof frames
             // (docs/built-memory/m3-*.png): main = first fact selected,
             // selected = Preference fact #11 selected with detail actions.
@@ -16024,32 +16101,39 @@ fn main() {
             ("memory-v3-selected", |s: &mut State| {
                 memory_v3_scene(s, Some(11))
             }),
-            ("skills", |s: &mut State| s.page = Page::Skills),
-            ("mcp", |s: &mut State| s.page = Page::Mcp),
-            ("jobs", |s: &mut State| s.page = Page::Jobs),
+            ("skills", |s: &mut State| {
+                open_settings_scene(s, settings_page::RailDest::Skills);
+            }),
+            ("mcp", |s: &mut State| {
+                open_settings_scene(s, settings_page::RailDest::Mcp);
+            }),
+            ("jobs", |s: &mut State| {
+                open_settings_scene(s, settings_page::RailDest::Jobs);
+                jobs_page::on_open(s);
+                s.last_settings_rail = Some(settings_page::RailDest::Jobs);
+                s.last_display_bot = s.display_bot();
+            }),
             // Jobs winner (docked rail): rail preset open at each drill
             // level over the demo Chat column / Jobs table.
             ("jobs-win-chat", |s: &mut State| {
-                s.page = Page::Chat;
                 jobs_page::show_rail_scene(s, 1, None, None);
             }),
             ("jobs-win-runs", |s: &mut State| {
-                s.page = Page::Chat;
                 jobs_page::show_rail_scene(s, 2, Some("j1"), None);
             }),
             ("jobs-win-agent", |s: &mut State| {
-                s.page = Page::Chat;
                 jobs_page::show_rail_scene(s, 3, Some("j1"), Some("r3"));
             }),
             ("jobs-win-script", |s: &mut State| {
-                s.page = Page::Chat;
                 jobs_page::show_rail_scene(s, 3, Some("j2"), Some("r2"));
             }),
             ("jobs-win-jobs", |s: &mut State| {
-                s.page = Page::Jobs;
+                open_settings_scene(s, settings_page::RailDest::Jobs);
                 jobs_page::show_rail_scene(s, 1, None, None);
             }),
-            ("secrets", |s: &mut State| s.page = Page::Secrets),
+            ("secrets", |s: &mut State| {
+                open_settings_scene(s, settings_page::RailDest::Secrets);
+            }),
             ("updates", updates_page::demo_scene),
             ("updates-popup", updates_page::demo_popup_scene),
             ("persona", |s: &mut State| {
@@ -16480,7 +16564,7 @@ mod tests {
         ));
         assert!(s.sessions.is_empty(), "sessions cleared");
         assert!(matches!(s.sel, Sel::Draft));
-        assert_eq!(s.page, Page::Chat);
+        assert!(!s.settings_open, "wipe closes Settings");
         assert_eq!(s.bots.len(), 1);
         assert_eq!(s.bots[0].id, "default");
         assert!(s.bots[0].is_default);
@@ -19377,11 +19461,11 @@ mod tests {
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
         assert!(r.state.settings_open);
-        assert_eq!(
-            r.state.page,
-            Page::Chat,
+        assert!(
+            r.find("settings-modal-card").is_some(),
             "Settings opens as a modal over Chat"
         );
+        assert!(r.find("composer").is_some(), "Chat stays mounted under it");
 
         // Connected has no Retry clutter.
         let mut st = demo_state();
@@ -20458,25 +20542,35 @@ mod tests {
     }
 
     #[test]
-    fn docked_rail_on_jobs_page_keeps_table_actions_visible() {
+    fn docked_rail_on_jobs_section_keeps_table_actions_visible() {
         let mut r = rt();
         r.frame(0.0);
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
-        r.state.page = Page::Jobs;
+        settings_page::open_at(&mut r.state, settings_page::RailDest::Jobs);
         jobs_page::show_rail_scene(&mut r.state, 1, None, None);
-        for _ in 0..3 {
+        for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
-        assert!(r.state.jobs.rail_open && r.state.page == Page::Jobs);
+        assert!(r.state.jobs.rail_open);
+        assert!(r.state.settings_open);
+        assert_eq!(
+            settings_page::selected_dest(&r.state),
+            settings_page::RailDest::Jobs
+        );
         let rail = jobs_rect_of(&r, "jobs-rail");
         let sidebar = jobs_rect_of(&r, "sidebar");
-        // Allocated main column (see the Chat docked test): sidebar+divider
-        // .. rail-divider. The table squeezes inside it; Actions are
-        // narrowed to, never covered by the rail.
+        // The Settings card centres in the main area left of the docked
+        // rail; the Jobs table and its Actions stay inside it, never
+        // covered by the rail.
         let main_left = sidebar[0] + sidebar[2] + 1.0;
         let main_right = rail[0] - 1.0;
+        let card = jobs_rect_of(&r, "settings-modal-card");
+        assert!(
+            card[0] >= main_left - 0.5 && card[0] + card[2] <= main_right + 0.5,
+            "settings card inside main column {main_left}..{main_right}: {card:?}"
+        );
         let table = jobs_rect_of(&r, "jobs-table");
         let actions = jobs_rect_of(&r, "jobs-row-actions/j1");
         let actions2 = jobs_rect_of(&r, "jobs-row-actions/j2");
@@ -20503,40 +20597,56 @@ mod tests {
             table[0] + table[2] <= main_right + 0.5,
             "table inside main pane: {table:?} main right {main_right}"
         );
+        // Close Settings, close the rail with its X, then reopen Settings:
+        // the card reclaims the rail space and widens.
+        jobs_click(&mut r, "settings-close");
+        assert!(!r.state.settings_open, "close X closes Settings");
+        jobs_click(&mut r, "jobs-rail-close");
+        assert!(!r.state.jobs.rail_open, "X closes the rail");
+        assert!(r.find("jobs-rail").is_none(), "rail unmounted when closed");
+        jobs_click(&mut r, "settings-btn");
+        assert!(
+            r.state.settings_open,
+            "Settings reopens on its last rail destination"
+        );
+        let card_wide = jobs_rect_of(&r, "settings-modal-card");
+        assert!(
+            card_wide[2] > card[2] + 200.0,
+            "settings card reclaims the rail space: {card:?} -> {card_wide:?}"
+        );
     }
 
     #[test]
-    fn rail_gear_opens_jobs_then_closes_rail_and_monitor_reopens() {
+    fn rail_gear_opens_settings_at_jobs_and_monitor_toggle_reopens_rail() {
         let mut r = rt();
         r.frame(0.0);
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
-        assert_eq!(r.state.page, Page::Chat, "starts on Chat");
         // Open the rail from Chat via the header monitor toggle.
         jobs_click(&mut r, "jobs-rail-toggle");
         assert!(r.state.jobs.rail_open, "monitor opens the rail");
         assert!(r.find("jobs-rail-gear").is_some(), "gear in rail header");
-        // First gear press (not on Jobs): navigate to Jobs, rail stays open.
+        // Gear press opens Settings on Jobs; the rail stays open behind it.
         jobs_click(&mut r, "jobs-rail-gear");
-        assert_eq!(r.state.page, Page::Jobs, "gear navigates to Jobs");
-        assert!(r.state.jobs.rail_open, "rail stays open beside Jobs");
-        let rail = jobs_rect_of(&r, "jobs-rail");
-        assert!((rail[2] - 300.0).abs() < 1.0, "rail rect present: {rail:?}");
-        let table_open = jobs_rect_of(&r, "jobs-table");
-        // Second gear press (already on Jobs): close the rail, stay on Jobs.
-        jobs_click(&mut r, "jobs-rail-gear");
-        assert_eq!(r.state.page, Page::Jobs, "still on Jobs after close");
-        assert!(!r.state.jobs.rail_open, "second gear press closes the rail");
-        assert!(r.find("jobs-rail").is_none(), "rail unmounted when closed");
-        let table_closed = jobs_rect_of(&r, "jobs-table");
-        assert!(
-            table_closed[2] > table_open[2] + 200.0,
-            "main column back to full width: open {table_open:?} closed {table_closed:?}"
+        assert!(r.state.settings_open, "gear opens Settings");
+        assert_eq!(
+            settings_page::selected_dest(&r.state),
+            settings_page::RailDest::Jobs,
+            "Settings opens on Jobs"
         );
-        // Monitor toggle (Jobs header) reopens the rail.
+        assert!(r.state.jobs.rail_open, "rail stays open beside Settings");
+        assert!(
+            r.find("jobs-page").is_some(),
+            "Jobs pane mounted in Settings"
+        );
+        // Close Settings, then rail X closes the rail; monitor reopens it.
+        jobs_click(&mut r, "settings-close");
+        assert!(!r.state.settings_open);
+        jobs_click(&mut r, "jobs-rail-close");
+        assert!(!r.state.jobs.rail_open, "X closes the rail");
+        assert!(r.find("jobs-rail").is_none(), "rail unmounted when closed");
         jobs_click(&mut r, "jobs-rail-toggle");
-        assert_eq!(r.state.page, Page::Jobs, "monitor keeps Jobs page");
         assert!(r.state.jobs.rail_open, "monitor reopens the rail");
         assert!(r.find("jobs-rail").is_some(), "rail remounted");
     }
@@ -20663,17 +20773,18 @@ mod tests {
 
     #[test]
     fn jobs_table_actions_stay_in_main_at_900px_with_rail_open() {
-        // Minimum window (900x600) with the docked rail open: sidebar 260 +
-        // main + divider + rail 300 leaves a ~338px main column. Every
-        // row's Actions (Run/Pause/Delete pills) must stay inside it —
-        // columns squeeze/truncate, Actions are never covered or hidden.
+        // Minimum window (900x600) with the docked rail open: the Settings
+        // modal expands to the full window (responsive sizing) so its pane
+        // and table stay usable, while every row's Actions (Run/Pause/Delete
+        // pills) must stay inside the modal card/window — columns
+        // squeeze/truncate, Actions are never covered or hidden.
         let env = Env {
             system_dark: true,
             scale: 2.0,
         };
         let mut r = Runtime::new(demo_state(), view, (900.0, 600.0), env);
         r.poll = Some(poll);
-        r.state.page = Page::Jobs;
+        settings_page::open_at(&mut r.state, settings_page::RailDest::Jobs);
         jobs_page::show_rail_scene(&mut r.state, 1, None, None);
         r.frame(0.0);
         for _ in 0..30 {
@@ -20688,6 +20799,13 @@ mod tests {
             (rail[0] + rail[2] - 900.0).abs() < 1.0,
             "rail right edge on 900px window edge: {rail:?}"
         );
+        let card = jobs_rect_of(&r, "settings-modal-card");
+        assert!(
+            card[0] >= -0.5 && card[0] + card[2] <= 900.5 && card[2] >= 800.0,
+            "settings modal card expands to the full window at 900: {card:?}"
+        );
+        let card_left = card[0];
+        let card_right = card[0] + card[2];
         for jid in ["j1", "j2", "j3", "j4"] {
             for key in [
                 format!("jobs-row-actions/{jid}"),
@@ -20697,16 +20815,20 @@ mod tests {
             ] {
                 let a = jobs_rect_of(&r, &key);
                 assert!(
-                    a[0] >= main_left - 0.5 && a[0] + a[2] <= main_right + 0.5,
-                    "{key} inside main column {main_left}..{main_right}: {a:?}"
+                    a[0] >= card_left - 0.5 && a[0] + a[2] <= card_right + 0.5,
+                    "{key} inside modal card {card_left}..{card_right}: {a:?}"
                 );
             }
             let table = jobs_rect_of(&r, "jobs-table");
             assert!(
-                table[0] + table[2] <= main_right + 0.5,
-                "table inside main column {main_left}..{main_right}: {table:?}"
+                table[0] >= card_left - 0.5 && table[0] + table[2] <= card_right + 0.5,
+                "table inside modal card {card_left}..{card_right}: {table:?}"
             );
         }
+        assert!(
+            main_left < main_right,
+            "main column still exists behind modal"
+        );
     }
 
     #[test]
@@ -20952,23 +21074,41 @@ mod tests {
             "menu paints above the transcript"
         );
 
-        // Pressing an item closes the menu and navigates (unchanged).
+        // Pressing Memory closes the menu and opens Settings on that rail
+        // destination (the Memory pane swaps inside the modal).
         let (x, y) = r.find("header-menu-Memory").expect("Memory menu item");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
-        r.frame(1.0 / 60.0);
-        assert_eq!(r.state.page, Page::Memory, "Memory item navigates");
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.state.settings_open, "Memory item opens Settings");
+        assert_eq!(
+            settings_page::selected_dest(&r.state),
+            settings_page::RailDest::Memory,
+            "Settings opens on the Memory destination"
+        );
         assert!(
             !r.state.expanded.contains("header-menu-open"),
             "item press closes the menu"
         );
         assert!(r.find("header-menu").is_none(), "menu card gone");
         assert!(r.find("header-menu-row").is_none(), "pinned row gone");
+        assert!(
+            r.find("settings-modal-card").is_some(),
+            "Settings modal card mounted"
+        );
+        assert!(r.find("memory-page").is_some(), "Memory pane in the modal");
+        assert!(
+            r.find("composer").is_some(),
+            "Chat still mounted underneath"
+        );
 
-        // Settings is the last overflow item: back on Chat, reopen and
-        // press it — the generic item handler navigates and closes.
-        r.update(|s, _| s.page = Page::Chat);
-        r.frame(1.0 / 60.0);
+        // Close Settings, reopen the overflow and press Settings itself.
+        r.update(|s, _| settings_page::close(s));
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
         let (x, y) = r.find("overflow-btn").expect("overflow button again");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
@@ -20983,9 +21123,12 @@ mod tests {
         let (x, y) = r.find("header-menu-Settings").expect("Settings menu item");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
-        r.frame(1.0 / 60.0);
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
         assert!(r.state.settings_open, "Settings item opens Settings");
-        assert_eq!(r.state.page, Page::Chat, "Settings opens over Chat");
+        assert!(r.find("settings-modal-card").is_some());
+        assert!(r.find("composer").is_some(), "Settings opens over Chat");
         assert!(
             !r.state.expanded.contains("header-menu-open"),
             "Settings press closes the menu"
@@ -21033,26 +21176,127 @@ mod tests {
         let (x, y) = r.find("header-menu-Skills").expect("Skills menu item");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
-        r.frame(1.0 / 60.0);
-        assert_eq!(r.state.page, Page::Skills, "Skills reachable from draft");
+        for _ in 0..4 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.state.settings_open, "Skills opens Settings from a draft");
+        assert_eq!(
+            settings_page::selected_dest(&r.state),
+            settings_page::RailDest::Skills,
+            "Skills opens on the Skills destination"
+        );
+        assert!(r.find("skills-page").is_some(), "Skills pane mounted");
+        assert!(
+            r.find("composer").is_some(),
+            "Chat stays mounted underneath"
+        );
     }
 
-    /// Settings rail lists the full pages under "Pages"; each navigates.
+    /// Each Pages rail link swaps only the right pane inside the still-open
+    /// Settings modal; the back arrow returns to the prior settings section
+    /// and the close X dismisses the whole modal.
     #[test]
-    fn settings_rail_links_open_full_pages() {
-        for (key, _, _, page) in settings_page::RAIL_PAGE_LINKS {
+    fn settings_rail_page_destinations_open_in_modal_with_back_and_close() {
+        for (key, _, _, dest) in settings_page::RAIL_PAGE_LINKS {
+            let root = match dest {
+                settings_page::RailDest::Memory => "memory-page",
+                settings_page::RailDest::Skills => "skills-page",
+                settings_page::RailDest::Mcp => "mcp-page",
+                settings_page::RailDest::Jobs => "jobs-page",
+                settings_page::RailDest::Secrets => "secrets-page",
+                settings_page::RailDest::Updates => "updates-page",
+                _ => unreachable!(),
+            };
             let mut r = rt();
-            r.update(|s, _| s.settings_open = true);
             r.frame(0.0);
             for _ in 0..4 {
                 r.frame(1.0 / 60.0);
             }
-            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} in rail"));
-            r.pointer_down(x, y);
-            r.pointer_up(x, y);
-            r.frame(1.0 / 60.0);
-            assert_eq!(r.state.page, page, "{key} navigates");
-            assert!(!r.state.settings_open, "{key} closes the Settings modal");
+            tap_key(&mut r, "settings-btn");
+            assert!(r.state.settings_open, "{key}: Settings opens");
+            for _ in 0..10 {
+                r.frame(1.0 / 60.0);
+            }
+            // Prior settings section is Basics (remembers where back goes).
+            tap_key(&mut r, "settings-rail-basics");
+            for _ in 0..10 {
+                r.frame(1.0 / 60.0);
+            }
+            assert_eq!(
+                settings_page::selected_dest(&r.state),
+                settings_page::RailDest::Basics
+            );
+            assert_eq!(
+                element_text(&r, "settings-title").as_deref(),
+                Some("Settings")
+            );
+            // Selecting a page destination swaps only the pane; modal and
+            // Chat stay mounted.
+            tap_key(&mut r, key);
+            for _ in 0..10 {
+                r.frame(1.0 / 60.0);
+            }
+            assert!(r.state.settings_open, "{key}: modal stays open");
+            assert_eq!(
+                settings_page::selected_dest(&r.state),
+                dest,
+                "{key}: selected destination"
+            );
+            let sel_keys: Vec<String> = r
+                .state
+                .expanded
+                .iter()
+                .filter(|k| k.starts_with("settings-rail/sel/"))
+                .cloned()
+                .collect();
+            assert_eq!(
+                sel_keys,
+                vec![dest.sel_key()],
+                "{key}: exactly one selected"
+            );
+            assert!(r.find(root).is_some(), "{key}: {root} root mounted");
+            assert!(
+                r.find("settings-modal-card").is_some(),
+                "{key}: modal card mounted"
+            );
+            assert!(r.find("composer").is_some(), "{key}: Chat composer mounted");
+            assert!(r.find("sidebar").is_some(), "{key}: sidebar mounted");
+            assert_eq!(
+                element_text(&r, "settings-title").as_deref(),
+                Some(dest.label()),
+                "{key}: pane title reflects destination"
+            );
+            assert!(r.find("settings-back").is_some(), "{key}: back arrow shown");
+            // Back returns to the prior settings section, modal stays open.
+            tap_key(&mut r, "settings-back");
+            for _ in 0..10 {
+                r.frame(1.0 / 60.0);
+            }
+            assert!(r.state.settings_open, "{key}: back keeps Settings open");
+            assert_eq!(
+                settings_page::selected_dest(&r.state),
+                settings_page::RailDest::Basics,
+                "{key}: back returns to Basics"
+            );
+            assert!(r.find(root).is_none(), "{key}: page pane gone after back");
+            assert!(r.find("settings-back").is_none(), "{key}: back hidden");
+            assert_eq!(
+                element_text(&r, "settings-title").as_deref(),
+                Some("Settings")
+            );
+            // Enter the page again, then the close X closes the modal.
+            tap_key(&mut r, key);
+            for _ in 0..10 {
+                r.frame(1.0 / 60.0);
+            }
+            assert!(r.find(root).is_some());
+            tap_key(&mut r, "settings-close");
+            assert!(!r.state.settings_open, "{key}: close X closes Settings");
+            assert!(
+                r.find("settings-modal-card").is_none(),
+                "{key}: modal card gone"
+            );
+            assert!(r.find("composer").is_some(), "{key}: Chat remains");
         }
     }
 
@@ -21082,7 +21326,6 @@ mod tests {
         assert!(r.find("composer").is_some(), "chat composer starts mounted");
         tap_key(&mut r, "settings-btn");
         assert!(r.state.settings_open, "gear opens Settings");
-        assert_eq!(r.state.page, Page::Chat, "Settings never replaces Chat");
         assert!(
             r.find("settings-modal-card").is_some(),
             "modal card mounted"
@@ -21112,32 +21355,134 @@ mod tests {
             card[0] + card[2] < 1280.0 && card[1] + card[3] < 800.0,
             "card leaves a visible backdrop margin: {card:?}"
         );
-        // Close button returns to the same chat page with Settings unmounted.
+        // Card sits in the main area right of the sidebar: the sidebar and
+        // its gear stay uncovered (the scrim still covers them).
+        let sidebar = rect_of_key(&r, "sidebar");
+        let gear = rect_of_key(&r, "settings-btn");
+        assert!(
+            card[0] >= sidebar[0] + sidebar[2] + 1.0,
+            "card starts right of the sidebar: card {card:?} sidebar {sidebar:?}"
+        );
+        assert!(
+            card[0] > gear[0] + gear[2],
+            "gear stays uncovered by the card: card {card:?} gear {gear:?}"
+        );
+        // Close button returns to the same chat with Settings unmounted.
         tap_key(&mut r, "settings-close");
         assert!(!r.state.settings_open, "close button closes Settings");
         assert!(r.find("settings-modal-card").is_none(), "modal card gone");
         assert!(r.find("settings-modal-overlay").is_none(), "scrim gone");
         assert!(r.find("composer").is_some(), "chat still there after close");
-        assert_eq!(r.state.page, Page::Chat, "Chat remained the page");
     }
 
-    /// Closing Settings from another page leaves that page showing (it was
-    /// never replaced while the modal was open).
+    /// At the 900x600 minimum the Settings modal drops the sidebar offset
+    /// and uses the full window so the card and pane stay usable.
     #[test]
-    fn settings_modal_over_non_chat_page_closes_back_to_it() {
-        let mut r = rt();
-        r.update(|s, _| s.page = Page::Memory);
+    fn settings_modal_expands_to_full_window_at_900() {
+        assert_eq!(settings_page::modal_left_offset(900.0), 0.0);
+        assert_eq!(
+            settings_page::modal_left_offset(1280.0),
+            settings_page::MODAL_LEFT_OFFSET
+        );
+        let mut r = rt_at(900.0, 600.0);
         r.frame(0.0);
         for _ in 0..4 {
             r.frame(1.0 / 60.0);
         }
         tap_key(&mut r, "settings-btn");
-        assert!(r.state.settings_open);
-        assert_eq!(r.state.page, Page::Memory, "underlying page unchanged");
-        assert!(r.find("settings-modal-card").is_some());
-        tap_key(&mut r, "settings-close");
-        assert!(!r.state.settings_open);
-        assert_eq!(r.state.page, Page::Memory, "returns to the page underneath");
+        for _ in 0..8 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(r.state.settings_open, "Settings opens at 900x600");
+        let card = rect_of_key(&r, "settings-modal-card");
+        assert!(
+            card[0] >= -1.0
+                && card[1] >= -1.0
+                && card[0] + card[2] <= 901.0
+                && card[1] + card[3] <= 601.0,
+            "modal card fits inside the 900x600 window: {card:?}"
+        );
+        assert!(
+            card[2] >= 800.0,
+            "card expands to at least 800px at 900x600: {card:?}"
+        );
+        let pane = rect_of_key(&r, "settings-pane");
+        assert!(
+            pane[2] >= 600.0,
+            "settings pane keeps a usable width at 900x600: {pane:?}"
+        );
+        assert!(
+            pane[0] >= card[0] - 1.0 && pane[0] + pane[2] <= card[0] + card[2] + 1.0,
+            "pane stays inside the modal card: {pane:?} vs {card:?}"
+        );
+    }
+
+    /// The sidebar gear is a true toggle: it opens Settings, and a second
+    /// press on the gear coordinates dismisses the open modal through the
+    /// scrim and never reopens it (at 1280x800 and 1600x1000).
+    #[test]
+    fn sidebar_gear_toggles_settings_closed_at_1280_and_1600() {
+        for (w, h) in [(1280.0, 800.0), (1600.0, 1000.0)] {
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut r = Runtime::new(demo_state(), view, (w, h), env);
+            r.poll = Some(poll);
+            r.frame(0.0);
+            for _ in 0..4 {
+                r.frame(1.0 / 60.0);
+            }
+            let (x, y) = r.find("settings-btn").expect("sidebar gear");
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+            for _ in 0..4 {
+                r.frame(1.0 / 60.0);
+            }
+            assert!(r.state.settings_open, "{w}x{h}: first tap opens Settings");
+            assert!(
+                r.find("settings-modal-card").is_some(),
+                "{w}x{h}: modal card visible"
+            );
+            let card = rect_of_key(&r, "settings-modal-card");
+            let gear = rect_of_key(&r, "settings-btn");
+            let sidebar = rect_of_key(&r, "sidebar");
+            assert!(
+                card[0] >= sidebar[0] + sidebar[2] + 1.0,
+                "{w}x{h}: card stays right of the sidebar: card {card:?} sidebar {sidebar:?}"
+            );
+            assert!(
+                card[0] > gear[0] + gear[2],
+                "{w}x{h}: card leaves the gear uncovered: card {card:?} gear {gear:?}"
+            );
+            // Tap the gear's real screen coordinates again while open: the
+            // scrim dismisses Settings and swallows the press (no reopen).
+            let (gx, gy) = r.find("settings-btn").expect("gear coordinates");
+            r.pointer_down(gx, gy);
+            r.pointer_up(gx, gy);
+            for _ in 0..4 {
+                r.frame(1.0 / 60.0);
+            }
+            assert!(
+                !r.state.settings_open,
+                "{w}x{h}: second gear tap dismisses Settings via the scrim"
+            );
+            assert!(
+                r.find("settings-modal-card").is_none(),
+                "{w}x{h}: modal card gone"
+            );
+            for _ in 0..10 {
+                r.frame(1.0 / 60.0);
+            }
+            assert!(
+                !r.state.settings_open,
+                "{w}x{h}: gear tap never reopens Settings"
+            );
+            assert!(
+                r.find("composer").is_some(),
+                "{w}x{h}: Chat stays mounted after close"
+            );
+        }
     }
 
     /// Wot-admin and Face modals opened from Settings > Wots stack above the
@@ -21177,6 +21522,105 @@ mod tests {
         assert!(!r.state.face_editor.open, "Escape closes the Face editor");
         assert!(r.state.settings_open, "Settings still open beneath it");
         assert!(r.find("settings-modal-card").is_some());
+    }
+
+    /// MCP add/edit, Jobs create and Secrets add modals open above the
+    /// Settings modal; Escape closes only the top form modal (Settings
+    /// stays open), and each top-right X closes the form like Cancel.
+    #[test]
+    fn settings_modal_nests_mcp_jobs_secrets_form_modals() {
+        fn settle(r: &mut Runtime<State>) {
+            for _ in 0..10 {
+                r.frame(1.0 / 60.0);
+            }
+        }
+        for (dest, rail_key, open_key, card_key, close_key) in [
+            (
+                settings_page::RailDest::Mcp,
+                "settings-rail-mcp",
+                "mcp-open-add",
+                "mcp-add",
+                "mcp-form-close",
+            ),
+            (
+                settings_page::RailDest::Jobs,
+                "settings-rail-jobs",
+                "jobs-open-add",
+                "job-create-card",
+                "job-create-close",
+            ),
+            (
+                settings_page::RailDest::Secrets,
+                "settings-rail-secrets",
+                "secrets-open-add",
+                "secrets-add",
+                "secrets-form-close",
+            ),
+        ] {
+            let is_open = |r: &Runtime<State>| match dest {
+                settings_page::RailDest::Mcp => r.state.mcp.show_form,
+                settings_page::RailDest::Jobs => r.state.jobs.show_create,
+                _ => r.state.secrets_admin.show_form,
+            };
+            let mut r = rt();
+            r.frame(0.0);
+            tap_key(&mut r, "settings-btn");
+            tap_key(&mut r, rail_key);
+            settle(&mut r);
+            assert!(r.state.settings_open, "{card_key}: Settings open");
+            assert!(
+                r.find(card_key).is_none(),
+                "{card_key}: form closed initially"
+            );
+            tap_key(&mut r, open_key);
+            settle(&mut r);
+            assert!(is_open(&r), "{card_key}: form modal opened from Settings");
+            assert!(
+                r.find(card_key).is_some(),
+                "{card_key}: form card mounted above Settings"
+            );
+            assert!(
+                r.find("settings-modal-card").is_some(),
+                "{card_key}: Settings stays mounted underneath"
+            );
+            // Escape dismisses the top form modal only.
+            r.key(rune::KeyEvent {
+                key: Key::Escape,
+                mods: rune::Mods::default(),
+            });
+            r.frame(1.0 / 60.0);
+            settle(&mut r);
+            assert!(
+                !is_open(&r),
+                "{card_key}: Escape closes only the form modal"
+            );
+            assert!(
+                r.find(card_key).is_none(),
+                "{card_key}: form card gone after Escape"
+            );
+            assert!(
+                r.state.settings_open,
+                "{card_key}: Settings stays open after Escape"
+            );
+            assert!(
+                r.find("settings-modal-card").is_some(),
+                "{card_key}: Settings card remains"
+            );
+            // Reopen, then the top-right X closes the form (same as Cancel).
+            tap_key(&mut r, open_key);
+            settle(&mut r);
+            assert!(is_open(&r), "{card_key}: form reopens");
+            assert!(r.find(close_key).is_some(), "{card_key}: close X present");
+            tap_key(&mut r, close_key);
+            settle(&mut r);
+            assert!(!is_open(&r), "{card_key}: close X closes the form modal");
+            assert!(r.find(card_key).is_none(), "{card_key}: form gone after X");
+            assert!(
+                r.state.settings_open,
+                "{card_key}: Settings stays open after X"
+            );
+            assert!(r.find("settings-modal-card").is_some());
+        }
     }
 
     #[test]
@@ -23272,6 +23716,83 @@ mod tests {
     }
 
     #[test]
+    fn escape_while_editing_message_cancels_and_refocuses_composer() {
+        let mut r = rt();
+        r.frame(0.0);
+        focus_composer_via_pointer(&mut r);
+        let status_before = r.state.cur().unwrap().status.clone();
+        let items_before = r.state.cur().unwrap().items.len();
+        let draft_before = r.state.draft.text.clone();
+        r.update(|s, _| begin_edit(s, "msg/t2"));
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.editing.as_deref(), Some("msg/t2"));
+        assert!(has_key(&r, "edit/msg/t2"), "edit field mounted");
+        composer_key(&mut r, Key::Escape);
+        assert!(r.state.editing.is_none(), "Escape cancels the edit");
+        assert!(r.state.draft.focused, "composer regains focus");
+        assert_eq!(
+            r.state.cur().unwrap().status,
+            status_before,
+            "Escape did not stop the running turn"
+        );
+        assert_eq!(
+            r.state.cur().unwrap().items.len(),
+            items_before,
+            "Escape did not send or recall"
+        );
+        assert_eq!(r.state.draft.text, draft_before, "composer draft untouched");
+        assert!(!has_key(&r, "edit/msg/t2"), "edit field unmounted");
+        composer_type(&mut r, "ok");
+        assert_eq!(r.state.draft.text, "ok", "typing reaches the composer");
+    }
+
+    #[test]
+    fn models_panel_close_button_closes_and_restores_composer_focus() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| open_panel(s, MODELS_PANEL_KEY));
+        settle_frames(&mut r, 10);
+        assert!(r.state.expanded.contains(MODELS_PANEL_KEY));
+        assert!(r.state.model_query.focused, "search focused on open");
+        assert!(
+            has_key(&r, "models-close-icon"),
+            "close X icon mounted in the panel header"
+        );
+        let close = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("models-close"))
+            .expect("models close button");
+        assert_eq!(close.label.as_deref(), Some("Close models"));
+        let panel = keyed_rect(&r, "models-panel").expect("models panel");
+        let close_rect = close.rect;
+        assert!(
+            close_rect[0] + close_rect[2] <= panel[0] + panel[2] + 1.0,
+            "close button sits inside the panel's top-right edge"
+        );
+        let (x, y) = r.find("models-close").expect("models close pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        settle_frames(&mut r, 5);
+        assert!(
+            !r.state.expanded.contains(MODELS_PANEL_KEY),
+            "X closes the models panel"
+        );
+        assert!(r.state.draft.focused, "composer regains focus");
+        composer_type(&mut r, "hi");
+        assert_eq!(r.state.draft.text, "hi", "typing reaches the composer");
+    }
+
+    #[test]
+    fn header_menu_face_and_persona_use_distinct_icons() {
+        assert_ne!(
+            NavIcon::Persona.lucide(),
+            NavIcon::Face.lucide(),
+            "Face and Persona rows must not share a glyph"
+        );
+    }
+
+    #[test]
     fn models_panel_escape_clears_query_then_closes() {
         let mut r = rt();
         r.frame(0.0);
@@ -23482,7 +24003,12 @@ mod tests {
         settle(&mut r);
         tap(&mut r, "model-rail/add-provider");
         assert!(r.state.settings_open, "+ opens Settings");
-        assert_eq!(r.state.page, Page::Chat, "Settings opens over Chat");
+        assert_eq!(
+            settings_page::selected_dest(&r.state),
+            settings_page::RailDest::Basics,
+            "+ opens Settings on Basics"
+        );
+        assert!(r.find("settings-modal-card").is_some());
     }
 
     /// Focus the composer the way the pointer does, then drive keys
@@ -25917,6 +26443,121 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_search_opens_focused_typing_filters_and_escape_closes() {
+        let mut r = rt();
+        r.frame(0.0);
+        let (x, y) = r.find("search-btn").expect("search button");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.search_open, "search opens");
+        assert!(
+            r.state.search.focused,
+            "search field focused the moment it opens"
+        );
+        let field = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("search-input"))
+            .expect("search field mounted");
+        assert!(field.focused, "runtime focus lands on the search field");
+        assert_eq!(
+            field.border_color,
+            Some(c(TEXT)),
+            "focused search pill paints the 1.5px TEXT ring"
+        );
+        for ch in "data".chars() {
+            r.key(rune::KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: rune::Mods::default(),
+            });
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.search.text, "data", "typing reaches the search");
+        assert_eq!(r.state.draft.text, "", "typing does not hit the composer");
+        settle_frames(&mut r, 20);
+        assert!(has_key(&r, "botrow/data-bot"), "matching wot stays");
+        assert!(
+            !has_key(&r, "botrow/launch-bot"),
+            "non-matching wot filtered out"
+        );
+        assert!(
+            r.state.chat_order.is_empty(),
+            "no chat title matches the query"
+        );
+        assert!(has_key(&r, "chats-empty"), "empty chat state mounted");
+        let empty = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("chats-empty"))
+            .and_then(|e| e.text)
+            .unwrap_or_default();
+        assert_eq!(empty, "No chats match", "non-empty query copy");
+        // Escape closes search, clears the query and hands typing back.
+        r.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        r.frame(1.0 / 60.0);
+        assert!(!r.state.search_open, "Escape closes the search");
+        assert!(r.state.search.text.is_empty(), "query cleared");
+        assert!(r.state.draft.focused, "composer regains focus");
+        assert!(!has_key(&r, "search-input"), "search field unmounted");
+        for ch in "hi".chars() {
+            r.key(rune::KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: rune::Mods::default(),
+            });
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.draft.text, "hi", "typing returns to composer");
+    }
+
+    #[test]
+    fn sidebar_search_empty_copy_keeps_no_chats_yet_for_empty_query() {
+        let mut r = rt();
+        r.update(|s, _| {
+            s.sessions.retain(|x| x.kind.as_deref() != Some("chat"));
+            s.search_open = true;
+            s.search.focused = true;
+        });
+        settle_frames(&mut r, 20);
+        let copy = |r: &Runtime<State>, key: &str| {
+            r.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .and_then(|e| e.text)
+        };
+        assert_eq!(
+            copy(&r, "chats-empty").as_deref(),
+            Some("No chats yet"),
+            "empty query keeps the first-run copy"
+        );
+        assert!(
+            !has_key(&r, "wots-empty"),
+            "no wot empty line with empty query"
+        );
+        for ch in "zzz".chars() {
+            r.key(rune::KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: rune::Mods::default(),
+            });
+            r.frame(1.0 / 60.0);
+        }
+        settle_frames(&mut r, 20);
+        assert_eq!(
+            copy(&r, "chats-empty").as_deref(),
+            Some("No chats match"),
+            "non-empty query changes the chat copy"
+        );
+        assert_eq!(
+            copy(&r, "wots-empty").as_deref(),
+            Some("No wots match"),
+            "empty wot list names the search"
+        );
+    }
+
+    #[test]
     fn clicking_a_reordered_chat_row_opens_that_chat() {
         let mut r = rt();
         seed_chats(&mut r, 12);
@@ -26200,7 +26841,6 @@ mod tests {
         // F2: at streaming poll rates the Chat page must not hash
         // every fact/skill to maintain caches no Chat view reads.
         let mut s = demo_state();
-        s.page = Page::Chat;
         s.library.memory.facts = (1..=2000)
             .map(|id| library::MemoryFact {
                 id,
@@ -26441,7 +27081,7 @@ mod tests {
         s.settings_open = true;
         s.last_settings_open = true;
         let bot = s.display_bot();
-        s.last_page_bot = bot;
+        s.last_display_bot = bot;
         s.models = vec![ModelEntry {
             id: "m1".into(),
             display_name: None,
