@@ -19,6 +19,8 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 - Desktop Settings now pops out as a centred modal card over the current page (same rail, fields
   and save bar) instead of replacing the chat; Escape or the X closes it.
+- Desktop chat: the transcript sits in a centred 720 pt column matching the composer, and sending a
+  message keeps the view pinned at the bottom instead of scrolling the new message to the top.
 
 ## [0.1.0-beta.2] - 2026-12-16
 

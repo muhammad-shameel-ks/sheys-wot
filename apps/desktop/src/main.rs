@@ -1003,53 +1003,27 @@ struct State {
     /// cleared wholesale once it would exceed 512 entries.
     md_cache: Mutex<HashMap<markdown::MdKey, Arc<markdown::ParsedMd>>>,
     expanded: HashSet<String>,
-    /// Send scroll anchor: `Some((prev_last_user_key, bound_session_id,
-    /// armed_at_clock))` after a send, until the new user row exists and
-    /// is scrolled to the top of the transcript (see
-    /// `send_anchor_target`). Bound to the session the send happened in,
-    /// captured from `cur()` at arm time (`None` for a live draft whose
-    /// session does not exist yet), so a switch before the fold lands
-    /// can never consume it against the wrong transcript.
-    send_anchor: Option<(Option<String>, Option<String>, f64)>,
     /// Measured relay-body widths (relay item key → laid-out width in
     /// window points), fed by the relay body's `on_layout_tx` (M-D2).
     /// The 3-line clamp budgets against the measured width once
     /// reported; before the first report it falls back to
     /// `RELAY_BODY_W`.
     relay_widths: HashMap<String, f32>,
-    /// Measured `messages` viewport height in window points, fed by the
-    /// messages column's layout report (M-E1); `None` until its first
-    /// layout. Sizes the trailing bottom spacer (see
-    /// `bottom_spacer_height`) and arms its stick-bottom stop guard.
-    messages_viewport_h: Option<f32>,
     /// Session whose transcript scroller was last laid out (`None` on the
     /// empty-draft column); a change means the scroller remounted for a
     /// new session, so its layout report re-lands at the latest message
     /// (see `messages_viewport_layout`).
     messages_scroller_session: Option<String>,
-    /// Bottom-spacer deflation (M-E1 follow-up): the viewport-tall trailing
-    /// spacer that lets a send anchor land the newest user row at the top
-    /// also lets manual scrolling travel a full viewport into blank space
-    /// below the last message. Once the reader crosses the real content
-    /// bottom downward (see `on_messages_tail_gap`) the spacer collapses
-    /// to height 0 (it stays mounted so its key/guard still resolve) until
-    /// the next send arms its anchor or the session changes.
-    spacer_deflated: bool,
-    /// Last `far` report from the transcript scroller's tail-gap observer
-    /// (`on_scroll_tail_gap_if`, margin = the full spacer height): the
-    /// deflate trigger is its true→false crossing. `None` until the first
-    /// report (and reset on session change, whose remount re-reports).
-    tail_far_prev: Option<bool>,
     /// Jump-to-latest button press, set by its `on_press` and consumed
-    /// by the next `poll` (which deflates the spacer and glides to the
-    /// bottom; see the consume site there).
+    /// by the next `poll` (which glides to the bottom; see the consume
+    /// site there).
     jump_latest_pending: bool,
-    /// Jump-to-latest button visibility, recomputed by `poll` from
-    /// the scroll-pos cell + `tail_far_prev` (see the compute site
-    /// there) and read by the view. Stored (rather than read from the
-    /// cell in the view) so poll can flag `changed` on a flip — the
-    /// cell mutates outside state tracking, so nothing else rebuilds
-    /// the view when the reader scrolls up or lands at the bottom.
+    /// Jump-to-latest button visibility, recomputed by `poll` from the
+    /// scroll-pos cell (see the compute site there) and read by the view.
+    /// Stored (rather than read from the cell in the view) so poll can
+    /// flag `changed` on a flip — the cell mutates outside state
+    /// tracking, so nothing else rebuilds the view when the reader
+    /// scrolls up or lands at the bottom.
     jump_latest_visible: bool,
     /// Auto-expand latch for the transcript window: set when a
     /// manual scroll-to-top auto-expands (`maybe_auto_expand_earlier`),
@@ -1060,37 +1034,10 @@ struct State {
     /// Last reported transcript scroll position (offset/max/source),
     /// fed by its `on_scroll_offset` observer (the only scroller
     /// observer that cannot touch state, hence the shared cell). The
-    /// `source` lets the deflate triggers tell a programmatic anchor
-    /// glide (whose own crossing must not deflate — it would collapse
-    /// the spacer mid-landing) from manual wheel/touch scrolling
-    /// (`Direct`/`Momentum`); the offset/max let the view tell "at the
-    /// guard landing" from "scrolled above it" for the jump-to-latest
-    /// button, which `tail_far_prev` alone cannot (it reports far at
-    /// the pinned landing too: end−offset there is spacer + 16 > the
-    /// margin).
+    /// `source` lets auto-expand ignore programmatic anchor glides
+    /// (`Direct`/`Momentum` is manual); offset/max drive the
+    /// jump-to-latest visibility and bottom-follow checks.
     scroll_pos: Arc<Mutex<rune::ScrollPos>>,
-    /// Tail-follow latch: the reader was at the bottom (guard landing or
-    /// deflated max) and has not manually scrolled away since. The Rune
-    /// stop guard is one-shot — it releases `stick_bottom` at the first
-    /// landing — so while the spacer is inflated a follower's offset
-    /// freezes at the old guard landing as streamed growth moves the
-    /// real bottom away (`scroll_at_bottom` alone then reads false at
-    /// turn end). This latch is the memory the guard lacks: set on a
-    /// fresh pinned mount, on a manual landing at the bottom and on the
-    /// deflate crossings; cleared by manual scroll away (see `poll`)
-    /// and by a send-anchor landing (`try_send_anchor`). At turn end a
-    /// set latch lands the view at the true bottom in that same frame
-    /// (see the consume site in `poll`), instead of leaving the spacer
-    /// inflated for the reader's next wheel notch to cross, deflate
-    /// and clamp them to a stale bottom.
-    follow_tail: bool,
-    /// Session whose turn just finished (`assistant_message_done` /
-    /// `turn_completed` / `turn_failed`, or the demo reply in `poll`),
-    /// awaiting `poll`'s consume site: if that session is current and
-    /// `follow_tail` holds, `poll` deflates the spacer and lands at
-    /// the true bottom then, so the post-message state is already
-    /// locked instead of snapping on the next manual scroll.
-    turn_end_pending_for: Option<String>,
     search_open: bool,
     search: TextEdit,
     suppress_edit: Option<(String, String)>, // (turn, text) of a locally-applied edit
@@ -3993,18 +3940,12 @@ fn demo_state() -> State {
         secret_drafts: Vec::new(),
         md_cache: Mutex::new(HashMap::new()),
         expanded: HashSet::new(),
-        send_anchor: None,
         relay_widths: HashMap::new(),
-        messages_viewport_h: None,
         messages_scroller_session: None,
-        spacer_deflated: false,
-        tail_far_prev: None,
         jump_latest_pending: false,
         jump_latest_visible: false,
         earlier_auto_latched: false,
         scroll_pos: Arc::new(Mutex::new(rune::ScrollPos::default())),
-        follow_tail: false,
-        turn_end_pending_for: None,
         search_open: false,
         search: TextEdit::new(""),
         suppress_edit: None,
@@ -4916,10 +4857,6 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
     // renders when a draft exists): recorded here, created after the
     // match, once the `ses` borrow has ended.
     let mut new_secret_draft: Option<String> = None;
-    // Set by the turn-end arms below; published to `poll` after the
-    // session borrow ends so its landing site can lock a following
-    // reader to the true bottom in the same frame.
-    let mut turn_ended = false;
     match etype.as_str() {
         "user_message" => {
             let turn = id_str(get(ev, "turn"));
@@ -5015,7 +4952,6 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
         "assistant_message_done" => {
             if ses.streaming_turn.is_some() {
                 changed = true; // plain streaming text swaps to markdown
-                turn_ended = true;
             }
             ses.streaming_turn = None;
         }
@@ -5372,7 +5308,6 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             changed = true;
         }
         "turn_completed" => {
-            turn_ended = ses.streaming_turn.is_some() || ses.status == "running";
             if ses.status == "running" {
                 ses.settle_gen += 1;
             }
@@ -5409,7 +5344,6 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             changed = true;
         }
         "turn_failed" => {
-            turn_ended = ses.streaming_turn.is_some() || ses.status == "running";
             if ses.status == "running" {
                 ses.settle_gen += 1;
             }
@@ -5459,9 +5393,6 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
     if suppressed_hit {
         s.suppress_edit = None;
     }
-    if turn_ended {
-        s.turn_end_pending_for = Some(sid.clone());
-    }
     changed
 }
 
@@ -5487,7 +5418,6 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.confirm_delete = None;
     s.secret_drafts.clear();
     s.suppress_edit = None;
-    s.send_anchor = None;
     s.editing = None;
     s.popup_sel = None;
     s.popup_dismissed = None;
@@ -5871,7 +5801,6 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             s.demo_reply = None;
             s.demo_turn += 1;
             let turn = format!("demo-{}", s.demo_turn);
-            let demo_done_for = s.cur().map(|x| x.id.clone());
             if let Some(ses) = s.cur_mut() {
                 let worked = ses
                     .run_started_t
@@ -5891,9 +5820,6 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                 ses.status = "idle".into();
                 ses.streaming_turn = None;
                 bump_session_activity(ses, now_ms());
-            }
-            if let Some(id) = demo_done_for {
-                s.turn_end_pending_for = Some(id);
             }
             changed = true;
         }
@@ -5931,83 +5857,25 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if ensure_secret_drafts(s) {
         changed = true;
     }
-    if s.send_anchor.is_some() {
-        try_send_anchor(s, tx);
-    }
     // Jump-to-latest button press (set by `on_press`, consumed on the
-    // first poll after it): deflate the spacer first so the glide's
-    // bottom is the real content bottom — with the spacer inflated the
-    // bottom would be the spacer's end, a blank viewport past the last
-    // message — then glide there. Landing at the max re-attaches
-    // stick-bottom follow. `tail_far_prev` is cleared so the button
-    // fades out at once instead of waiting for the next tail-gap
-    // report (which would only say not-far anyway at the bottom).
+    // first poll after it): glide to the bottom. Landing at the max
+    // re-attaches stick-bottom follow.
     if s.jump_latest_pending {
         s.jump_latest_pending = false;
-        s.spacer_deflated = true;
-        s.tail_far_prev = Some(false);
-        s.follow_tail = true;
-        tx.scroll_to_bottom(BOTTOM_SPACER_KEY);
+        if let Some(id) = s.cur().map(|x| x.id.clone()) {
+            tx.scroll_to_bottom(messages_scroller_key(&id));
+        }
         changed = true;
-    }
-    // Tail-follow latch maintenance: a manual wheel/touch landing
-    // updates what the reader is following (at the bottom → following,
-    // anywhere above → reading). Programmatic motion (anchor glides,
-    // stick-follow, guard landings) leaves it untouched — those paths
-    // set/clear it at their own sites. Gated on this session's scroller
-    // having laid out so a stale cell from the previous session cannot
-    // flip it (same gate as the auto-expand trigger below).
-    if s.page == Page::Chat
-        && let Some(cur_id) = s.cur().map(|x| x.id.clone())
-        && s.messages_scroller_session.as_deref() == Some(cur_id.as_str())
-    {
-        let manual = matches!(
-            s.scroll_pos.lock().map(|g| g.source),
-            Ok(rune::ScrollSource::Direct | rune::ScrollSource::Momentum)
-        );
-        if manual {
-            s.follow_tail = scroll_at_bottom(s);
-        }
-    }
-    // Turn-end lock-down: a turn just finished in the current session
-    // and the reader is following the tail. Deflate the spacer first
-    // (so the glide's bottom is the real content bottom, exactly like
-    // the jump-to-latest consume above) and land there now — the
-    // post-message view is already locked, stick-bottom re-engages at
-    // the deflated max, and the reader's next wheel notch has no
-    // inflated-spacer crossing left to snap them back with. A reader
-    // who scrolled up (`follow_tail` cleared above, or an anchor
-    // landing) keeps their exact offset: nothing is issued.
-    if let Some(finished_id) = s.turn_end_pending_for.take() {
-        let land_here = s.page == Page::Chat
-            && s.follow_tail
-            && !send_anchor_pending_for_current(s)
-            && matches!(s.cur(), Some(x) if x.id == finished_id)
-            && s.messages_scroller_session.as_deref() == Some(finished_id.as_str());
-        if land_here {
-            s.spacer_deflated = true;
-            s.tail_far_prev = Some(false);
-            tx.scroll_to_bottom(BOTTOM_SPACER_KEY);
-            changed = true;
-        }
+        // Fall through: the glide's first frame will publish its offset,
+        // and the visibility recompute below hides the button on landing.
     }
     // Jump-to-latest visibility, recomputed each cycle from the
-    // scroll-pos cell: the tail-gap `far` report AND the reported
-    // offset standing above the guard landing (`max − spacer − 16`,
-    // the stream column's bottom padding). `far` alone also reports
-    // true at the pinned guard landing (end−offset there is
-    // spacer + 16, just over the margin), so the offset term keeps
-    // the button hidden at the bottom and on a transcript that fits
-    // the viewport (guard landing clamps to offset 0). The 1.5 pt
-    // epsilon only damps sub-pixel landing jitter at the boundary.
-    // Mirrors the view's spacer height and empty-transcript gate; a
-    // flip flags `changed` so the button fades in/out on SNAP.
+    // scroll-pos cell: visible whenever the reader sits above scroll
+    // max. A transcript that fits the viewport has max 0 and offset 0
+    // (hidden); the 1.5 pt epsilon damps sub-pixel landing jitter at
+    // the bottom. A flip flags `changed` so the button fades in/out on
+    // SNAP.
     {
-        let jump_spacer_h = if s.spacer_deflated && s.send_anchor.is_none() {
-            0.0
-        } else {
-            bottom_spacer_height(s.messages_viewport_h)
-        };
         let pos = s.scroll_pos.lock().map(|g| *g).unwrap_or_default();
         let has_transcript = s.cur().is_some_and(|x| {
             !(x.items.is_empty()
@@ -6018,8 +5886,8 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         });
         let jump_visible = s.page == Page::Chat
             && has_transcript
-            && s.tail_far_prev == Some(true)
-            && pos.offset[1] < pos.max[1] - jump_spacer_h - 16.0 - 1.5;
+            && pos.max[1] > 0.0
+            && pos.offset[1] < pos.max[1] - 1.5;
         if jump_visible != s.jump_latest_visible {
             s.jump_latest_visible = jump_visible;
             changed = true;
@@ -6248,7 +6116,6 @@ fn new_chat(s: &mut State) {
     s.sel = Sel::Draft;
     // "+ New chat" is always a quick chat, never the persistent one.
     s.draft_persistent = false;
-    s.send_anchor = None;
     s.editing = None;
     s.page = Page::Chat;
     close_centre_menu(s);
@@ -6281,7 +6148,6 @@ fn open_session_by_id(s: &mut State, id: &str) {
     refetch_evicted_session(s, id);
     s.sel = Sel::Session(id.to_string());
     s.draft_persistent = false;
-    s.send_anchor = None;
     s.page = Page::Chat;
     s.editing = None;
     close_centre_menu(s);
@@ -6347,7 +6213,7 @@ fn serialize_draft_pills(text: &str, pills: &[(std::ops::Range<usize>, String)])
     out
 }
 
-fn send_current(s: &mut State, tx: &mut Tx) {
+fn send_current(s: &mut State, _tx: &mut Tx) {
     // The one point where draft display text becomes the outgoing
     // message: pill labels serialize to `@<id>` here, and every
     // downstream consumer below (exact-text commands, slash parse,
@@ -6364,11 +6230,6 @@ fn send_current(s: &mut State, tx: &mut Tx) {
     if text.is_empty() {
         return;
     }
-    // Last user row before this send: the send anchor waits for a newer one.
-    let prev_user = s.cur().and_then(|x| last_user_key(&x.items));
-    // Send-anchor gating (see `send_anchor_should_arm`): judged on the
-    // pre-send scroll position, before anything below moves rows.
-    let arm_anchor = send_anchor_should_arm(s);
     // Exact-text panel/recall commands, never chat messages: opening
     // a panel clears the command text (a closed panel leaves an
     // empty composer); /undo recall replaces it with the recalled
@@ -6519,79 +6380,22 @@ fn send_current(s: &mut State, tx: &mut Tx) {
     s.draft.clear();
     // A sent message retires any stale error banner with it.
     s.error_note.clear();
-    // Send scroll anchor (Claude-style): only when the pre-send gate
-    // passed (pinned at the bottom of an overflowing transcript) —
-    // arm, then land the new user row at the top of the transcript
-    // once it exists (demo: now; live: when the daemon's
-    // `user_message` / snapshot folds it in `poll`). Otherwise the
-    // view stays exactly where it is: no arm, no spacer inflation.
-    if arm_anchor {
-        s.send_anchor = Some((prev_user, s.cur().map(|x| x.id.clone()), s.clock_t));
-        // Re-inflate the bottom spacer: the anchor needs the full spacer
-        // below the new user row to land it at the transcript top. The
-        // anchor merely resolving/consuming must not deflate it again —
-        // only a later tail-gap crossing (or the turn-end landing in
-        // `poll`) does.
-        s.spacer_deflated = false;
-        try_send_anchor(s, tx);
-    }
 }
 
-/// Gap between the transcript top and an anchored user row: clears the
-/// floating centre pill (10 px inset + 36 px pill + breathing room).
-const SEND_ANCHOR_GAP: f32 = 56.0;
-
-/// Key of the trailing bottom spacer in the transcript (M-E1).
-const BOTTOM_SPACER_KEY: &str = "messages-bottom-spacer";
-
 /// Key of a session's transcript scroller. Per-session keying means
-/// opening a session mounts a fresh `stick_bottom` viewport (pinned load,
-/// stopped by the M-E1 guard at the real content bottom) instead of
-/// inheriting the offset the previous session was left at. The
-/// no-session/empty-draft column keeps the plain `"messages"` key (that
-/// column is not a scroller).
+/// opening a session mounts a fresh `stick_bottom` viewport pinned at
+/// the latest message instead of inheriting the offset the previous
+/// session was left at. The no-session/empty-draft column keeps the
+/// plain `"messages"` key (that column is not a scroller).
 fn messages_scroller_key(session_id: &str) -> String {
     format!("messages/{session_id}")
 }
-/// Fallback transcript viewport height (window points) assumed for the
-/// bottom spacer before the `messages` column's first layout report
-/// (M-E1): an ordinary desktop window's transcript pane is near this.
-const BOTTOM_SPACER_FALLBACK_VIEWPORT_H: f32 = 720.0;
 
-/// A plausible measured viewport height: finite, and leaving room for
-/// the send-anchor gap. Anything else is treated as unmeasured.
-fn measured_viewport_h(viewport_h: Option<f32>) -> Option<f32> {
-    viewport_h.filter(|h| h.is_finite() && *h > SEND_ANCHOR_GAP)
-}
-
-/// Trailing spacer height (M-E1): `viewport − SEND_ANCHOR_GAP`, so
-/// `scroll_key_to(urow/…, 56)` can always land the newest user row 56 px
-/// below the transcript top even when the whole transcript is shorter
-/// than one viewport (a first send in a new chat). Unmeasured or
-/// implausible measures fall back to a 720 pt viewport.
-fn bottom_spacer_height(viewport_h: Option<f32>) -> f32 {
-    measured_viewport_h(viewport_h).unwrap_or(BOTTOM_SPACER_FALLBACK_VIEWPORT_H) - SEND_ANCHOR_GAP
-}
-
-/// Tail-gap report from the transcript scroller (kit
-/// `on_scroll_tail_gap_if`, margin = the full spacer height for the
-/// measured viewport): `far` is `end − offset > margin`, reported once
-/// after first layout then only on change. With the spacer inflated,
-/// `end − offset` at the pinned guard landing (real content bottom at
-/// the viewport's bottom edge) is the spacer height plus the stream
-/// column's 16 pt bottom padding — just above the margin — so the
-/// true→false crossing fires exactly when the reader scrolls down past
-/// the real content bottom. Deflate the spacer then, capping the
-/// scrollable range at the content bottom instead of a blank viewport
-/// of spacer. Returns true only when the flag actually changed (the
-/// view-affecting mutation), so other reports rebuild nothing; the
-/// `tail_far_prev` bookkeeping always records.
 /// Whether the transcript scroller's last reported motion was
-/// programmatic (an anchor glide, a landing, stick-follow) rather
-/// than manual. Deflate triggers ignore crossings from those frames:
-/// an anchor glide toward a short below-row tail crosses the margin
-/// by itself, and deflating mid-glide would collapse the spacer the
-/// landing needs. A poisoned cell reads as manual (fail open).
+/// programmatic (an anchor glide, a landing, stick-follow) rather than
+/// manual. Auto-expand ignores programmatic offsets so its own anchor
+/// glide cannot trigger another step; a poisoned cell reads as manual
+/// (fail open).
 fn scroll_was_programmatic(s: &State) -> bool {
     matches!(
         s.scroll_pos.lock().map(|g| g.source),
@@ -6599,152 +6403,27 @@ fn scroll_was_programmatic(s: &State) -> bool {
     )
 }
 
-fn on_messages_tail_gap(s: &mut State, far: bool) -> bool {
-    let crossed_down = s.tail_far_prev == Some(true) && !far;
-    s.tail_far_prev = Some(far);
-    if crossed_down && s.send_anchor.is_none() && !s.spacer_deflated && !scroll_was_programmatic(s)
-    {
-        s.spacer_deflated = true;
-        // A manual crossing down past the real content bottom is a
-        // landing at the tail: the reader is following again.
-        s.follow_tail = true;
-        return true;
-    }
-    false
-}
-
-/// Backstop deflate trigger (kit `on_at_bottom_if`): reaching the
-/// inflated scroll max while the tail-gap already reports not-far.
-/// Covers the send-from-bottom path the crossing cannot: after the
-/// anchor lands a new user row whose short reply leaves only ~a
-/// reply-height of content below the viewport, `far` is false at the
-/// anchor and stays false to the max, so no crossing ever reports —
-/// yet wheeling to that max shows a blank spacer viewport. Deflating
-/// there settles back at the content bottom. The `tail_far_prev ==
-/// Some(false)` condition keeps the pinned-load transient (stick at
-/// max before the guard detaches, no tail report yet) from deflating.
-fn on_messages_at_bottom(s: &mut State, at: bool) -> bool {
-    if at
-        && s.tail_far_prev == Some(false)
-        && s.send_anchor.is_none()
-        && !s.spacer_deflated
-        && !scroll_was_programmatic(s)
-    {
-        s.spacer_deflated = true;
-        s.follow_tail = true;
-        return true;
-    }
-    false
-}
-
-/// `messages` column layout report (M-E1): keep the measured viewport
-/// height fresh for the bottom spacer. Unchanged heights (scroll moves
-/// included) are live-only, like the relay-width report. The first
-/// measure also lands the real content's bottom (the spacer's top) at
-/// the viewport's bottom edge, correcting the fallback-height frame
-/// that preceded it (a missing spacer — the empty-draft column — is a
-/// quiet no-op).
+/// `messages` column layout report: a session change means the scroller
+/// remounted for a new session, and Rune restores a returning key's
+/// cached offset across unmounts (scrolling up in A, visiting B, coming
+/// back would restore A's mid-transcript offset). Re-land at the bottom
+/// explicitly so opening or switching to a session always shows its
+/// latest message; a same-session reload (reconnect/snapshot) keeps its
+/// key, so its offset is preserved. The empty-draft column has no
+/// scroller and no landing to issue.
 ///
-/// A session change lands the same way: the scroller is keyed per
-/// session, but Rune restores a returning key's cached offset across
-/// unmounts (scrolling up in A, visiting B, coming back would restore
-/// A's mid-transcript offset), so the first layout report for a new
-/// session explicitly re-lands at the guard position. Opening a
-/// session therefore always shows its latest message; a same-session
-/// reload (reconnect/snapshot) keeps its key and tracker value, so its
-/// offset is preserved.
-fn messages_viewport_layout(st: &mut State, rect: [f32; 4], tx: &mut Tx) {
-    let h = rect[3];
+/// Same-session layout reports change no state, so they're live-only.
+fn messages_viewport_layout(st: &mut State, _rect: [f32; 4], tx: &mut Tx) {
     let cur_id = st.cur().map(|x| x.id.clone());
     if st.messages_scroller_session != cur_id {
         st.messages_scroller_session = cur_id;
-        // Fresh session, fresh scroller: re-inflate the bottom spacer.
-        // The landing below targets the spacer's top either way. The
-        // tail-gap report is deliberately left alone here: the kit
-        // dispatches a mount's first report before this layout handler,
-        // and resetting it would erase that report's prev value.
-        st.spacer_deflated = false;
         st.earlier_auto_latched = false;
-        // A fresh per-session scroller mounts pinned (stick-bottom +
-        // stop guard): the reader starts out following the tail. The
-        // empty-draft column has no scroller and follows nothing.
-        st.follow_tail = st.messages_scroller_session.is_some();
-        st.messages_viewport_h = Some(h);
-        if measured_viewport_h(Some(h)).is_some() {
-            tx.scroll_key_to(BOTTOM_SPACER_KEY, h);
+        if let Some(id) = st.messages_scroller_session.as_deref() {
+            tx.scroll_to_bottom_instant(messages_scroller_key(id));
         }
         return;
     }
-    match st.messages_viewport_h {
-        Some(old) if (old - h).abs() <= 0.5 => tx.live_only(),
-        Some(_) => st.messages_viewport_h = Some(h),
-        None => {
-            st.messages_viewport_h = Some(h);
-            if measured_viewport_h(Some(h)).is_some() {
-                tx.scroll_key_to(BOTTOM_SPACER_KEY, h);
-            }
-        }
-    }
-}
-
-/// Key of the last user item in a transcript.
-fn last_user_key(items: &[Item]) -> Option<String> {
-    items.iter().rev().find_map(|it| match it {
-        Item::User { key, .. } => Some(key.clone()),
-        _ => None,
-    })
-}
-
-/// Pure send-anchor target: the newest user item, only once it differs
-/// from the one that was last before the send (i.e. the sent message has
-/// been folded in). `None` while the send is still in flight.
-fn send_anchor_target(items: &[Item], prev_last_user: Option<&str>) -> Option<String> {
-    let last = last_user_key(items)?;
-    (Some(last.as_str()) != prev_last_user).then_some(last)
-}
-
-/// Resolve a pending send anchor: scroll the new user row to the top
-/// (`Tx::scroll_key_to`) and release bottom-follow so the streaming
-/// reply grows below without chasing. Manual scroll stays free (wheel to
-/// the end re-arms stick-bottom per Rune). Gives up after 15 s.
-///
-/// Session binding: an anchor armed in another session is neither
-/// consumed nor scrolled against the current transcript (no stick-bottom
-/// release either) — it stays armed for its own session and expires at
-/// 15 s. Deliberate switch paths (`new_chat`, `open_session_by_id`) clear
-/// it outright; this check is the backstop for switches they miss.
-fn try_send_anchor(s: &mut State, tx: &mut Tx) {
-    let Some((prev, bound, armed)) = s.send_anchor.clone() else {
-        return;
-    };
-    if s.clock_t - armed > 15.0 {
-        s.send_anchor = None;
-        return;
-    }
-    if let Some(bound) = bound.as_deref() {
-        if !matches!(s.cur(), Some(x) if x.id == bound) {
-            return;
-        }
-    }
-    let target = s
-        .cur()
-        .and_then(|x| send_anchor_target(&x.items, prev.as_deref()));
-    if let Some(key) = target {
-        // The scroller is keyed per session (see `messages_scroller_key`);
-        // releasing the plain `"messages"` key would miss it and the next
-        // layout would pin the anchored transcript back to the bottom.
-        let scroller_key = s
-            .cur()
-            .map(|x| messages_scroller_key(&x.id))
-            .unwrap_or_else(|| "messages".to_string());
-        tx.release_stick_bottom(scroller_key);
-        tx.scroll_key_to(format!("urow/{key}"), SEND_ANCHOR_GAP);
-        s.send_anchor = None;
-        // The anchored reader is deliberately not following the tail:
-        // the turn-end landing in `poll` must not yank them back down
-        // when this reply finishes.
-        s.follow_tail = false;
-    }
+    tx.live_only();
 }
 
 // ---------------------------------------------------------------- transcript window
@@ -6841,77 +6520,22 @@ fn stream_reflow_on(ses: Option<&Session>) -> bool {
     ses.is_none_or(|x| x.streaming_turn.is_none())
 }
 
-/// Whether the reported scroll offset sits at the bottom landing: the
-/// padded guard position `max − spacer − 16` (the stream column's bottom
-/// padding), with the jump-button's 1.5 pt epsilon. A deflated spacer
-/// (height 0) and a transcript that fits the viewport (`max` 0) both read
-/// as at-bottom.
+/// Whether the reported scroll offset sits at the bottom: within the
+/// jump-button's 1.5 pt epsilon of scroll max. A transcript that fits
+/// the viewport (`max` 0, offset 0) reads as at-bottom.
 fn scroll_at_bottom(s: &State) -> bool {
-    let spacer_h = if s.spacer_deflated && s.send_anchor.is_none() {
-        0.0
-    } else {
-        bottom_spacer_height(s.messages_viewport_h)
-    };
     let pos = s.scroll_pos.lock().map(|g| *g).unwrap_or_default();
-    pos.offset[1] >= pos.max[1] - spacer_h - 16.0 - 1.5
-}
-
-/// Whether a send should arm the scroll anchor (and re-inflate the
-/// spacer), captured against the last reported scroll position before
-/// the send mutates anything: only a reader pinned at the bottom of a
-/// transcript that actually overflows the viewport gets the
-/// jump-to-my-message landing. The overflow test subtracts the
-/// effective spacer the same way `scroll_at_bottom` does — with the
-/// spacer inflated `max` is positive even for a fitting transcript,
-/// so the real-content overflow is `max − spacer − 16` (the guard
-/// landing offset), gated by the same 1.5 pt epsilon. Scrolled-up
-/// readers, fitting transcripts and a brand-new draft (no bound
-/// session/scroller yet) never arm: the view stays exactly where it
-/// is and the reply streams in due course.
-fn send_anchor_should_arm(s: &State) -> bool {
-    let Some(cur_id) = s.cur().map(|x| x.id.clone()) else {
-        return false;
-    };
-    if s.messages_scroller_session.as_deref() != Some(cur_id.as_str()) {
-        return false;
-    }
-    if !scroll_at_bottom(s) {
-        return false;
-    }
-    let spacer_h = if s.spacer_deflated && s.send_anchor.is_none() {
-        0.0
-    } else {
-        bottom_spacer_height(s.messages_viewport_h)
-    };
-    let pos = s.scroll_pos.lock().map(|g| *g).unwrap_or_default();
-    pos.max[1] - spacer_h - 16.0 > 1.5
-}
-
-/// Whether a send anchor is armed for the session currently shown (an
-/// unbound anchor applies everywhere; one bound to another session does
-/// not block this transcript's expands).
-fn send_anchor_pending_for_current(s: &State) -> bool {
-    let Some((_, bound, _)) = &s.send_anchor else {
-        return false;
-    };
-    match bound {
-        None => true,
-        Some(id) => s.cur().is_some_and(|x| &x.id == id),
-    }
+    pos.offset[1] >= pos.max[1] - 1.5
 }
 
 /// Expand the current session's transcript window one step backwards and
 /// re-anchor in the same `Tx`, so the reader's place does not jump when
-/// earlier rows insert above it. While a send anchor for this session is
-/// pending the expansion yields entirely (that glide owns the viewport).
-/// When pinned at the bottom the re-anchor targets the bottom spacer's
-/// guard landing instead of the first-old row: the guard landing has
-/// already detached stick-bottom, so an insertion above would otherwise
-/// leave the numeric offset unchanged while the latest rows slide a
-/// window-height below the viewport.
+/// earlier rows insert above it. When pinned at the bottom the landing
+/// targets the scroller's end instead of the first-old row: inserting
+/// rows above a bottom-pinned transcript grows max, and staying at the
+/// end keeps the latest rows in view.
 fn expand_earlier(s: &mut State, tx: &mut Tx) {
     let pinned = scroll_at_bottom(s);
-    let yield_to_send_anchor = send_anchor_pending_for_current(s);
     let first_old_key = {
         let Some(ses) = s.cur_mut() else {
             return;
@@ -6928,13 +6552,10 @@ fn expand_earlier(s: &mut State, tx: &mut Tx) {
         ses.visible_from = new_from;
         first_old_key
     };
-    if yield_to_send_anchor {
-        return;
-    }
     if pinned {
-        let guard_vh =
-            measured_viewport_h(s.messages_viewport_h).unwrap_or(BOTTOM_SPACER_FALLBACK_VIEWPORT_H);
-        tx.scroll_key_to(BOTTOM_SPACER_KEY, guard_vh);
+        if let Some(id) = s.cur().map(|x| x.id.clone()) {
+            tx.scroll_to_bottom_instant(messages_scroller_key(&id));
+        }
     } else {
         tx.scroll_key_to(first_old_key, LOAD_EARLIER_ANCHOR_GAP);
     }
@@ -6971,7 +6592,7 @@ fn maybe_auto_expand_earlier(s: &mut State, tx: &mut Tx) -> bool {
         s.earlier_auto_latched = false;
         return false;
     }
-    if s.earlier_auto_latched || scroll_was_programmatic(s) || send_anchor_pending_for_current(s) {
+    if s.earlier_auto_latched || scroll_was_programmatic(s) {
         return false;
     }
     if scroll_at_bottom(s) {
@@ -15077,19 +14698,15 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .fill(c(APP_BG));
 
     // ---- stream
-    // Bottom spacer height this frame: full height, or 0 once deflated
-    // by a tail-gap crossing (the element stays mounted at height 0 so
-    // `BOTTOM_SPACER_KEY` and its landings still resolve). A pending
-    // send anchor always keeps it inflated.
-    let spacer_h = if s.spacer_deflated && s.send_anchor.is_none() {
-        0.0
-    } else {
-        bottom_spacer_height(s.messages_viewport_h)
-    };
+    // Transcript content column: capped at 720 pt and centred by the
+    // scroller's row wrapper (same width and centreline as the composer
+    // bar, queue rows and sub-agent strip). Replies sit left inside
+    // that column, user bubbles right — at wide windows both stay near
+    // the centre instead of hugging the sidebar and window edges.
     let mut stream_inner = col()
         .key("stream-inner")
         .w_full()
-        .px(24.0)
+        .max_w(720.0)
         .pt(4.0)
         .pb(16.0)
         .gap(10.0);
@@ -15268,13 +14885,6 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 ),
             );
         }
-        // M-E1 trailing bottom spacer: transparent, viewport − gap tall,
-        // so the send anchor can land the newest user row 56 px below
-        // the transcript top even on a transcript shorter than one
-        // viewport (a first send in a new chat). The scroller's
-        // stick-bottom stop guard (below) keeps pinned loads ending at
-        // the real content bottom above it, not at the spacer's end.
-        stream_inner = stream_inner.child(el().key(BOTTOM_SPACER_KEY).w_full().h(spacer_h));
     }
     // Empty transcript (draft or a session with nothing in it): no
     // scroller and no hero — the floating centre pill sits vertically
@@ -15304,9 +14914,10 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         // Keyed per session (`messages/{id}`): Rune preserves scroll
         // offset per element key, so a shared `"messages"` scroller kept
         // the previous session's mid-transcript offset across switches.
-        // A fresh key mounts fresh, and `stick_bottom` plus the stop
-        // guard below pin the load at the real content bottom.
-        let mut scroller = col()
+        // A fresh key mounts fresh, and `stick_bottom` pins the load at
+        // the real content bottom and follows appended messages/replies
+        // until the reader scrolls away.
+        col()
             .key(
                 ses.map(|x| messages_scroller_key(&x.id))
                     .unwrap_or_else(|| "messages".to_string()),
@@ -15317,8 +14928,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .scroll(ScrollSpec { stick_bottom: true })
             // Top fade (a real alpha mask, no overlay, never blocks the
             // pointer): rows sliding up under the header and floating pill
-            // dissolve over 72 pt instead of hard-clipping, so the previous
-            // reply barely shows during the send scroll. Strength follows
+            // dissolve over 72 pt instead of hard-clipping. Strength follows
             // the hidden extent, so a transcript at its top stays hard.
             // The bottom edge keeps its 16 pt fade above the composer.
             .scroll_fade(
@@ -15327,10 +14937,9 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     .with_end(ScrollFade::strength(16.0)),
             )
             .on_layout_tx(messages_viewport_layout)
-            // Record each frame's scroll position for the deflate
-            // triggers (see `scroll_was_programmatic`) and the
-            // jump-to-latest button's visibility (see the overlay
-            // assembly below).
+            // Record each frame's scroll position for auto-expand's
+            // programmatic check and the jump-to-latest button's
+            // visibility (see the overlay assembly below).
             .on_scroll_offset({
                 let cell = s.scroll_pos.clone();
                 move |pos| {
@@ -15339,32 +14948,16 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     }
                 }
             })
-            // Deflation trigger (see `on_messages_tail_gap`): margin is
-            // the full spacer height for the current measured viewport,
-            // recomputed per view; `far` flips false exactly when the
-            // reader crosses the real content bottom downward.
-            .on_scroll_tail_gap_if(
-                bottom_spacer_height(s.messages_viewport_h),
-                on_messages_tail_gap,
+            .child(
+                // Centre the 720 pt transcript column inside the 24 pt
+                // gutter, matching the centred composer width/edges.
+                row()
+                    .key("stream-centre")
+                    .w_full()
+                    .px(24.0)
+                    .center()
+                    .child(stream_inner),
             )
-            .on_at_bottom_if(on_messages_at_bottom)
-            .child(stream_inner);
-        // M-E1 stop guard: pinned, the viewport would end at the bottom
-        // spacer (a blank viewport). Instead detach in the same frame
-        // where the spacer's top — the real content's bottom — sits at
-        // the viewport's bottom edge. Before the first measure it arms
-        // at the fallback height; the first layout report then lands
-        // the exact measured position (see `messages_viewport_layout`).
-        // Omitted while the spacer is deflated (height 0): stick-bottom
-        // then pins at the real content end itself, and the guard —
-        // whose target, the spacer's top, sits a padding-height above
-        // the viewport bottom there — would detach the follow instead.
-        if spacer_h > 0.0 {
-            let guard_vh = measured_viewport_h(s.messages_viewport_h)
-                .unwrap_or(BOTTOM_SPACER_FALLBACK_VIEWPORT_H);
-            scroller = scroller.stick_bottom_stop_at(BOTTOM_SPACER_KEY, guard_vh);
-        }
-        scroller
     };
     // Active transcript: the centre pill floats over the top of the
     // messages (pinned out of flow inside the stream wrap, centred
@@ -24473,77 +24066,6 @@ mod tests {
     }
 
     #[test]
-    fn send_anchor_waits_for_the_new_user_row() {
-        let mut items = vec![t_user("msg/a"), t_asst("msg/b", "x")];
-        let prev = last_user_key(&items);
-        assert_eq!(
-            send_anchor_target(&items, prev.as_deref()),
-            None,
-            "in flight"
-        );
-        items.push(t_user("msg/c"));
-        assert_eq!(
-            send_anchor_target(&items, prev.as_deref()).as_deref(),
-            Some("msg/c")
-        );
-        assert_eq!(
-            send_anchor_target(&[t_user("msg/z")], None).as_deref(),
-            Some("msg/z")
-        );
-    }
-
-    #[test]
-    fn demo_send_arms_and_resolves_anchor_immediately() {
-        let mut s = demo_state();
-        // Arm gate inputs (pinned at the bottom of an overflowing
-        // transcript): under the send-gating rule a bare demo send
-        // without a laid-out scroller never arms.
-        s.messages_scroller_session = s.cur().map(|x| x.id.clone());
-        {
-            let mut pos = s.scroll_pos.lock().unwrap();
-            pos.offset = [0.0, 2000.0];
-            pos.max = [0.0, 2600.0];
-        }
-        s.follow_tail = true;
-        s.draft = TextEdit::new("hello there");
-        let mut tx = Tx::default();
-        send_current(&mut s, &mut tx);
-        assert!(s.send_anchor.is_none(), "demo row exists, anchor resolved");
-        assert!(!s.follow_tail, "anchor landing clears tail-follow");
-    }
-
-    #[test]
-    fn send_anchor_survives_switch_to_other_session() {
-        let mut s = demo_state();
-        s.clock_t = 5.0;
-        // Anchor armed by a send in demo-launch (its last user row msg/t4),
-        // daemon fold still pending.
-        s.send_anchor = Some((
-            Some("msg/t4".to_string()),
-            Some("demo-launch".to_string()),
-            5.0,
-        ));
-        // User switches to another loaded session before the fold lands.
-        s.sel = Sel::Session("demo-chat-1".to_string());
-        let mut tx = Tx::default();
-        try_send_anchor(&mut s, &mut tx);
-        assert!(
-            s.send_anchor.is_some(),
-            "anchor armed for demo-launch was consumed against demo-chat-1 (no session binding)"
-        );
-        // Back in the bound session with the fold landed, it resolves.
-        s.sel = Sel::Session("demo-launch".to_string());
-        if let Some(ses) = s.session_mut("demo-launch") {
-            ses.items.push(t_user("msg/t5"));
-        }
-        try_send_anchor(&mut s, &mut tx);
-        assert!(
-            s.send_anchor.is_none(),
-            "anchor resolves once its bound session is current again"
-        );
-    }
-
-    #[test]
     fn transcript_window_start_snaps_down_to_user_boundary() {
         // Alternating user/assistant, 100 items: target 40 is a user item.
         let alternating: Vec<Item> = (0..100)
@@ -24674,33 +24196,20 @@ mod tests {
     }
 
     #[test]
-    fn bottom_spacer_height_tiers() {
-        // Measured viewport: spacer is viewport − the 56 px anchor gap.
-        assert_eq!(bottom_spacer_height(Some(800.0)), 744.0);
-        assert_eq!(bottom_spacer_height(Some(57.0)), 1.0);
-        // Fallback tiers: unmeasured or implausible measures use 720.
-        assert_eq!(bottom_spacer_height(None), 664.0);
-        assert_eq!(bottom_spacer_height(Some(56.0)), 664.0);
-        assert_eq!(bottom_spacer_height(Some(0.0)), 664.0);
-        assert_eq!(bottom_spacer_height(Some(-10.0)), 664.0);
-        assert_eq!(bottom_spacer_height(Some(f32::NAN)), 664.0);
-        assert_eq!(bottom_spacer_height(Some(f32::INFINITY)), 664.0);
-    }
-
-    #[test]
-    fn messages_viewport_layout_keeps_first_measure_and_updates_on_change() {
+    fn messages_viewport_layout_tracks_session_changes() {
         let mut s = demo_state();
         let mut tx = Tx::default();
         messages_viewport_layout(&mut s, [0.0, 0.0, 800.0, 900.0], &mut tx);
-        assert_eq!(s.messages_viewport_h, Some(900.0));
-        messages_viewport_layout(&mut s, [0.0, 0.0, 800.0, 900.4], &mut tx);
-        assert_eq!(
-            s.messages_viewport_h,
-            Some(900.0),
-            "within 0.5 pt is unchanged"
-        );
+        assert_eq!(s.messages_scroller_session.as_deref(), Some("demo-launch"));
         messages_viewport_layout(&mut s, [0.0, 0.0, 800.0, 700.0], &mut tx);
-        assert_eq!(s.messages_viewport_h, Some(700.0));
+        assert_eq!(
+            s.messages_scroller_session.as_deref(),
+            Some("demo-launch"),
+            "same-session layout keeps the tracked session"
+        );
+        s.sel = Sel::Draft;
+        messages_viewport_layout(&mut s, [0.0, 0.0, 800.0, 700.0], &mut tx);
+        assert_eq!(s.messages_scroller_session, None, "draft column tracked");
     }
 
     /// Long transcript (well taller than the pane) for scroller tests.
@@ -24740,15 +24249,6 @@ mod tests {
         (off, max)
     }
 
-    /// Where the M-E1 stop guard lands a pinned load: the spacer's top
-    /// (the real content's bottom) at the viewport's bottom edge, i.e.
-    /// `max − spacer height − 16 pt` (the stream column's bottom padding
-    /// sits below the spacer inside the scroll content).
-    fn guard_landing(r: &Runtime<State>, key: &str) -> f64 {
-        let (_, max) = scroll_y(r, key);
-        max - f64::from(bottom_spacer_height(r.state.messages_viewport_h)) - 16.0
-    }
-
     fn keyed_rect(r: &Runtime<State>, key: &str) -> Option<[f32; 4]> {
         r.elements()
             .into_iter()
@@ -24774,26 +24274,11 @@ mod tests {
         }
     }
 
-    /// Wheel down until the bottom spacer deflates (bounded), so tests
-    /// never depend on one notch's glide distance.
-    fn wheel_down_until_deflated(r: &mut Runtime<State>, key: &str) {
-        for _ in 0..20 {
-            if r.state.spacer_deflated {
-                return;
-            }
-            wheel_settled(r, key, -800.0, 1);
-        }
-    }
-
-    /// Long settle so the reflow spring on the spacer height lands.
+    /// Long settle for entrance/reflow springs to land.
     fn settle_frames(r: &mut Runtime<State>, n: usize) {
         for _ in 0..n {
             r.frame(1.0 / 60.0);
         }
-    }
-
-    fn spacer_h(r: &Runtime<State>) -> f32 {
-        keyed_rect(r, BOTTOM_SPACER_KEY).expect("bottom spacer stays mounted")[3]
     }
 
     /// Load a transcript of `pairs` exchanges into demo-launch behind the
@@ -24820,33 +24305,24 @@ mod tests {
         }));
     }
 
-    /// Bug (A) reproduction/fix: a reader pinned at the guard landing
-    /// is frozen there while streamed growth moves the real bottom
-    /// away (the one-shot stop guard released stick-bottom). Before
-    /// the fix the spacer stayed inflated after `assistant_message_done`
-    /// and the reader's next wheel crossing deflated it and clamped
-    /// them to the bottom then. Now the turn end itself lands them:
-    /// spacer deflated, offset at the true (deflated) max, stick
-    /// re-engaged — and a manual scroll up afterwards simply stays put.
+    /// A reader pinned at the bottom follows streaming growth to the new
+    /// max (native `stick_bottom`), and a manual scroll up then stays put
+    /// and can be returned to the bottom by wheeling back down.
     #[test]
-    fn pinned_follower_locks_to_true_bottom_at_turn_end() {
+    fn pinned_follower_follows_streaming_growth_at_bottom() {
         use serde_json::json;
         let mut r = rt();
         load_long_a(&mut r);
         let key = "messages/demo-launch";
         settle_frames(&mut r, 30);
-        let (off0, _) = scroll_y(&r, key);
-        let guard0 = guard_landing(&r, key);
+        let (off0, max0) = scroll_y(&r, key);
         assert!(
-            (off0 - guard0).abs() < 4.0,
-            "pinned load at guard landing: off {off0}, guard {guard0}"
+            (max0 - off0).abs() < 4.0,
+            "pinned load lands at the bottom: off {off0}, max {max0}"
         );
-        assert!(r.state.follow_tail, "pinned load follows the tail");
-        assert!(!r.state.spacer_deflated, "spacer inflated on load");
 
         let big = "streamed reply text that keeps arriving token after token so the transcript \
-             grows by a visible amount at the tail while the reader believes they are \
-             pinned at the bottom following the tail"
+             grows by a visible amount at the tail while the reader is pinned at the bottom"
             .repeat(4);
         push_live_delta(
             &r,
@@ -24854,74 +24330,42 @@ mod tests {
             json!({"type": "assistant_text_delta", "turn": "live1", "text": big}),
         );
         scroll_frames(&mut r);
-        let (off1, _) = scroll_y(&r, key);
+        let (off1, max1) = scroll_y(&r, key);
         assert!(
-            (off1 - off0).abs() < 2.0,
-            "streaming froze the follower at the old guard landing: {off0} -> {off1}"
+            off1 > off0 + 20.0,
+            "streaming growth followed at the bottom: off {off0} -> {off1}"
         );
         assert!(
-            guard_landing(&r, key) > off1 + 20.0,
-            "the real bottom moved away during streaming: off {off1}, guard {}",
-            guard_landing(&r, key)
-        );
-
-        push_live_delta(
-            &r,
-            5002,
-            json!({"type": "assistant_message_done", "turn": "live1"}),
-        );
-        // Bounded settle for the turn-end glide to the deflated bottom.
-        let mut landed = false;
-        for _ in 0..600 {
-            r.frame(1.0 / 60.0);
-            let (off, max) = scroll_y(&r, key);
-            if (max - off).abs() < 4.0 && r.state.spacer_deflated {
-                landed = true;
-                break;
-            }
-        }
-        assert!(landed, "turn end landed the follower at the true bottom");
-        settle_frames(&mut r, 120);
-        assert!(r.state.spacer_deflated, "spacer deflated at turn end");
-        assert!(
-            spacer_h(&r) < 1.0,
-            "deflated spacer height 0: h {}",
-            spacer_h(&r)
-        );
-        let (off2, max2) = scroll_y(&r, key);
-        assert!(
-            (max2 - off2).abs() < 4.0,
-            "locked at the deflated max: off {off2}, max {max2}"
+            (max1 - off1).abs() < 4.0,
+            "still at the new bottom after growth: off {off1}, max {max1}"
         );
         assert_eq!(
             r.scroll_pinned(key),
             Some(true),
-            "stick-bottom re-engaged at the deflated max"
+            "stick-bottom stays pinned while following growth"
         );
-        assert_eq!(r.state.tail_far_prev, Some(false));
 
-        // A manual scroll up stays exactly where the reader puts it:
-        // no inflated-spacer crossing remains to snap them back.
+        // A manual scroll up stays where the reader puts it.
         wheel_settled(&mut r, key, 120.0, 1);
         settle_frames(&mut r, 30);
-        let (off3, max3) = scroll_y(&r, key);
+        let (off2, max2) = scroll_y(&r, key);
         assert!(
-            max3 - off3 > 60.0 && (off3 - (max3 - 120.0)).abs() < 30.0,
-            "wheel up stayed put: off {off3}, max {max3}"
+            max2 - off2 > 60.0 && (off2 - (max2 - 120.0)).abs() < 30.0,
+            "wheel up stayed put: off {off2}, max {max2}"
         );
+        assert_eq!(r.scroll_pinned(key), Some(false), "wheel up detached stick");
         // And wheeling back down returns to the same max, nothing jumps.
         wheel_settled(&mut r, key, -120.0, 1);
         settle_frames(&mut r, 30);
-        let (off4, max4) = scroll_y(&r, key);
+        let (off3, max3) = scroll_y(&r, key);
         assert!(
-            (max4 - off4).abs() < 4.0,
-            "wheel back down lands at the same max: off {off4}, max {max4}"
+            (max3 - off3).abs() < 4.0,
+            "wheel back down lands at the same max: off {off3}, max {max3}"
         );
     }
 
-    /// Bug (A), reader side: a scrolled-up reader's offset is preserved
-    /// across a turn completing and across further streaming appends —
-    /// the turn-end landing must never yank them to the bottom.
+    /// Reader side: a scrolled-up reader's offset is preserved across
+    /// a turn completing and across further streaming appends.
     #[test]
     fn scrolled_up_reader_keeps_offset_across_turn_end_and_growth() {
         use serde_json::json;
@@ -24930,10 +24374,8 @@ mod tests {
         let key = "messages/demo-launch";
         settle_frames(&mut r, 30);
         wheel_settled(&mut r, key, 400.0, 2);
-        let (mid, _) = scroll_y(&r, key);
-        let guard = guard_landing(&r, key);
-        assert!(mid < guard - 100.0, "scrolled up: mid {mid}, guard {guard}");
-        assert!(!r.state.follow_tail, "manual scroll up cleared tail-follow");
+        let (mid, max) = scroll_y(&r, key);
+        assert!(mid < max - 100.0, "scrolled up: mid {mid}, max {max}");
 
         let big = "a further streamed reply growing below the reader who scrolled up \
              to re-read earlier messages and must not be moved by it"
@@ -24963,11 +24405,6 @@ mod tests {
             (off2 - mid).abs() < 2.0,
             "turn end preserved the reader offset: {mid} -> {off2}"
         );
-        assert!(
-            !r.state.spacer_deflated,
-            "no landing for a scrolled-up reader"
-        );
-        assert!(!r.state.follow_tail);
 
         push_live_delta(
             &r,
@@ -24983,23 +24420,19 @@ mod tests {
         );
     }
 
-    /// Bug (B): sending from a scrolled-up position never arms the
-    /// anchor — no jump to the new user row, no spacer re-inflation,
-    /// the reader offset is untouched. (The pinned+overflow case that
-    /// does arm is covered by
-    /// `send_anchor_releases_the_per_session_scroller_stick`.)
+    /// Sending from a scrolled-up position leaves the reader's offset
+    /// untouched (no jump to the new user row, still detached).
     #[test]
-    fn send_from_scrolled_up_position_does_not_arm_anchor() {
+    fn send_from_scrolled_up_position_keeps_offset() {
         let mut r = rt();
         load_long_a(&mut r);
         let key = "messages/demo-launch";
         settle_frames(&mut r, 30);
         wheel_settled(&mut r, key, 400.0, 2);
-        let (mid, _) = scroll_y(&r, key);
-        let guard = guard_landing(&r, key);
+        let (mid, max) = scroll_y(&r, key);
         assert!(
-            mid < guard - 100.0,
-            "scrolled up before send: mid {mid}, guard {guard}"
+            mid < max - 100.0,
+            "scrolled up before send: mid {mid}, max {max}"
         );
 
         r.update(|s, tx| {
@@ -25008,14 +24441,6 @@ mod tests {
         });
         scroll_frames(&mut r);
         settle_frames(&mut r, 10);
-        assert!(
-            r.state.send_anchor.is_none(),
-            "scrolled-up send did not arm the anchor"
-        );
-        assert!(
-            !r.state.spacer_deflated,
-            "spacer not re-inflated by an unarmed send (was inflated, stays inflated)"
-        );
         let (off, _) = scroll_y(&r, key);
         assert!(
             (off - mid).abs() < 2.0,
@@ -25024,13 +24449,68 @@ mod tests {
         assert_eq!(r.scroll_pinned(key), Some(false), "still detached, reading");
     }
 
-    /// Bug (B): sending while pinned but the whole transcript fits the
-    /// viewport (deflated `max` 0) never arms the anchor — the spacer
-    /// is not re-inflated and the view stays at offset 0. (Arming here
-    /// would re-inflate the spacer and jump the new row to the top of
-    /// an otherwise still, fitting transcript.)
+    /// Sending while pinned at the bottom keeps the new user row at the
+    /// bottom (never lands it at the transcript top) and follows the
+    /// streaming reply to the new max.
     #[test]
-    fn send_when_content_fits_viewport_does_not_arm_anchor() {
+    fn send_at_bottom_keeps_new_message_at_bottom_and_follows_reply() {
+        use serde_json::json;
+        let mut r = rt();
+        load_long_a(&mut r);
+        let key = "messages/demo-launch";
+        settle_frames(&mut r, 30);
+
+        r.update(|s, tx| {
+            s.draft = TextEdit::new("brand new question");
+            send_current(s, tx);
+        });
+        scroll_frames(&mut r);
+        settle_frames(&mut r, 10);
+        let (off0, max0) = scroll_y(&r, key);
+        assert!(
+            (max0 - off0).abs() < 4.0,
+            "new message left the pinned view at the bottom: off {off0}, max {max0}"
+        );
+        assert_eq!(
+            r.scroll_pinned(key),
+            Some(true),
+            "stick-bottom stays attached after send"
+        );
+        let vp = keyed_rect(&r, key).expect("viewport");
+        let urow = keyed_rect(&r, "urow/msg/demo-101").expect("new user row");
+        assert!(
+            urow[1] > vp[1] + 100.0,
+            "new user row stayed near the bottom, not anchored to the top: row {urow:?}, viewport {vp:?}"
+        );
+        assert!(
+            urow[1] + urow[3] <= vp[1] + vp[3] + 1.0,
+            "new user row inside viewport: row {urow:?}, viewport {vp:?}"
+        );
+
+        let reply = "a short streamed reply under the new message that grows the \
+             transcript slightly while the reader stays pinned at the bottom";
+        push_live_delta(
+            &r,
+            7001,
+            json!({"type": "assistant_text_delta", "turn": "live-reply", "text": reply}),
+        );
+        scroll_frames(&mut r);
+        let (off1, max1) = scroll_y(&r, key);
+        assert!(
+            off1 > off0 + 20.0,
+            "streamed reply followed to the new bottom: off {off0} -> {off1}"
+        );
+        assert!(
+            (max1 - off1).abs() < 4.0,
+            "still pinned at bottom during reply growth: off {off1}, max {max1}"
+        );
+        assert_eq!(r.scroll_pinned(key), Some(true));
+    }
+
+    /// Sending on a transcript that fits the viewport stays at the top
+    /// offset and simply shows the new row (no spacer, no jump).
+    #[test]
+    fn send_when_content_fits_viewport_keeps_message_visible() {
         let mut r = rt();
         r.update(|s, _| {
             if let Some(ses) = s.session_mut("demo-launch") {
@@ -25045,14 +24525,6 @@ mod tests {
         scroll_frames(&mut r);
         settle_frames(&mut r, 30);
         let key = "messages/demo-launch";
-        wheel_down_until_deflated(&mut r, key);
-        settle_frames(&mut r, 60);
-        assert!(r.state.spacer_deflated, "deflated before send");
-        assert!(
-            spacer_h(&r) < 1.0,
-            "deflated spacer height 0: h {}",
-            spacer_h(&r)
-        );
         let (off0, max0) = scroll_y(&r, key);
         assert!(
             off0 < 4.0 && max0 < 4.0,
@@ -25064,19 +24536,48 @@ mod tests {
             send_current(s, tx);
         });
         scroll_frames(&mut r);
+        let (off1, max1) = scroll_y(&r, key);
         assert!(
-            r.state.send_anchor.is_none(),
-            "send on a fitting transcript did not arm the anchor"
+            off1 < 4.0 && max1 < 4.0,
+            "fitting transcript stays at rest: off {off1}, max {max1}"
         );
+        let vp = keyed_rect(&r, key).expect("viewport");
+        let urow = keyed_rect(&r, "urow/msg/demo-101").expect("new user row");
         assert!(
-            r.state.spacer_deflated,
-            "spacer not re-inflated by an unarmed send"
+            urow[1] >= vp[1] - 1.0 && urow[1] + urow[3] <= vp[1] + vp[3] + 1.0,
+            "new user row visible in viewport: row {urow:?}, viewport {vp:?}"
         );
-        let (off1, _) = scroll_y(&r, key);
-        assert!(
-            (off1 - off0).abs() < 2.0,
-            "send left the offset untouched: {off0} -> {off1}"
-        );
+    }
+
+    /// The transcript column is capped at the composer's 720 pt width and
+    /// shares its horizontal edges/centre, pulling replies toward the
+    /// centre of the window instead of leaving them flush left.
+    #[test]
+    fn transcript_column_centres_and_matches_composer_width() {
+        for (w, h) in [(1280.0f32, 800.0f32), (900.0, 600.0)] {
+            let mut r = rt_at(w, h);
+            load_long_a(&mut r);
+            settle_frames(&mut r, 30);
+            let col = keyed_rect(&r, "stream-inner").expect("stream column");
+            let composer = keyed_rect(&r, "composer-bar").expect("composer bar");
+            let main = keyed_rect(&r, "main").expect("main pane");
+            let col_mid = col[0] + col[2] / 2.0;
+            let composer_mid = composer[0] + composer[2] / 2.0;
+            let main_mid = main[0] + main[2] / 2.0;
+            assert!(
+                (col_mid - composer_mid).abs() < 1.0,
+                "transcript column centred on the composer at {w}x{h}: col {col:?}, composer {composer:?}"
+            );
+            assert!(
+                (col_mid - main_mid).abs() < 1.0,
+                "transcript column centred in main at {w}x{h}: col mid {col_mid}, main mid {main_mid}"
+            );
+            assert!(
+                col[2] <= 720.5,
+                "transcript column capped at 720 pt at {w}x{h}: width {}",
+                col[2]
+            );
+        }
     }
 
     /// Load the long transcript into demo-launch and settle pinned.
@@ -25181,11 +24682,10 @@ mod tests {
         );
         // Scroll up mid-transcript: stick detached, not at the bottom.
         wheel_settled(&mut r, key, 400.0, 2);
-        let (mid, _) = scroll_y(&r, key);
-        let guard = guard_landing(&r, key);
+        let (mid, max) = scroll_y(&r, key);
         assert!(
-            mid < guard - 100.0,
-            "scrolled up before expand: mid {mid}, guard {guard}"
+            mid < max - 100.0,
+            "scrolled up before expand: mid {mid}, max {max}"
         );
         let first_old = "urow/msg/a-u30";
         assert!(has_key(&r, first_old), "first window row mounted");
@@ -25226,11 +24726,10 @@ mod tests {
         load_windowed_a(&mut r, 60);
         let key = "messages/demo-launch";
         settle_frames(&mut r, 30);
-        let (off0, _) = scroll_y(&r, key);
-        let guard0 = guard_landing(&r, key);
+        let (off0, max0) = scroll_y(&r, key);
         assert!(
-            (off0 - guard0).abs() < 4.0,
-            "pinned at the guard landing before expand: off {off0}, guard {guard0}"
+            (max0 - off0).abs() < 4.0,
+            "pinned at the bottom before expand: off {off0}, max {max0}"
         );
 
         r.update(expand_earlier);
@@ -25243,11 +24742,10 @@ mod tests {
                 .visible_from,
             0
         );
-        let (off1, _) = scroll_y(&r, key);
-        let guard1 = guard_landing(&r, key);
+        let (off1, max1) = scroll_y(&r, key);
         assert!(
-            (off1 - guard1).abs() < 4.0,
-            "expansion at the bottom followed stick-bottom, no anchor yank: off {off1}, guard {guard1}"
+            (max1 - off1).abs() < 4.0,
+            "expansion at the bottom followed stick-bottom, no anchor yank: off {off1}, max {max1}"
         );
         let vp = keyed_rect(&r, key).expect("viewport");
         let last = keyed_rect(&r, "msg/a-a59").expect("latest reply");
@@ -25350,11 +24848,10 @@ mod tests {
         let key_b = "messages/demo-chat-1";
         assert!(has_key(&r, key_a), "scroller keyed for demo-launch");
         assert!(!has_key(&r, "messages"), "no shared scroller key");
-        let (off_a, _) = scroll_y(&r, key_a);
-        let land_a = guard_landing(&r, key_a);
+        let (off_a, max_a) = scroll_y(&r, key_a);
         assert!(
-            (off_a - land_a).abs() < 4.0,
-            "fresh load lands at the guard bottom: off {off_a}, landing {land_a}"
+            (max_a - off_a).abs() < 4.0,
+            "fresh load lands at the bottom: off {off_a}, max {max_a}"
         );
         // Same session, more frames: key and offset are stable (no reset).
         scroll_frames(&mut r);
@@ -25366,28 +24863,27 @@ mod tests {
         );
 
         // Scroll up to mid-transcript: stick detaches, offset drops well
-        // below the guard landing.
+        // below the bottom.
         let (cx, cy) = r.find(key_a).expect("scroller centre");
         r.wheel(cx, cy, 400.0);
         scroll_frames(&mut r);
         let (mid_a, _) = scroll_y(&r, key_a);
         assert!(
-            mid_a < land_a - 100.0,
-            "wheel up detached mid-transcript: mid {mid_a}, landing {land_a}"
+            mid_a < max_a - 100.0,
+            "wheel up detached mid-transcript: mid {mid_a}, max {max_a}"
         );
         assert_eq!(r.scroll_pinned(key_a), Some(false));
 
         // Switch to B: its scroller is a fresh mount pinned at B's latest
-        // message (guard landing), not A's mid offset.
+        // message (bottom), not A's mid offset.
         r.update(|s, _| open_session_by_id(s, "demo-chat-1"));
         scroll_frames(&mut r);
         assert!(has_key(&r, key_b), "scroller rekeyed for demo-chat-1");
         assert!(!has_key(&r, key_a));
-        let (off_b, _) = scroll_y(&r, key_b);
-        let land_b = guard_landing(&r, key_b);
+        let (off_b, max_b) = scroll_y(&r, key_b);
         assert!(
-            (off_b - land_b).abs() < 4.0,
-            "B lands at its guard bottom: off {off_b}, landing {land_b}"
+            (max_b - off_b).abs() < 4.0,
+            "B lands at its bottom: off {off_b}, max {max_b}"
         );
         // B's last assistant row is visible inside B's viewport.
         let vp_b = keyed_rect(&r, key_b).expect("B viewport");
@@ -25402,11 +24898,10 @@ mod tests {
         r.update(|s, _| open_session_by_id(s, "demo-launch"));
         scroll_frames(&mut r);
         assert!(has_key(&r, key_a), "scroller rekeyed back for demo-launch");
-        let (off_a3, _) = scroll_y(&r, key_a);
-        let land_a3 = guard_landing(&r, key_a);
+        let (off_a3, max_a3) = scroll_y(&r, key_a);
         assert!(
-            (off_a3 - land_a3).abs() < 4.0,
-            "returning to A repins at its guard bottom: off {off_a3}, landing {land_a3}"
+            (max_a3 - off_a3).abs() < 4.0,
+            "returning to A repins at its bottom: off {off_a3}, max {max_a3}"
         );
         assert!(
             (off_a3 - mid_a).abs() > 100.0,
@@ -25421,7 +24916,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_first_send_mounts_session_scroller_and_anchors_new_row() {
+    fn draft_first_send_mounts_session_scroller_with_new_row() {
         let mut r = rt();
         r.update(|s, _| new_chat(s));
         scroll_frames(&mut r);
@@ -25433,11 +24928,10 @@ mod tests {
             send_current(s, tx);
         });
         scroll_frames(&mut r);
-        assert!(matches!(r.state.sel, Sel::Session(ref id) if id == "demo-chat-101"));
-        assert!(
-            r.state.send_anchor.is_none(),
-            "anchor resolved on the new row"
-        );
+        assert!(matches!(
+            &r.state.sel,
+            Sel::Session(id) if id.as_str() == "demo-chat-101"
+        ));
         assert!(
             has_key(&r, "messages/demo-chat-101"),
             "first send remounts as the new session's scroller"
@@ -25446,230 +24940,67 @@ mod tests {
             !has_key(&r, "messages"),
             "draft column replaced by the scroller"
         );
+        let (off, max) = scroll_y(&r, "messages/demo-chat-101");
+        assert!(
+            off < 4.0 && max < 4.0,
+            "single-message transcript fits at rest: off {off}, max {max}"
+        );
         let vp = keyed_rect(&r, "messages/demo-chat-101").expect("viewport");
         let urow = keyed_rect(&r, "urow/msg/demo-101").expect("new user row");
         assert!(
-            urow[1] >= vp[1] - 1.0 && urow[1] <= vp[1] + SEND_ANCHOR_GAP + 8.0,
-            "new user row anchored at the transcript top: row {urow:?}, viewport {vp:?}"
+            urow[1] >= vp[1] - 1.0 && urow[1] + urow[3] <= vp[1] + vp[3] + 1.0,
+            "new user row visible in viewport: row {urow:?}, viewport {vp:?}"
         );
     }
 
     #[test]
-    fn send_anchor_releases_the_per_session_scroller_stick() {
-        let mut r = rt();
-        r.update(|s, _| {
-            if let Some(ses) = s.session_mut("demo-launch") {
-                ses.items = long_transcript("a", 24);
-                ses.approvals.clear();
-                ses.secrets.clear();
-                ses.status = "idle".into();
-                ses.streaming_turn = None;
-            }
-            s.sel = Sel::Session("demo-launch".into());
-        });
-        scroll_frames(&mut r);
-        let key_a = "messages/demo-launch";
-        assert!(has_key(&r, key_a));
-
-        r.update(|s, tx| {
-            s.draft = TextEdit::new("brand new question");
-            send_current(s, tx);
-        });
-        scroll_frames(&mut r);
-        assert!(r.state.send_anchor.is_none(), "demo anchor resolved");
-        assert_eq!(
-            r.scroll_pinned(key_a),
-            Some(false),
-            "anchor released this session's scroller stick"
-        );
-        let vp = keyed_rect(&r, key_a).expect("viewport");
-        let urow = keyed_rect(&r, "urow/msg/demo-101").expect("new user row");
-        assert!(
-            (urow[1] - (vp[1] + SEND_ANCHOR_GAP)).abs() < 6.0,
-            "new user row at viewport top + gap: row {urow:?}, viewport {vp:?}"
-        );
-        let (anchored, _) = scroll_y(&r, key_a);
-
-        // Streaming growth below must not pull the anchored reader along:
-        // the stick release targeted this session's scroller key.
-        r.update(|s, _| {
-            if let Some(ses) = s.session_mut("demo-launch") {
-                for i in 0..6 {
-                    ses.items.push(Item::Assistant {
-                        scan: AssistantScan::default(),
-                        key: format!("msg/g{i}"),
-                        turn: format!("g{i}"),
-                        text: "streaming reply growth that extends the transcript \
-                               well past the anchored row so a following \
-                               stick-bottom would visibly move the viewport"
-                            .into(),
-                        worked_s: None,
-                    });
-                }
-            }
-        });
-        scroll_frames(&mut r);
-        let (after, _) = scroll_y(&r, key_a);
-        assert!(
-            (after - anchored).abs() < 2.0,
-            "growth did not drag the anchored viewport: {anchored} -> {after}"
-        );
-    }
-
-    #[test]
-    fn tail_gap_handler_deflates_only_on_downward_crossing_without_anchor() {
-        let mut s = demo_state();
-        // First report (far): records prev, deflates nothing, no rebuild.
-        assert!(!on_messages_tail_gap(&mut s, true));
-        assert_eq!(s.tail_far_prev, Some(true));
-        assert!(!s.spacer_deflated);
-        // Downward crossing true→false: deflates, reports the change.
-        assert!(on_messages_tail_gap(&mut s, false));
-        assert!(s.spacer_deflated);
-        assert_eq!(s.tail_far_prev, Some(false));
-        // Crossing again while already deflated: no view change reported.
-        assert!(!on_messages_tail_gap(&mut s, true));
-        assert!(!on_messages_tail_gap(&mut s, false));
-        assert!(s.spacer_deflated);
-        // Re-inflated (send arm) but anchor pending: crossing must not
-        // deflate; prev still records so a later crossing can.
-        s.spacer_deflated = false;
-        s.send_anchor = Some((None, Some("demo-launch".to_string()), s.clock_t));
-        assert!(!on_messages_tail_gap(&mut s, true));
-        assert!(!on_messages_tail_gap(&mut s, false));
-        assert!(!s.spacer_deflated, "anchor pending blocks deflation");
-        s.send_anchor = None;
-        assert!(!on_messages_tail_gap(&mut s, true));
-        assert!(on_messages_tail_gap(&mut s, false));
-        assert!(s.spacer_deflated, "crossing after anchor consumed deflates");
-        // At-bottom backstop: no tail report yet (pinned-load transient)
-        // must not deflate; a not-far tail report first, then reaching
-        // the inflated max, deflates; a pending anchor blocks it.
-        let mut s = demo_state();
-        assert!(!on_messages_at_bottom(&mut s, true));
-        assert!(!s.spacer_deflated, "load transient (prev None) ignored");
-        assert!(!on_messages_tail_gap(&mut s, false));
-        assert!(on_messages_at_bottom(&mut s, true));
-        assert!(
-            s.spacer_deflated,
-            "at inflated max with not-far tail deflates"
-        );
-        let mut s = demo_state();
-        s.send_anchor = Some((None, None, s.clock_t));
-        assert!(!on_messages_tail_gap(&mut s, false));
-        assert!(!on_messages_at_bottom(&mut s, true));
-        assert!(!s.spacer_deflated, "anchor pending blocks the backstop too");
-        assert!(!on_messages_at_bottom(&mut s, false));
-        // Programmatic motion (anchor glide) suppresses both triggers;
-        // manual motion records the crossing and deflates on the next.
-        let mut s = demo_state();
-        s.scroll_pos.lock().unwrap().source = rune::ScrollSource::Programmatic;
-        assert!(!on_messages_tail_gap(&mut s, true));
-        assert!(!on_messages_tail_gap(&mut s, false));
-        assert!(!s.spacer_deflated, "glide crossing recorded, not deflated");
-        assert!(!on_messages_at_bottom(&mut s, true));
-        assert!(!s.spacer_deflated, "backstop also suppressed mid-glide");
-        s.scroll_pos.lock().unwrap().source = rune::ScrollSource::Direct;
-        assert!(!on_messages_tail_gap(&mut s, true));
-        assert!(on_messages_tail_gap(&mut s, false));
-        assert!(s.spacer_deflated, "manual crossing deflates");
-    }
-
-    #[test]
-    fn wheel_down_past_last_message_deflates_spacer_and_caps_at_content_bottom() {
+    fn wheel_down_past_last_message_stays_at_content_bottom() {
         let mut r = rt();
         load_long_a(&mut r);
         let key = "messages/demo-launch";
-        let guard = guard_landing(&r, key);
+        settle_frames(&mut r, 30);
         let (off0, max0) = scroll_y(&r, key);
         assert!(
-            (off0 - guard).abs() < 4.0,
-            "pinned load at guard landing: off {off0}, guard {guard}, max {max0}"
-        );
-        assert!(
-            spacer_h(&r) > 100.0,
-            "spacer inflated on load: h {}",
-            spacer_h(&r)
-        );
-        assert_eq!(
-            r.state.tail_far_prev,
-            Some(true),
-            "pinned inflated landing reports far (end−offset = spacer + 16 > margin)"
+            (max0 - off0).abs() < 4.0,
+            "pinned load at content bottom: off {off0}, max {max0}"
         );
 
-        wheel_down_until_deflated(&mut r, key);
-        assert!(
-            r.state.spacer_deflated,
-            "wheel down past the last message deflated the spacer"
-        );
-        settle_frames(&mut r, 120);
-        assert!(
-            has_key(&r, BOTTOM_SPACER_KEY),
-            "spacer element stays mounted while deflated"
-        );
-        assert!(
-            spacer_h(&r) < 1.0,
-            "deflated spacer height 0: h {}",
-            spacer_h(&r)
-        );
-        let (off1, max1) = scroll_y(&r, key);
-        // Deflated max = inflated max − spacer height = guard + 16 pt
-        // bottom padding, and the offset sits at that max: the content
-        // bottom, never a blank viewport into the spacer.
-        assert!(
-            (max1 - off1).abs() < 4.0,
-            "deflated offset at max: off {off1}, max {max1} (inflated max {max0})"
-        );
-        assert!(
-            off1 >= guard - 4.0 && off1 <= guard + 24.0,
-            "deflated stop at guard landing (+16 padding): off {off1}, guard {guard}"
-        );
-
-        // Further wheel-downs cannot move past the content bottom.
         wheel_settled(&mut r, key, -800.0, 6);
-        let (off2, max2) = scroll_y(&r, key);
+        settle_frames(&mut r, 30);
+        let (off1, max1) = scroll_y(&r, key);
         assert!(
-            (off2 - off1).abs() < 2.0 && (max2 - max1).abs() < 2.0,
-            "extra wheel-downs stay capped: off {off1}->{off2}, max {max1}->{max2}"
+            (off1 - off0).abs() < 2.0 && (max1 - max0).abs() < 2.0,
+            "extra wheel-downs stay capped at content bottom: off {off0}->{off1}, max {max0}->{max1}"
         );
-        // The latest message is still on screen (no blank viewport).
         let vp = keyed_rect(&r, key).expect("viewport");
         let last = keyed_rect(&r, "msg/a-a23").expect("last reply");
         assert!(
             last[1] >= vp[1] - 1.0 && last[1] + last[3] <= vp[1] + vp[3] + 1.0,
-            "last reply inside viewport: last {last:?}, viewport {vp:?}"
+            "last reply inside viewport (no blank tail): last {last:?}, viewport {vp:?}"
         );
     }
 
     #[test]
-    fn scroll_up_mid_then_wheel_down_stops_at_content_bottom_not_blank() {
+    fn scroll_up_mid_then_wheel_down_returns_to_content_bottom() {
         let mut r = rt();
         load_long_a(&mut r);
         let key = "messages/demo-launch";
-        let guard = guard_landing(&r, key);
+        settle_frames(&mut r, 30);
+        let (_, max) = scroll_y(&r, key);
 
         wheel_settled(&mut r, key, 400.0, 2);
         let (mid, _) = scroll_y(&r, key);
         assert!(
-            mid < guard - 100.0,
-            "scrolled up mid-transcript: mid {mid}, guard {guard}"
+            mid < max - 100.0,
+            "scrolled up mid-transcript: mid {mid}, max {max}"
         );
-        assert!(!r.state.spacer_deflated, "still inflated mid-transcript");
-        assert_eq!(r.state.tail_far_prev, Some(true));
 
-        wheel_down_until_deflated(&mut r, key);
         wheel_settled(&mut r, key, -800.0, 4);
-        settle_frames(&mut r, 120);
+        settle_frames(&mut r, 30);
         let (off, max) = scroll_y(&r, key);
-        assert!(r.state.spacer_deflated, "deflated after crossing down");
         assert!(
-            spacer_h(&r) < 1.0,
-            "spacer height 0 at bottom: h {}",
-            spacer_h(&r)
-        );
-        assert!(
-            (max - off).abs() < 4.0 && off >= guard - 4.0 && off <= guard + 24.0,
-            "stopped at content bottom: off {off}, max {max}, guard {guard}"
+            (max - off).abs() < 4.0,
+            "stopped at content bottom: off {off}, max {max}"
         );
         let vp = keyed_rect(&r, key).expect("viewport");
         let last = keyed_rect(&r, "msg/a-a23").expect("last reply");
@@ -25680,104 +25011,11 @@ mod tests {
     }
 
     #[test]
-    fn send_from_deflated_state_reinflates_anchors_and_deflates_again() {
+    fn pinned_bottom_follows_item_growth() {
         let mut r = rt();
         load_long_a(&mut r);
         let key = "messages/demo-launch";
-        wheel_down_until_deflated(&mut r, key);
-        assert!(r.state.spacer_deflated, "deflated before send");
-
-        r.update(|s, tx| {
-            s.draft = TextEdit::new("brand new question");
-            send_current(s, tx);
-        });
-        scroll_frames(&mut r);
-        assert!(r.state.send_anchor.is_none(), "demo anchor resolved");
-        assert!(
-            !r.state.spacer_deflated,
-            "send arm re-inflated the spacer (consuming the anchor did not deflate)"
-        );
-        assert!(
-            spacer_h(&r) > 100.0,
-            "spacer inflated again after send: h {}",
-            spacer_h(&r)
-        );
-        let vp = keyed_rect(&r, key).expect("viewport");
-        let urow = keyed_rect(&r, "urow/msg/demo-101").expect("new user row");
-        assert!(
-            (urow[1] - (vp[1] + SEND_ANCHOR_GAP)).abs() < 6.0,
-            "anchor landed new row at top + gap: row {urow:?}, viewport {vp:?}"
-        );
-
-        // Scrolling to the (new) bottom deflates again. Settle first so
-        // the spacer's reinflation spring (and any reply growth) lands
-        // before capturing the guard offset.
-        settle_frames(&mut r, 120);
-        let guard = guard_landing(&r, key);
-        wheel_down_until_deflated(&mut r, key);
-        wheel_settled(&mut r, key, -800.0, 4);
-        settle_frames(&mut r, 120);
-        let (off, max) = scroll_y(&r, key);
-        assert!(r.state.spacer_deflated, "deflated again at the new bottom");
-        assert!(
-            (max - off).abs() < 4.0 && off >= guard - 4.0 && off <= guard + 24.0,
-            "new bottom cap: off {off}, max {max}, guard {guard}"
-        );
-    }
-
-    #[test]
-    fn session_switch_from_deflated_state_lands_at_latest_message() {
-        let mut r = rt();
-        r.update(|s, _| {
-            for (id, prefix) in [("demo-launch", "a"), ("demo-chat-1", "b")] {
-                if let Some(ses) = s.session_mut(id) {
-                    ses.items = long_transcript(prefix, 24);
-                    ses.approvals.clear();
-                    ses.secrets.clear();
-                    ses.status = "idle".into();
-                    ses.streaming_turn = None;
-                }
-            }
-            s.sel = Sel::Session("demo-launch".into());
-        });
-        scroll_frames(&mut r);
-        let key_a = "messages/demo-launch";
-        let key_b = "messages/demo-chat-1";
-        wheel_down_until_deflated(&mut r, key_a);
-        assert!(r.state.spacer_deflated, "A deflated before switch");
-
-        r.update(|s, _| open_session_by_id(s, "demo-chat-1"));
-        scroll_frames(&mut r);
-        let (off_b, _) = scroll_y(&r, key_b);
-        let land_b = guard_landing(&r, key_b);
-        assert!(
-            !r.state.spacer_deflated,
-            "session change re-inflated the spacer"
-        );
-        assert!(
-            spacer_h(&r) > 100.0,
-            "B spacer inflated: h {}",
-            spacer_h(&r)
-        );
-        assert!(
-            (off_b - land_b).abs() < 4.0,
-            "B lands at its latest message: off {off_b}, landing {land_b}"
-        );
-        let vp_b = keyed_rect(&r, key_b).expect("B viewport");
-        let last_b = keyed_rect(&r, "msg/b-a23").expect("B last reply");
-        assert!(
-            last_b[1] >= vp_b[1] - 1.0 && last_b[1] + last_b[3] <= vp_b[1] + vp_b[3] + 1.0,
-            "B last reply inside viewport: last {last_b:?}, viewport {vp_b:?}"
-        );
-    }
-
-    #[test]
-    fn deflated_bottom_follows_streaming_growth() {
-        let mut r = rt();
-        load_long_a(&mut r);
-        let key = "messages/demo-launch";
-        wheel_down_until_deflated(&mut r, key);
-        assert!(r.state.spacer_deflated, "deflated at bottom");
+        settle_frames(&mut r, 30);
         let (off0, max0) = scroll_y(&r, key);
 
         r.update(|s, _| {
@@ -25802,7 +25040,7 @@ mod tests {
         let (off1, max1) = scroll_y(&r, key);
         assert!(
             off1 > off0 + 50.0,
-            "growth followed at deflated bottom: off {off0}->{off1}, max {max0}->{max1}"
+            "growth followed at the bottom: off {off0}->{off1}, max {max0}->{max1}"
         );
         assert!(
             (max1 - off1).abs() < 4.0,
@@ -25837,8 +25075,7 @@ mod tests {
         assert!(
             off1 <= max0 + 1.0 && max1 <= max0 + 1.0,
             "wheel down never exceeds the short transcript's range: \
-             off {off0}->{off1}, max {max0}->{max1}, deflated {}",
-            r.state.spacer_deflated
+             off {off0}->{off1}, max {max0}->{max1}"
         );
         let vp = keyed_rect(&r, key).expect("viewport");
         let only = keyed_rect(&r, "urow/msg/only").expect("only row");
@@ -25872,13 +25109,7 @@ mod tests {
         load_long_a(&mut r);
         let key = "messages/demo-launch";
         settle_frames(&mut r, 30);
-        // Pinned at the guard landing: hidden, even though the
-        // tail-gap report there is `far` (spacer + 16 > margin).
-        assert_eq!(
-            r.state.tail_far_prev,
-            Some(true),
-            "pinned landing reports far (the guard-landing offset term hides the button)"
-        );
+        // Pinned at the bottom: hidden.
         let (opacity, scale) = jump_btn_paint(&r);
         assert!(
             opacity.abs() < 0.005 && (scale - 0.8).abs() < 0.005,
@@ -25897,9 +25128,8 @@ mod tests {
 
         // Scroll up: the button fades/scales in on SNAP.
         wheel_settled(&mut r, key, 400.0, 2);
-        let (mid, _) = scroll_y(&r, key);
-        let guard = guard_landing(&r, key);
-        assert!(mid < guard - 100.0, "scrolled up: mid {mid}, guard {guard}");
+        let (mid, max) = scroll_y(&r, key);
+        assert!(mid < max - 100.0, "scrolled up: mid {mid}, max {max}");
         settle_frames(&mut r, 90);
         let (opacity, scale) = jump_btn_paint(&r);
         assert!(
@@ -25907,8 +25137,8 @@ mod tests {
             "button visible after wheel up: opacity {opacity}, scale {scale}"
         );
 
-        // Press it: poll consumes the pending flag, deflates first,
-        // then glides to the (deflated) bottom.
+        // Press it: poll consumes the pending flag, then glides to the
+        // bottom.
         let (x, y) = jump_btn_centre(&r);
         r.pointer_down(x, y);
         r.pointer_up(x, y);
@@ -25916,10 +25146,6 @@ mod tests {
         assert!(
             !r.state.jump_latest_pending,
             "poll consumed the jump press on the next frame"
-        );
-        assert!(
-            r.state.spacer_deflated,
-            "jump deflated the spacer before the glide"
         );
         // Bounded settle for the glide spring.
         let mut settled = false;
@@ -25931,13 +25157,12 @@ mod tests {
                 break;
             }
         }
-        assert!(settled, "glide landed at the deflated max");
+        assert!(settled, "glide landed at scroll max");
         let (off, max) = scroll_y(&r, key);
         assert!(
             (max - off).abs() < 4.0,
-            "jump landed at scroll max (deflated guard): off {off}, max {max}"
+            "jump landed at scroll max: off {off}, max {max}"
         );
-        assert!(spacer_h(&r) < 1.0, "spacer deflated after jump");
         // The pinned flag itself may flip a few frames after the
         // glide's last pixels land; the growth-follow assert below is
         // the functional proof either way.
