@@ -228,7 +228,9 @@ jobs:
             echo "**Windows** (PowerShell): \`irm https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.ps1 | iex\`"
             echo
             echo "Add the desktop app with \`WOT_DESKTOP=1\` before the command (or just download \`wot-desktop-$TAG-<target>\`:"
-            echo "it installs \`wot\` + \`wotd\` itself the first time it opens). Pin this release with \`WOT_VERSION=$VERSION\`."
+            echo "it installs \`wot\` + \`wotd\` itself the first time it opens). On Linux the desktop app is also a"
+            echo "self-contained AppImage: \`wot-desktop-$TAG-<target>.AppImage\` (\`chmod +x\` and run; glibc ≥ 2.35,"
+            echo "X11/Wayland and Vulkan from the distro). Pin this release with \`WOT_VERSION=$VERSION\`."
             echo "Manual: download the archive for your platform, check it against \`SHA256SUMS\`, put the binaries on your \`PATH\`."
             echo "macOS binaries are not notarized (the installer clears the quarantine flag; by hand:"
             echo "\`xattr -d com.apple.quarantine wot wotd\`). Windows binaries are unsigned (SmartScreen may warn)."
@@ -255,13 +257,15 @@ jobs:
         include:
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-apple-darwin, os: macos-latest }
-          # Built on 22.04 so the binary runs on glibc >= 2.35.
+          # Built on Ubuntu 22.04 (glibc 2.35: Debian 12+, Ubuntu 22.04+, Fedora 36+, Arch) so the
+          # desktop binaries and AppImages run across distros.
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
     env:
       TARGET: ${{ matrix.target }}
       TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@v7
@@ -269,8 +273,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev \
-            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libfontconfig1-dev libvulkan-dev
+          sudo apt-get install -y -qq --no-install-recommends pkg-config patchelf file libxkbcommon-dev \
+            libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libfontconfig1-dev libvulkan-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -293,6 +297,10 @@ jobs:
           else
             tar -C dist -czf "dist/$name.tar.gz" "$name"
           fi
+          if [[ "$TARGET" == *linux* ]]; then
+            apps/desktop/scripts/build-appimage.sh \
+              "apps/desktop/target/$TARGET/release/$exe" "dist/$name.AppImage" "$VERSION"
+          fi
           ls -l dist
       - uses: actions/upload-artifact@v7
         with:
@@ -300,6 +308,7 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.AppImage
           if-no-files-found: error
           retention-days: 7
 
@@ -325,10 +334,10 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(desktop/*.tar.gz desktop/*.zip)
+          files=(desktop/*.tar.gz desktop/*.zip desktop/*.AppImage)
           [[ ${#files[@]} -gt 0 ]] || { echo "::warning::no desktop builds succeeded"; exit 0; }
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS
-          (cd desktop && sha256sum -- *.tar.gz *.zip 2>/dev/null) >> SHA256SUMS
+          (cd desktop && sha256sum -- *.tar.gz *.zip *.AppImage) >> SHA256SUMS
           gh release upload "$TAG" "${files[@]}" SHA256SUMS --clobber -R "$GITHUB_REPOSITORY"
 
   # Best effort: the setup wizard wraps the Windows builds attached above.

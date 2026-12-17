@@ -2524,8 +2524,10 @@ fn memory_skeleton_rows() -> El {
             .key(key.to_string())
             .h(height)
             .radius(height / 2.0)
-            .fill(c(SURFACE2))
-            .looping(LoopSpec::opacity(1.6, phase, 0.55, 1.0).fps(30.0));
+            .fill(c(SURFACE2));
+        if crate::ambient_animations() {
+            b = b.looping(LoopSpec::opacity(1.6, phase, 0.55, 1.0).fps(30.0));
+        }
         b = match width {
             Some(w) => b.w(w),
             None => b.w_full(),
@@ -2607,11 +2609,11 @@ fn memory_empty_state(s: &State, bot_name: &str) -> El {
             .fill(c(SURFACE2))
             .border(1.0, c(BORDER2)),
     };
-    let face_float = el()
-        .key("memory-empty-face-float")
-        .size(56.0, 56.0)
-        .sequence(Sequence::new(&MEM_FLOAT_BEATS).repeating())
-        .child(face);
+    let mut face_float = el().key("memory-empty-face-float").size(56.0, 56.0);
+    if crate::ambient_animations() {
+        face_float = face_float.sequence(Sequence::new(&MEM_FLOAT_BEATS).repeating());
+    }
+    let face_float = face_float.child(face);
     col()
         .key("memory-empty")
         .w_full()

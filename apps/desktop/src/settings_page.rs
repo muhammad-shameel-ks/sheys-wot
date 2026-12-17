@@ -1610,10 +1610,17 @@ fn cli_model_menu(
                 .autofocus()
                 .on_edit(|st: &mut State| &mut st.settings.cli_model_query),
         );
+    let list_h = if shown.is_empty() {
+        36.0
+    } else {
+        (shown.len() as f32 * 38.0 - 2.0).min(DROPDOWN_MENU_LIST_MAX_H)
+    };
     let mut list = col()
         .key(format!("{key}/list"))
         .w_full()
         .gap(2.0)
+        .min_h(0.0)
+        .h(list_h)
         .max_h(DROPDOWN_MENU_LIST_MAX_H)
         .scroll(ScrollSpec {
             stick_bottom: false,
@@ -2493,10 +2500,13 @@ fn dropdown_menu(
     pick: fn(&mut State, &str),
     close_key: &str,
 ) -> El {
+    let list_h = (options.len() as f32 * 34.0 - 2.0).clamp(0.0, DROPDOWN_MENU_LIST_MAX_H);
     let mut list = col()
         .key(format!("{key}/list"))
         .w_full()
         .gap(2.0)
+        .min_h(0.0)
+        .h(list_h)
         .max_h(DROPDOWN_MENU_LIST_MAX_H)
         .scroll(ScrollSpec {
             stick_bottom: false,
@@ -3923,7 +3933,7 @@ fn save_pill(s: &State, dirty: bool) -> El {
     let mut label_el = text(label.to_string())
         .font(body(13.5, 600.0))
         .color(c(label_colour));
-    if state == "saving" {
+    if state == "saving" && crate::ambient_animations() {
         label_el = label_el.looping(LoopSpec::opacity(1.2, 0.0, 0.35, 1.0).fps(30.0));
     }
     btn.child(label_el)

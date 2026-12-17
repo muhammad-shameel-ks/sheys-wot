@@ -12,6 +12,9 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Added
 
+- Linux AppImages of the desktop app (`wot-desktop-v<version>-<target>.AppImage`, x86_64 and aarch64)
+  are built in CI and attached to releases: self-contained (bundles the app's shared libraries) so
+  one file runs on Arch, Fedora, Debian 12+ and other glibc ≥ 2.35 distros.
 - Windows setup wizard `wot-setup-<version>-x86_64.exe` (per-user install, PATH, Start Menu entry,
   uninstaller; installs Git for Windows via winget if bash is missing).
 - Desktop **Updates** page with an in-app updater: checks GitHub releases, shows the release
@@ -22,6 +25,9 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Changed
 
+- Desktop app: leaner Rune build (unused media/image/spell/WebGPU features dropped, thin LTO and
+  stripped release), idle caches trimmed on rest, and unsteered motion capped at 30 fps focused /
+  1 Hz unfocused with decorative loops paused in the background so idle memory and CPU drop.
 - Desktop Settings is the single overlay hub: Memory, Skills, MCP Servers, Jobs & Runs, Secrets and
   Updates open inside its rail (Updates is no longer full-screen) with a back arrow to the prior
   settings section and a close X; the sidebar gear toggles Settings closed. The modal expands to

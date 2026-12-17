@@ -189,8 +189,9 @@ Durable events (arrive as `SessionEvent`s, and as `SessionSnapshot.notices` for 
   runs have no parent and stay Jobs-page-only. Display-only.
 
 `apps/desktop` mirrors `apps/web/index.html`'s fold step for step; wire shapes are read as JSON
-values so protocol additions are tolerated. Rune pin: update `rune` plus all nine
-`[patch.crates-io]` entries to the same `dev` rev (see `apps/desktop/README.md`).
+values so protocol additions are tolerated. Rune pin: update `rune` to the same `dev` rev and
+mirror Rune's `[patch.crates-io]` list (none at the current rev; see
+`apps/desktop/README.md`).
 
 ## Commands
 
