@@ -10,6 +10,12 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ## [Unreleased]
 
+### Fixed
+
+- Desktop: giant white provider logos (e.g. the DeepSeek whale), smeared blobs over the wot list and
+  Settings content spilling out of its modal. The lean Rune build had dropped the `uber-shaders` and
+  `layer-effects` features, which pushed the renderer onto its simplified flat core.
+
 ## [0.1.0-beta.3] - 2026-12-17
 
 ### Added

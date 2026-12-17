@@ -14,6 +14,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "5def4f51c184f010bc150
     "devtools",
     "embedded-sans",
     "full-runtime",
+    "layer-effects",
     "macos-standard-menus",
     "metal-backend",
     "partial-damage",
@@ -21,6 +22,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "5def4f51c184f010bc150
     "retained-paint",
     "text-edit",
     "text-full",
+    "uber-shaders",
     "virtual-list",
     "x11",
 ] }
