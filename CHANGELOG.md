@@ -15,6 +15,11 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 - Windows setup wizard `wot-setup-<version>-x86_64.exe` (per-user install, PATH, Start Menu entry,
   uninstaller; installs Git for Windows via winget if bash is missing).
 
+### Changed
+
+- Desktop chat: the transcript sits in a centred 720 pt column matching the composer, and sending a
+  message keeps the view pinned at the bottom instead of scrolling the new message to the top.
+
 ## [0.1.0-beta.2] - 2026-12-16
 
 ### Added
