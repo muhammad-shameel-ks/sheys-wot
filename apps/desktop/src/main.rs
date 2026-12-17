@@ -47,6 +47,8 @@ mod onboarding;
 mod secrets_page;
 mod settings_page;
 mod tool_detail;
+mod updates;
+mod updates_page;
 mod wot_admin;
 mod wots_page;
 
@@ -692,6 +694,7 @@ enum Page {
     Mcp,
     Jobs,
     Secrets,
+    Updates,
 }
 
 /// Left-rail destination inside the `/model` (and `/models`) 3-pane picker.
@@ -787,6 +790,7 @@ impl Page {
             Page::Mcp => "MCP Servers",
             Page::Jobs => "Jobs & Runs",
             Page::Secrets => "Secrets",
+            Page::Updates => "Updates",
         }
     }
 }
@@ -1070,6 +1074,7 @@ struct State {
     wot_admin: wot_admin::WotAdminState,
     face_editor: face_editor::FaceEditorState,
     onboarding: onboarding::OnboardState,
+    updates: updates_page::UpdatesState,
 }
 
 impl State {
@@ -3971,6 +3976,7 @@ fn demo_state() -> State {
         wot_admin: wot_admin::WotAdminState::default(),
         face_editor: face_editor::FaceEditorState::default(),
         onboarding: onboarding::OnboardState::default(),
+        updates: updates_page::UpdatesState::default(),
     };
     // Perf-UI1: seed the per-item scans + fold indexes for the demo
     // transcript so its first rebuild doesn't fall back to full scans.
@@ -4336,6 +4342,11 @@ fn setup(s: &mut State, waker: Waker) {
         return;
     }
     load_model_favorites(s);
+    updates_page::load_persisted(s);
+    s.updates.waker = Some(waker.clone());
+    if std::env::var_os("WOT_NO_UPDATE_CHECK").is_none() {
+        updates::spawn_background_checks(s.inbox.clone(), waker.clone());
+    }
     settings_page::reload_saved_defaults(s);
     let inbox = s.inbox.clone();
     let writer = s.writer.clone();
@@ -5463,6 +5474,7 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
 fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
     let t = get_str(msg, "type");
     match t.as_str() {
+        "_update" => updates_page::handle_update(s, msg),
         "_daemon" => {
             match get_str(msg, "state").as_str() {
                 "connected" => {
@@ -5974,6 +5986,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             Page::Mcp => mcp_page::on_open(s),
             Page::Jobs => jobs_page::on_open(s),
             Page::Secrets => secrets_page::on_open(s),
+            Page::Updates => updates_page::on_open(s),
             // Bot switch on Chat: the docked rail is scoped to the current
             // wot, so refetch its jobs/runs for the new wot (Jobs page gets
             // the same via `on_open` above).
@@ -6001,6 +6014,17 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // rekeys the virtual row list in place and flags this frame.
     if refresh_chat_order(s) {
         changed = true;
+    }
+    // An installed update replaced this binary on disk: relaunch (Unix,
+    // where the running image can be swapped in place) or quit so the
+    // detached Windows helper can swap it and reopen the app + daemon.
+    #[cfg(not(test))]
+    if s.updates.relaunch_pending {
+        s.updates.relaunch_pending = false;
+        #[cfg(target_os = "windows")]
+        tx.quit();
+        #[cfg(not(target_os = "windows"))]
+        tx.relaunch();
     }
     if changed || had_drained {
         // Daemon commits are unprompted: entrances would land instantly without
@@ -8084,6 +8108,7 @@ enum NavIcon {
     Mcp,
     Jobs,
     Secrets,
+    Updates,
     Persona,
     Search,
     Plus,
@@ -8101,6 +8126,7 @@ impl NavIcon {
             Self::Mcp => icons::Icon::Plug,
             Self::Jobs => icons::Icon::Clock,
             Self::Secrets => icons::Icon::KeyRound,
+            Self::Updates => icons::Icon::ArrowUp,
             Self::Persona => icons::Icon::UserRound,
             Self::Search => icons::Icon::Search,
             Self::Plus => icons::Icon::Plus,
@@ -9966,12 +9992,13 @@ where
 /// the menu and acts: pages navigate, Persona opens the existing
 /// wot-admin modal flow.
 fn overflow_menu(persona_bot: &str) -> El {
-    let items: [(&str, NavIcon, Option<Page>); 8] = [
+    let items: [(&str, NavIcon, Option<Page>); 9] = [
         ("Memory", NavIcon::Memory, Some(Page::Memory)),
         ("Skills", NavIcon::Skills, Some(Page::Skills)),
         ("MCP", NavIcon::Mcp, Some(Page::Mcp)),
         ("Jobs", NavIcon::Jobs, Some(Page::Jobs)),
         ("Secrets", NavIcon::Secrets, Some(Page::Secrets)),
+        ("Updates", NavIcon::Updates, Some(Page::Updates)),
         ("Persona", NavIcon::Persona, None),
         ("Face", NavIcon::Persona, None),
         ("Settings", NavIcon::Gear, None),
@@ -10394,8 +10421,54 @@ const USAGE_PANEL_KEY: &str = "usage-panel-open";
 
 /// Path to per-desktop UI state (`desktop.json`), kept next to `settings.json`
 /// outside any wot workspace.
-fn desktop_config_path() -> std::path::PathBuf {
+pub(crate) fn desktop_config_path() -> std::path::PathBuf {
     settings_page::config_dir().join("desktop.json")
+}
+
+fn read_desktop_map(path: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_desktop_map(
+    path: &std::path::Path,
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(&serde_json::Value::Object(map.clone()))
+        .unwrap_or_else(|_| "{}".to_string());
+    std::fs::write(path, json)
+}
+
+/// Read one string field from `desktop.json` (missing/broken file -> None).
+pub(crate) fn load_desktop_string_at(path: &std::path::Path, key: &str) -> Option<String> {
+    read_desktop_map(path)
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// Set (or remove, with `None`) one string field in `desktop.json`, keeping
+/// every other key.
+pub(crate) fn save_desktop_string_at(
+    path: &std::path::Path,
+    key: &str,
+    value: Option<&str>,
+) -> std::io::Result<()> {
+    let mut map = read_desktop_map(path);
+    match value {
+        Some(v) => {
+            map.insert(key.to_string(), serde_json::Value::String(v.to_string()));
+        }
+        None => {
+            map.remove(key);
+        }
+    }
+    write_desktop_map(path, &map)
 }
 
 fn parse_favorite_entry(v: &serde_json::Value) -> Option<FavoriteModel> {
@@ -10442,11 +10515,7 @@ fn load_favorites_at(path: &std::path::Path) -> Vec<FavoriteModel> {
 }
 
 fn save_favorites_at(path: &std::path::Path, favs: &[FavoriteModel]) -> std::io::Result<()> {
-    let mut map = match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
-            .unwrap_or_default(),
-        Err(_) => serde_json::Map::new(),
-    };
+    let mut map = read_desktop_map(path);
     let arr: Vec<serde_json::Value> = favs
         .iter()
         .map(|f| match &f.provider {
@@ -10455,12 +10524,7 @@ fn save_favorites_at(path: &std::path::Path, favs: &[FavoriteModel]) -> std::io:
         })
         .collect();
     map.insert("favorite_models".to_string(), serde_json::Value::Array(arr));
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(&serde_json::Value::Object(map))
-        .unwrap_or_else(|_| "{}".to_string());
-    std::fs::write(path, json)
+    write_desktop_map(path, &map)
 }
 
 fn load_model_favorites(s: &mut State) {
@@ -13994,6 +14058,7 @@ fn page_view(s: &State, win_w: f32) -> El {
         Page::Mcp => mcp_page::view(s),
         Page::Jobs => jobs_page::view(s, win_w),
         Page::Secrets => secrets_page::view(s),
+        Page::Updates => updates_page::view(s),
         Page::Chat => el().key("page-chat-empty"),
     }
 }
@@ -15499,6 +15564,27 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             )
             .child(jobs_page::rail_panel(s));
     }
+    // "Update available" popup: pinned under the header at the right, above
+    // the current page but below modal scrims. Suppressed where a modal or
+    // the Updates page itself already covers the subject.
+    let page_form_open = (s.page == Page::Mcp && (s.mcp.show_form || s.mcp.editing.is_some()))
+        || (s.page == Page::Jobs && s.jobs.show_create)
+        || (s.page == Page::Secrets && s.secrets_admin.show_form);
+    if s.updates.popup_open
+        && s.page != Page::Updates
+        && !s.settings_open
+        && !s.face_editor.open
+        && !s.wot_admin.open
+        && !s.onboarding.active
+        && !page_form_open
+    {
+        root = root.child(
+            row()
+                .key("update-popup-layer")
+                .pin(None, Some(64.0), Some(24.0), None)
+                .child(updates_page::popup_view(s)),
+        );
+    }
     let overlay = |key: &'static str, card: El| {
         el().key(key)
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -15964,6 +16050,8 @@ fn main() {
                 jobs_page::show_rail_scene(s, 1, None, None);
             }),
             ("secrets", |s: &mut State| s.page = Page::Secrets),
+            ("updates", updates_page::demo_scene),
+            ("updates-popup", updates_page::demo_popup_scene),
             ("persona", |s: &mut State| {
                 wot_admin::open_edit(s, "launch-bot")
             }),
