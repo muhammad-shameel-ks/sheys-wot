@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod claude_code;
 pub(crate) mod cli_process;
+pub mod dsml;
 pub mod embeddings;
 pub mod omp_cli;
 pub mod openai;

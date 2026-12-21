@@ -10,6 +10,14 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ## [Unreleased]
 
+### Added
+
+- Desktop: GFM markdown table parsing and rendering in chat bubbles and skill/memory bodies.
+
+### Fixed
+
+- Core: parse and execute raw DeepSeek DSML tool-call blocks (`< | DSML | calls>` / `<｜DSML｜function_calls>`) instead of leaking them into assistant chat text.
+
 ## [0.1.0-beta.4] - 2026-12-17
 
 ### Fixed

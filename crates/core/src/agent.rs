@@ -1742,6 +1742,7 @@ impl Agent {
         let mut text = String::new();
         let mut last_flush = Instant::now();
         let mut asm = ToolCallAssembler::default();
+        let mut dsml = crate::llm::dsml::DsmlStreamFilter::default();
         let mut usage = None;
         loop {
             let next = tokio::select! {
@@ -1750,30 +1751,57 @@ impl Agent {
                 n = rx.recv() => Some(n),
             };
             let Some(next) = next else {
+                for ev in dsml.finish() {
+                    if let LlmEvent::TextDelta(t) = &ev {
+                        text.push_str(t);
+                    }
+                }
                 self.flush_text(session, turn, &mut text, log)?;
                 return self.finish_cancelled(session, turn, log);
             };
             match next {
                 None => break,
                 Some(Err(e)) => {
+                    for ev in dsml.finish() {
+                        if let LlmEvent::TextDelta(t) = &ev {
+                            text.push_str(t);
+                        }
+                    }
                     self.flush_text(session, turn, &mut text, log)?;
                     return self.finish_failed(session, turn, e.to_string(), log);
                 }
-                Some(Ok(ev)) => {
-                    match &ev {
-                        LlmEvent::TextDelta(t) => {
-                            text.push_str(t);
-                            if text.len() >= FLUSH_BYTES || last_flush.elapsed() >= FLUSH_EVERY {
-                                self.flush_text(session, turn, &mut text, log)?;
-                                last_flush = Instant::now();
+                Some(Ok(ev)) => match ev {
+                    LlmEvent::TextDelta(t) => {
+                        for fev in dsml.push_text(&t) {
+                            if let LlmEvent::TextDelta(ft) = &fev {
+                                text.push_str(ft);
+                                if text.len() >= FLUSH_BYTES || last_flush.elapsed() >= FLUSH_EVERY
+                                {
+                                    self.flush_text(session, turn, &mut text, log)?;
+                                    last_flush = Instant::now();
+                                }
                             }
+                            asm.push(&fev);
                         }
-                        LlmEvent::Usage(u) => usage = Some(*u),
-                        _ => {}
                     }
-                    asm.push(&ev);
-                }
+                    LlmEvent::ToolCallDelta { index, .. } => {
+                        dsml.observe_tool_index(index);
+                        asm.push(&ev);
+                    }
+                    LlmEvent::Usage(u) => {
+                        usage = Some(u);
+                    }
+                    other => {
+                        asm.push(&other);
+                    }
+                },
             }
+        }
+        for fev in dsml.finish() {
+            if let LlmEvent::TextDelta(ft) = &fev {
+                text.push_str(ft);
+            }
+            asm.push(&fev);
         }
         self.flush_text(session, turn, &mut text, log)?;
 
@@ -2800,6 +2828,45 @@ mod tests {
                 .input_tokens,
             10
         );
+    }
+
+    #[tokio::test]
+    async fn dsml_text_tool_calls_are_executed_and_stripped() {
+        let dsml_stream = concat!(
+            "Let me write that.< | DSML | calls>",
+            "< | DSML | invoke name=\"write\">",
+            "< | DSML | parameter name=\"path\" string=\"true\">dsml.txt</ | DSML | parameter>",
+            "< | DSML | parameter name=\"content\" string=\"true\">hello dsml</ | DSML | parameter>",
+            "</ | DSML | invoke></ | DSML | calls>"
+        );
+        let h = harness(
+            vec![
+                Ok(vec![
+                    LlmEvent::TextDelta(dsml_stream[..25].into()),
+                    LlmEvent::TextDelta(dsml_stream[25..].into()),
+                    LlmEvent::Finish("stop".into()),
+                ]),
+                say("done"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |_| {},
+        );
+        assert_eq!(h.run("write file", "k1").await, TurnOutcome::Completed);
+        assert_eq!(
+            std::fs::read_to_string(h.dir.path().join("dsml.txt")).unwrap(),
+            "hello dsml"
+        );
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        let assistant_text: String = events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                SessionEvent::AssistantTextDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!assistant_text.contains("DSML"), "leaked: {assistant_text}");
+        assert!(assistant_text.contains("Let me write that."));
+        assert!(assistant_text.contains("done"));
     }
 
     #[tokio::test]
