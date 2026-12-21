@@ -17,6 +17,8 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 ### Fixed
 
 - Core: parse and execute raw DeepSeek DSML tool-call blocks (`< | DSML | calls>` / `<｜DSML｜function_calls>`) instead of leaking them into assistant chat text.
+- Daemon no longer recreates the built-in `default` wot on restart after it was deleted in favour
+  of another default wot.
 
 ## [0.1.0-beta.4] - 2026-12-17
 
