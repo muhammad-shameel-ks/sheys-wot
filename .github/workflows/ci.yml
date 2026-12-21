@@ -25,8 +25,13 @@ jobs:
     name: Format, versions, changelog
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      run_rust: ${{ steps.classify.outputs.run_rust }}
+      skip_macos_test: ${{ steps.classify.outputs.skip_macos_test }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -34,33 +39,48 @@ jobs:
       - run: cargo fmt --manifest-path apps/desktop/Cargo.toml --check
       - name: Versions in sync, CHANGELOG.md well-formed
         run: scripts/release.sh check
+      - id: classify
+        run: |
+          set -euo pipefail
+          run_rust=true
+          if [[ "${{ github.event_name }}" != workflow_dispatch ]] && git rev-parse --verify -q HEAD^1 >/dev/null; then
+            changed="$(git diff --name-only HEAD^1 HEAD)"
+            if [[ -n "$changed" ]]; then
+              run_rust=false
+              while IFS= read -r f; do
+                case "$f" in
+                  *.md | docs/* | LICENSE | .gitignore | .github/CODEOWNERS | .github/pull_request_template.md | .github/ISSUE_TEMPLATE/* | apps/desktop/*) ;;
+                  *) run_rust=true; break ;;
+                esac
+              done <<<"$changed"
+            fi
+          fi
+          skip_macos=false
+          if [[ "${{ github.event_name }}" == push && "${{ github.ref }}" == refs/heads/main ]] \
+              && scripts/release.sh is-bump --releasable HEAD^1 HEAD >/dev/null 2>&1; then
+            skip_macos=true
+          fi
+          echo "run_rust=$run_rust" >> "$GITHUB_OUTPUT"
+          echo "skip_macos_test=$skip_macos" >> "$GITHUB_OUTPUT"
+          echo "run_rust=$run_rust skip_macos_test=$skip_macos"
 
-  clippy:
-    name: Clippy
+  linux:
+    name: Clippy & test (Linux)
+    needs: hygiene
+    if: needs.hygiene.outputs.run_rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux
+          add-job-id-key: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: Test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # Linux is the primary target and the PR gate. macOS (10x minutes on private repos) runs
-        # on main pushes; contributors already run the suite locally on macOS.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
       - name: Generated TypeScript bindings are committed
         # ts-rs rewrites apps/web/src/generated/ during `cargo test -p wot-protocol` (just types).
@@ -71,14 +91,38 @@ jobs:
             exit 1
           }
 
-  windows:
-    name: Windows
-    runs-on: windows-latest
-    timeout-minutes: 40
+  test-macos:
+    name: Test (macOS)
+    needs: hygiene
+    # Linux + Windows gate PRs; macOS runs on main pushes (except pure release bumps, which
+    # Release builds and smoke-tests on macOS so we don't contend for macOS runners).
+    if: github.event_name != 'pull_request' && needs.hygiene.outputs.run_rust == 'true' && needs.hygiene.outputs.skip_macos_test != 'true'
+    runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-macos
+          add-job-id-key: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --workspace --locked
+
+  windows:
+    name: Windows
+    needs: hygiene
+    if: needs.hygiene.outputs.run_rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-windows
+          add-job-id-key: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --workspace --all-targets --locked
       - run: cargo test --workspace --locked
       - name: Daemon smoke test (loopback endpoint, detach, stop)
@@ -143,9 +187,9 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [hygiene, clippy, test, windows]
+    needs: [hygiene, linux, test-macos, windows]
     runs-on: ubuntu-latest
     steps:
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+      - if: needs.hygiene.result != 'success' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
       - run: echo "all CI jobs passed"
