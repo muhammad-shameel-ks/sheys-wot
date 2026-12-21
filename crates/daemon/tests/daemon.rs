@@ -43,12 +43,12 @@ struct Env {
     _dir: Dir,
 }
 
-async fn start_with(
+async fn start_in_dir(
+    dir: Dir,
     scripts: Vec<Result<Vec<LlmEvent>, LlmError>>,
-    settings: Settings,
+    settings: impl Fn() -> Settings + Send + Sync + 'static,
     provider: Option<Arc<dyn LlmProvider>>,
 ) -> Env {
-    let dir = Dir::new();
     let ws = dir.0.join("ws");
     std::fs::create_dir_all(&ws).unwrap();
     let socket_path = dir.0.join("d.sock");
@@ -59,7 +59,7 @@ async fn start_with(
     let daemon = Daemon::new(
         Arc::new(Journal::new(Store::open_in_memory().unwrap())),
         provider,
-        move || settings.clone(),
+        settings,
         bots_root,
         Arc::new(wot_core::memory::MemoryStore::open_in_memory().unwrap()),
     );
@@ -72,6 +72,36 @@ async fn start_with(
         ws,
         _dir: dir,
     }
+}
+
+async fn start_with(
+    scripts: Vec<Result<Vec<LlmEvent>, LlmError>>,
+    settings: Settings,
+    provider: Option<Arc<dyn LlmProvider>>,
+) -> Env {
+    start_in_dir(Dir::new(), scripts, move || settings.clone(), provider).await
+}
+
+async fn start_with_store(
+    scripts: Vec<Result<Vec<LlmEvent>, LlmError>>,
+) -> (Env, wot_core::settings::SettingsStore) {
+    let dir = Dir::new();
+    let cfg = dir.0.join("cfg");
+    let cfg_for_daemon = cfg.clone();
+    let env = start_in_dir(
+        dir,
+        scripts,
+        move || {
+            wot_core::settings::SettingsStore::at(&cfg_for_daemon)
+                .load()
+                .unwrap_or_default()
+        },
+        None,
+    )
+    .await;
+    env.daemon
+        .set_settings_store(wot_core::settings::SettingsStore::at(&cfg));
+    (env, wot_core::settings::SettingsStore::at(&cfg))
 }
 
 async fn start(scripts: Vec<Result<Vec<LlmEvent>, LlmError>>) -> Env {
@@ -5189,4 +5219,91 @@ async fn only_the_default_wot_gets_delete_and_it_always_asks_even_in_yolo() {
             .any(|t| t.name == "wots" && t.parameters.to_string().contains("\"delete\"")),
         "non-default wot must not get delete"
     );
+}
+
+#[tokio::test]
+async fn onboarding_sequence_checks_key_configures_default_wot_and_resets_on_wipe() {
+    let (env, store) = start_with_store(vec![say("ready to help")]).await;
+    let mut c = connect(&env).await;
+
+    // Step 1: malformed API key is rejected before hitting any external host.
+    match c
+        .request(Op::CheckApiKey { key: "bad".into() })
+        .await
+        .unwrap()
+    {
+        ServerMessage::ApiKeyCheck {
+            ok,
+            status,
+            message,
+            models,
+            ..
+        } => {
+            assert!(!ok);
+            assert_eq!(status, "invalid");
+            assert!(!message.is_empty());
+            assert!(models.is_empty());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Step 2: create the onboarding wot and make it the default.
+    create_bot(&mut c, "scout", "# scout\nYou help with onboarding.").await;
+    c.request(Op::SetDefaultBot {
+        bot: Some(BotId("scout".into())),
+    })
+    .await
+    .unwrap();
+    match c.request(Op::ListBots).await.unwrap() {
+        ServerMessage::Bots { bots, .. } => {
+            let defaults: Vec<_> = bots
+                .iter()
+                .filter(|b| b.is_default)
+                .map(|b| b.id.0.as_str())
+                .collect();
+            assert_eq!(defaults, vec!["scout"]);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Step 3: save preferences (`global_prompt` + `onboarded: true`) and open quick chat.
+    c.request(Op::SetGlobalPrompt {
+        prompt: "Keep answers crisp.".into(),
+    })
+    .await
+    .unwrap();
+    store.set_onboarded(true).unwrap();
+    assert!(!store.load().unwrap().needs_onboarding(false, true));
+
+    let s = start_chat(&mut c, None, "hello scout", TurnOptions::default())
+        .await
+        .unwrap();
+    subscribe(&mut c, &s, Some(0)).await;
+    let events = drain(&mut c, ApprovalDecision::Deny).await;
+    assert_eq!(kind(&events.last().unwrap().1), "turn_completed");
+
+    let sessions = list_sessions(&mut c).await;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].bot.0, "scout");
+    assert_eq!(sessions[0].kind.as_deref(), Some("chat"));
+
+    let system = serde_json::to_string(&env.llm.requests()[0].messages[0]).unwrap();
+    assert!(system.contains("You help with onboarding."));
+    assert!(system.contains("Keep answers crisp."));
+
+    // Wipe re-arms onboarding and restores the built-in default wot.
+    match c.request(Op::WipeAllData).await.unwrap() {
+        ServerMessage::Ack { .. } => {}
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(store.load().unwrap().onboarded, Some(false));
+    assert!(store.load().unwrap().needs_onboarding(true, false));
+    match c.request(Op::ListBots).await.unwrap() {
+        ServerMessage::Bots { bots, .. } => {
+            assert_eq!(bots.len(), 1);
+            assert_eq!(bots[0].id.0, "default");
+            assert!(bots[0].is_default);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 }

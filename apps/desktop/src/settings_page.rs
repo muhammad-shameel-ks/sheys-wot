@@ -968,7 +968,7 @@ fn provider_tier_segments(provider: Option<&str>) -> Vec<(&'static str, &'static
     ]
 }
 
-fn first_ready_agent(s: &State) -> String {
+pub(crate) fn first_ready_agent(s: &State) -> String {
     s.providers
         .iter()
         .find(|p| p.kind != "api" && p.ready)
@@ -976,9 +976,7 @@ fn first_ready_agent(s: &State) -> String {
         .unwrap_or_else(|| "claude-code".to_string())
 }
 
-/// Fill an empty per-provider model with the provider's default/first
-/// discovered model, so toggling a provider on immediately has a valid model.
-fn ensure_provider_model(s: &mut State, id: &str) {
+pub(crate) fn preferred_provider_model(s: &State, id: &str) -> String {
     let models = s
         .providers
         .iter()
@@ -994,23 +992,29 @@ fn ensure_provider_model(s: &mut State, id: &str) {
             .unwrap_or_default()
     };
     match id {
+        "claude-code" => pick("sonnet"),
+        "opencode" => pick("opencode/big-pickle"),
+        "omp" => pick("anthropic/claude-sonnet-5-5"),
+        _ => String::new(),
+    }
+}
+
+/// Fill an empty per-provider model with the provider's default/first
+/// discovered model, so toggling a provider on immediately has a valid model.
+fn ensure_provider_model(s: &mut State, id: &str) {
+    let m = preferred_provider_model(s, id);
+    if m.is_empty() {
+        return;
+    }
+    match id {
         "claude-code" if s.settings.claude_code_model.text.trim().is_empty() => {
-            let m = pick("sonnet");
-            if !m.is_empty() {
-                s.settings.claude_code_model.text = m;
-            }
+            s.settings.claude_code_model.text = m;
         }
         "opencode" if s.settings.opencode_model.text.trim().is_empty() => {
-            let m = pick("opencode/big-pickle");
-            if !m.is_empty() {
-                s.settings.opencode_model.text = m;
-            }
+            s.settings.opencode_model.text = m;
         }
         "omp" if s.settings.omp_model.text.trim().is_empty() => {
-            let m = pick("anthropic/claude-sonnet-5-5");
-            if !m.is_empty() {
-                s.settings.omp_model.text = m;
-            }
+            s.settings.omp_model.text = m;
         }
         _ => {}
     }
@@ -1197,7 +1201,7 @@ fn provider_status_word(status: &str) -> &'static str {
     }
 }
 
-fn provider_status_text(p: &ProviderEntry) -> String {
+pub(crate) fn provider_status_text(p: &ProviderEntry) -> String {
     let status = provider_status_word(&p.status);
     let detail = if p.status == "not_installed" && p.detail == "Not installed" {
         ""
@@ -1450,7 +1454,7 @@ fn provider_block(s: &State) -> El {
     )
 }
 
-fn provider_models_for<'a>(s: &'a State, id: &str) -> &'a [ModelEntry] {
+pub(crate) fn provider_models_for<'a>(s: &'a State, id: &str) -> &'a [ModelEntry] {
     s.providers
         .iter()
         .find(|p| p.id == id)
@@ -1458,7 +1462,11 @@ fn provider_models_for<'a>(s: &'a State, id: &str) -> &'a [ModelEntry] {
         .unwrap_or(&[])
 }
 
-fn cli_model_options(current: &str, known: &[ModelEntry], fallback: &[&str]) -> Vec<String> {
+pub(crate) fn cli_model_options(
+    current: &str,
+    known: &[ModelEntry],
+    fallback: &[&str],
+) -> Vec<String> {
     let mut out = Vec::new();
     let push = |m: &str, out: &mut Vec<String>| {
         let m = m.trim();
@@ -1500,10 +1508,10 @@ fn pick_omp_model(s: &mut State, v: &str) {
 /// One merged row in the agent-model dropdown: aliases (`sonnet`) fold into
 /// the concrete model that carries the same friendly label.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CliModelRow {
-    label: String,
+pub(crate) struct CliModelRow {
+    pub(crate) label: String,
     /// Raw ids, first is what gets saved when the row is picked.
-    ids: Vec<String>,
+    pub(crate) ids: Vec<String>,
 }
 
 /// Drop a trailing `-YYYYMMDD` snapshot date from an id.
@@ -1529,7 +1537,11 @@ fn is_model_alias(id: &str) -> bool {
 }
 
 /// `(id, provider display name)` for each option.
-fn cli_model_inputs(s: &State, provider: &str, options: &[String]) -> Vec<(String, String)> {
+pub(crate) fn cli_model_inputs(
+    s: &State,
+    provider: &str,
+    options: &[String],
+) -> Vec<(String, String)> {
     options
         .iter()
         .map(|id| {
@@ -1544,7 +1556,7 @@ fn cli_model_inputs(s: &State, provider: &str, options: &[String]) -> Vec<(Strin
 }
 
 /// Merge same-label ids into one row; alias rows sort first.
-fn cli_model_rows(inputs: &[(String, String)]) -> Vec<CliModelRow> {
+pub(crate) fn cli_model_rows(inputs: &[(String, String)]) -> Vec<CliModelRow> {
     let mut rows: Vec<CliModelRow> = Vec::new();
     for (id, label) in inputs {
         if let Some(r) = rows.iter_mut().find(|r| r.label == *label) {
@@ -1565,7 +1577,7 @@ fn cli_model_rows(inputs: &[(String, String)]) -> Vec<CliModelRow> {
 }
 
 /// Case-insensitive filter on friendly name and any raw id.
-fn filter_cli_model_rows(rows: &[CliModelRow], query: &str) -> Vec<CliModelRow> {
+pub(crate) fn filter_cli_model_rows(rows: &[CliModelRow], query: &str) -> Vec<CliModelRow> {
     let q = query.trim().to_lowercase();
     rows.iter()
         .filter(|r| {
@@ -1577,15 +1589,17 @@ fn filter_cli_model_rows(rows: &[CliModelRow], query: &str) -> Vec<CliModelRow> 
         .collect()
 }
 
-fn cli_model_menu(
-    s: &State,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn searchable_cli_model_menu(
+    key: &str,
+    query: &TextEdit,
+    query_edit: fn(&mut State) -> &mut TextEdit,
     provider: &str,
     rows: &[CliModelRow],
     selected: &str,
     pick: fn(&mut State, &str),
+    close_key: &'static str,
 ) -> El {
-    let key = format!("settings-{provider}-model-menu");
-    let query = &s.settings.cli_model_query;
     let shown = filter_cli_model_rows(rows, &query.text);
     let search = row()
         .key(format!("{key}/search"))
@@ -1608,7 +1622,7 @@ fn cli_model_menu(
                 .grow(1.0)
                 .h(32.0)
                 .autofocus()
-                .on_edit(|st: &mut State| &mut st.settings.cli_model_query),
+                .on_edit(query_edit),
         );
     let list_h = if shown.is_empty() {
         36.0
@@ -1654,7 +1668,7 @@ fn cli_model_menu(
             .motion(motion::SNAP)
             .on_press(move |st: &mut State| {
                 pick(st, &value);
-                st.expanded.remove(CLI_MODEL_MENU_OPEN);
+                st.expanded.remove(close_key);
             });
         if sel {
             opt = opt.fill(c(BUBBLE_BOT));
@@ -1692,7 +1706,7 @@ fn cli_model_menu(
         list = list.child(opt.child(inner));
     }
     let menu = col()
-        .key(key)
+        .key(key.to_string())
         .w_full()
         .radius(12.0)
         .fill(c(SURFACE2))
@@ -1707,7 +1721,27 @@ fn cli_model_menu(
     dismiss_keys_outside(
         menu,
         |p: PointerEvent| p.y < 0.0 && p.y >= -40.0,
-        vec![CLI_MODEL_MENU_OPEN.to_string()],
+        vec![close_key.to_string()],
+    )
+}
+
+fn cli_model_menu(
+    s: &State,
+    provider: &str,
+    rows: &[CliModelRow],
+    selected: &str,
+    pick: fn(&mut State, &str),
+) -> El {
+    let key = format!("settings-{provider}-model-menu");
+    searchable_cli_model_menu(
+        &key,
+        &s.settings.cli_model_query,
+        |st: &mut State| &mut st.settings.cli_model_query,
+        provider,
+        rows,
+        selected,
+        pick,
+        CLI_MODEL_MENU_OPEN,
     )
 }
 
@@ -2021,6 +2055,9 @@ fn toggle_expanded(s: &mut State, key: &str) {
             // Fresh search, caret ready to type.
             s.settings.cli_model_query.clear();
             s.settings.cli_model_query.focused = true;
+        } else if key == crate::onboarding::ONB_MODEL_MENU_OPEN {
+            s.onboarding.model_query.clear();
+            s.onboarding.model_query.focused = true;
         }
     }
 }
@@ -2258,7 +2295,7 @@ fn snap_scale_segments(v: Option<u64>) -> [(&'static str, &'static str, bool); 2
 /// currently-set model first, so a custom saved value stays selectable).
 /// While the list is empty, fall back to the currently-set model plus the
 /// two known fallbacks; new custom names still cannot be typed either way.
-fn model_options(current: &str, known: &[ModelEntry]) -> Vec<String> {
+pub(crate) fn model_options(current: &str, known: &[ModelEntry]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let cur = current.trim();
     if !cur.is_empty() {
@@ -2325,7 +2362,7 @@ fn model_options_for_view(s: &State) -> Vec<String> {
     }
 }
 
-fn model_display(current: &str) -> String {
+pub(crate) fn model_display(current: &str) -> String {
     let cur = current.trim();
     if cur.is_empty() {
         "kimi-k3".to_string()
@@ -2350,7 +2387,7 @@ fn chevron_icon(key: &str, open: bool, colour: &str) -> El {
 }
 
 /// Lucide check in a 16 px slot.
-fn check_icon(key: &str, colour: &str) -> El {
+pub(crate) fn check_icon(key: &str, colour: &str) -> El {
     icons::icon(key, icons::Icon::Check, 16.0, c(colour)).transition(enter_snap())
 }
 
@@ -2358,7 +2395,7 @@ fn check_icon(key: &str, colour: &str) -> El {
 /// mid-save (S-C2): the Default wot pill therefore renders its disabled,
 /// plain state on a real field whenever no wots have loaded yet, and the
 /// Default model pill disables while a save is in flight.
-fn dropdown_pill_enabled(option_count: usize, saving: bool) -> bool {
+pub(crate) fn dropdown_pill_enabled(option_count: usize, saving: bool) -> bool {
     option_count > 0 && !saving
 }
 
@@ -2372,7 +2409,7 @@ fn dropdown_pill_enabled(option_count: usize, saving: bool) -> bool {
 /// Disabled pills are plain:
 /// no button role, no press, and no focus ring (S-C1/S-C2).
 #[allow(clippy::too_many_arguments)]
-fn dropdown_pill(
+pub(crate) fn dropdown_pill(
     key: &str,
     field: &str,
     value: &str,
@@ -2415,16 +2452,21 @@ fn dropdown_pill(
         .radius(18.0)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2));
+    let pill_key = key.to_string();
     if enabled {
         pill = pill
             .role("button")
             .label(format!("{field}, currently {value}"))
+            .focusable(true)
             .focus_ring(1.5, 2.0, c(TEXT))
             .hover_fill(c(BUBBLE_BOT))
             .press_scale(0.97)
             .token_press_motion(motion::INSTANT, motion::SNAP)
             .motion(motion::SNAP)
-            .on_press(move |st: &mut State| toggle_expanded(st, &toggle_key));
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                toggle_expanded(st, &toggle_key);
+                tx.focus(&pill_key, false);
+            });
     }
     let pill = pill.child(inner);
     let mut wrap_el = col().key(format!("{key}/wrap")).w_full().child(pill);
@@ -2493,7 +2535,7 @@ fn menu_option(
 const DROPDOWN_MENU_LIST_MAX_H: f32 = 240.0;
 
 /// Floating pill menu: raised SURFACE2 card, radius 12, hairline border.
-fn dropdown_menu(
+pub(crate) fn dropdown_menu(
     key: &str,
     options: &[(String, String)],
     selected: &str,
@@ -2529,6 +2571,8 @@ fn dropdown_menu(
         .border(1.0, c(BORDER2))
         .px(6.0)
         .py(6.0)
+        .focusable(true)
+        .autofocus()
         .transition(enter_snap())
         .child(list);
     // Outside press closes this dropdown (non-blocking: the press
@@ -2568,7 +2612,11 @@ pub(crate) fn pick_wot(s: &mut State, v: &str) {
 
 /// Full-width matched-pill segmented track: one raised pill (keyed
 /// `{key}/selection`, SNAP) flies to the active segment; labels tween.
-fn segmented(key: &str, options: &[(&str, &str, bool)], setter: fn(&mut State, &str)) -> El {
+pub(crate) fn segmented(
+    key: &str,
+    options: &[(&str, &str, bool)],
+    setter: fn(&mut State, &str),
+) -> El {
     let mut track = row()
         .key(key.to_string())
         .w_full()

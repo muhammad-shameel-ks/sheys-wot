@@ -6,7 +6,8 @@ use std::io::IsTerminal;
 use anyhow::{Context, Result, bail};
 use wot_client::{Client, ClientError};
 use wot_core::credentials::{self as creds, CredentialStore, OPENCODE_GO, OPENCODE_KEY_ENV};
-use wot_core::settings::SettingsStore;
+use wot_core::llm::agents::{self, AgentInfo};
+use wot_core::settings::{ModelProvider, Settings, SettingsStore};
 use wot_protocol::{BotId, Op};
 
 use crate::{auth, daemon_ctl, ui};
@@ -42,12 +43,34 @@ fn has_key() -> bool {
     .is_some()
 }
 
+fn bot_exists_at(bots_dir: &std::path::Path, name: &str) -> bool {
+    valid_name(name) && bots_dir.join(name).join("AGENTS.md").is_file()
+}
+
 /// A wot other than the built-in `default` exists.
 fn has_user_wots() -> bool {
     std::fs::read_dir(wot_core::paths::bots_dir()).is_ok_and(|d| {
         d.flatten()
-            .any(|e| e.file_name() != "default" && e.path().is_dir())
+            .any(|e| e.file_name() != "default" && e.path().join("AGENTS.md").is_file())
     })
+}
+
+fn initial_default_bot(settings: &Settings, bots_dir: &std::path::Path) -> String {
+    settings
+        .default_bot
+        .as_deref()
+        .filter(|b| bot_exists_at(bots_dir, b))
+        .unwrap_or("default")
+        .to_owned()
+}
+
+fn provider_hint(a: &AgentInfo) -> String {
+    match (&a.version, a.detail.is_empty()) {
+        (Some(v), false) => format!("v{v} · {}", a.detail),
+        (Some(v), true) => format!("v{v} · uses your CLI sign-in"),
+        (None, false) => a.detail.clone(),
+        (None, true) => "uses your CLI sign-in".to_owned(),
+    }
 }
 
 /// Whether the wizard should run (see `Settings::needs_onboarding` for the rule).
@@ -85,14 +108,72 @@ pub async fn setup() -> Result<()> {
         bail!("`wot setup` is interactive; use `wot login --key-stdin` in scripts");
     }
     let settings = SettingsStore::default_location();
+    let initial = settings.load()?;
+    let bots_dir = wot_core::paths::bots_dir();
     cliclack::intro(ui::bold(" sheys-wot · setup "))?;
     cliclack::log::remark("Press Enter to skip any step; change everything later in Settings.")?;
 
-    // 1. API key.
-    cliclack::log::step("1/5  OpenCode Go API key")?;
-    if has_key() {
-        cliclack::log::success("Already signed in.")?;
-    } else if cliclack::confirm("Sign in now?")
+    // 1. Model provider (API key or installed agent CLI).
+    cliclack::log::step("1/5  Model provider")?;
+    let ready_agents: Vec<AgentInfo> = agents::probe_all()
+        .await
+        .into_iter()
+        .filter(|a| a.ready)
+        .collect();
+    let current_provider = initial.provider_kind();
+    if !ready_agents.is_empty() || current_provider != ModelProvider::Api {
+        let mut prompt = cliclack::select("Choose how your wots think").item(
+            "api".to_owned(),
+            "OpenCode Go API".to_owned(),
+            if has_key() {
+                "already signed in".to_owned()
+            } else {
+                "paste an API key".to_owned()
+            },
+        );
+        for a in &ready_agents {
+            prompt = prompt.item(a.id.to_owned(), a.name.to_owned(), provider_hint(a));
+        }
+        prompt = prompt.item(
+            "skip".to_owned(),
+            "Skip for now".to_owned(),
+            "set up later with `wot login` or `wot provider`".to_owned(),
+        );
+        let initial_choice = if ready_agents
+            .iter()
+            .any(|a| a.id == current_provider.as_str())
+        {
+            current_provider.as_str().to_owned()
+        } else {
+            "api".to_owned()
+        };
+        let choice = prompt.initial_value(initial_choice).interact()?;
+        match choice.as_str() {
+            "skip" => {}
+            "api" => {
+                settings.set_provider(ModelProvider::Api)?;
+                if has_key() {
+                    cliclack::log::success("Using your OpenCode Go API key.")?;
+                } else if cliclack::confirm("Sign in with your OpenCode Go key now?")
+                    .initial_value(true)
+                    .interact()?
+                    && let Err(e) = auth::login(auth::LoginArgs::interactive()).await
+                {
+                    cliclack::log::warning(format!(
+                        "Not signed in: {e:#} (run `wot login` later)"
+                    ))?;
+                }
+            }
+            id => {
+                let prov = ModelProvider::parse(id);
+                settings.set_provider(prov)?;
+                let label = prov.label();
+                cliclack::log::success(format!("Using {label}."))?;
+            }
+        }
+    } else if has_key() {
+        cliclack::log::success("Already signed in to OpenCode Go.")?;
+    } else if cliclack::confirm("Sign in with an OpenCode Go API key now?")
         .initial_value(true)
         .interact()?
         && let Err(e) = auth::login(auth::LoginArgs::interactive()).await
@@ -102,8 +183,9 @@ pub async fn setup() -> Result<()> {
 
     // 2. Default wot.
     cliclack::log::step("2/5  Your default wot")?;
-    let name: String = cliclack::input("Name (Enter keeps the built-in \"default\")")
-        .default_input("default")
+    let default_name = initial_default_bot(&initial, &bots_dir);
+    let name: String = cliclack::input("Name (Enter keeps the current default)")
+        .default_input(&default_name)
         .validate(|s: &String| {
             if valid_name(s.trim()) {
                 Ok(())
@@ -114,11 +196,11 @@ pub async fn setup() -> Result<()> {
         .interact()?;
     let name = name.trim().to_owned();
     let about: String =
-        cliclack::input("What should it be like? (one line, Enter for the default)")
+        cliclack::input("What should it be like? (one line, Enter to keep/use the default)")
             .required(false)
             .interact()?;
     let mut client = daemon_ctl::connect_or_start().await?;
-    if name == "default" {
+    if bot_exists_at(&bots_dir, &name) {
         if !about.trim().is_empty() {
             ack(
                 &mut client,
@@ -129,9 +211,9 @@ pub async fn setup() -> Result<()> {
             )
             .await
             .context("saving the persona")?;
+        } else if name != "default" {
+            cliclack::log::info(format!("@{name} already exists; keeping its persona."))?;
         }
-    } else if wot_core::paths::bots_dir().join(&name).is_dir() {
-        cliclack::log::info(format!("@{name} already exists; keeping it."))?;
     } else {
         ack(
             &mut client,
@@ -155,9 +237,13 @@ pub async fn setup() -> Result<()> {
 
     // 3. Model and effort.
     cliclack::log::step("3/5  Default model and thinking effort")?;
-    if !has_key() {
-        cliclack::log::remark("Sign in first (`wot login`), then run `wot models`.")?;
-    } else if cliclack::confirm("Pick a default model now?")
+    let loaded = settings.load()?;
+    let provider = loaded.provider_kind();
+    if provider == ModelProvider::Api && !has_key() {
+        cliclack::log::remark(
+            "Sign in first (`wot login`) or choose an installed agent (`wot provider`), then run `wot models`.",
+        )?;
+    } else if cliclack::confirm(format!("Pick a default {} model now?", provider.label()))
         .initial_value(false)
         .interact()?
         && let Err(e) = auth::choose_model().await
@@ -167,9 +253,17 @@ pub async fn setup() -> Result<()> {
 
     // 4. Global prompt.
     cliclack::log::step("4/5  Global prompt")?;
-    let global: String = cliclack::input("Instructions every wot should follow (Enter to skip)")
-        .required(false)
-        .interact()?;
+    if let Some(existing) = loaded
+        .global_prompt
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        cliclack::log::remark(format!("Current: {existing}"))?;
+    }
+    let global: String =
+        cliclack::input("Instructions every wot should follow (Enter to keep/skip)")
+            .required(false)
+            .interact()?;
     if !global.trim().is_empty() {
         settings.set_global_prompt(Some(&global))?;
     }
@@ -177,12 +271,14 @@ pub async fn setup() -> Result<()> {
     // 5. Passive learning.
     cliclack::log::step("5/5  Background learning")?;
     let passive = cliclack::confirm("Let wots learn skills and memories in the background?")
-        .initial_value(true)
+        .initial_value(loaded.passive_enabled())
         .interact()?;
     settings.set_passive_learning(passive)?;
 
     settings.set_onboarded(true)?;
-    cliclack::outro("All set. Try: wot chat \"say hello\"")?;
+    cliclack::outro(format!(
+        "All set (default wot: @{name}). Try: wot chat \"say hello\""
+    ))?;
     Ok(())
 }
 
@@ -205,5 +301,30 @@ mod tests {
     fn persona_falls_back_to_a_starter() {
         assert!(persona("x", "").starts_with("# x\n\nA dependable"));
         assert_eq!(persona("x", "  Terse.  "), "# x\n\nTerse.\n");
+    }
+
+    #[test]
+    fn bot_existence_requires_persona_file_and_initial_default_falls_back() {
+        let dir = std::env::temp_dir().join(format!("wot-setup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("empty-dir")).unwrap();
+        std::fs::create_dir_all(dir.join("scout")).unwrap();
+        std::fs::write(dir.join("scout").join("AGENTS.md"), "# scout\n").unwrap();
+
+        assert!(!bot_exists_at(&dir, "empty-dir"));
+        assert!(bot_exists_at(&dir, "scout"));
+
+        let s_scout = Settings {
+            default_bot: Some("scout".into()),
+            ..Settings::default()
+        };
+        assert_eq!(initial_default_bot(&s_scout, &dir), "scout");
+
+        let s_missing = Settings {
+            default_bot: Some("empty-dir".into()),
+            ..Settings::default()
+        };
+        assert_eq!(initial_default_bot(&s_missing, &dir), "default");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

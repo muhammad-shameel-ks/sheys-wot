@@ -319,9 +319,9 @@ pub struct Daemon {
     queue_hops: Mutex<HashMap<(SessionId, String), u32>>,
     /// Queued message that must run next, set by "send immediately" while the turn is stopping.
     urgent: Mutex<HashMap<SessionId, String>>,
-    /// Last OpenCode Go usage fetch and when it landed (`Op::GetGoUsage`
-    /// cache, 300s TTL; successes and errors alike).
-    go_usage_cache: Mutex<Option<(Instant, GoUsageData)>>,
+    /// Last OpenCode Go usage fetch, key mask, and when it landed (`Op::GetGoUsage`
+    /// cache, 300s TTL; invalidated automatically if the resolved key changes).
+    go_usage_cache: Mutex<Option<(Instant, Option<String>, GoUsageData)>>,
     pub(crate) shutdown: CancellationToken,
     /// Cancellation for spawned script-job runs (they hold no entry in
     /// `running`). A wipe cancels and replaces this token, so in-flight
@@ -1242,6 +1242,7 @@ impl Daemon {
             | Op::ListModels
             | Op::ListProviders
             | Op::GetGoUsage
+            | Op::CheckApiKey { .. }
             | Op::Dream { .. } => Err(OpError::new(ErrorCode::BadRequest, "not valid here")),
         }
     }
@@ -1625,23 +1626,146 @@ impl Daemon {
         providers
     }
 
+    /// Verify an OpenCode Go API key without saving it (`Op::CheckApiKey`).
+    pub async fn check_api_key(
+        &self,
+        raw_key: &str,
+    ) -> (bool, String, String, Vec<wot_protocol::ModelInfo>) {
+        self.check_api_key_at(&opencode::go_root(), raw_key).await
+    }
+
+    pub(crate) async fn check_api_key_at(
+        &self,
+        root: &str,
+        raw_key: &str,
+    ) -> (bool, String, String, Vec<wot_protocol::ModelInfo>) {
+        let key = raw_key.trim();
+        if key.is_empty() || key.chars().any(char::is_whitespace) || key.chars().count() < 8 {
+            return (
+                false,
+                "invalid".to_owned(),
+                "That doesn't look like an API key; no spaces, 8+ characters.".to_owned(),
+                Vec::new(),
+            );
+        }
+        if go_root_is_opencode_ai(root) {
+            match tokio::time::timeout(Duration::from_secs(10), opencode::check_key(root, key))
+                .await
+            {
+                Ok(Ok(_usage)) => {
+                    let models = self.fetch_api_models(key).await.unwrap_or_default();
+                    let msg = if models.is_empty() {
+                        "Key verified.".to_owned()
+                    } else {
+                        format!("Key verified ({} models).", models.len())
+                    };
+                    (true, "valid".to_owned(), msg, models)
+                }
+                Ok(Err(opencode::KeyCheckError::Invalid)) => (
+                    false,
+                    "invalid".to_owned(),
+                    "OpenCode rejected this key (401). Check that you copied the full key."
+                        .to_owned(),
+                    Vec::new(),
+                ),
+                Ok(Err(opencode::KeyCheckError::NoSubscription(msg))) => {
+                    (false, "no_subscription".to_owned(), msg, Vec::new())
+                }
+                Ok(Err(e)) => (
+                    false,
+                    "network".to_owned(),
+                    format!("Couldn't verify the key with OpenCode: {e}"),
+                    Vec::new(),
+                ),
+                Err(_) => (
+                    false,
+                    "network".to_owned(),
+                    "Timed out verifying the key with OpenCode.".to_owned(),
+                    Vec::new(),
+                ),
+            }
+        } else {
+            let fetched = tokio::time::timeout(
+                Duration::from_secs(10),
+                opencode::list_models_detailed(root, key),
+            )
+            .await;
+            match fetched {
+                Ok(Ok(models)) => {
+                    let models: Vec<wot_protocol::ModelInfo> = models
+                        .into_iter()
+                        .map(|m| wot_protocol::ModelInfo {
+                            id: m.id,
+                            display_name: m.display_name,
+                            efforts: m.efforts,
+                            reasoning: m.reasoning,
+                            context: m.context,
+                            provider: Some("api".to_owned()),
+                        })
+                        .collect();
+                    let msg = if models.is_empty() {
+                        "Key verified.".to_owned()
+                    } else {
+                        format!("Key verified ({} models).", models.len())
+                    };
+                    (true, "valid".to_owned(), msg, models)
+                }
+                Ok(Err(wot_core::llm::LlmError::Status { status: 401, .. })) => (
+                    false,
+                    "invalid".to_owned(),
+                    "Server rejected this key (401).".to_owned(),
+                    Vec::new(),
+                ),
+                Ok(Err(wot_core::llm::LlmError::Status { status: 403, body })) => (
+                    false,
+                    "no_subscription".to_owned(),
+                    if body.trim().is_empty() {
+                        "This key does not have access (403).".to_owned()
+                    } else {
+                        body
+                    },
+                    Vec::new(),
+                ),
+                Ok(Err(e)) => (
+                    false,
+                    "network".to_owned(),
+                    format!("Couldn't reach the API server: {e}"),
+                    Vec::new(),
+                ),
+                Err(_) => (
+                    false,
+                    "network".to_owned(),
+                    "Timed out reaching the API server.".to_owned(),
+                    Vec::new(),
+                ),
+            }
+        }
+    }
+
     /// The account's OpenCode Go rate-limit windows for
     /// `Op::GetGoUsage`. Resolves credentials exactly like
     /// `list_model_infos`; a non-opencode.ai root (proxy/test) is
     /// reported `unavailable` without fetching. Replies are cached
-    /// for [`GO_USAGE_CACHE_TTL`] (successes and errors alike).
+    /// for [`GO_USAGE_CACHE_TTL`] (successes and errors alike), keyed
+    /// by the resolved key so adding or replacing a key busts the cache.
     pub(crate) async fn go_usage(&self) -> GoUsageData {
+        let store = CredentialStore::default_location();
+        let resolved_key = credentials::resolve(&store, OPENCODE_GO, OPENCODE_KEY_ENV)
+            .ok()
+            .flatten()
+            .map(|k| k.key);
         {
             let cache = self.go_usage_cache.lock().expect("go usage cache poisoned");
-            if let Some((at, data)) = cache.as_ref()
+            if let Some((at, cached_key, data)) = cache.as_ref()
                 && at.elapsed() < GO_USAGE_CACHE_TTL
+                && *cached_key == resolved_key
             {
                 return data.clone();
             }
         }
         let data = self.fetch_go_usage().await;
         let mut cache = self.go_usage_cache.lock().expect("go usage cache poisoned");
-        *cache = Some((Instant::now(), data.clone()));
+        *cache = Some((Instant::now(), resolved_key, data.clone()));
         data
     }
 
@@ -3641,6 +3765,63 @@ mod go_usage_tests {
         assert!(root.is_dir());
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[tokio::test]
+    async fn check_api_key_at_classifies_shape_200_401_and_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_lower = req.to_ascii_lowercase();
+                let resp = if req_lower.contains("bearer sk-valid-1234") {
+                    let body = "{\"data\":[{\"id\":\"kimi-k3\"}]}";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if req_lower.contains("bearer sk-nosub-1234") {
+                    let body = "no active plan";
+                    format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("wot-chk-{}", TurnId::new()));
+        let (daemon, _) = perf_tests::test_daemon(&tmp, Settings::default());
+        let root = format!("http://{addr}");
+
+        let (ok, status, _, _) = daemon.check_api_key_at(&root, "short").await;
+        assert!(!ok && status == "invalid");
+
+        let (ok, status, _, models) = daemon.check_api_key_at(&root, "sk-valid-1234").await;
+        assert!(ok && status == "valid");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "kimi-k3");
+
+        let (ok, status, _, _) = daemon.check_api_key_at(&root, "sk-wrong-1234").await;
+        assert!(!ok && status == "invalid");
+
+        let (ok, status, msg, _) = daemon.check_api_key_at(&root, "sk-nosub-1234").await;
+        assert!(!ok && status == "no_subscription");
+        assert!(msg.contains("no active plan"));
+
+        let _ = srv.await;
+        let _ = std::fs::remove_dir_all(tmp);
+    }
 }
 
 #[cfg(test)]
@@ -3651,7 +3832,10 @@ mod perf_tests {
     use wot_core::store::Store;
     use wot_core::testing::ScriptedLlm;
 
-    fn test_daemon(root: &std::path::Path, settings: Settings) -> (Arc<Daemon>, Arc<Journal>) {
+    pub(super) fn test_daemon(
+        root: &std::path::Path,
+        settings: Settings,
+    ) -> (Arc<Daemon>, Arc<Journal>) {
         let journal = Arc::new(Journal::new(Store::open_in_memory().unwrap()));
         let daemon = Daemon::new(
             journal.clone(),

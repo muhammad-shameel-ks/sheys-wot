@@ -152,26 +152,6 @@ impl Client {
         loop {
             let msg = self.read_raw().await?;
             match &msg {
-                ServerMessage::Ack { req_id: r }
-                | ServerMessage::SessionCreated { req_id: r, .. }
-                | ServerMessage::Bots { req_id: r, .. }
-                | ServerMessage::GlobalPrompt { req_id: r, .. }
-                | ServerMessage::Sessions { req_id: r, .. }
-                | ServerMessage::Memory { req_id: r, .. }
-                | ServerMessage::Dreamed { req_id: r, .. }
-                | ServerMessage::Skills { req_id: r, .. }
-                | ServerMessage::Tidied { req_id: r, .. }
-                | ServerMessage::Secrets { req_id: r, .. }
-                | ServerMessage::Mcp { req_id: r, .. }
-                | ServerMessage::McpAuth { req_id: r, .. }
-                | ServerMessage::Jobs { req_id: r, .. }
-                | ServerMessage::Models { req_id: r, .. }
-                | ServerMessage::Providers { req_id: r, .. }
-                | ServerMessage::Runs { req_id: r, .. }
-                    if *r == req_id =>
-                {
-                    return Ok(msg);
-                }
                 ServerMessage::Error {
                     req_id: Some(r),
                     code,
@@ -193,6 +173,7 @@ impl Client {
                         message: message.clone(),
                     });
                 }
+                _ if reply_req_id(&msg) == Some(&req_id) => return Ok(msg),
                 _ => self.pending.push_back(msg),
             }
         }
@@ -204,5 +185,34 @@ impl Client {
             return Ok(msg);
         }
         self.read_raw().await
+    }
+}
+
+/// Returns the request id carried by a daemon reply. Exhaustive so new
+/// `ServerMessage` reply variants cannot silently hang `Client::request`.
+fn reply_req_id(msg: &ServerMessage) -> Option<&ReqId> {
+    match msg {
+        ServerMessage::Hello { .. }
+        | ServerMessage::Snapshot { .. }
+        | ServerMessage::Delta { .. } => None,
+        ServerMessage::Error { req_id, .. } => req_id.as_ref(),
+        ServerMessage::Ack { req_id }
+        | ServerMessage::SessionCreated { req_id, .. }
+        | ServerMessage::Bots { req_id, .. }
+        | ServerMessage::GlobalPrompt { req_id, .. }
+        | ServerMessage::Sessions { req_id, .. }
+        | ServerMessage::Memory { req_id, .. }
+        | ServerMessage::Dreamed { req_id, .. }
+        | ServerMessage::Skills { req_id, .. }
+        | ServerMessage::Tidied { req_id, .. }
+        | ServerMessage::Secrets { req_id, .. }
+        | ServerMessage::Mcp { req_id, .. }
+        | ServerMessage::McpAuth { req_id, .. }
+        | ServerMessage::Jobs { req_id, .. }
+        | ServerMessage::Models { req_id, .. }
+        | ServerMessage::Providers { req_id, .. }
+        | ServerMessage::GoUsage { req_id, .. }
+        | ServerMessage::ApiKeyCheck { req_id, .. }
+        | ServerMessage::Runs { req_id, .. } => Some(req_id),
     }
 }

@@ -110,4 +110,18 @@ mod tests {
             req_id: ReqId::new(),
         });
     }
+
+    #[test]
+    fn check_api_key_roundtrips() {
+        roundtrip(&Op::CheckApiKey {
+            key: "sk-test-123456".into(),
+        });
+        roundtrip(&ServerMessage::ApiKeyCheck {
+            req_id: ReqId::new(),
+            ok: true,
+            status: "valid".into(),
+            message: "Key verified".into(),
+            models: vec![],
+        });
+    }
 }
