@@ -17,7 +17,7 @@
 //! `rich_text` split, which is what makes the flex-wrap row wrap at word
 //! boundaries. `@mentions` are recognised at render time, like `rich_text`.
 
-use crate::{BORDER2, Bot, MENTION, TEXT, TEXT2, body, c};
+use crate::{BORDER, BORDER2, Bot, MENTION, TEXT, TEXT2, body, c};
 use rune::{Color, El, TextStyle, col, el, row, text};
 use std::collections::HashMap;
 
@@ -38,6 +38,20 @@ pub struct ListItem {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableData {
+    pub headers: Vec<String>,
+    pub alignments: Vec<TableAlign>,
+    pub rows: Vec<Vec<String>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
     Heading(u8, String),
@@ -46,6 +60,7 @@ pub enum Block {
     List(Vec<ListItem>),
     Quote(String),
     Rule,
+    Table(TableData),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -151,6 +166,91 @@ fn quote_text(line: &str) -> Option<String> {
     Some(rest.trim().to_string())
 }
 
+/// Split a markdown table row into trimmed cell strings, respecting `\|`
+/// escapes and inline code backticks. Returns `None` if the line has no `|`.
+fn split_table_row(line: &str) -> Option<Vec<String>> {
+    let t = line.trim();
+    if !t.contains('|') {
+        return None;
+    }
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = if t.ends_with('|') && !t.ends_with("\\|") {
+        &t[..t.len() - 1]
+    } else {
+        t
+    };
+
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut in_code = false;
+    let chars: Vec<char> = t.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() && chars[i + 1] == '|' && !in_code {
+            cur.push('|');
+            i += 2;
+            continue;
+        }
+        if ch == '`' {
+            in_code = !in_code;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '|' && !in_code {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    cells.push(cur.trim().to_string());
+    Some(cells)
+}
+
+/// Parse a GFM table separator row (e.g. `| :--- | :---: | ---: |`).
+fn parse_table_separator(line: &str, expected_cols: usize) -> Option<Vec<TableAlign>> {
+    if expected_cols == 0 {
+        return None;
+    }
+    let cells = split_table_row(line)?;
+    if cells.len() != expected_cols {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(cells.len());
+    for cell in &cells {
+        let c = cell.trim();
+        if c.is_empty() {
+            return None;
+        }
+        let left_colon = c.starts_with(':');
+        let right_colon = c.ends_with(':');
+        let dashes = c.trim_start_matches(':').trim_end_matches(':');
+        if dashes.is_empty() || !dashes.chars().all(|ch| ch == '-') {
+            return None;
+        }
+        let align = match (left_colon, right_colon) {
+            (true, true) => TableAlign::Center,
+            (false, true) => TableAlign::Right,
+            _ => TableAlign::Left,
+        };
+        aligns.push(align);
+    }
+    Some(aligns)
+}
+
+fn try_parse_table_start(
+    header_line: &str,
+    sep_line: &str,
+) -> Option<(Vec<String>, Vec<TableAlign>)> {
+    let headers = split_table_row(header_line)?;
+    let alignments = parse_table_separator(sep_line, headers.len())?;
+    Some((headers, alignments))
+}
+
 /// Does this line start a non-paragraph block? (Paragraphs stop before it.)
 fn starts_block(line: &str) -> bool {
     is_fence(line)
@@ -227,10 +327,33 @@ pub fn parse_blocks(source: &str) -> Vec<Block> {
             blocks.push(Block::Quote(parts.join(" ")));
             continue;
         }
+        if i + 1 < lines.len()
+            && let Some((headers, alignments)) = try_parse_table_start(line, lines[i + 1])
+        {
+            i += 2;
+            let mut rows = Vec::new();
+            while i < lines.len() && !lines[i].trim().is_empty() && !starts_block(lines[i]) {
+                let Some(mut row_cells) = split_table_row(lines[i]) else {
+                    break;
+                };
+                row_cells.resize(headers.len(), String::new());
+                rows.push(row_cells);
+                i += 1;
+            }
+            blocks.push(Block::Table(TableData {
+                headers,
+                alignments,
+                rows,
+            }));
+            continue;
+        }
         // Paragraph: consecutive plain lines, joined with a space.
         let mut parts = vec![line.trim().to_string()];
         i += 1;
         while i < lines.len() && !lines[i].trim().is_empty() && !starts_block(lines[i]) {
+            if i + 1 < lines.len() && try_parse_table_start(lines[i], lines[i + 1]).is_some() {
+                break;
+            }
             parts.push(lines[i].trim().to_string());
             i += 1;
         }
@@ -552,6 +675,20 @@ impl ParsedMd {
                             .or_insert_with(|| parse_spans(&item.text));
                     }
                 }
+                Block::Table(table) => {
+                    for cell in &table.headers {
+                        spans
+                            .entry(cell.clone())
+                            .or_insert_with(|| parse_spans(cell));
+                    }
+                    for row_cells in &table.rows {
+                        for cell in row_cells {
+                            spans
+                                .entry(cell.clone())
+                                .or_insert_with(|| parse_spans(cell));
+                        }
+                    }
+                }
                 Block::Code(_) | Block::Rule => {}
             }
         }
@@ -687,6 +824,106 @@ pub(crate) fn render_markdown_parsed(
                 .fill(c(BORDER2))
                 .mt(2.0)
                 .mb(2.0),
+            Block::Table(table) => {
+                let render_cell = |key: String,
+                                   cell_text: &str,
+                                   align: TableAlign,
+                                   color: Color,
+                                   style: TextStyle,
+                                   mention_prefix: String| {
+                    let mut inline = render_inline_spans(
+                        parsed.spans_for(cell_text),
+                        color,
+                        style,
+                        bots,
+                        &mention_prefix,
+                    );
+                    inline = match align {
+                        TableAlign::Left => inline,
+                        TableAlign::Center => inline.justify_center(),
+                        TableAlign::Right => inline.justify_end(),
+                    };
+                    col()
+                        .key(key)
+                        .grow(1.0)
+                        .flex_basis(0.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(inline)
+                };
+
+                let mut head = row()
+                    .key(format!("md-table{idx}-head"))
+                    .w_full()
+                    .fill(c("#181818"))
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(8.0);
+                for (c_idx, h_cell) in table.headers.iter().enumerate() {
+                    let align = table
+                        .alignments
+                        .get(c_idx)
+                        .copied()
+                        .unwrap_or(TableAlign::Left);
+                    head = head.child(render_cell(
+                        format!("md-table{idx}-h{c_idx}"),
+                        h_cell,
+                        align,
+                        c(TEXT),
+                        body(13.5, 600.0),
+                        format!("{key_prefix}-mention-{idx}-h{c_idx}"),
+                    ));
+                }
+
+                let mut table_box = col()
+                    .key(format!("md-table{idx}"))
+                    .w_full()
+                    .fill(c("#101010"))
+                    .border(1.0, c(BORDER2))
+                    .radius(12.0)
+                    .gap(0.0)
+                    .child(head)
+                    .child(
+                        el().key(format!("md-table{idx}-hdiv"))
+                            .w_full()
+                            .h(1.0)
+                            .fill(c(BORDER2)),
+                    );
+
+                for (r_idx, row_cells) in table.rows.iter().enumerate() {
+                    if r_idx > 0 {
+                        table_box = table_box.child(
+                            el().key(format!("md-table{idx}-div{r_idx}"))
+                                .w_full()
+                                .h(1.0)
+                                .fill(c(BORDER)),
+                        );
+                    }
+                    let mut r_el = row()
+                        .key(format!("md-table{idx}-r{r_idx}"))
+                        .w_full()
+                        .px(10.0)
+                        .py(7.0)
+                        .gap(8.0);
+                    for (c_idx, cell) in row_cells.iter().enumerate() {
+                        let align = table
+                            .alignments
+                            .get(c_idx)
+                            .copied()
+                            .unwrap_or(TableAlign::Left);
+                        r_el = r_el.child(render_cell(
+                            format!("md-table{idx}-c{r_idx}-{c_idx}"),
+                            cell,
+                            align,
+                            c(TEXT2),
+                            body(13.5, 400.0),
+                            format!("{key_prefix}-mention-{idx}-r{r_idx}-{c_idx}"),
+                        ));
+                    }
+                    table_box = table_box.child(r_el);
+                }
+                table_box
+            }
         };
         out = out.child(el_block);
     }
@@ -902,5 +1139,46 @@ mod tests {
         let spans = parse_spans("*just italic");
         assert_eq!(texts(&spans), ["just ", "italic"]);
         assert!(spans.iter().all(|s| s.italic));
+    }
+
+    #[test]
+    fn blocks_gfm_table_with_alignments_and_inline_pipes() {
+        let src = "\
+Intro line
+| Name | Role | Score |
+| :--- | :---: | ---: |
+| **Alice** | `a | b` | 10 |
+| Bob | Escaped \\| pipe | 20 |
+";
+        let blocks = parse_blocks(src);
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert_eq!(blocks[0], Block::Para("Intro line".into()));
+        let Block::Table(t) = &blocks[1] else {
+            panic!("expected table: {blocks:?}");
+        };
+        assert_eq!(t.headers, ["Name", "Role", "Score"]);
+        assert_eq!(
+            t.alignments,
+            [TableAlign::Left, TableAlign::Center, TableAlign::Right]
+        );
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.rows[0], ["**Alice**", "`a | b`", "10"]);
+        assert_eq!(t.rows[1], ["Bob", "Escaped | pipe", "20"]);
+
+        let parsed = ParsedMd::parse(src);
+        assert!(!parsed.spans_for("**Alice**").is_empty());
+        assert!(!parsed.spans_for("Name").is_empty());
+    }
+
+    #[test]
+    fn table_row_normalizes_missing_and_extra_cells() {
+        let src = "A | B\n--- | ---\n| only-one\n| 1 | 2 | 3 |";
+        let blocks = parse_blocks(src);
+        assert_eq!(blocks.len(), 1);
+        let Block::Table(t) = &blocks[0] else {
+            panic!("expected table");
+        };
+        assert_eq!(t.rows[0], ["only-one", ""]);
+        assert_eq!(t.rows[1], ["1", "2"]);
     }
 }

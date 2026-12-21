@@ -10,8 +10,13 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ## [Unreleased]
 
+### Added
+
+- Desktop: GFM markdown table parsing and rendering in chat bubbles and skill/memory bodies.
+
 ### Fixed
 
+- Core: parse and execute raw DeepSeek DSML tool-call blocks (`< | DSML | calls>` / `<｜DSML｜function_calls>`) instead of leaking them into assistant chat text.
 - Daemon no longer recreates the built-in `default` wot on restart after it was deleted in favour
   of another default wot.
 
