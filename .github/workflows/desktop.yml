@@ -1,16 +1,21 @@
 name: Desktop
 
 # apps/desktop is its own Cargo workspace (Rune git pins) and a macOS app, so it gets its own
-# workflow that only runs when the app changes.
+# workflow that only runs when the app changes (skipping pure release version bumps, which the
+# Release workflow builds across all targets).
 on:
   pull_request:
     paths:
       - apps/desktop/**
+      - '!apps/desktop/README.md'
+      - '!apps/desktop/demo/**'
       - .github/workflows/desktop.yml
   push:
     branches: [main]
     paths:
       - apps/desktop/**
+      - '!apps/desktop/README.md'
+      - '!apps/desktop/demo/**'
       - .github/workflows/desktop.yml
   workflow_dispatch:
 
@@ -26,10 +31,36 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: plan
+        run: |
+          set -euo pipefail
+          run=true
+          if [[ "${{ github.event_name }}" == pull_request && "${{ github.head_ref }}" == release/* ]] \
+              && scripts/release.sh is-bump HEAD^1 HEAD >/dev/null 2>&1; then
+            run=false
+          elif [[ "${{ github.event_name }}" == push && "${{ github.ref }}" == refs/heads/main ]] \
+              && scripts/release.sh is-bump --releasable HEAD^1 HEAD >/dev/null 2>&1; then
+            run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "desktop_run=$run"
+
   desktop:
     name: Desktop (${{ matrix.name }})
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -51,14 +82,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop
+          shared-key: desktop-test-${{ runner.os }}-${{ runner.arch }}
+          add-job-id-key: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: runner.os == 'macOS'
         run: cargo clippy --manifest-path apps/desktop/Cargo.toml --all-targets --locked -- -D warnings
       - run: cargo test --manifest-path apps/desktop/Cargo.toml --locked
 
   appimage:
     name: Linux AppImage
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - name: Linux build dependencies
@@ -68,10 +104,13 @@ jobs:
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev \
             libxrandr-dev libfontconfig1-dev libvulkan-dev
       - uses: dtolnay/rust-toolchain@stable
+      # Shares the exact release cache key and target layout with Release's x86_64 Linux desktop build.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop
-          key: appimage
+          shared-key: desktop-release-x86_64-unknown-linux-gnu
+          add-job-id-key: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked --manifest-path apps/desktop/Cargo.toml
       - name: Build the AppImage
         run: |

@@ -68,47 +68,35 @@ jobs:
     name: Build ${{ matrix.target }}
     needs: plan
     if: needs.plan.outputs.release == 'true'
-    runs-on: ubuntu-latest
-    # Debian 12 base: binaries currently need glibc >= 2.34 (Debian 12+, Ubuntu 22.04+, RHEL 9+).
-    container: rust:1-bookworm
-    timeout-minutes: 45
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: true
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-          - target: aarch64-unknown-linux-gnu
-            apt: gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-            cc: aarch64-linux-gnu-gcc
+          # Native Ubuntu 22.04 runners (glibc 2.35, matching the desktop/AppImage builds).
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
     env:
       TARGET: ${{ matrix.target }}
       TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - name: Cross toolchain
-        if: matrix.cc
-        run: |
-          apt-get update -qq && apt-get install -y -qq --no-install-recommends ${{ matrix.apt }}
-          triple="$(echo "$TARGET" | tr 'a-z-' 'A-Z_')"
-          echo "CARGO_TARGET_${triple}_LINKER=${{ matrix.cc }}" >> "$GITHUB_ENV"
-          echo "CC_$(echo "$TARGET" | tr '-' '_')=${{ matrix.cc }}" >> "$GITHUB_ENV"
-      - run: rustup target add "$TARGET"
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
-      - run: cargo build --release --locked --target "$TARGET" -p wot-cli -p wot-daemon
+          shared-key: release-cli-${{ matrix.target }}
+          add-job-id-key: false
+      - run: cargo build --release --locked -p wot-cli -p wot-daemon
       - name: Package
-        shell: bash
         run: |
           set -euo pipefail
           name="sheys-wot-$TAG-$TARGET"
           mkdir -p "dist/$name"
-          cp "target/$TARGET/release/wot" "target/$TARGET/release/wotd" CHANGELOG.md "dist/$name/"
-          if [[ -z "${{ matrix.cc }}" ]]; then
-            "dist/$name/wot" --version | grep -qx "wot $VERSION"
-            "dist/$name/wotd" --version | grep -qx "wotd $VERSION"
-          fi
+          cp target/release/wot target/release/wotd CHANGELOG.md "dist/$name/"
+          "dist/$name/wot" --version | grep -qx "wot $VERSION"
+          "dist/$name/wotd" --version | grep -qx "wotd $VERSION"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           ls -l dist/*.tar.gz
       - uses: actions/upload-artifact@v7
@@ -118,18 +106,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Both Apple Silicon and Intel macOS CLI builds share one runner to halve macOS queue demand
+  # and share host proc-macro/build-script compilation.
   build-macos:
-    name: Build ${{ matrix.target }}
+    name: Build macOS (arm64 + x86_64)
     needs: plan
     if: needs.plan.outputs.release == 'true'
     runs-on: macos-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: true
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    timeout-minutes: 35
     env:
-      TARGET: ${{ matrix.target }}
       TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -137,26 +122,30 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
-      - run: cargo build --release --locked --target "$TARGET" -p wot-cli -p wot-daemon
-      - name: Package
+          shared-key: release-cli-macos
+          add-job-id-key: false
+      - name: Build and package
         run: |
           set -euo pipefail
-          name="sheys-wot-$TAG-$TARGET"
-          mkdir -p "dist/$name"
-          cp "target/$TARGET/release/wot" "target/$TARGET/release/wotd" CHANGELOG.md "dist/$name/"
-          if [[ "$TARGET" == "$(uname -m | sed 's/arm64/aarch64/')-apple-darwin" ]]; then
-            "dist/$name/wot" --version | grep -qx "wot $VERSION"
-            "dist/$name/wotd" --version | grep -qx "wotd $VERSION"
-          fi
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          host="$(uname -m | sed 's/arm64/aarch64/')-apple-darwin"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target" -p wot-cli -p wot-daemon
+            name="sheys-wot-$TAG-$target"
+            mkdir -p "dist/$name"
+            cp "target/$target/release/wot" "target/$target/release/wotd" CHANGELOG.md "dist/$name/"
+            if [[ "$target" == "$host" ]]; then
+              "dist/$name/wot" --version | grep -qx "wot $VERSION"
+              "dist/$name/wotd" --version | grep -qx "wotd $VERSION"
+            fi
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          done
           ls -l dist/*.tar.gz
       - uses: actions/upload-artifact@v7
         with:
-          name: dist-${{ matrix.target }}
+          name: dist-macos
           path: dist/*.tar.gz
           if-no-files-found: error
           retention-days: 7
@@ -166,7 +155,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.release == 'true'
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
     env:
       TARGET: x86_64-pc-windows-msvc
       TAG: ${{ needs.plan.outputs.tag }}
@@ -175,6 +164,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-cli-x86_64-pc-windows-msvc
+          add-job-id-key: false
       - run: cargo build --release --locked -p wot-cli -p wot-daemon
       - name: Package
         shell: pwsh
@@ -193,9 +185,147 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Runs in parallel with the CLI/daemon builds; best-effort so a desktop failure never blocks
+  # publishing CLI/daemon binaries.
+  desktop-build:
+    name: Desktop ${{ matrix.target }}
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest, cross: "true" }
+          # Built on Ubuntu 22.04 (glibc 2.35: Debian 12+, Ubuntu 22.04+, Fedora 36+, Arch) so the
+          # desktop binaries and AppImages run across distros.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends pkg-config patchelf file libxkbcommon-dev \
+            libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libfontconfig1-dev libvulkan-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - if: matrix.cross == 'true'
+        run: rustup target add "$TARGET"
+      # x86_64-unknown-linux-gnu shares its cache key and target dir with Desktop's Linux AppImage job.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop
+          shared-key: desktop-release-${{ matrix.target }}
+          add-job-id-key: false
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ matrix.cross }}" ]]; then
+            cargo build --release --locked --target "$TARGET" --manifest-path apps/desktop/Cargo.toml
+            bin="apps/desktop/target/$TARGET/release/wot-desktop"
+          else
+            cargo build --release --locked --manifest-path apps/desktop/Cargo.toml
+            exe=wot-desktop; [[ "$TARGET" == *windows* ]] && exe=wot-desktop.exe
+            bin="apps/desktop/target/release/$exe"
+          fi
+          echo "DESKTOP_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="wot-desktop-$TAG-$TARGET"
+          mkdir -p "dist/$name"
+          cp "$DESKTOP_BIN" CHANGELOG.md "dist/$name/"
+          if [[ "$TARGET" == *windows* ]]; then
+            (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
+          else
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          fi
+          if [[ "$TARGET" == *linux* ]]; then
+            apps/desktop/scripts/build-appimage.sh \
+              "$DESKTOP_BIN" "dist/$name.AppImage" "$VERSION"
+            tmp="$(mktemp -d)"
+            (cd "$tmp" && "$PWD/dist/$name.AppImage" --appimage-extract >/dev/null)
+            test -x "$tmp/squashfs-root/AppRun"
+            test -x "$tmp/squashfs-root/usr/bin/wot-desktop"
+            LD_LIBRARY_PATH="$tmp/squashfs-root/usr/lib:$tmp/squashfs-root/usr/lib64" \
+              ldd "$tmp/squashfs-root/usr/bin/wot-desktop" >"$tmp/ldd.txt" || true
+            if grep -q "not found" "$tmp/ldd.txt"; then
+              echo "::error::AppImage has unresolved shared libraries"
+              cat "$tmp/ldd.txt"
+              exit 1
+            fi
+            rm -rf "$tmp"
+          fi
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  # Best effort: packages the Windows setup wizard directly from the run's Windows artifacts.
+  windows-installer:
+    name: Windows installer
+    needs: [plan, build-windows, desktop-build]
+    if: always() && needs.plan.outputs.release == 'true' && needs.build-windows.result == 'success'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-x86_64-pc-windows-msvc
+          path: dl
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: desktop-x86_64-pc-windows-msvc
+          path: dl
+      - name: Compile the installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src | Out-Null
+          foreach ($z in Get-ChildItem dl/*.zip) {
+            Expand-Archive $z.FullName -DestinationPath dl/x -Force
+          }
+          Get-ChildItem dl/x -Recurse -Filter *.exe | Copy-Item -Destination src
+          Get-ChildItem src
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DVersion=$env:VERSION" "/DSrc=$PWD\src" "/DOut=$PWD\out" installer\windows\wot.iss
+          if ($LASTEXITCODE) { throw "iscc failed" }
+          Get-ChildItem out/*.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-windows-installer
+          path: out/wot-setup-*.exe
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish GitHub release
-    needs: [plan, build-linux, build-macos, build-windows]
+    needs: [plan, build-linux, build-macos, build-windows, desktop-build, windows-installer]
+    if: always() && needs.plan.outputs.release == 'true' && needs.build-linux.result == 'success' && needs.build-macos.result == 'success' && needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -211,7 +341,13 @@ jobs:
           pattern: dist-*
           merge-multiple: true
           path: dist
-      - name: Release notes
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: dist
+      - name: Release notes and checksums
         run: |
           set -euo pipefail
           {
@@ -235,118 +371,19 @@ jobs:
             echo "macOS binaries are not notarized (the installer clears the quarantine flag; by hand:"
             echo "\`xattr -d com.apple.quarantine wot wotd\`). Windows binaries are unsigned (SmartScreen may warn)."
           } > notes.md
-          (cd dist && sha256sum -- *.tar.gz *.zip > SHA256SUMS && cat SHA256SUMS)
+          (
+            cd dist
+            shopt -s nullglob
+            files=(*.tar.gz *.zip *.AppImage *.exe)
+            sha256sum -- "${files[@]}" > SHA256SUMS
+            cat SHA256SUMS
+          )
       - name: Create release
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/*.tar.gz dist/*.zip dist/*.AppImage dist/*.exe dist/SHA256SUMS)
           flags=()
           [[ "${{ needs.plan.outputs.prerelease }}" == true ]] && flags+=(--prerelease) || flags+=(--latest)
-          gh release create "$TAG" dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
+          gh release create "$TAG" "${assets[@]}" \
             --target "$GITHUB_SHA" --title "sheys-wot $TAG" --notes-file notes.md "${flags[@]}"
-
-  # Best effort: a desktop build failure never blocks the CLI/daemon release above.
-  desktop-build:
-    name: Desktop ${{ matrix.target }}
-    needs: [plan, publish]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
-          # Built on Ubuntu 22.04 (glibc 2.35: Debian 12+, Ubuntu 22.04+, Fedora 36+, Arch) so the
-          # desktop binaries and AppImages run across distros.
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest }
-    env:
-      TARGET: ${{ matrix.target }}
-      TAG: ${{ needs.plan.outputs.tag }}
-      VERSION: ${{ needs.plan.outputs.version }}
-      MACOSX_DEPLOYMENT_TARGET: "12.0"
-    steps:
-      - uses: actions/checkout@v7
-      - name: Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends pkg-config patchelf file libxkbcommon-dev \
-            libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libfontconfig1-dev libvulkan-dev
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop
-          key: ${{ matrix.target }}
-      - run: cargo build --release --locked --target "$TARGET" --manifest-path apps/desktop/Cargo.toml
-        shell: bash
-      - name: Package
-        shell: bash
-        run: |
-          set -euo pipefail
-          name="wot-desktop-$TAG-$TARGET"
-          mkdir -p "dist/$name"
-          exe=wot-desktop; [[ "$TARGET" == *windows* ]] && exe=wot-desktop.exe
-          cp "apps/desktop/target/$TARGET/release/$exe" CHANGELOG.md "dist/$name/"
-          if [[ "$TARGET" == *windows* ]]; then
-            (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
-          else
-            tar -C dist -czf "dist/$name.tar.gz" "$name"
-          fi
-          if [[ "$TARGET" == *linux* ]]; then
-            apps/desktop/scripts/build-appimage.sh \
-              "apps/desktop/target/$TARGET/release/$exe" "dist/$name.AppImage" "$VERSION"
-          fi
-          ls -l dist
-      - uses: actions/upload-artifact@v7
-        with:
-          name: desktop-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/*.AppImage
-          if-no-files-found: error
-          retention-days: 7
-
-  desktop-publish:
-    name: Attach desktop apps
-    needs: [plan, desktop-build]
-    if: always() && needs.desktop-build.result != 'skipped' && needs.plan.outputs.release == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    continue-on-error: true
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ needs.plan.outputs.tag }}
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: desktop-*
-          merge-multiple: true
-          path: desktop
-      - name: Upload with refreshed checksums
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          files=(desktop/*.tar.gz desktop/*.zip desktop/*.AppImage)
-          [[ ${#files[@]} -gt 0 ]] || { echo "::warning::no desktop builds succeeded"; exit 0; }
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS
-          (cd desktop && sha256sum -- *.tar.gz *.zip *.AppImage) >> SHA256SUMS
-          gh release upload "$TAG" "${files[@]}" SHA256SUMS --clobber -R "$GITHUB_REPOSITORY"
-
-  # Best effort: the setup wizard wraps the Windows builds attached above.
-  windows-installer:
-    name: Windows installer
-    needs: [plan, desktop-publish]
-    if: always() && needs.plan.outputs.release == 'true' && needs.desktop-publish.result != 'skipped'
-    uses: ./.github/workflows/windows-installer.yml
-    with:
-      tag: ${{ needs.plan.outputs.tag }}
-    permissions:
-      contents: write

@@ -5,6 +5,8 @@
 #   release.sh version                 print the workspace version (Cargo.toml [workspace.package])
 #   release.sh check                   versions in sync + CHANGELOG.md well-formed (CI gate)
 #   release.sh notes <version>         print that version's CHANGELOG section (release notes)
+#   release.sh is-bump [--releasable] [BASE [HEAD]]
+#                                      exit 0 if diff BASE..HEAD only bumps versions (+ CHANGELOG)
 #   release.sh draft                   list PRs merged since the last tag (to write Unreleased)
 #   release.sh prepare <ver|major|minor|patch>
 #                                      on a new release/v<ver> branch: bump versions, roll the
@@ -42,7 +44,7 @@ section() {
 
 has_section() { grep -q "^## \[$(printf '%s' "$1" | sed 's/[.]/\\./g')\]" "$CHANGELOG"; }
 
-# Returns 0 if $1 > $2 (SemVer precedence; prerelease identifiers compared as plain strings).
+# Returns 0 if $1 > $2 (SemVer 2.0.0 precedence).
 version_gt() {
   local a="$1" b="$2" ca cb pa pb
   ca="${a%%-*}"; cb="${b%%-*}"
@@ -55,7 +57,27 @@ version_gt() {
   done
   [[ -z "$pa" && -n "$pb" ]] && return 0
   [[ -n "$pa" && -z "$pb" ]] && return 1
-  [[ -n "$pa" && "$pa" > "$pb" ]] && return 0
+  [[ -z "$pa" && -z "$pb" ]] && return 1
+  local -a ap bp
+  IFS=. read -ra ap <<<"$pa"; IFS=. read -ra bp <<<"$pb"
+  local i max=${#ap[@]}
+  (( ${#bp[@]} > max )) && max=${#bp[@]}
+  for (( i = 0; i < max; i++ )); do
+    local x="${ap[i]:-}" y="${bp[i]:-}"
+    [[ -z "$x" && -n "$y" ]] && return 1
+    [[ -n "$x" && -z "$y" ]] && return 0
+    if [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]; then
+      (( 10#$x > 10#$y )) && return 0
+      (( 10#$x < 10#$y )) && return 1
+    elif [[ "$x" =~ ^[0-9]+$ ]]; then
+      return 1
+    elif [[ "$y" =~ ^[0-9]+$ ]]; then
+      return 0
+    else
+      [[ "$x" > "$y" ]] && return 0
+      [[ "$x" < "$y" ]] && return 1
+    fi
+  done
   return 1
 }
 
@@ -81,6 +103,41 @@ cmd_notes() {
   body="$(section "$v")"
   [[ -n "$body" ]] || die "'## [$v]' section in $CHANGELOG is empty"
   printf '%s\n' "$body"
+}
+
+cmd_is_bump() {
+  local releasable=0
+  if [[ "${1:-}" == "--releasable" ]]; then
+    releasable=1
+    shift
+  fi
+  local base="${1:-HEAD^1}" head="${2:-HEAD}"
+  git rev-parse --verify -q "$base" >/dev/null || return 1
+  git rev-parse --verify -q "$head" >/dev/null || return 1
+
+  local files f
+  files="$(git diff --name-only "$base" "$head")"
+  [[ -n "$files" ]] || return 1
+  while IFS= read -r f; do
+    case "$f" in
+      CHANGELOG.md | Cargo.toml | Cargo.lock | apps/desktop/Cargo.toml | apps/desktop/Cargo.lock) ;;
+      *) return 1 ;;
+    esac
+  done <<<"$files"
+
+  # Ensure only version lines changed in manifests/lockfiles (never deps, features or profiles).
+  local bad
+  bad="$(git diff -U0 "$base" "$head" -- Cargo.toml Cargo.lock apps/desktop/Cargo.toml apps/desktop/Cargo.lock \
+    | grep -E '^[+-]' | grep -Ev '^(---|\+\+\+) ' \
+    | grep -Ev '^[+-]version *= *"[^"]+"$' || true)"
+  [[ -z "$bad" ]] || return 1
+
+  cmd_check >/dev/null 2>&1 || return 1
+  if (( releasable )); then
+    local ws; ws="$(workspace_version)"
+    has_section "$ws" || return 1
+    cmd_notes "$ws" >/dev/null 2>&1 || return 1
+  fi
 }
 
 cmd_draft() {
@@ -144,9 +201,10 @@ cmd_prepare() {
     s/^\[Unreleased\]: .*\n/[Unreleased]: $b\/compare\/v$n...HEAD\n[$n]: $link\n/m;
   ' "$CHANGELOG"
 
-  # Lockfiles record workspace member versions; refresh just those entries.
-  cargo update --workspace --quiet
-  cargo update --workspace --quiet --manifest-path "$DESKTOP"
+  # Lockfiles record workspace member versions; refresh just those entries (offline first).
+  cargo update --workspace --offline --quiet 2>/dev/null || cargo update --workspace --quiet
+  cargo update --workspace --offline --quiet --manifest-path "$DESKTOP" 2>/dev/null \
+    || cargo update --workspace --quiet --manifest-path "$DESKTOP"
 
   cmd_check >/dev/null
   git add Cargo.toml Cargo.lock "$DESKTOP" apps/desktop/Cargo.lock "$CHANGELOG"
@@ -159,7 +217,8 @@ case "${1:-}" in
   version) workspace_version; echo ;;
   check) cmd_check ;;
   notes) shift; cmd_notes "$@" ;;
+  is-bump) shift; cmd_is_bump "$@" ;;
   draft) cmd_draft ;;
   prepare) shift; cmd_prepare "$@" ;;
-  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
