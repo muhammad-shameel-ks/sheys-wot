@@ -65,6 +65,16 @@ pub enum ServerMessage {
         #[serde(default)]
         message: Option<String>,
     },
+    /// Reply to `Op::CheckApiKey`. `status` is `"valid" | "invalid" | "no_subscription" | "network"`.
+    ApiKeyCheck {
+        req_id: ReqId,
+        ok: bool,
+        status: String,
+        #[serde(default)]
+        message: String,
+        #[serde(default)]
+        models: Vec<ModelInfo>,
+    },
     /// Reply to `Op::GetGlobalPrompt` (the user-defined global system prompt; empty when unset).
     GlobalPrompt {
         req_id: ReqId,

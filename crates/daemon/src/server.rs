@@ -259,6 +259,17 @@ impl Conn {
                 })
                 .await
             }
+            Op::CheckApiKey { key } => {
+                let (ok, status, message, models) = self.daemon.check_api_key(&key).await;
+                self.send(ServerMessage::ApiKeyCheck {
+                    req_id,
+                    ok,
+                    status,
+                    message,
+                    models,
+                })
+                .await
+            }
             Op::Dream { bot } => match self.daemon.dream(&bot).await {
                 Ok(report) => self.send(ServerMessage::Dreamed { req_id, report }).await,
                 Err(e) => self.error(Some(req_id), e.code, e.message).await,

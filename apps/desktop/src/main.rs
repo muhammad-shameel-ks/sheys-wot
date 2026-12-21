@@ -5493,6 +5493,7 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.sub_strip_delegate_call = None;
     s.demo = false;
     set_error_note(s, "Everything deleted. Fresh start.");
+    settings_page::reload_saved_defaults(s);
     onboarding::after_wipe(s);
     list_all(s);
 }
@@ -5574,9 +5575,11 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                 s.providers_requested = true;
                 s.providers_loading = false;
                 s.providers_gen = s.providers_gen.wrapping_add(1);
+                onboarding::on_providers(s);
             }
             true
         }
+        "api_key_check" => onboarding::handle_api_key_check(s, msg),
         "go_usage" => {
             s.go_loading = false;
             s.go_fetched_once = true;
@@ -5717,7 +5720,11 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // the user is looking (the Settings footer, not just chat).
             let req = get_str(msg, "req_id");
             if let Some((kind, _)) = s.pending.remove(&req) {
-                if kind == "delete_bot" {
+                if kind == "check_api_key" {
+                    let code = get_str(msg, "code");
+                    let why = s.error_note.clone();
+                    onboarding::handle_api_key_error(s, &code, &why);
+                } else if kind == "delete_bot" {
                     let why = s.error_note.clone();
                     settings_page::delete_wot_failed(s, &why);
                 } else if kind == "update_bot" {
@@ -5747,7 +5754,11 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
         "jobs" => jobs_page::handle_jobs(s, msg),
         "runs" => jobs_page::handle_runs(s, msg),
         "secrets" => secrets_page::handle_secrets(s, msg),
-        "global_prompt" => wot_admin::handle_global(s, msg),
+        "global_prompt" => {
+            let a = wot_admin::handle_global(s, msg);
+            let b = onboarding::handle_global(s, msg);
+            a || b
+        }
         "ack" => {
             // Only a tracked wipe ack changes anything (reset local state);
             // every other ack stays a quiet no-op, as before.
@@ -5972,6 +5983,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         settings_page::ensure_model_options(s);
     }
     wot_admin::sync_starter(s);
+    onboarding::sync_starter(s);
     if s.settings_open {
         wots_page::sync(s);
     }
@@ -15910,6 +15922,10 @@ fn main() {
             ("tools", tools_detail_scene),
             ("onboarding", |s: &mut State| onboarding::open(s)),
             ("onboarding-wot", |s: &mut State| onboarding::open_at(s, 1)),
+            ("onboarding-prefs", |s: &mut State| {
+                onboarding::open_at(s, 2)
+            }),
+            ("onboarding-done", |s: &mut State| onboarding::open_at(s, 3)),
             ("thinking", |s: &mut State| {
                 if let Some(x) = s.cur_mut() {
                     x.approvals.clear();

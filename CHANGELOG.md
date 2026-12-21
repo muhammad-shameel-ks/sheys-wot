@@ -13,12 +13,14 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 ### Added
 
 - Desktop: GFM markdown table parsing and rendering in chat bubbles and skill/memory bodies.
+- Onboarding support for installed agent CLIs (`claude-code`, `opencode`, `omp`), live OpenCode Go API key verification (`Op::CheckApiKey`), and default model/thinking effort selection during both `wot setup` and desktop onboarding.
 
 ### Fixed
 
 - Core: parse and execute raw DeepSeek DSML tool-call blocks (`< | DSML | calls>` / `<｜DSML｜function_calls>`) instead of leaking them into assistant chat text.
 - Daemon no longer recreates the built-in `default` wot on restart after it was deleted in favour
   of another default wot.
+- Desktop and CLI onboarding edge cases: live starter persona sync and preservation of custom personas, re-editing on Back, saving over invalid-key or offline errors, clearing empty global prompts, full keyboard/scroll navigation, and landing quick chat on the chosen default wot.
 
 ## [0.1.0-beta.4] - 2026-12-17
 

@@ -127,12 +127,13 @@ pub struct Settings {
 
 impl Settings {
     /// Whether the first-run wizard should be offered. An explicit flag always wins; otherwise
-    /// an install that already has an API key or a wot besides the built-in `default` is
-    /// treated as onboarded, so existing users are never forced through the wizard.
+    /// an install that already has an API key, a non-default provider, or a wot besides the
+    /// built-in `default` is treated as onboarded, so existing users are never forced through
+    /// the wizard.
     pub fn needs_onboarding(&self, has_key: bool, has_user_wots: bool) -> bool {
         match self.onboarded {
             Some(done) => !done,
-            None => !(has_key || has_user_wots),
+            None => !(has_key || has_user_wots || self.provider_kind() != ModelProvider::Api),
         }
     }
 }
@@ -455,9 +456,15 @@ mod tests {
             ..Settings::default()
         };
         assert!(!done.needs_onboarding(false, false));
-        // A wipe records Some(false): a kept key must not hide the wizard.
+        let cli_provider = Settings {
+            provider: Some("claude-code".into()),
+            ..Settings::default()
+        };
+        assert!(!cli_provider.needs_onboarding(false, false));
+        // A wipe records Some(false): a kept key/provider must not hide the wizard.
         let wiped = Settings {
             onboarded: Some(false),
+            provider: Some("claude-code".into()),
             ..Settings::default()
         };
         assert!(wiped.needs_onboarding(true, true));
