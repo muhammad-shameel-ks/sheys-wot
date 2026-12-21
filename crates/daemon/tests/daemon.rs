@@ -5079,6 +5079,46 @@ async fn delete_bot_removes_a_wot_and_its_data_but_not_the_default() {
 }
 
 #[tokio::test]
+async fn deleted_default_bot_stays_deleted_across_daemon_restart() {
+    let dir = Dir::new();
+    let bots_root = dir.0.join("bots");
+    let make_daemon = |bots_root: PathBuf| {
+        let llm = ScriptedLlm::new(vec![]);
+        Daemon::new(
+            Arc::new(Journal::new(Store::open_in_memory().unwrap())),
+            Arc::new(FixedProvider(llm)),
+            || Settings {
+                default_bot: Some("ada".into()),
+                ..Settings::default()
+            },
+            bots_root,
+            Arc::new(wot_core::memory::MemoryStore::open_in_memory().unwrap()),
+        )
+    };
+
+    let d1 = make_daemon(bots_root.clone());
+    d1.handle(Op::CreateBot {
+        name: "ada".into(),
+        agents_md: "# ada".into(),
+    })
+    .unwrap();
+    d1.handle(Op::DeleteBot {
+        bot: BotId("default".into()),
+    })
+    .unwrap();
+    assert!(!bots_root.join("default").exists());
+    drop(d1);
+
+    let d2 = make_daemon(bots_root.clone());
+    let wot_daemon::daemon::Reply::Bots(bots) = d2.handle(Op::ListBots).unwrap() else {
+        panic!("expected Bots");
+    };
+    let names: Vec<_> = bots.iter().map(|b| b.id.0.as_str()).collect();
+    assert_eq!(names, ["ada"]);
+    assert!(!bots_root.join("default").exists());
+}
+
+#[tokio::test]
 async fn only_the_default_wot_gets_delete_and_it_always_asks_even_in_yolo() {
     let env = start(vec![
         call("c1", "wots", json!({"action": "delete", "name": "nova"})),

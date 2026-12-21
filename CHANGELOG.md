@@ -10,6 +10,11 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ## [Unreleased]
 
+### Fixed
+
+- Daemon no longer recreates the built-in `default` wot on restart after it was deleted in favour
+  of another default wot.
+
 ## [0.1.0-beta.4] - 2026-12-17
 
 ### Fixed

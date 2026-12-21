@@ -642,7 +642,11 @@ impl Daemon {
             .parent()
             .map_or_else(|| bots_root.join(".chats"), |p| p.join("chats"));
         let bots = Bots::new(bots_root);
-        bots.ensure_default();
+        // Only seed `default` when no wots exist yet; if another wot was made
+        // default and `default` was deleted, keep it deleted across restarts.
+        if bots.names().is_empty() {
+            bots.ensure_default();
+        }
         let shutdown = CancellationToken::new();
         let script_cancel = Mutex::new(shutdown.child_token());
         // `USER.md` used to be per wot; it is shared now.
