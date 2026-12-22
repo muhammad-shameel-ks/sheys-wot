@@ -256,7 +256,8 @@ jobs:
             apps/desktop/scripts/build-appimage.sh \
               "$DESKTOP_BIN" "dist/$name.AppImage" "$VERSION"
             tmp="$(mktemp -d)"
-            (cd "$tmp" && "$PWD/dist/$name.AppImage" --appimage-extract >/dev/null)
+            appimage="$PWD/dist/$name.AppImage"
+            (cd "$tmp" && "$appimage" --appimage-extract >/dev/null)
             test -x "$tmp/squashfs-root/AppRun"
             test -x "$tmp/squashfs-root/usr/bin/wot-desktop"
             LD_LIBRARY_PATH="$tmp/squashfs-root/usr/lib:$tmp/squashfs-root/usr/lib64" \
