@@ -10,6 +10,8 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ## [Unreleased]
 
+## [0.1.0-beta.5] - 2026-12-22
+
 ### Added
 
 - Desktop: GFM markdown table parsing and rendering in chat bubbles and skill/memory bodies.
@@ -113,7 +115,8 @@ First tagged release. Everything built so far:
 - Desktop: frees its markdown cache when the window goes idle and no longer keeps a multi-MB read
   buffer after a large session snapshot.
 
-[Unreleased]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.4...HEAD
+[Unreleased]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.5...HEAD
+[0.1.0-beta.5]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.4...v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.3...v0.1.0-beta.4
 [0.1.0-beta.3]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.2...v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.1...v0.1.0-beta.2
