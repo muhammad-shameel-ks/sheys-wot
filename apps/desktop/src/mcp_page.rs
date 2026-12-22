@@ -1259,7 +1259,7 @@ pub fn view(s: &State) -> El {
         chips = chips.child(
             mini_pill(
                 &format!("mcp-bot/{}", bot.id),
-                &prettify(&bot.id),
+                &bot.label(),
                 active,
                 move |st: &mut State| {
                     st.mcp.loaded_bot = bot_id.clone();

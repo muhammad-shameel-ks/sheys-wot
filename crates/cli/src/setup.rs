@@ -7,19 +7,42 @@ use anyhow::{Context, Result, bail};
 use wot_client::{Client, ClientError};
 use wot_core::credentials::{self as creds, CredentialStore, OPENCODE_GO, OPENCODE_KEY_ENV};
 use wot_core::llm::agents::{self, AgentInfo};
-use wot_core::settings::{ModelProvider, Settings, SettingsStore};
-use wot_protocol::{BotId, Op};
+use wot_core::settings::{ModelProvider, SettingsStore};
+use wot_protocol::{Op, ServerMessage};
 
 use crate::{auth, daemon_ctl, ui};
 
-/// `[a-z0-9][a-z0-9_-]{0,31}`, the daemon's wot-name rule.
-fn valid_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        && name.len() <= 32
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+/// The daemon's display-name rule (`Op::SetBotName`): any text up to 40 characters.
+fn valid_display_name(name: &str) -> bool {
+    let name = name.trim();
+    name.chars().count() <= 40 && !name.chars().any(char::is_control)
+}
+
+/// What naming the default wot changes: the display name to set, if it differs, and the
+/// persona to write, if any. Naming never creates a wot.
+fn naming_ops(bot: &wot_protocol::BotInfo, name: &str, about: &str) -> Vec<Op> {
+    let id = &bot.id.0;
+    let shown = bot.display_name.as_deref().unwrap_or(id);
+    let name = match name.trim() {
+        "" => shown,
+        n => n,
+    };
+    let mut ops = Vec::new();
+    if name != shown {
+        ops.push(Op::SetBotName {
+            bot: bot.id.clone(),
+            name: (name != id).then(|| name.to_owned()),
+        });
+    }
+    // A description rewrites the persona; a rename alone only refreshes an untouched starter.
+    let untouched = bot.agents_md == persona(id, "") || bot.agents_md == persona(shown, "");
+    if !about.trim().is_empty() || (name != shown && untouched) {
+        ops.push(Op::UpdateBot {
+            bot: bot.id.clone(),
+            agents_md: persona(name, about),
+        });
+    }
+    ops
 }
 
 fn persona(name: &str, about: &str) -> String {
@@ -43,25 +66,12 @@ fn has_key() -> bool {
     .is_some()
 }
 
-fn bot_exists_at(bots_dir: &std::path::Path, name: &str) -> bool {
-    valid_name(name) && bots_dir.join(name).join("AGENTS.md").is_file()
-}
-
 /// A wot other than the built-in `default` exists.
 fn has_user_wots() -> bool {
     std::fs::read_dir(wot_core::paths::bots_dir()).is_ok_and(|d| {
         d.flatten()
             .any(|e| e.file_name() != "default" && e.path().join("AGENTS.md").is_file())
     })
-}
-
-fn initial_default_bot(settings: &Settings, bots_dir: &std::path::Path) -> String {
-    settings
-        .default_bot
-        .as_deref()
-        .filter(|b| bot_exists_at(bots_dir, b))
-        .unwrap_or("default")
-        .to_owned()
 }
 
 fn provider_hint(a: &AgentInfo) -> String {
@@ -109,7 +119,6 @@ pub async fn setup() -> Result<()> {
     }
     let settings = SettingsStore::default_location();
     let initial = settings.load()?;
-    let bots_dir = wot_core::paths::bots_dir();
     cliclack::intro(ui::bold(" sheys-wot · setup "))?;
     cliclack::log::remark("Press Enter to skip any step; change everything later in Settings.")?;
 
@@ -183,57 +192,38 @@ pub async fn setup() -> Result<()> {
 
     // 2. Default wot.
     cliclack::log::step("2/5  Your default wot")?;
-    let default_name = initial_default_bot(&initial, &bots_dir);
-    let name: String = cliclack::input("Name (Enter keeps the current default)")
-        .default_input(&default_name)
+    let mut client = daemon_ctl::connect_or_start().await?;
+    let ServerMessage::Bots { bots, .. } = client.request(Op::ListBots).await? else {
+        bail!("unexpected reply from the daemon");
+    };
+    let bot = bots
+        .into_iter()
+        .find(|b| b.is_default)
+        .context("the daemon reported no default wot")?;
+    let shown = bot.display_name.clone().unwrap_or_else(|| bot.id.0.clone());
+    let name: String = cliclack::input("Name (Enter keeps the current one)")
+        .default_input(&shown)
         .validate(|s: &String| {
-            if valid_name(s.trim()) {
+            if valid_display_name(s) {
                 Ok(())
             } else {
-                Err("lowercase letters, digits, - or _ (max 32)")
+                Err("up to 40 characters, no control characters")
             }
         })
         .interact()?;
-    let name = name.trim().to_owned();
     let about: String =
         cliclack::input("What should it be like? (one line, Enter to keep/use the default)")
             .required(false)
             .interact()?;
-    let mut client = daemon_ctl::connect_or_start().await?;
-    if bot_exists_at(&bots_dir, &name) {
-        if !about.trim().is_empty() {
-            ack(
-                &mut client,
-                Op::UpdateBot {
-                    bot: BotId(name.clone()),
-                    agents_md: persona(&name, &about),
-                },
-            )
-            .await
-            .context("saving the persona")?;
-        } else if name != "default" {
-            cliclack::log::info(format!("@{name} already exists; keeping its persona."))?;
-        }
-    } else {
-        ack(
-            &mut client,
-            Op::CreateBot {
-                name: name.clone(),
-                agents_md: persona(&name, &about),
-            },
-        )
-        .await
-        .context("creating the wot")?;
+    for op in naming_ops(&bot, &name, &about) {
+        ack(&mut client, op).await.context("saving your wot")?;
     }
-    ack(
-        &mut client,
-        Op::SetDefaultBot {
-            bot: Some(BotId(name.clone())),
-        },
-    )
-    .await
-    .context("choosing the default wot")?;
-    cliclack::log::success(format!("Quick chats open with @{name}."))?;
+    let name = match name.trim() {
+        "" => shown,
+        n => n.to_owned(),
+    };
+    let id = bot.id.0;
+    cliclack::log::success(format!("Quick chats open with {name} (@{id})."))?;
 
     // 3. Model and effort.
     cliclack::log::step("3/5  Default model and thinking effort")?;
@@ -277,7 +267,7 @@ pub async fn setup() -> Result<()> {
 
     settings.set_onboarded(true)?;
     cliclack::outro(format!(
-        "All set (default wot: @{name}). Try: wot chat \"say hello\""
+        "All set (default wot: {name}). Try: wot chat \"say hello\""
     ))?;
     Ok(())
 }
@@ -287,44 +277,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_follow_the_daemon_rule() {
-        for ok in ["a", "default", "my-bot_2", "1x"] {
-            assert!(valid_name(ok), "{ok}");
-        }
-        for bad in ["", "-a", "A", "a b", "a.b"] {
-            assert!(!valid_name(bad), "{bad}");
-        }
-        assert!(!valid_name(&"a".repeat(33)));
-    }
-
-    #[test]
     fn persona_falls_back_to_a_starter() {
         assert!(persona("x", "").starts_with("# x\n\nA dependable"));
         assert_eq!(persona("x", "  Terse.  "), "# x\n\nTerse.\n");
     }
 
     #[test]
-    fn bot_existence_requires_persona_file_and_initial_default_falls_back() {
-        let dir = std::env::temp_dir().join(format!("wot-setup-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("empty-dir")).unwrap();
-        std::fs::create_dir_all(dir.join("scout")).unwrap();
-        std::fs::write(dir.join("scout").join("AGENTS.md"), "# scout\n").unwrap();
-
-        assert!(!bot_exists_at(&dir, "empty-dir"));
-        assert!(bot_exists_at(&dir, "scout"));
-
-        let s_scout = Settings {
-            default_bot: Some("scout".into()),
-            ..Settings::default()
+    fn naming_the_default_wot_never_creates_one() {
+        let bot = wot_protocol::BotInfo {
+            id: wot_protocol::BotId("default".into()),
+            model_role_default: String::new(),
+            agents_md: persona("default", ""),
+            skill_count: 0,
+            is_default: true,
+            appearance: None,
+            display_name: None,
         };
-        assert_eq!(initial_default_bot(&s_scout, &dir), "scout");
-
-        let s_missing = Settings {
-            default_bot: Some("empty-dir".into()),
-            ..Settings::default()
+        assert!(naming_ops(&bot, "default", "").is_empty());
+        let ops = naming_ops(&bot, " Jarvis 🤖 ", "");
+        assert!(matches!(&ops[..], [
+            Op::SetBotName { name: Some(n), .. },
+            Op::UpdateBot { agents_md, .. },
+        ] if n == "Jarvis 🤖" && agents_md.starts_with("# Jarvis 🤖\n")));
+        let custom = wot_protocol::BotInfo {
+            agents_md: "mine".into(),
+            ..bot
         };
-        assert_eq!(initial_default_bot(&s_missing, &dir), "default");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(
+            &naming_ops(&custom, "Jarvis", "")[..],
+            [Op::SetBotName { .. }]
+        ));
+        assert!(valid_display_name(&"é".repeat(40)));
+        assert!(!valid_display_name(&"x".repeat(41)));
     }
 }

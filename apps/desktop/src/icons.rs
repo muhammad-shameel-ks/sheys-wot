@@ -25,6 +25,7 @@ pub(crate) enum Icon {
     KeyRound,
     Layers,
     Monitor,
+    Pencil,
     Plug,
     Plus,
     Search,
@@ -76,6 +77,7 @@ impl Icon {
             Self::StarFilled => &STAR_FILLED,
             Self::ThumbsDown => &THUMBS_DOWN,
             Self::ThumbsUp => &THUMBS_UP,
+            Self::Pencil => &PENCIL,
             Self::Undo2 => &UNDO_2,
             Self::UserRound => &USER_ROUND,
             Self::X => &X,
@@ -313,6 +315,13 @@ static UNDO_2: rune::Icon = rune::Icon {
     view: 24.0,
     body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 14 4 9l5-5" />
   <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5 5.5 5.5 0 0 1-5.5 5.5H11" />"##,
+};
+
+static PENCIL: rune::Icon = rune::Icon {
+    name: "lucide-pencil",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m15 5 4 4" />"##,
 };
 
 static USER_ROUND: rune::Icon = rune::Icon {

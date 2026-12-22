@@ -65,6 +65,13 @@ pub enum Op {
         #[serde(default)]
         appearance: Option<BotAppearance>,
     },
+    /// Set (or, with `None`/blank, clear) a wot's display name. The id is unchanged.
+    /// Trimmed; control characters and more than 40 characters are refused. Replies `Ack`.
+    SetBotName {
+        bot: BotId,
+        #[serde(default)]
+        name: Option<String>,
+    },
     /// Delete a wot and everything it owns: persona/workspace directory, sessions, runs, jobs,
     /// private memory and its per-wot MCP config. Refused for the default wot and while the
     /// wot has a running or approval-waiting session. Replies `Ack`. Irreversible.

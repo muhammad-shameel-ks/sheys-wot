@@ -34,7 +34,9 @@ pub async fn wots(args: WotsArgs) -> Result<()> {
                 bail!("unexpected reply from the daemon");
             };
             for b in bots {
-                outln!("@{}{}", b.id, if b.is_default { "  (default)" } else { "" });
+                let name = b.display_name.map(|n| format!("  {n}")).unwrap_or_default();
+                let default = if b.is_default { "  (default)" } else { "" };
+                outln!("@{}{name}{default}", b.id);
             }
         }
         WotsCmd::Rm { name, yes } => {

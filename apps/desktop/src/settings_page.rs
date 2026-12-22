@@ -372,6 +372,9 @@ pub struct SettingsState {
     pub persona_draft: TextEdit,
     pub persona_base: String,
     pub persona_for: String,
+    /// Wots page: display-name field for `persona_for`.
+    pub name_draft: TextEdit,
+    pub name_error: String,
     /// Unsaved persona drafts of other wots: id -> (base, draft text).
     pub persona_stash: std::collections::HashMap<String, (String, String)>,
     /// An `update_bot` is in flight.
@@ -440,6 +443,8 @@ impl Default for SettingsState {
             persona_draft: TextEdit::new(""),
             persona_base: String::new(),
             persona_for: String::new(),
+            name_draft: TextEdit::new(""),
+            name_error: String::new(),
             persona_stash: std::collections::HashMap::new(),
             persona_busy: false,
             persona_status: String::new(),
@@ -927,6 +932,7 @@ pub(crate) fn confirm_delete_wot(s: &mut State) {
 /// sessions, selection) and refetch.
 pub(crate) fn after_delete_wot(s: &mut State, name: &str) {
     cancel_delete_wot(s);
+    let label = s.bot_label(name);
     s.bots.retain(|b| b.id != name);
     s.sessions.retain(|x| x.bot != name);
     let fallback = s.default_bot();
@@ -942,7 +948,7 @@ pub(crate) fn after_delete_wot(s: &mut State, name: &str) {
     {
         s.sel = Sel::Draft;
     }
-    s.settings.status = format!("Deleted {}", prettify(name));
+    s.settings.status = format!("Deleted {label}");
     s.settings.status_error = false;
     list_all(s);
 }
@@ -2686,7 +2692,7 @@ pub(crate) fn pick_wot(s: &mut State, v: &str) {
         serde_json::json!({ "type": "set_default_bot", "bot": v }),
     );
     if ok {
-        s.settings.status = format!("Default wot set to {}", prettify(v));
+        s.settings.status = format!("Default wot set to {}", s.bot_label(v));
     } else {
         s.settings.status = "Couldn't reach wotd — the default wot is unchanged.".to_string();
     }
@@ -2866,7 +2872,7 @@ fn default_wot_value(s: &State) -> String {
         .iter()
         .find(|b| b.is_default)
         .or_else(|| s.bots.iter().find(|b| b.id == s.default_bot()))
-        .map(|b| prettify(&b.id))
+        .map(Bot::label)
         .unwrap_or_else(|| "No wots yet".to_string())
 }
 
@@ -3474,11 +3480,8 @@ fn default_wot_field(s: &State) -> El {
     let open = s.expanded.contains(WOT_MENU_OPEN);
     let wot_selected = current_bot.map(|b| b.id.clone()).unwrap_or_default();
     let menu = if open {
-        let wot_opts: Vec<(String, String)> = s
-            .bots
-            .iter()
-            .map(|b| (b.id.clone(), prettify(&b.id)))
-            .collect();
+        let wot_opts: Vec<(String, String)> =
+            s.bots.iter().map(|b| (b.id.clone(), b.label())).collect();
         Some(dropdown_menu(
             "settings-wot-menu",
             &wot_opts,

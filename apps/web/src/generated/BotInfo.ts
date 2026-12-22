@@ -19,4 +19,9 @@ is_default: boolean,
  * The wot's face as the user drew it (`Op::SetBotAppearance`). `None` = the
  * client's own default face for this name.
  */
-appearance: BotAppearance | null, };
+appearance: BotAppearance | null, 
+/**
+ * Free-form name the user gave the wot (`Op::SetBotName`); `id` stays the
+ * handle for @mentions, directories and memory. `None` = show the id.
+ */
+display_name?: string | null, };
