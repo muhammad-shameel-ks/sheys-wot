@@ -14,6 +14,7 @@ use crate::*;
 use rune::SurfaceFit;
 use rune::tok::motion;
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -35,6 +36,8 @@ pub(crate) struct SettingsFields {
     pub claude_code_model: String,
     pub opencode_model: String,
     pub omp_model: String,
+    /// Installed agents the user turned off (`agents.<id>.enabled = false`).
+    pub agents_off: BTreeSet<String>,
     pub default_effort: Option<String>,
     pub default_mode: Option<String>,
     pub passive_learning: Option<bool>,
@@ -84,6 +87,14 @@ pub(crate) fn fields_from_doc(doc: &Value) -> SettingsFields {
         claude_code_model: txt(doc.get("claude_code_model")),
         opencode_model: txt(doc.get("opencode_model")),
         omp_model: txt(doc.get("omp_model")),
+        agents_off: doc
+            .get("agents")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, a)| a.get("enabled").and_then(Value::as_bool) == Some(false))
+            .map(|(id, _)| id.clone())
+            .collect(),
         default_effort: doc
             .get("default_effort")
             .and_then(Value::as_str)
@@ -227,6 +238,30 @@ fn patch_embeddings(map: &mut Map<String, Value>, f: &SettingsFields) {
     put_str(map, "api_key_env", &f.embeddings_api_key_env);
 }
 
+/// Only `enabled` is ours; a custom `path` (set with `wot provider --path`)
+/// stays.
+fn patch_agents(map: &mut Map<String, Value>, off: &BTreeSet<String>) {
+    let mut agents = match map.remove("agents") {
+        Some(Value::Object(o)) => o,
+        _ => Map::new(),
+    };
+    for agent in agents.values_mut().filter_map(Value::as_object_mut) {
+        agent.remove("enabled");
+    }
+    for id in off {
+        let agent = agents
+            .entry(id.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(agent) = agent.as_object_mut() {
+            agent.insert("enabled".to_string(), Value::Bool(false));
+        }
+    }
+    agents.retain(|_, a| a.as_object().is_none_or(|a| !a.is_empty()));
+    if !agents.is_empty() {
+        map.insert("agents".to_string(), Value::Object(agents));
+    }
+}
+
 /// Patch the known settings keys from `f` into a clone of `doc` (a
 /// non-object `doc` starts from `{}`). Unknown keys are preserved;
 /// `default_bot` and `global_prompt` are never touched — the daemon and the
@@ -242,6 +277,7 @@ pub(crate) fn apply_to_doc(doc: &Value, f: &SettingsFields) -> Value {
     put_str(map, "claude_code_model", &f.claude_code_model);
     put_str(map, "opencode_model", &f.opencode_model);
     put_str(map, "omp_model", &f.omp_model);
+    patch_agents(map, &f.agents_off);
     put_opt_str(map, "default_effort", &f.default_effort);
     put_opt_str(map, "default_mode", &f.default_mode);
     put_opt_bool(map, "passive_learning", f.passive_learning);
@@ -274,6 +310,7 @@ pub struct SettingsState {
     pub claude_code_model: TextEdit,
     pub opencode_model: TextEdit,
     pub omp_model: TextEdit,
+    pub agents_off: BTreeSet<String>,
     /// Search box inside the open agent-model dropdown.
     pub cli_model_query: TextEdit,
     pub default_effort: Option<String>,
@@ -365,6 +402,7 @@ impl Default for SettingsState {
             claude_code_model: TextEdit::new(""),
             opencode_model: TextEdit::new(""),
             omp_model: TextEdit::new(""),
+            agents_off: BTreeSet::new(),
             cli_model_query: TextEdit::new(""),
             default_effort: None,
             default_mode: None,
@@ -422,6 +460,7 @@ fn fill_settings(st: &mut SettingsState, f: &SettingsFields) {
     st.claude_code_model.text = f.claude_code_model.clone();
     st.opencode_model.text = f.opencode_model.clone();
     st.omp_model.text = f.omp_model.clone();
+    st.agents_off = f.agents_off.clone();
     st.default_effort = f.default_effort.clone();
     st.default_mode = f.default_mode.clone();
     st.passive_learning = f.passive_learning;
@@ -496,6 +535,7 @@ fn fields_from_state(s: &State) -> Result<SettingsFields, String> {
         claude_code_model: st.claude_code_model.text.clone(),
         opencode_model: st.opencode_model.text.clone(),
         omp_model: st.omp_model.text.clone(),
+        agents_off: st.agents_off.clone(),
         default_effort: st.default_effort.clone(),
         default_mode: st.default_mode.clone(),
         passive_learning: st.passive_learning,
@@ -956,22 +996,10 @@ fn set_web_search_provider(s: &mut State, v: &str) {
     };
 }
 
-/// Top-level provider choice is deliberately just two buckets: the API flow
-/// and installed agents. The active bucket renders a screenshot-style provider
-/// list (icon, name, version, sign-in/plan status, switch) whose rows come from
-/// discovery, so adding an ACP agent or API provider needs no new segment.
-fn provider_tier_segments(provider: Option<&str>) -> Vec<(&'static str, &'static str, bool)> {
-    let installed = provider.is_some();
-    vec![
-        ("api", "API", !installed),
-        ("installed", "Installed agents", installed),
-    ]
-}
-
 pub(crate) fn first_ready_agent(s: &State) -> String {
     s.providers
         .iter()
-        .find(|p| p.kind != "api" && p.ready)
+        .find(|p| p.kind != "api" && p.ready && !p.off)
         .map(|p| p.id.clone())
         .unwrap_or_else(|| "claude-code".to_string())
 }
@@ -1020,46 +1048,91 @@ fn ensure_provider_model(s: &mut State, id: &str) {
     }
 }
 
-/// Switch the provider bucket. Choosing "Installed agents" from API selects
-/// the first ready discovered agent; clicking a row picks the concrete one.
-fn set_provider_tier(s: &mut State, v: &str) {
-    touched(s);
-    match v {
-        "installed" => {
-            if s.settings.provider.is_none() {
-                let id = first_ready_agent(s);
-                ensure_provider_model(s, &id);
-                s.settings.provider = Some(id);
-            }
-        }
-        _ => s.settings.provider = None,
-    }
-    s.expanded.remove(CLI_MODEL_MENU_OPEN);
-}
-
-fn set_provider_choice(s: &mut State, id: &str) {
-    touched(s);
+/// Make a provider the default for new chats (and turn it on).
+fn set_default_provider(s: &mut State, id: &str) {
     if id == "api" {
         s.settings.provider = None;
     } else {
         ensure_provider_model(s, id);
+        s.settings.agents_off.remove(id);
         s.settings.provider = Some(id.to_string());
     }
-    s.expanded.remove(CLI_MODEL_MENU_OPEN);
+    apply_providers(s);
 }
 
-fn toggle_provider_choice(s: &mut State, id: &str) {
-    if id == "api" {
-        set_provider_choice(s, "api");
+/// Turn a detected agent on or off. The default can't be an agent that is
+/// off: it moves to the API, or without a key to another agent that works.
+fn toggle_agent(s: &mut State, id: &str) {
+    if s.settings.agents_off.remove(id) {
+        apply_providers(s);
         return;
     }
+    s.settings.agents_off.insert(id.to_string());
     if s.settings.provider.as_deref() == Some(id) {
-        touched(s);
-        s.settings.provider = None;
-        s.expanded.remove(CLI_MODEL_MENU_OPEN);
-    } else {
-        set_provider_choice(s, id);
+        let usable = |p: &&ProviderEntry| p.ready && !s.settings.agents_off.contains(&p.id);
+        let api = s.providers.iter().any(|p| p.kind == "api" && p.ready);
+        let next = s
+            .providers
+            .iter()
+            .filter(usable)
+            .find(|p| p.kind != "api")
+            .filter(|_| !api)
+            .map(|p| p.id.clone());
+        if let Some(next) = &next {
+            ensure_provider_model(s, next);
+        }
+        s.settings.provider = next;
     }
+    apply_providers(s);
+}
+
+/// Provider choices apply at once, like the default wot: they are switches,
+/// and the model picker must agree with them. Only their own keys are
+/// written, so other unsaved edits in the form stay unsaved.
+fn apply_providers(s: &mut State) {
+    s.expanded.remove(CLI_MODEL_MENU_OPEN);
+    let mut fields = fields_from_doc(&s.settings.doc);
+    fields.provider = s.settings.provider.clone();
+    fields.claude_code_model = s.settings.claude_code_model.text.clone();
+    fields.opencode_model = s.settings.opencode_model.text.clone();
+    fields.omp_model = s.settings.omp_model.text.clone();
+    fields.agents_off = s.settings.agents_off.clone();
+    let doc = apply_to_doc(&s.settings.doc, &fields);
+    let patch: Vec<(&str, Value)> = [
+        "provider",
+        "claude_code_model",
+        "opencode_model",
+        "omp_model",
+        "agents",
+    ]
+    .into_iter()
+    .map(|k| (k, doc.get(k).cloned().unwrap_or(Value::Null)))
+    .collect();
+    if !(cfg!(test) || rune::is_headless() || std::env::var_os("WOT_DESKTOP_NO_DAEMON").is_some())
+        && let Err(e) = crate::onboarding::patch_settings(&config_dir(), &patch)
+    {
+        s.settings.status = format!("Couldn't save the provider: {e}");
+        s.settings.status_error = true;
+        return;
+    }
+    s.settings.doc = doc;
+    s.settings.status.clear();
+    s.settings.status_error = false;
+    // Show the change now; the daemon's answer below confirms it.
+    let current = s.settings.provider.clone().unwrap_or_else(|| "api".into());
+    for p in &mut s.providers {
+        p.selected = p.id == current;
+        let off = s.settings.agents_off.contains(&p.id);
+        if off != p.off && p.installed {
+            p.off = off;
+            p.ready = false;
+            p.status = if off { "disabled" } else { "checking" }.to_string();
+            p.detail.clear();
+        }
+    }
+    s.providers_loading = false;
+    request_providers(s);
+    super::list_all(s);
 }
 
 /// Decode a bundled 128 px provider logo into an RGBA image handle once.
@@ -1197,11 +1270,22 @@ fn provider_status_word(status: &str) -> &'static str {
         "not_installed" => "Not installed",
         "missing_key" => "Not signed in",
         "unsupported" => "Unavailable",
+        "disabled" => "Off",
+        "checking" => "Checking\u{2026}",
+        "error" => "Not working",
         _ => "Unknown",
     }
 }
 
 pub(crate) fn provider_status_text(p: &ProviderEntry) -> String {
+    let mut out = provider_status_line(p);
+    if p.ready && !p.models.is_empty() {
+        out.push_str(&format!(" · {} models", p.models.len()));
+    }
+    out
+}
+
+fn provider_status_line(p: &ProviderEntry) -> String {
     let status = provider_status_word(&p.status);
     let detail = if p.status == "not_installed" && p.detail == "Not installed" {
         ""
@@ -1215,7 +1299,7 @@ pub(crate) fn provider_status_text(p: &ProviderEntry) -> String {
     }
 }
 
-/// Provider switch with a captured row id (single active provider).
+/// On/off switch of one agent.
 fn provider_switch(key: &str, label: &str, on: bool, enabled: bool, id: &str) -> El {
     let id = id.to_string();
     let mut track = el()
@@ -1239,7 +1323,7 @@ fn provider_switch(key: &str, label: &str, on: bool, enabled: bool, id: &str) ->
             } else {
                 BUBBLE_BOT
             }))
-            .on_press(move |st: &mut State| toggle_provider_choice(st, &id));
+            .on_press(move |st: &mut State| toggle_agent(st, &id));
     }
     if on {
         track = track.child(
@@ -1261,18 +1345,18 @@ fn provider_switch(key: &str, label: &str, on: bool, enabled: bool, id: &str) ->
     )
 }
 
-fn provider_row(p: &ProviderEntry, selected: bool) -> El {
-    let id = p.id.clone();
-    let icon = provider_icon(
-        Some(&p.id),
-        &format!("settings-provider-{}-icon", p.id),
-        selected,
-    );
+/// One provider: what it is and whether it works, whether new chats use it,
+/// and (agents) whether it is offered at all.
+fn provider_row(p: &ProviderEntry, is_default: bool, on: bool) -> El {
     let mut name_row = row()
         .key(format!("settings-provider-{}-title", p.id))
         .center_y()
         .gap(7.0)
-        .child(text(p.name.clone()).font(body(15.0, 600.0)).color(c(TEXT)));
+        .child(
+            text(p.name.clone())
+                .font(body(15.0, 600.0))
+                .color(c(if p.ready { TEXT } else { TEXT2 })),
+        );
     if let Some(v) = &p.version
         && !v.is_empty()
     {
@@ -1289,27 +1373,18 @@ fn provider_row(p: &ProviderEntry, selected: bool) -> El {
         .px(14.0)
         .py(11.0)
         .gap(12.0)
-        .center_y();
-    if p.ready {
-        let press_id = id.clone();
-        row_el = row_el
-            .role("button")
-            .label(format!("Use {}", p.name))
-            .focus_ring(1.5, 2.0, c(TEXT))
-            .press_scale(0.995)
-            .on_press(move |st: &mut State| set_provider_choice(st, &press_id));
-        if !selected {
-            row_el = row_el.hover_fill(c(SURFACE2));
-        }
-    }
-    row_el
+        .center_y()
         .child(
             row()
                 .key(format!("settings-provider-{}-icon-slot", p.id))
                 .size(26.0, 26.0)
                 .center()
                 .shrink()
-                .child(icon),
+                .child(provider_icon(
+                    Some(&p.id),
+                    &format!("settings-provider-{}-icon", p.id),
+                    p.ready,
+                )),
         )
         .child(
             col()
@@ -1325,14 +1400,47 @@ fn provider_row(p: &ProviderEntry, selected: bool) -> El {
                         .font(body(12.5, 400.0))
                         .color(c(TEXT3)),
                 ),
-        )
-        .child(provider_switch(
+        );
+    if is_default {
+        row_el = row_el.child(
+            el().key(format!("settings-provider-default-{}", p.id))
+                .h(24.0)
+                .px(9.0)
+                .center()
+                .shrink()
+                .radius(7.0)
+                .fill(c(SURFACE2))
+                .child(text("Default").font(body(12.0, 600.0)).color(c(TEXT))),
+        );
+    } else if p.ready {
+        let id = p.id.clone();
+        row_el = row_el.child(
+            el().key(format!("settings-provider-make-default-{}", p.id))
+                .role("button")
+                .label(format!("Use {} for new chats", p.name))
+                .focus_ring(1.5, 2.0, c(TEXT))
+                .h(26.0)
+                .px(9.0)
+                .center()
+                .shrink()
+                .radius(7.0)
+                .border(1.0, c(BORDER2))
+                .hover_fill(c(SURFACE2))
+                .press_scale(0.97)
+                .on_press(move |st: &mut State| set_default_provider(st, &id))
+                .child(text("Make default").font(body(12.0, 500.0)).color(c(TEXT2))),
+        );
+    }
+    if p.kind != "api" && p.installed && p.status != "unsupported" {
+        row_el = row_el.child(provider_switch(
             &format!("settings-provider-toggle-{}", p.id),
             &p.name,
-            selected,
-            p.ready,
+            on,
+            true,
             &p.id,
-        ))
+        ));
+    }
+    row_el
 }
 
 fn provider_card(entries: Vec<El>, footer: El) -> El {
@@ -1415,42 +1523,20 @@ fn provider_empty_row(s: &State) -> El {
 
 fn provider_block(s: &State) -> El {
     let st = &s.settings;
-    let api = st.provider.is_none();
-    let mut entries = Vec::new();
-    if s.providers.is_empty() {
+    let default = st.provider.as_deref().unwrap_or("api");
+    let mut entries: Vec<El> = s
+        .providers
+        .iter()
+        .map(|p| provider_row(p, p.id == default, !st.agents_off.contains(&p.id)))
+        .collect();
+    if entries.is_empty() {
         entries.push(provider_empty_row(s));
-    } else if api {
-        if let Some(p) = s.providers.iter().find(|p| p.kind == "api") {
-            entries.push(provider_row(p, true));
-        } else {
-            entries.push(provider_empty_row(s));
-        }
-    } else {
-        for p in s.providers.iter().filter(|p| p.kind != "api") {
-            entries.push(provider_row(
-                p,
-                st.provider.as_deref() == Some(p.id.as_str()),
-            ));
-        }
-        if entries.is_empty() {
-            entries.push(provider_empty_row(s));
-        }
     }
-    let controls = col()
-        .key("settings-provider-controls")
-        .w_full()
-        .gap(10.0)
-        .child(segmented(
-            "settings/provider",
-            &provider_tier_segments(st.provider.as_deref()),
-            set_provider_tier,
-        ))
-        .child(provider_card(entries, provider_rescan_row(s)));
     labelled_block(
         "settings/provider-block",
         "Providers",
-        "API key or an agent installed and signed in on this machine. Discovered automatically with version, plan status and models.",
-        controls,
+        "Everything that is on shows up in the model picker, so each chat can use a different one. Agents are found on this machine and use their own sign-in. New chats start with the default. Changes here apply right away.",
+        provider_card(entries, provider_rescan_row(s)),
     )
 }
 
@@ -1488,21 +1574,18 @@ pub(crate) fn cli_model_options(
 }
 
 fn pick_claude_model(s: &mut State, v: &str) {
-    touched(s);
     s.settings.claude_code_model.text = v.to_string();
-    s.expanded.remove(CLI_MODEL_MENU_OPEN);
+    apply_providers(s);
 }
 
 fn pick_opencode_model(s: &mut State, v: &str) {
-    touched(s);
     s.settings.opencode_model.text = v.to_string();
-    s.expanded.remove(CLI_MODEL_MENU_OPEN);
+    apply_providers(s);
 }
 
 fn pick_omp_model(s: &mut State, v: &str) {
-    touched(s);
     s.settings.omp_model.text = v.to_string();
-    s.expanded.remove(CLI_MODEL_MENU_OPEN);
+    apply_providers(s);
 }
 
 /// One merged row in the agent-model dropdown: aliases (`sonnet`) fold into
@@ -4783,6 +4866,7 @@ mod tests {
             claude_code_model: "opus".to_string(),
             opencode_model: "opencode-go/kimi-k3".to_string(),
             omp_model: "anthropic/claude-sonnet-5-5".to_string(),
+            agents_off: ["opencode".to_string()].into(),
             default_effort: Some("low".to_string()),
             default_mode: Some("yolo".to_string()),
             passive_learning: Some(false),
@@ -4823,6 +4907,17 @@ mod tests {
         assert_eq!(
             out["web_search"]["searxng_endpoint"],
             json!("http://127.0.0.1:8888")
+        );
+        assert_eq!(out["agents"], json!({"opencode": {"enabled": false}}));
+        // A custom executable path survives turning the agent off and on.
+        let with_path = json!({"agents": {"omp": {"path": "/x/omp", "enabled": false}}});
+        assert_eq!(
+            fields_from_doc(&with_path).agents_off,
+            ["omp".to_string()].into()
+        );
+        assert_eq!(
+            apply_to_doc(&with_path, &SettingsFields::default()),
+            json!({"agents": {"omp": {"path": "/x/omp"}}})
         );
         // The daemon-owned key is never invented by a save.
         assert!(out.get("default_bot").is_none());
@@ -4934,19 +5029,6 @@ mod tests {
                 .map(|(v, _, _)| *v)
                 .collect()
         }
-        // Provider UI is two buckets: API flow vs installed agents.
-        fn active_tier(p: Option<&str>) -> Vec<&'static str> {
-            provider_tier_segments(p)
-                .into_iter()
-                .filter(|(_, _, a)| *a)
-                .map(|(v, _, _)| v)
-                .collect()
-        }
-        assert_eq!(active_tier(None), ["api"]);
-        assert_eq!(active_tier(Some("claude-code")), ["installed"]);
-        assert_eq!(active_tier(Some("opencode")), ["installed"]);
-        assert_eq!(provider_tier_segments(None).len(), 2);
-
         // Unset = the documented built-in default segment.
         assert_eq!(active(&mode_segments(None)), ["ask"]);
         assert_eq!(active(&mode_segments(Some("ask"))), ["ask"]);
@@ -5016,6 +5098,7 @@ mod tests {
     fn provider_rows_status_and_auto_models() {
         let entry =
             |id: &str, status: &str, detail: &str, ready: bool, models: &[&str]| ProviderEntry {
+                off: false,
                 id: id.to_string(),
                 name: id.to_string(),
                 kind: "agent".to_string(),
@@ -5044,7 +5127,7 @@ mod tests {
         );
         assert_eq!(
             provider_status_text(&claude),
-            "Authenticated · Claude Team Subscription"
+            "Authenticated · Claude Team Subscription · 2 models"
         );
         let codex = entry("codex", "not_installed", "", false, &[]);
         assert_eq!(provider_status_text(&codex), "Not installed");

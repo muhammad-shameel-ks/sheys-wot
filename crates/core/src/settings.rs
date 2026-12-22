@@ -1,5 +1,6 @@
 //! User settings (`settings.json` next to the credentials). Not secret, so default permissions.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -93,6 +94,9 @@ pub struct Settings {
     /// Model for the Oh My Pi CLI backend (`omp --model`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omp_model: Option<String>,
+    /// Per-agent preferences, keyed by agent id (`claude-code`, `opencode`, `omp`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, AgentSettings>,
     /// `None` = auto: the model's own default is used.
     /// The wot the app opens a quick chat with. `None` = not chosen yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,7 +129,29 @@ pub struct Settings {
     pub onboarded: Option<bool>,
 }
 
+/// Preferences for one installed agent CLI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSettings {
+    /// `None` = on: a detected agent is offered in the model picker. Off = never started or
+    /// probed, and hidden from the picker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Executable to use instead of the one found on the user's `PATH` (`~/` is expanded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
 impl Settings {
+    pub fn agent_enabled(&self, id: &str) -> bool {
+        self.agents.get(id).and_then(|a| a.enabled).unwrap_or(true)
+    }
+
+    /// The user's own executable for an agent, if one is set.
+    pub fn agent_path(&self, id: &str) -> Option<&str> {
+        let path = self.agents.get(id)?.path.as_deref()?.trim();
+        (!path.is_empty()).then_some(path)
+    }
+
     /// Whether the first-run wizard should be offered. An explicit flag always wins; otherwise
     /// an install that already has an API key, a non-default provider, or a wot besides the
     /// built-in `default` is treated as onboarded, so existing users are never forced through
@@ -404,6 +430,31 @@ impl SettingsStore {
         self.save(&s)
     }
 
+    /// Turn an installed agent on or off. Turning off the default provider falls back to the API.
+    pub fn set_agent_enabled(&self, provider: ModelProvider, on: bool) -> io::Result<()> {
+        let mut s = self.load()?;
+        s.agents
+            .entry(provider.as_str().to_owned())
+            .or_default()
+            .enabled = (!on).then_some(false);
+        s.agents.retain(|_, a| *a != AgentSettings::default());
+        if !on && s.provider_kind() == provider {
+            s.provider = None;
+        }
+        self.save(&s)
+    }
+
+    /// `None` goes back to the executable on `PATH`.
+    pub fn set_agent_path(&self, provider: ModelProvider, path: Option<&str>) -> io::Result<()> {
+        let mut s = self.load()?;
+        s.agents
+            .entry(provider.as_str().to_owned())
+            .or_default()
+            .path = path.map(str::to_owned);
+        s.agents.retain(|_, a| *a != AgentSettings::default());
+        self.save(&s)
+    }
+
     /// Set the model for a CLI provider (`claude_code_model` / `opencode_model`).
     pub fn set_cli_model(&self, provider: ModelProvider, model: &str) -> io::Result<()> {
         let mut s = self.load()?;
@@ -443,6 +494,30 @@ mod tests {
         assert_eq!(s.load().unwrap().default_bot.as_deref(), Some("ops"));
         s.set_default_bot(None).unwrap();
         assert_eq!(s.load().unwrap().default_bot, None);
+    }
+
+    #[test]
+    fn agents_default_on_and_disabling_the_default_falls_back_to_the_api() {
+        let d = TempDir::new();
+        let s = SettingsStore::at(d.path());
+        assert!(s.load().unwrap().agent_enabled("opencode"));
+        s.set_provider(ModelProvider::OpenCode).unwrap();
+        s.set_agent_path(ModelProvider::OpenCode, Some("/x/opencode"))
+            .unwrap();
+        s.set_agent_enabled(ModelProvider::ClaudeCode, false)
+            .unwrap();
+        assert_eq!(s.load().unwrap().provider_kind(), ModelProvider::OpenCode);
+        s.set_agent_enabled(ModelProvider::OpenCode, false).unwrap();
+        let now = s.load().unwrap();
+        assert_eq!(now.provider_kind(), ModelProvider::Api);
+        assert!(!now.agent_enabled("opencode"));
+        assert_eq!(now.agent_path("opencode"), Some("/x/opencode"));
+        // Back to defaults leaves nothing behind in the file.
+        s.set_agent_enabled(ModelProvider::OpenCode, true).unwrap();
+        s.set_agent_path(ModelProvider::OpenCode, None).unwrap();
+        s.set_agent_enabled(ModelProvider::ClaudeCode, true)
+            .unwrap();
+        assert!(s.load().unwrap().agents.is_empty());
     }
 
     #[test]

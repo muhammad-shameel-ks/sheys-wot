@@ -2,11 +2,12 @@
 //!
 //! Probes the CLIs this app can drive (Claude Code, OpenCode, Oh My Pi, and
 //! known future agents such as Codex) without touching their credentials:
-//! version, sign-in/plan status, and the models each one advertises. The
+//! location, version, sign-in/plan status, and the models each one advertises. The
 //! desktop settings page and `wot provider` read this registry so adding an
 //! agent later means adding a descriptor + backend, not another hard-coded UI.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -16,6 +17,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use super::cli_process::{TempDir, allowlisted_env};
+use crate::settings::Settings;
+use crate::user_path;
 
 #[derive(Debug, Clone, Copy)]
 pub struct AgentDescriptor {
@@ -64,11 +67,47 @@ pub fn descriptor(id: &str) -> Option<&'static AgentDescriptor> {
     AGENTS.iter().find(|a| a.id == id)
 }
 
-pub fn command_for(desc: &AgentDescriptor) -> String {
-    std::env::var(desc.env_bin)
+/// The executable for an agent: its `WOT_*_BIN` variable, the path set in settings, then the
+/// user's `PATH`. `None` = not installed (or the configured path does not exist).
+pub fn locate(desc: &AgentDescriptor, settings: &Settings) -> Option<PathBuf> {
+    let from_env = std::env::var(desc.env_bin)
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| desc.command.to_owned())
+        .filter(|s| !s.trim().is_empty());
+    let configured = from_env.as_deref().or_else(|| settings.agent_path(desc.id));
+    let name = configured.unwrap_or(desc.command).trim();
+    let path = match name.strip_prefix("~/") {
+        Some(rest) => crate::paths::home_dir().join(rest),
+        None => PathBuf::from(name),
+    };
+    if path.components().count() > 1 {
+        user_path::is_executable(&path).then_some(path)
+    } else {
+        user_path::find(name)
+    }
+}
+
+/// The executable for a turn on agent `id`, or what the user has to do first.
+pub fn require(id: &str, settings: &Settings) -> Result<String, String> {
+    let desc = descriptor(id).ok_or_else(|| format!("unknown installed agent {id:?}"))?;
+    if !settings.agent_enabled(id) {
+        return Err(format!(
+            "{} is turned off. Turn it on in Settings, or run `wot provider enable {id}`.",
+            desc.name
+        ));
+    }
+    match locate(desc, settings) {
+        Some(path) => Ok(path.to_string_lossy().into_owned()),
+        None => Err(match settings.agent_path(id) {
+            Some(path) => format!(
+                "{} was not found at {path}. Fix its path with `wot provider {id} --path <file>`.",
+                desc.name
+            ),
+            None => format!(
+                "{} is not installed (`{}` was not found). Install it, then rescan in Settings.",
+                desc.name, desc.command
+            ),
+        }),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,24 +125,45 @@ pub struct AgentInfo {
     pub id: &'static str,
     pub name: &'static str,
     pub installed: bool,
+    /// Turned on in settings (the default). Off = located but never started.
+    pub enabled: bool,
+    /// The executable that was found.
+    pub path: Option<String>,
     /// Usable as a model backend right now (installed + signed in + supported).
     pub ready: bool,
     pub version: Option<String>,
     /// Short machine label: `authenticated` | `available` | `signed_out` |
-    /// `not_installed` | `unsupported`.
+    /// `not_installed` | `unsupported` | `disabled` | `error`.
     pub status: &'static str,
     pub detail: String,
     pub models: Vec<AgentModel>,
 }
 
+impl AgentInfo {
+    fn new(desc: &AgentDescriptor, status: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            id: desc.id,
+            name: desc.name,
+            installed: status != "not_installed",
+            enabled: true,
+            path: None,
+            ready: false,
+            version: None,
+            status,
+            detail: detail.into(),
+            models: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
 enum ProbeError {
-    Missing,
     Timeout,
     Failed(String),
 }
 
 async fn run_capture(
-    command: &str,
+    command: &Path,
     args: &[&str],
     timeout: Duration,
 ) -> Result<(String, String), ProbeError> {
@@ -118,13 +178,7 @@ async fn run_capture(
     let out = tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| ProbeError::Timeout)?
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                ProbeError::Missing
-            } else {
-                ProbeError::Failed(e.to_string())
-            }
-        })?;
+        .map_err(|e| ProbeError::Failed(e.to_string()))?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if !out.status.success() {
@@ -153,22 +207,20 @@ pub fn version_token(raw: &str) -> String {
     line.split_whitespace().next().unwrap_or("").to_string()
 }
 
-async fn probe_version(desc: &AgentDescriptor) -> Result<String, ProbeError> {
-    let command = command_for(desc);
-    let (stdout, _) = run_capture(&command, &["--version"], Duration::from_secs(5)).await?;
-    let v = version_token(&stdout);
-    if v.is_empty() {
-        Err(ProbeError::Failed("no version reported".to_owned()))
-    } else {
-        Ok(v)
+async fn probe_version(command: &Path) -> Result<String, String> {
+    match run_capture(command, &["--version"], Duration::from_secs(10)).await {
+        Ok((stdout, _)) => match version_token(&stdout) {
+            v if v.is_empty() => Err("It reported no version".to_owned()),
+            v => Ok(v),
+        },
+        Err(ProbeError::Timeout) => Err("It did not answer in time".to_owned()),
+        Err(ProbeError::Failed(why)) => Err(format!("It does not start: {why}")),
     }
 }
 
 /// Claude Code's `list_models` control request over stream-json. No prompt is
 /// sent; the CLI answers locally with its available aliases and full model ids.
-async fn claude_models() -> Result<Vec<AgentModel>, String> {
-    let desc = descriptor("claude-code").expect("claude-code descriptor");
-    let command = command_for(desc);
+async fn claude_models(command: &Path) -> Result<Vec<AgentModel>, String> {
     let temp = TempDir::new("wot-claude-probe-").map_err(|e| e.to_string())?;
     let cwd = temp.path().join("cwd");
     std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
@@ -180,7 +232,7 @@ async fn claude_models() -> Result<Vec<AgentModel>, String> {
         ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
         ("ENABLE_TOOL_SEARCH", "false"),
     ];
-    let mut cmd = Command::new(&command);
+    let mut cmd = Command::new(command);
     cmd.arg("-p")
         .arg("--input-format")
         .arg("stream-json")
@@ -203,13 +255,9 @@ async fn claude_models() -> Result<Vec<AgentModel>, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            format!("Claude Code is not installed ({command} not found)")
-        } else {
-            format!("could not start Claude Code: {e}")
-        }
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("could not start Claude Code: {e}"))?;
     let request = serde_json::json!({
         "type": "control_request",
         "request_id": "1",
@@ -241,7 +289,7 @@ async fn claude_models() -> Result<Vec<AgentModel>, String> {
         }
         Err("Claude Code did not return a model list".to_owned())
     };
-    let result = tokio::time::timeout(Duration::from_secs(6), collect)
+    let result = tokio::time::timeout(Duration::from_secs(10), collect)
         .await
         .map_err(|_| "Claude Code did not list its models in time".to_owned())?;
     let _ = child.kill().await;
@@ -337,16 +385,7 @@ fn claude_fallback_models() -> Vec<AgentModel> {
         .iter()
         .map(|id| AgentModel {
             id: (*id).to_owned(),
-            display_name: Some(
-                match *id {
-                    "sonnet" => "Sonnet 5.5",
-                    "opus" => "Opus 5.5",
-                    "haiku" => "Haiku 5.5",
-                    "fable" => "Fable 5.2",
-                    other => other,
-                }
-                .to_string(),
-            ),
+            display_name: None,
             efforts: Vec::new(),
             reasoning: true,
             context: Some(200_000),
@@ -375,70 +414,33 @@ fn claude_plan_detail(v: &Value) -> String {
     }
 }
 
-async fn probe_claude(desc: &AgentDescriptor) -> AgentInfo {
-    let version = match probe_version(desc).await {
-        Ok(v) => Some(v),
-        Err(ProbeError::Missing) => {
-            return AgentInfo {
-                id: desc.id,
-                name: desc.name,
-                installed: false,
-                ready: false,
-                version: None,
-                status: "not_installed",
-                detail: String::new(),
-                models: Vec::new(),
-            };
-        }
-        Err(_) => None,
-    };
-    let command = command_for(desc);
-    let auth = run_capture(
-        &command,
-        &["auth", "status", "--json"],
-        Duration::from_secs(5),
-    )
-    .await;
-    let (authenticated, detail) = match auth {
+async fn probe_claude(desc: &AgentDescriptor, command: &Path) -> AgentInfo {
+    let args = ["auth", "status", "--json"];
+    let (auth, models) = tokio::join!(
+        run_capture(command, &args, Duration::from_secs(10)),
+        claude_models(command)
+    );
+    let (ready, status, detail) = match auth {
         Ok((stdout, _)) => {
             let v: Value = serde_json::from_str(&stdout).unwrap_or(Value::Null);
             if v.get("loggedIn").and_then(Value::as_bool) == Some(true) {
-                (true, claude_plan_detail(&v))
+                (true, "authenticated", claude_plan_detail(&v))
             } else {
-                (false, "Run `claude auth login`".to_owned())
+                (false, "signed_out", "Run `claude auth login`".to_owned())
             }
         }
-        Err(ProbeError::Missing) => {
-            return AgentInfo {
-                id: desc.id,
-                name: desc.name,
-                installed: false,
-                ready: false,
-                version,
-                status: "not_installed",
-                detail: String::new(),
-                models: Vec::new(),
-            };
-        }
-        Err(_) => (false, "Run `claude auth login`".to_owned()),
-    };
-    let models = match claude_models().await {
-        Ok(m) => m,
-        Err(_) => claude_fallback_models(),
+        Err(ProbeError::Timeout) => (
+            false,
+            "error",
+            "The sign-in check did not answer in time".to_owned(),
+        ),
+        // Signed out exits non-zero.
+        Err(ProbeError::Failed(_)) => (false, "signed_out", "Run `claude auth login`".to_owned()),
     };
     AgentInfo {
-        id: desc.id,
-        name: desc.name,
-        installed: true,
-        ready: authenticated && desc.supported,
-        version,
-        status: if authenticated {
-            "authenticated"
-        } else {
-            "signed_out"
-        },
-        detail,
-        models,
+        ready,
+        models: models.unwrap_or_else(|_| claude_fallback_models()),
+        ..AgentInfo::new(desc, status, detail)
     }
 }
 
@@ -459,75 +461,30 @@ fn opencode_authenticated(stdout: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn probe_opencode(desc: &AgentDescriptor) -> AgentInfo {
-    let version = match probe_version(desc).await {
-        Ok(v) => Some(v),
-        Err(ProbeError::Missing) => {
-            return AgentInfo {
-                id: desc.id,
-                name: desc.name,
-                installed: false,
-                ready: false,
-                version: None,
-                status: "not_installed",
-                detail: String::new(),
-                models: Vec::new(),
-            };
-        }
-        Err(_) => None,
-    };
-    let command = command_for(desc);
-    let auth = run_capture(
-        &command,
-        &["auth", "list", "--format", "json"],
-        Duration::from_secs(6),
-    )
-    .await;
-    let (authenticated, auth_known, detail) = match auth {
-        Ok((stdout, _)) => {
-            let ok = opencode_authenticated(&stdout);
-            (
-                ok,
-                true,
-                if ok {
-                    String::new()
+async fn probe_opencode(desc: &AgentDescriptor, command: &Path) -> AgentInfo {
+    let args = ["auth", "list", "--format", "json"];
+    let (auth, models) = tokio::join!(
+        run_capture(command, &args, Duration::from_secs(10)),
+        super::opencode_cli::list_models(command)
+    );
+    let signed_in = matches!(auth, Ok((stdout, _)) if opencode_authenticated(&stdout));
+    match models {
+        // OpenCode has free models that need no sign-in, so a model list is what counts.
+        Ok(models) => AgentInfo {
+            ready: true,
+            models,
+            ..AgentInfo::new(
+                desc,
+                if signed_in {
+                    "authenticated"
                 } else {
-                    "Run `opencode auth login`".to_owned()
+                    "available"
                 },
+                "",
             )
-        }
-        Err(_) => (true, false, String::new()),
-    };
-    let models = super::opencode_cli::list_models()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|id| AgentModel {
-            id,
-            display_name: None,
-            efforts: Vec::new(),
-            reasoning: false,
-            context: None,
-        })
-        .collect::<Vec<_>>();
-    let signed_in = authenticated || !auth_known;
-    AgentInfo {
-        id: desc.id,
-        name: desc.name,
-        installed: true,
-        ready: signed_in && desc.supported,
-        version,
-        status: if signed_in {
-            if auth_known {
-                "authenticated"
-            } else {
-                "available"
-            }
-        } else {
-            "signed_out"
         },
-        detail,
-        models,
+        Err(_) if !signed_in => AgentInfo::new(desc, "signed_out", "Run `opencode auth login`"),
+        Err(why) => AgentInfo::new(desc, "error", why),
     }
 }
 
@@ -595,127 +552,94 @@ fn parse_omp_models(stdout: &str) -> Result<Vec<AgentModel>, String> {
     }
 }
 
-async fn omp_models_for(desc: &AgentDescriptor) -> Result<Vec<AgentModel>, String> {
-    let command = command_for(desc);
-    let (stdout, _) = run_capture(&command, &["models", "--json"], Duration::from_secs(15))
-        .await
-        .map_err(|e| match e {
-            ProbeError::Missing => format!("Oh My Pi is not installed ({command} not found)"),
-            ProbeError::Timeout => "Oh My Pi did not list its models in time".to_owned(),
-            ProbeError::Failed(msg) => format!("Oh My Pi could not list its models: {msg}"),
-        })?;
-    parse_omp_models(&stdout)
-}
-
-async fn probe_omp(desc: &AgentDescriptor) -> AgentInfo {
-    let version = match probe_version(desc).await {
-        Ok(v) => Some(v),
-        Err(ProbeError::Missing) => {
-            return AgentInfo {
-                id: desc.id,
-                name: desc.name,
-                installed: false,
-                ready: false,
-                version: None,
-                status: "not_installed",
-                detail: String::new(),
-                models: Vec::new(),
-            };
+async fn probe_omp(desc: &AgentDescriptor, command: &Path) -> AgentInfo {
+    let listed = run_capture(command, &["models", "--json"], Duration::from_secs(15)).await;
+    match listed {
+        Ok((stdout, _)) => match parse_omp_models(&stdout) {
+            Ok(models) => AgentInfo {
+                ready: true,
+                models,
+                ..AgentInfo::new(desc, "available", "")
+            },
+            Err(_) => AgentInfo::new(desc, "signed_out", "Run `omp login`"),
+        },
+        Err(ProbeError::Timeout) => {
+            AgentInfo::new(desc, "error", "It did not list its models in time")
         }
-        Err(_) => None,
+        Err(ProbeError::Failed(why)) => AgentInfo::new(desc, "error", why),
+    }
+}
+
+/// Probe one agent. A disabled one is only looked up on disk, never started.
+async fn probe(desc: &AgentDescriptor, settings: &Settings) -> AgentInfo {
+    let Some(path) = locate(desc, settings) else {
+        let detail = settings
+            .agent_path(desc.id)
+            .map(|p| format!("Nothing to run at {p}"))
+            .unwrap_or_default();
+        return AgentInfo {
+            enabled: settings.agent_enabled(desc.id),
+            ..AgentInfo::new(desc, "not_installed", detail)
+        };
     };
-    let models = omp_models_for(desc).await.unwrap_or_default();
-    let has_models = !models.is_empty();
-    AgentInfo {
-        id: desc.id,
-        name: desc.name,
-        installed: true,
-        ready: has_models && desc.supported,
-        version,
-        status: if has_models {
-            "available"
-        } else {
-            "signed_out"
-        },
-        detail: if has_models {
-            String::new()
-        } else {
-            "Run `omp login`".to_owned()
-        },
-        models,
+    let shown = Some(path.to_string_lossy().into_owned());
+    if !settings.agent_enabled(desc.id) {
+        return AgentInfo {
+            enabled: false,
+            path: shown,
+            ..AgentInfo::new(desc, "disabled", "")
+        };
     }
-}
-
-async fn probe_codex(desc: &AgentDescriptor) -> AgentInfo {
-    match probe_version(desc).await {
-        Ok(version) => AgentInfo {
-            id: desc.id,
-            name: desc.name,
-            installed: true,
-            ready: false,
-            version: Some(version),
-            status: "unsupported",
-            detail: "Not wired yet".to_owned(),
-            models: Vec::new(),
+    let details = async {
+        match desc.id {
+            "claude-code" => probe_claude(desc, &path).await,
+            "opencode" => probe_opencode(desc, &path).await,
+            "omp" => probe_omp(desc, &path).await,
+            _ => AgentInfo::new(desc, "unsupported", "Detected, but wot can't use it yet"),
+        }
+    };
+    let (version, info) = tokio::join!(probe_version(&path), details);
+    match version {
+        Ok(v) => AgentInfo {
+            path: shown,
+            version: Some(v),
+            ..info
         },
-        Err(ProbeError::Missing) => AgentInfo {
-            id: desc.id,
-            name: desc.name,
-            installed: false,
-            ready: false,
-            version: None,
-            status: "not_installed",
-            detail: String::new(),
-            models: Vec::new(),
+        // Usable anyway (e.g. an odd version string): keep it.
+        Err(_) if info.ready => AgentInfo {
+            path: shown,
+            ..info
         },
-        Err(_) => AgentInfo {
-            id: desc.id,
-            name: desc.name,
-            installed: true,
-            ready: false,
-            version: None,
-            status: "unsupported",
-            detail: "Not wired yet".to_owned(),
-            models: Vec::new(),
+        Err(why) => AgentInfo {
+            path: shown,
+            ..AgentInfo::new(desc, "error", why)
         },
     }
 }
 
-async fn probe_descriptor(desc: &AgentDescriptor) -> AgentInfo {
-    match desc.id {
-        "claude-code" => probe_claude(desc).await,
-        "opencode" => probe_opencode(desc).await,
-        "omp" => probe_omp(desc).await,
-        _ => probe_codex(desc).await,
-    }
+/// Probe every known agent concurrently. Agents wot cannot drive yet are only worth a row when
+/// they are actually there.
+pub async fn probe_all(settings: &Settings) -> Vec<AgentInfo> {
+    let all = join_all(AGENTS.iter().map(|d| probe(d, settings))).await;
+    all.into_iter()
+        .zip(AGENTS)
+        .filter(|(info, desc)| desc.supported || info.installed)
+        .map(|(info, _)| info)
+        .collect()
 }
 
-/// Probe every known agent concurrently.
-pub async fn probe_all() -> Vec<AgentInfo> {
-    join_all(AGENTS.iter().map(probe_descriptor)).await
+/// Probe a single agent by id.
+pub async fn probe_one(id: &str, settings: &Settings) -> Option<AgentInfo> {
+    Some(probe(descriptor(id)?, settings).await)
 }
 
 /// Models for one installed agent backend.
-pub async fn list_models(id: &str) -> Result<Vec<AgentModel>, String> {
-    let desc = descriptor(id).ok_or_else(|| format!("unknown installed agent {id:?}"))?;
-    if !desc.supported {
-        return Err(format!("{} is not wired yet", desc.name));
-    }
-    match desc.id {
-        "claude-code" => claude_models().await,
-        "opencode" => Ok(super::opencode_cli::list_models()
-            .await?
-            .into_iter()
-            .map(|id| AgentModel {
-                id,
-                display_name: None,
-                efforts: Vec::new(),
-                reasoning: false,
-                context: None,
-            })
-            .collect()),
-        "omp" => omp_models_for(desc).await,
-        _ => Err(format!("{} is not wired yet", desc.name)),
+pub async fn list_models(id: &str, settings: &Settings) -> Result<Vec<AgentModel>, String> {
+    require(id, settings)?;
+    match probe_one(id, settings).await {
+        Some(info) if !info.models.is_empty() => Ok(info.models),
+        Some(info) if !info.detail.is_empty() => Err(format!("{}: {}", info.name, info.detail)),
+        _ => Err(format!("{id} returned no models")),
     }
 }
 
@@ -730,6 +654,49 @@ mod tests {
         assert_eq!(version_token("opencode v2.5.1\n"), "2.5.1");
         assert_eq!(version_token("omp/19.6.1\n"), "19.6.1");
         assert_eq!(version_token("v1.2.3"), "1.2.3");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_path_wins_and_disabled_agents_are_never_started() {
+        use crate::settings::AgentSettings;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::tools::testutil::TempDir::new();
+        let bin = dir.path().join("my-omp");
+        let ran = dir.path().join("ran");
+        std::fs::write(&bin, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let settings = |path: &Path, enabled| Settings {
+            agents: [(
+                "omp".to_owned(),
+                AgentSettings {
+                    enabled,
+                    path: Some(path.to_string_lossy().into_owned()),
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+
+        let off = settings(&bin, Some(false));
+        let info = probe_one("omp", &off).await.unwrap();
+        assert_eq!(
+            (info.status, info.installed, info.enabled),
+            ("disabled", true, false)
+        );
+        assert!(!ran.exists(), "a disabled agent was started");
+        assert!(require("omp", &off).unwrap_err().contains("turned off"));
+
+        assert_eq!(
+            require("omp", &settings(&bin, None)).unwrap(),
+            bin.to_string_lossy()
+        );
+        let gone = settings(&dir.path().join("gone"), None);
+        assert_eq!(
+            probe_one("omp", &gone).await.unwrap().status,
+            "not_installed"
+        );
+        assert!(require("omp", &gone).unwrap_err().contains("gone"));
     }
 
     #[test]

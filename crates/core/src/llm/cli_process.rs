@@ -8,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, ...)
 /// must never leak into a CLI that is supposed to use its own sign-in/plan.
 const ALLOWED: &[&str] = &[
-    "PATH",
     "HOME",
     "USER",
     "LOGNAME",
@@ -36,6 +35,10 @@ const ALLOWED: &[&str] = &[
 /// Build a clean child environment from the allowlist, then apply `extra` overrides.
 pub(crate) fn allowlisted_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
     let mut env = Vec::new();
+    env.push((
+        "PATH".to_owned(),
+        crate::user_path::user_path().to_string_lossy().into_owned(),
+    ));
     for key in ALLOWED {
         if let Ok(value) = std::env::var(key)
             && !value.is_empty()
@@ -85,5 +88,91 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Run a prepared CLI to completion with `input` on stdin (transcripts outgrow the argument-size
+/// limit: 128 KiB per argument on Linux). `None` when `cancelled` fires first; the child is
+/// killed on drop.
+pub(crate) async fn run_with_input(
+    mut cmd: tokio::process::Command,
+    input: String,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> Option<std::io::Result<std::process::Output>> {
+    use tokio::io::AsyncWriteExt;
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let run = async move {
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take();
+        // Write and read together, or a large prompt and a chatty CLI block each other.
+        let write = async move {
+            if let Some(mut stdin) = stdin {
+                // A CLI that quits early reports why on stderr; the broken pipe adds nothing.
+                let _ = stdin.write_all(input.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let (_, out) = tokio::join!(write, child.wait_with_output());
+        out
+    };
+    tokio::select! {
+        out = run => Some(out),
+        () = cancelled => None,
+    }
+}
+
+/// Like [`run_with_input`], sending what `on_line` makes of each output line while the CLI is
+/// still running. `None` when the receiver goes away first.
+pub(crate) async fn stream_with_input(
+    mut cmd: tokio::process::Command,
+    input: String,
+    tx: &tokio::sync::mpsc::Sender<Result<super::LlmEvent, super::LlmError>>,
+    mut on_line: impl FnMut(&str) -> Option<super::LlmEvent>,
+) -> Option<std::io::Result<std::process::Output>> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let run = async {
+        let mut child = cmd.spawn()?;
+        let (stdin, out, err) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let write = async move {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(input.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let read = async {
+            let mut all = Vec::new();
+            let mut out = BufReader::new(out.expect("stdout is piped"));
+            loop {
+                let from = all.len();
+                if out.read_until(b'\n', &mut all).await? == 0 {
+                    return std::io::Result::Ok(all);
+                }
+                if let Some(ev) = on_line(&String::from_utf8_lossy(&all[from..])) {
+                    let _ = tx.send(Ok(ev)).await;
+                }
+            }
+        };
+        let read_err = async {
+            let mut all = Vec::new();
+            let _ = err.expect("stderr is piped").read_to_end(&mut all).await;
+            all
+        };
+        let ((), stdout, stderr) = tokio::join!(write, read, read_err);
+        Ok(std::process::Output {
+            status: child.wait().await?,
+            stdout: stdout?,
+            stderr,
+        })
+    };
+    tokio::select! {
+        out = run => Some(out),
+        () = tx.closed() => None,
     }
 }

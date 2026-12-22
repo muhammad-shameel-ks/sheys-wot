@@ -214,6 +214,8 @@ struct ProviderEntry {
     installed: bool,
     ready: bool,
     selected: bool,
+    /// The user turned this agent off (older daemons never say so).
+    off: bool,
     version: Option<String>,
     status: String,
     detail: String,
@@ -296,6 +298,7 @@ fn parse_provider_entry(v: &serde_json::Value) -> Option<ProviderEntry> {
         installed: get(v, "installed").as_bool().unwrap_or(false),
         ready: get(v, "ready").as_bool().unwrap_or(false),
         selected: get(v, "selected").as_bool().unwrap_or(false),
+        off: get(v, "enabled").as_bool() == Some(false),
         version: (!version.is_empty()).then_some(version),
         status: get_str(v, "status"),
         detail: get_str(v, "detail"),
@@ -4058,9 +4061,10 @@ fn request_models(s: &mut State) {
 }
 
 /// Ask the daemon to discover providers (API + installed agents + models).
-/// Lazy: once per connection/settings open until a reply lands.
+/// The daemon caches the answer for a few minutes, so every picker/settings
+/// open asks: that is how a CLI installed or signed in meanwhile shows up.
 fn request_providers(s: &mut State) {
-    if s.providers_requested || !s.providers.is_empty() {
+    if s.providers_loading {
         return;
     }
     s.providers_requested = true;
@@ -4075,7 +4079,10 @@ fn request_providers(s: &mut State) {
 fn refresh_providers(s: &mut State) {
     s.providers_requested = true;
     s.providers_loading = true;
-    if !send_op(s, serde_json::json!({ "type": "list_providers" })) {
+    if !send_op(
+        s,
+        serde_json::json!({ "type": "list_providers", "refresh": true }),
+    ) {
         s.providers_requested = false;
         s.providers_loading = false;
     }
@@ -4368,6 +4375,7 @@ fn setup(s: &mut State, waker: Waker) {
         return;
     }
     load_model_favorites(s);
+    s.session_models = load_session_models_at(&desktop_config_path());
     updates_page::load_persisted(s);
     s.updates.waker = Some(waker.clone());
     if std::env::var_os("WOT_NO_UPDATE_CHECK").is_none() {
@@ -5463,6 +5471,7 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.draft_model = None;
     s.draft_effort = None;
     s.session_models.clear();
+    save_session_models(s);
     s.pending_chat_models = None;
     s.demo_reply = None;
     s.bots = vec![Bot {
@@ -5518,6 +5527,8 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     s.sessions_reply_seen = false;
                     list_all(s);
                     request_models(s);
+                    // An answer owed by the previous connection never comes.
+                    s.providers_loading = false;
                     request_providers(s);
                     s.last_list_t = 0.0;
                 }
@@ -5666,6 +5677,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                             apply_session_model_state(s, &saved);
                         }
                         s.session_models.insert(sid.clone(), saved);
+                        save_session_models(s);
                     } else {
                         s.pending_chat_models = Some((pending_req, saved));
                     }
@@ -10638,6 +10650,66 @@ fn save_model_favorites(s: &State) {
     let _ = save_favorites_at(&desktop_config_path(), &s.model_favorites);
 }
 
+/// Per-session picks survive an app restart (`desktop.json`), else a chat
+/// started on Claude would quietly continue on the default provider.
+fn load_session_models_at(path: &std::path::Path) -> HashMap<String, SessionModelState> {
+    let map = read_desktop_map(path);
+    let rows = map.get("session_models").and_then(|v| v.as_object());
+    rows.into_iter()
+        .flatten()
+        .map(|(sid, v)| {
+            let field = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+            let st = SessionModelState {
+                provider: field("provider"),
+                model: field("model"),
+                effort: field("effort"),
+            };
+            (sid.clone(), st)
+        })
+        .collect()
+}
+
+fn save_session_models_at(
+    path: &std::path::Path,
+    models: &HashMap<String, SessionModelState>,
+) -> std::io::Result<()> {
+    let mut map = read_desktop_map(path);
+    let rows = models
+        .iter()
+        .map(|(sid, st)| {
+            let mut row = serde_json::Map::new();
+            for (k, v) in [
+                ("provider", &st.provider),
+                ("model", &st.model),
+                ("effort", &st.effort),
+            ] {
+                if let Some(v) = v {
+                    row.insert(k.to_string(), serde_json::json!(v));
+                }
+            }
+            (sid.clone(), serde_json::Value::Object(row))
+        })
+        .collect();
+    map.insert(
+        "session_models".to_string(),
+        serde_json::Value::Object(rows),
+    );
+    write_desktop_map(path, &map)
+}
+
+fn save_session_models(s: &mut State) {
+    /// Beyond this, picks of sessions that no longer exist are dropped.
+    const KEEP: usize = 200;
+    if s.session_models.len() > KEEP {
+        let known: HashSet<String> = s.sessions.iter().map(|x| x.id.clone()).collect();
+        s.session_models.retain(|sid, _| known.contains(sid));
+    }
+    if cfg!(test) || rune::is_headless() || std::env::var_os("WOT_DESKTOP_NO_DAEMON").is_some() {
+        return;
+    }
+    let _ = save_session_models_at(&desktop_config_path(), &s.session_models);
+}
+
 fn apply_session_model_state(s: &mut State, st: &SessionModelState) {
     s.draft_provider = st.provider.clone();
     s.draft_model = st.model.clone();
@@ -10665,6 +10737,7 @@ fn save_session_model(s: &mut State, sid: &str) {
     } else {
         s.session_models.insert(sid.to_string(), st);
     }
+    save_session_models(s);
 }
 
 fn restore_session_model(s: &mut State, sid: &str) {
@@ -10753,11 +10826,20 @@ pub(crate) fn effective_default_provider(s: &State) -> String {
         .unwrap_or_else(|| "api".to_string())
 }
 
+/// A pick on an agent the user has since turned off no longer counts. One
+/// that is merely failing does: the send then says what is wrong instead of
+/// quietly going to another provider.
+fn draft_pick_dropped(s: &State) -> bool {
+    s.draft_provider
+        .as_deref()
+        .is_some_and(|d| s.providers.iter().any(|p| p.id == d.trim() && p.off))
+}
+
 pub(crate) fn active_provider(s: &State) -> String {
     s.draft_provider
         .as_deref()
         .map(str::trim)
-        .filter(|p| !p.is_empty() && provider_enabled(s, p))
+        .filter(|p| !p.is_empty() && !draft_pick_dropped(s))
         .map(str::to_string)
         .unwrap_or_else(|| effective_default_provider(s))
 }
@@ -10838,11 +10920,12 @@ fn effective_default_model(s: &State) -> String {
     default_model_for_provider(s, &effective_default_provider(s))
 }
 
-/// Left-rail tabs visible in `/model`: `★` Favorites and API are always
-/// available, plus the CLI provider that is toggled on in Settings.
+/// Left-rail tabs visible in `/model`: `★` Favorites plus every provider
+/// that can answer right now (and always the one in use).
 fn provider_tabs_for(s: &State) -> Vec<ModelRailTab> {
-    let mut tabs = vec![ModelRailTab::Favorites, ModelRailTab::Api];
+    let mut tabs = vec![ModelRailTab::Favorites];
     for (id, tab) in [
+        ("api", ModelRailTab::Api),
         ("claude-code", ModelRailTab::ClaudeCode),
         ("opencode", ModelRailTab::OpenCode),
         ("omp", ModelRailTab::Omp),
@@ -10854,11 +10937,18 @@ fn provider_tabs_for(s: &State) -> Vec<ModelRailTab> {
     tabs
 }
 
-/// An agent provider is on only when it is the saved (toggled-on) default
-/// provider in Settings. `"api"` is always available. Toggled-off agents
-/// must not surface in the model selector.
+/// Offered in the model selector: discovered, turned on and signed in. The
+/// default and the current pick always show, so the selector can never hide
+/// what a message will be sent to.
 pub(crate) fn provider_enabled(s: &State, id: &str) -> bool {
-    id == "api" || id == effective_default_provider(s)
+    if id == effective_default_provider(s) || id == active_provider(s) {
+        return true;
+    }
+    match s.providers.iter().find(|p| p.id == id) {
+        Some(p) => p.ready && !p.off,
+        // Not discovered yet.
+        None => id == "api",
+    }
 }
 
 fn resolve_model_provider(s: &State, id: &str) -> String {
@@ -11258,7 +11348,7 @@ fn toggle_favorite(s: &mut State, provider: &str, id: &str) {
 
 /// The active model for the current draft/session (override or saved default).
 pub(crate) fn picker_chosen_model(s: &State) -> String {
-    if let Some(m) = &s.draft_model {
+    if let Some(m) = s.draft_model.as_ref().filter(|_| !draft_pick_dropped(s)) {
         return m.clone();
     }
     let prov = active_provider(s);
@@ -11373,13 +11463,15 @@ fn select_model_rail_tab(s: &mut State, tab: ModelRailTab) {
 fn turn_options_json(s: &State) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     let eff_prov = effective_default_provider(s);
-    if let Some(p) = &s.draft_provider {
-        if p != &eff_prov {
-            obj.insert("provider".to_string(), serde_json::json!(p));
+    if !draft_pick_dropped(s) {
+        if let Some(p) = &s.draft_provider {
+            if p != &eff_prov {
+                obj.insert("provider".to_string(), serde_json::json!(p));
+            }
         }
-    }
-    if let Some(m) = &s.draft_model {
-        obj.insert("models".to_string(), serde_json::json!([m]));
+        if let Some(m) = &s.draft_model {
+            obj.insert("models".to_string(), serde_json::json!([m]));
+        }
     }
     match s.draft_effort.as_deref() {
         Some("auto") if s.settings.default_effort.is_some() => {
@@ -16084,6 +16176,46 @@ fn main() {
                 }
             }),
             ("settings", |s: &mut State| s.settings_open = true),
+            // Providers block with every row state: default, on, off,
+            // signed out and not usable.
+            ("settings-providers", |s: &mut State| {
+                s.settings_open = true;
+                s.last_settings_open = true;
+                s.settings.agents_off = ["opencode".to_string()].into();
+                let row = |id: &str, name: &str, status: &str, ready: bool, off: bool, n: usize| {
+                    ProviderEntry {
+                        id: id.into(),
+                        name: name.into(),
+                        kind: if id == "api" { "api" } else { "agent" }.into(),
+                        installed: status != "not_installed",
+                        ready,
+                        off,
+                        status: status.into(),
+                        models: (0..n)
+                            .map(|i| ModelEntry {
+                                id: format!("model-{i}"),
+                                provider: Some(id.into()),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    }
+                };
+                s.providers = vec![
+                    row("api", "OpenCode Go API", "available", true, false, 12),
+                    row(
+                        "claude-code",
+                        "Claude Code",
+                        "authenticated",
+                        true,
+                        false,
+                        16,
+                    ),
+                    row("opencode", "OpenCode", "disabled", false, true, 0),
+                    row("omp", "Oh My Pi", "signed_out", false, false, 0),
+                    row("codex", "Codex", "not_installed", false, false, 0),
+                ];
+            }),
             // Settings with the agent-model dropdown open (aliases merged,
             // friendly names, search field).
             ("settings-model-menu", |s: &mut State| {
@@ -17053,6 +17185,7 @@ mod tests {
             models: Vec<ModelEntry>,
         ) -> ProviderEntry {
             ProviderEntry {
+                off: false,
                 id: id.to_string(),
                 name: id.to_string(),
                 kind: kind.to_string(),
@@ -17115,31 +17248,33 @@ mod tests {
             s.providers_loading = false;
         });
         settle(&mut r);
-        // API bucket: two top-level segments; only the API row renders.
-        assert!(r.find("settings/provider/seg-0").is_some());
-        assert!(r.find("settings/provider/seg-1").is_some());
-        assert!(r.find("settings-provider-row-api").is_some());
-        assert!(r.find("settings-provider-row-claude-code").is_none());
+        // One list: the API and every agent, with the default marked and a
+        // switch only where there is an agent to switch.
+        for id in ["api", "claude-code", "opencode", "omp", "codex"] {
+            assert!(r.find(&format!("settings-provider-row-{id}")).is_some());
+            assert!(r.find(&format!("settings-provider-{id}-icon")).is_some());
+        }
+        assert!(r.find("settings-provider-default-api").is_some());
+        assert!(r.find("settings-provider-toggle-api").is_none());
+        assert!(r.find("settings-provider-toggle-codex").is_none());
+        assert!(r.find("settings-provider-make-default-codex").is_none());
         assert!(r.find("settings-val-model").is_some());
 
-        // Installed agents: auto-discovered rows with icons/version/status,
-        // selecting the first ready agent (Claude) and its model dropdown.
-        tap(&mut r, "settings/provider/seg-1");
+        // The default moves without turning anything else off, and is
+        // saved at once.
+        tap(&mut r, "settings-provider-make-default-claude-code");
         settle(&mut r);
         assert_eq!(r.state.settings.provider.as_deref(), Some("claude-code"));
-        for (id, icon) in [
-            ("claude-code", "settings-provider-claude-code-icon"),
-            ("opencode", "settings-provider-opencode-icon"),
-            ("omp", "settings-provider-omp-icon"),
-            ("codex", "settings-provider-codex-icon"),
-        ] {
-            assert!(r.find(&format!("settings-provider-row-{id}")).is_some());
-            assert!(r.find(icon).is_some(), "{icon} present");
-            assert!(r.find(&format!("settings-provider-toggle-{id}")).is_some());
-        }
+        assert_eq!(r.state.settings.doc["provider"], "claude-code");
+        assert!(r.find("settings-provider-default-claude-code").is_some());
+        assert!(provider_enabled(&r.state, "opencode"));
         assert!(r.find("settings-provider-claude-code-status").is_some());
         assert!(r.find("settings-val-claude-code-model").is_some());
         // Auto-pulled Claude models feed the dropdown (sonnet, opus).
+        // The model field sits below the provider rows.
+        let (cx, cy) = r.find("settings-scroll").expect("settings scroller");
+        r.wheel(cx, cy, -300.0);
+        settle(&mut r);
         tap(&mut r, "settings-val-claude-code-model");
         settle(&mut r);
         assert!(r.find("settings-claude-code-model-menu/opt-0").is_some());
@@ -17157,18 +17292,25 @@ mod tests {
 
         // Switching the agent swaps the model field and auto-fills the
         // provider's first/preferred model from discovery.
-        tap(&mut r, "settings-provider-row-opencode");
+        tap(&mut r, "settings-provider-make-default-opencode");
         settle(&mut r);
         assert_eq!(r.state.settings.provider.as_deref(), Some("opencode"));
         assert_eq!(r.state.settings.opencode_model.text, "opencode/big-pickle");
         assert!(r.find("settings-val-opencode-model").is_some());
         assert!(r.find("settings-val-claude-code-model").is_none());
+        // The model field sits below the provider rows.
+        let (cx, cy) = r.find("settings-scroll").expect("settings scroller");
+        r.wheel(cx, cy, -300.0);
+        settle(&mut r);
         tap(&mut r, "settings-val-opencode-model");
         settle(&mut r);
         assert!(r.find("settings-opencode-model-menu/opt-1").is_some());
 
         // Oh My Pi has its own row/model and icon.
-        tap(&mut r, "settings-provider-row-omp");
+        let (cx, cy) = r.find("settings-scroll").expect("settings scroller");
+        r.wheel(cx, cy, 900.0);
+        settle(&mut r);
+        tap(&mut r, "settings-provider-make-default-omp");
         settle(&mut r);
         assert_eq!(r.state.settings.provider.as_deref(), Some("omp"));
         assert_eq!(
@@ -17177,11 +17319,16 @@ mod tests {
         );
         assert!(r.find("settings-val-omp-model").is_some());
 
-        // Toggling the active provider off falls back to API.
+        // Turning the default off moves the default to the API.
         tap(&mut r, "settings-provider-toggle-omp");
         settle(&mut r);
         assert_eq!(r.state.settings.provider, None);
-        assert!(r.find("settings-provider-row-api").is_some());
+        assert_eq!(
+            r.state.settings.doc["agents"]["omp"]["enabled"],
+            serde_json::json!(false)
+        );
+        assert!(!provider_enabled(&r.state, "omp"));
+        assert!(r.find("settings-provider-default-api").is_some());
         assert!(r.find("settings-val-model").is_some());
     }
 
@@ -23502,14 +23649,15 @@ mod tests {
     }
 
     #[test]
-    fn toggled_off_providers_are_hidden_from_model_selector() {
+    fn every_enabled_agent_is_in_the_model_selector_and_no_other() {
         let mut s = demo_state();
-        let mk = |id: &str, sel: bool| ProviderEntry {
+        let mk = |id: &str, sel: bool, off: bool| ProviderEntry {
+            off,
             id: id.into(),
             name: id.into(),
             kind: "agent".into(),
             installed: true,
-            ready: true,
+            ready: !off,
             selected: sel,
             status: "authenticated".into(),
             models: vec![ModelEntry {
@@ -23519,20 +23667,58 @@ mod tests {
             ..Default::default()
         };
         s.providers = vec![
-            mk("claude-code", true),
-            mk("opencode", false),
-            mk("omp", false),
+            mk("claude-code", true, false),
+            mk("opencode", false, true),
+            mk("omp", false, false),
         ];
         s.models.clear();
         let tabs = provider_tabs_for(&s);
         assert!(tabs.contains(&ModelRailTab::ClaudeCode));
         assert!(!tabs.contains(&ModelRailTab::OpenCode));
-        assert!(!tabs.contains(&ModelRailTab::Omp));
+        assert!(tabs.contains(&ModelRailTab::Omp), "not only the default");
+        assert!(!models_for_provider(&s, "omp").is_empty());
         assert!(models_for_provider(&s, "opencode").is_empty());
         assert!(!models_for_provider(&s, "claude-code").is_empty());
         // A draft pointing at a toggled-off provider falls back to the default.
         s.draft_provider = Some("opencode".into());
+        s.draft_model = Some("opencode-m".into());
         assert_eq!(active_provider(&s), "claude-code");
+        assert_eq!(turn_options_json(&s), serde_json::json!({}));
+        // One that merely stopped working stays picked, so the send can say
+        // why instead of using another provider.
+        s.draft_provider = Some("omp".into());
+        s.draft_model = Some("omp-m".into());
+        s.providers[2].ready = false;
+        assert_eq!(active_provider(&s), "omp");
+        assert!(provider_tabs_for(&s).contains(&ModelRailTab::Omp));
+        assert_eq!(
+            turn_options_json(&s),
+            serde_json::json!({"provider": "omp", "models": ["omp-m"]})
+        );
+    }
+
+    #[test]
+    fn session_model_picks_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("wot-picks-{}", std::process::id()));
+        let path = dir.join("desktop.json");
+        assert!(load_session_models_at(&path).is_empty());
+        write_desktop_map(
+            &path,
+            serde_json::json!({"theme": "x"}).as_object().unwrap(),
+        )
+        .unwrap();
+        let picks = HashMap::from([(
+            "s1".to_string(),
+            SessionModelState {
+                provider: Some("claude-code".into()),
+                model: Some("opus".into()),
+                effort: None,
+            },
+        )]);
+        save_session_models_at(&path, &picks).unwrap();
+        assert_eq!(load_session_models_at(&path), picks);
+        assert_eq!(read_desktop_map(&path)["theme"], "x", "other keys stay");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

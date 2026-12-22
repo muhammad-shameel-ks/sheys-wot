@@ -243,8 +243,8 @@ impl Conn {
                 let models = self.daemon.list_model_infos().await;
                 self.send(ServerMessage::Models { req_id, models }).await
             }
-            Op::ListProviders => {
-                let providers = self.daemon.list_providers().await;
+            Op::ListProviders { refresh } => {
+                let providers = self.daemon.list_providers(refresh).await;
                 self.send(ServerMessage::Providers { req_id, providers })
                     .await
             }

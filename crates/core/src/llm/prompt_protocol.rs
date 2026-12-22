@@ -168,6 +168,156 @@ pub(crate) fn reply_events(
     Ok(events)
 }
 
+/// Streams the `reply` text out of a protocol object while the CLI is still writing it. Anything
+/// that does not start like the object is held back for `reply_events`, which sees the whole text.
+#[derive(Default)]
+pub(crate) struct ReplyStream {
+    state: Scan,
+    depth: u32,
+    /// Last string at the top level, i.e. the key when a `:` follows.
+    word: String,
+    in_value: bool,
+    escape: Option<String>,
+    high: Option<u32>,
+    sent: String,
+    sent_reasoning: bool,
+}
+
+#[derive(Default, PartialEq)]
+enum Scan {
+    #[default]
+    Start,
+    Fence,
+    Object,
+    Text,
+    Reply,
+    Done,
+}
+
+impl ReplyStream {
+    pub(crate) fn text(&mut self, delta: &str) -> Option<LlmEvent> {
+        let from = self.sent.len();
+        for c in delta.chars() {
+            self.scan(c);
+        }
+        let new = &self.sent[from..];
+        (!new.is_empty()).then(|| LlmEvent::TextDelta(new.to_owned()))
+    }
+
+    pub(crate) fn reasoning(&mut self, delta: &str) -> LlmEvent {
+        self.sent_reasoning = true;
+        LlmEvent::ReasoningDelta(delta.to_owned())
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        self.sent_reasoning || !self.sent.is_empty()
+    }
+
+    /// The events of the complete reply, without what was already streamed.
+    pub(crate) fn rest(&self, events: Vec<LlmEvent>) -> Vec<LlmEvent> {
+        events
+            .into_iter()
+            .filter_map(|ev| match ev {
+                LlmEvent::ReasoningDelta(_) if self.sent_reasoning => None,
+                LlmEvent::TextDelta(t) if !self.sent.is_empty() => t
+                    .strip_prefix(&self.sent)
+                    .filter(|rest| !rest.is_empty())
+                    .map(|rest| LlmEvent::TextDelta(rest.to_owned())),
+                ev => Some(ev),
+            })
+            .collect()
+    }
+
+    fn scan(&mut self, c: char) {
+        match self.state {
+            Scan::Done => {}
+            Scan::Start if c.is_whitespace() => {}
+            Scan::Start if c == '`' => self.state = Scan::Fence,
+            Scan::Start | Scan::Fence if c == '{' => {
+                self.state = Scan::Object;
+                self.depth = 1;
+            }
+            Scan::Start => self.state = Scan::Done,
+            Scan::Fence => {}
+            Scan::Object => match c {
+                '"' if self.depth == 1 && self.in_value && self.word == "reply" => {
+                    self.state = Scan::Reply;
+                }
+                '"' => {
+                    self.state = Scan::Text;
+                    if self.depth == 1 && !self.in_value {
+                        self.word.clear();
+                    }
+                }
+                '{' | '[' => self.depth += 1,
+                '}' | ']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        self.state = Scan::Done;
+                    }
+                }
+                ':' if self.depth == 1 => self.in_value = true,
+                ',' if self.depth == 1 => self.in_value = false,
+                _ => {}
+            },
+            Scan::Text => {
+                if self.escape.take().is_some() {
+                } else if c == '\\' {
+                    self.escape = Some(String::new());
+                } else if c == '"' {
+                    self.state = Scan::Object;
+                } else if self.depth == 1 && !self.in_value {
+                    self.word.push(c);
+                }
+            }
+            Scan::Reply => self.reply_char(c),
+        }
+    }
+
+    fn reply_char(&mut self, c: char) {
+        let Some(mut esc) = self.escape.take() else {
+            match c {
+                '\\' => self.escape = Some(String::new()),
+                '"' => self.state = Scan::Done,
+                c => self.sent.push(c),
+            }
+            return;
+        };
+        if esc.is_empty() && c != 'u' {
+            self.sent.push(match c {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                c => c,
+            });
+            return;
+        }
+        esc.push(c);
+        if esc.len() < 5 {
+            self.escape = Some(esc);
+            return;
+        }
+        let unit = u32::from_str_radix(&esc[1..], 16).unwrap_or(0xfffd);
+        let code = match (self.high.take(), unit) {
+            (_, 0xd800..=0xdbff) => {
+                self.high = Some(unit);
+                return;
+            }
+            (Some(high), 0xdc00..=0xdfff) => 0x10000 + ((high - 0xd800) << 10) + (unit - 0xdc00),
+            _ => unit,
+        };
+        self.sent.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+    }
+}
+
+/// These CLIs give calls no id. Ids must be unique across the whole session, not just one step:
+/// results are matched to calls by id.
+fn next_call_id() -> String {
+    format!("call_{}", wot_protocol::TurnId::new().0.replace('-', ""))
+}
+
 fn emit_tool_calls(calls: &[Value], events: &mut Vec<LlmEvent>, saw_tool: &mut bool) {
     for (i, call) in calls.iter().enumerate() {
         let Some(name) = call.get("name").and_then(Value::as_str) else {
@@ -185,7 +335,7 @@ fn emit_tool_calls(calls: &[Value], events: &mut Vec<LlmEvent>, saw_tool: &mut b
         *saw_tool = true;
         events.push(LlmEvent::ToolCallDelta {
             index: i as u32,
-            id: Some(format!("call_{i}")),
+            id: Some(next_call_id()),
             name: Some(name.to_owned()),
             arguments: Some(args),
         });
@@ -223,4 +373,64 @@ fn parse_reply_object(raw: &str) -> Option<Value> {
     serde_json::from_str::<Value>(&raw[start..=end])
         .ok()
         .filter(Value::is_object)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn streamed(raw: &str) -> (Vec<String>, String) {
+        let mut stream = ReplyStream::default();
+        let mut parts = Vec::new();
+        for c in raw.chars() {
+            if let Some(LlmEvent::TextDelta(t)) = stream.text(&c.to_string()) {
+                parts.push(t);
+            }
+        }
+        let rest = stream.rest(reply_events(raw, "", None, "").unwrap());
+        let whole = rest.iter().filter_map(|e| match e {
+            LlmEvent::TextDelta(t) => Some(t.as_str()),
+            _ => None,
+        });
+        let whole = parts.concat() + &whole.collect::<String>();
+        (parts, whole)
+    }
+
+    #[test]
+    fn the_reply_streams_out_of_the_protocol_object() {
+        let reply = "a \"quoted\" line\n\ttab \\ é 😀";
+        let args = json!({"reply": "not this", "x": [{"reply": "nor this"}]});
+        let raw = json!({"note": "reply", "reply": reply, "tool_calls": [{"name": "t", "arguments": args}]});
+        for raw in [raw.to_string(), format!("```json\n{raw:#}\n```")] {
+            let (parts, whole) = streamed(&raw);
+            assert!(parts.len() > 10, "{raw}");
+            assert_eq!(whole, reply);
+        }
+        assert_eq!(
+            streamed(r#"{"reply":"\u00e9 \ud83d\ude00"}"#).0.concat(),
+            "é 😀"
+        );
+        // Tool arguments come first: still only the reply is shown.
+        let late = json!({"calls": [args], "zreply": 1}).to_string();
+        let mut stream = ReplyStream::default();
+        assert!(stream.text(&late).is_none() && !stream.started());
+        // Plain text and other shapes arrive once, at the end.
+        assert_eq!(streamed("plain {text}"), (vec![], "plain {text}".into()));
+        assert_eq!(streamed(r#"{"text":"hi"}"#), (vec![], "hi".into()));
+    }
+
+    #[test]
+    fn call_ids_stay_unique_across_steps() {
+        let raw = r#"{"tool_calls":[{"name":"a"},{"name":"b"}]}"#;
+        let ids: Vec<String> = [raw, raw]
+            .iter()
+            .flat_map(|r| reply_events(r, "", None, "").unwrap())
+            .filter_map(|e| match e {
+                LlmEvent::ToolCallDelta { id, .. } => id,
+                _ => None,
+            })
+            .collect();
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!((ids.len(), unique.len()), (4, 4), "{ids:?}");
+    }
 }

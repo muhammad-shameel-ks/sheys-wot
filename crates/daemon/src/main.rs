@@ -23,9 +23,6 @@ struct Args {
     /// Event-log database (default: <data dir>/wot.db)
     #[arg(long)]
     db: Option<PathBuf>,
-    /// Internal: serve a read-only MCP tool inventory to an agent CLI.
-    #[arg(long, hide = true)]
-    mcp_inventory: Option<PathBuf>,
 }
 
 #[cfg(unix)]
@@ -64,11 +61,6 @@ async fn wait_for_signal() {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    if let Some(path) = args.mcp_inventory {
-        wot_core::llm::claude_code::run_mcp_inventory(&path)
-            .with_context(|| format!("serving MCP inventory {}", path.display()))?;
-        return Ok(());
-    }
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -76,6 +68,9 @@ async fn main() -> Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
+    // Turns and agent discovery need the user's real PATH; asking a login shell for it can take a
+    // moment, so do it before anyone waits.
+    std::thread::spawn(wot_core::user_path::user_path);
     let socket_path = args.socket.unwrap_or_else(paths::socket_path);
     let db_path = args.db.unwrap_or_else(paths::db_path);
     if let Some(dir) = db_path.parent() {
@@ -148,6 +143,7 @@ async fn main() -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    daemon.close_agents().await;
     let _ = std::fs::remove_file(&socket_path);
     let _ = std::fs::remove_file(&pid_path);
     Ok(())

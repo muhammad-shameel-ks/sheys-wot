@@ -46,6 +46,10 @@ pub trait LlmProvider: Send + Sync {
     fn backend_for(&self, _provider: Option<ModelProvider>) -> Result<Arc<dyn LlmBackend>, String> {
         self.backend()
     }
+    /// The daemon is stopping: clean up what outlives a turn.
+    fn close(&self) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Picks the backend from `settings.json` on every call: the existing API flow
@@ -53,35 +57,48 @@ pub trait LlmProvider: Send + Sync {
 /// `opencode`, `omp`) using its own sign-in/plan.
 pub struct ConfiguredProvider {
     settings: SettingsStore,
+    /// Agent CLIs kept open between steps; a backend itself lives for one turn.
+    claude: wot_core::llm::claude_code::Conversations,
+    opencode: wot_core::llm::opencode_cli::Conversations,
 }
 
 impl ConfiguredProvider {
     pub fn new(settings: SettingsStore) -> Self {
-        Self { settings }
+        Self {
+            settings,
+            claude: Default::default(),
+            opencode: Default::default(),
+        }
     }
 }
 
 impl LlmProvider for ConfiguredProvider {
+    fn close(&self) -> futures_util::future::BoxFuture<'_, ()> {
+        // Claude Code keeps nothing on disk and exits with us.
+        Box::pin(self.opencode.close())
+    }
+
     fn backend(&self) -> Result<Arc<dyn LlmBackend>, String> {
         let settings = self.settings.load().unwrap_or_default();
         self.backend_for(Some(settings.provider_kind()))
     }
 
     fn backend_for(&self, provider: Option<ModelProvider>) -> Result<Arc<dyn LlmBackend>, String> {
-        let kind = match provider {
-            Some(p) => p,
-            None => self.settings.load().unwrap_or_default().provider_kind(),
-        };
-        match kind {
-            ModelProvider::Api => OpenCodeProvider.backend(),
-            ModelProvider::ClaudeCode => Ok(Arc::new(
-                wot_core::llm::claude_code::ClaudeCodeBackend::new(),
-            )),
-            ModelProvider::OpenCode => {
-                Ok(Arc::new(wot_core::llm::opencode_cli::OpenCodeBackend::new()))
-            }
-            ModelProvider::Omp => Ok(Arc::new(wot_core::llm::omp_cli::OmpBackend::new())),
+        let settings = self.settings.load().unwrap_or_default();
+        let kind = provider.unwrap_or_else(|| settings.provider_kind());
+        if kind == ModelProvider::Api {
+            return OpenCodeProvider.backend();
         }
+        let command = wot_core::llm::agents::require(kind.as_str(), &settings)?;
+        Ok(match kind {
+            ModelProvider::ClaudeCode => Arc::new(
+                wot_core::llm::claude_code::ClaudeCodeBackend::new(command, self.claude.clone()),
+            ),
+            ModelProvider::Omp => Arc::new(wot_core::llm::omp_cli::OmpBackend::new(command)),
+            ModelProvider::OpenCode | ModelProvider::Api => Arc::new(
+                wot_core::llm::opencode_cli::OpenCodeBackend::new(command, self.opencode.clone()),
+            ),
+        })
     }
 }
 
@@ -264,6 +281,16 @@ const IDLE_BEFORE_DREAM_MS: i64 = 20 * 60 * 1000;
 const DREAM_EVERY_MS: i64 = 6 * 60 * 60 * 1000;
 const MIN_MESSAGES_TO_DREAM: u32 = 4;
 
+/// The last provider discovery and what it depended on (agent preferences, API key).
+struct ProvidersCache {
+    at: Instant,
+    key: (
+        std::collections::BTreeMap<String, wot_core::settings::AgentSettings>,
+        Option<String>,
+    ),
+    providers: Vec<wot_protocol::ProviderInfo>,
+}
+
 pub struct Daemon {
     pub(crate) journal: Arc<Journal>,
     pub(crate) llm: Arc<dyn LlmProvider>,
@@ -322,6 +349,7 @@ pub struct Daemon {
     /// Last OpenCode Go usage fetch, key mask, and when it landed (`Op::GetGoUsage`
     /// cache, 300s TTL; invalidated automatically if the resolved key changes).
     go_usage_cache: Mutex<Option<(Instant, Option<String>, GoUsageData)>>,
+    providers_cache: tokio::sync::Mutex<Option<ProvidersCache>>,
     pub(crate) shutdown: CancellationToken,
     /// Cancellation for spawned script-job runs (they hold no entry in
     /// `running`). A wipe cancels and replaces this token, so in-flight
@@ -689,6 +717,7 @@ impl Daemon {
             queue_hops: Mutex::new(HashMap::new()),
             urgent: Mutex::new(HashMap::new()),
             go_usage_cache: Mutex::new(None),
+            providers_cache: tokio::sync::Mutex::new(None),
             shutdown,
             script_cancel,
             wipe_lock: Mutex::new(()),
@@ -729,6 +758,11 @@ impl Daemon {
     pub fn shutdown(&self) {
         self.shutdown.cancel();
         self.mcp.shutdown();
+    }
+
+    /// After [`Self::shutdown`], once the turns have stopped.
+    pub async fn close_agents(&self) {
+        self.llm.close().await;
     }
 
     pub fn running_turns(&self) -> usize {
@@ -1240,7 +1274,7 @@ impl Daemon {
             | Op::McpAuthCallback { .. }
             | Op::McpSignOut { .. }
             | Op::ListModels
-            | Op::ListProviders
+            | Op::ListProviders { .. }
             | Op::GetGoUsage
             | Op::CheckApiKey { .. }
             | Op::Dream { .. } => Err(OpError::new(ErrorCode::BadRequest, "not valid here")),
@@ -1446,61 +1480,14 @@ impl Daemon {
     /// backend does and returns an empty list on a missing key/fetch error so
     /// clients fall back gracefully.
     pub async fn list_model_infos(&self) -> Vec<wot_protocol::ModelInfo> {
-        match (self.settings)().provider_kind() {
-            ModelProvider::ClaudeCode => {
-                return match wot_core::llm::agents::list_models("claude-code").await {
-                    Ok(models) => models
-                        .into_iter()
-                        .map(|m| agent_model_info(Some("claude-code"), m))
-                        .collect(),
-                    Err(e) => {
-                        eprintln!("wotd: list_models: {e}");
-                        wot_core::llm::claude_code::MODELS
-                            .iter()
-                            .map(|id| wot_protocol::ModelInfo {
-                                id: (*id).to_owned(),
-                                display_name: None,
-                                efforts: Vec::new(),
-                                reasoning: true,
-                                context: Some(200_000),
-                                provider: Some("claude-code".to_owned()),
-                            })
-                            .collect()
-                    }
-                };
-            }
-            ModelProvider::OpenCode => {
-                return match wot_core::llm::opencode_cli::list_models().await {
-                    Ok(models) => models
-                        .into_iter()
-                        .map(|id| wot_protocol::ModelInfo {
-                            id,
-                            display_name: None,
-                            efforts: Vec::new(),
-                            reasoning: false,
-                            context: Some(128_000),
-                            provider: Some("opencode".to_owned()),
-                        })
-                        .collect(),
-                    Err(e) => {
-                        eprintln!("wotd: list_models: {e}");
-                        Vec::new()
-                    }
-                };
-            }
-            ModelProvider::Omp => {
-                return match wot_core::llm::agents::list_models("omp").await {
-                    Ok(models) => models
-                        .into_iter()
-                        .map(|m| agent_model_info(Some("omp"), m))
-                        .collect(),
-                    Err(e) => {
-                        eprintln!("wotd: list_models: {e}");
-                        Vec::new()
-                    }
-                };
-            }
-            ModelProvider::Api => {}
+        let current = (self.settings)().provider_kind();
+        if current != ModelProvider::Api {
+            let providers = self.list_providers(false).await;
+            return providers
+                .into_iter()
+                .find(|p| p.id == current.as_str())
+                .map(|p| p.models)
+                .unwrap_or_default();
         }
         let store = CredentialStore::default_location();
         let key = match credentials::resolve(&store, OPENCODE_GO, OPENCODE_KEY_ENV) {
@@ -1548,14 +1535,66 @@ impl Daemon {
 
     /// Every provider row for `Op::ListProviders`: the API flow plus all
     /// installed agent CLIs, with versions, sign-in/plan status and all
-    /// advertised models pulled automatically. Probes run concurrently.
-    pub async fn list_providers(&self) -> Vec<wot_protocol::ProviderInfo> {
-        let current = (self.settings)().provider_kind();
-        let (key, key_error) = match credentials::resolve(
+    /// advertised models pulled automatically. Probing starts several processes, so the answer
+    /// is kept for a few minutes; `refresh` (the Rescan button), a change to the agent
+    /// preferences or a new API key looks again. Holding the lock lets clients that ask at the
+    /// same time share one probe.
+    pub async fn list_providers(&self, refresh: bool) -> Vec<wot_protocol::ProviderInfo> {
+        const TTL: Duration = Duration::from_secs(300);
+        /// Something was wrong: the user is probably fixing it right now.
+        const PROBLEM_TTL: Duration = Duration::from_secs(20);
+        let asked = Instant::now();
+        let settings = (self.settings)();
+        let api_key = credentials::resolve(
             &CredentialStore::default_location(),
             OPENCODE_GO,
             OPENCODE_KEY_ENV,
-        ) {
+        );
+        let key = (
+            settings.agents.clone(),
+            api_key
+                .as_ref()
+                .ok()
+                .and_then(|k| k.as_ref().map(|k| k.key.clone())),
+        );
+        let mut cache = self.providers_cache.lock().await;
+        let hit = cache.as_ref().filter(|c| {
+            let problem = c
+                .providers
+                .iter()
+                .any(|p| p.status == "error" || (p.ready && p.models.is_empty()));
+            let ttl = if problem { PROBLEM_TTL } else { TTL };
+            // A probe that finished while this request waited for the lock is fresh enough.
+            c.key == key && (c.at >= asked || (!refresh && c.at.elapsed() < ttl))
+        });
+        let mut providers = match hit {
+            Some(c) => c.providers.clone(),
+            None => {
+                if refresh {
+                    let _ = tokio::task::spawn_blocking(wot_core::user_path::refresh).await;
+                }
+                let providers = self.probe_providers(&settings, api_key).await;
+                *cache = Some(ProvidersCache {
+                    at: Instant::now(),
+                    key,
+                    providers: providers.clone(),
+                });
+                providers
+            }
+        };
+        let current = settings.provider_kind().as_str();
+        for p in &mut providers {
+            p.selected = p.id == current;
+        }
+        providers
+    }
+
+    async fn probe_providers(
+        &self,
+        settings: &Settings,
+        api_key: std::io::Result<Option<credentials::ResolvedKey>>,
+    ) -> Vec<wot_protocol::ProviderInfo> {
+        let (key, key_error) = match api_key {
             Ok(Some(k)) => (Some(k.key), None),
             Ok(None) => (None, None),
             Err(e) => (None, Some(format!("reading credentials: {e}"))),
@@ -1590,7 +1629,7 @@ impl Daemon {
                 ),
             }
         };
-        let (api, agents) = tokio::join!(api, wot_core::llm::agents::probe_all());
+        let (api, agents) = tokio::join!(api, wot_core::llm::agents::probe_all(settings));
         let (installed_api, ready_api, status_api, detail_api, models_api) = api;
         let mut providers = vec![wot_protocol::ProviderInfo {
             id: "api".to_owned(),
@@ -1598,7 +1637,9 @@ impl Daemon {
             kind: "api".to_owned(),
             installed: installed_api,
             ready: ready_api,
-            selected: matches!(current, ModelProvider::Api),
+            selected: false,
+            enabled: true,
+            path: None,
             version: None,
             status: status_api,
             detail: detail_api,
@@ -1612,7 +1653,9 @@ impl Daemon {
                 kind: "agent".to_owned(),
                 installed: a.installed,
                 ready: a.ready,
-                selected: current.as_str() == pid,
+                selected: false,
+                enabled: a.enabled,
+                path: a.path,
                 version: a.version,
                 status: a.status.to_owned(),
                 detail: a.detail,
@@ -2711,7 +2754,13 @@ impl Daemon {
             messages: Some(self.memory.clone()),
         });
         if let Some(first) = cfg.models.first() {
-            cfg.compaction = Some(settings.compaction_for(first));
+            let mut compaction = settings.compaction_for(first);
+            // The saved summary model belongs to the default provider; another backend would
+            // not know its name.
+            if provider_override.is_some_and(|p| p != settings.provider_kind()) {
+                compaction.summary_model = first.clone();
+            }
+            cfg.compaction = Some(compaction);
         }
         let kind = self.journal.store().session_kind(session).ok().flatten();
         cfg.global_access = kind.as_deref() == Some("chat");
@@ -4290,6 +4339,7 @@ mod perf_tests {
             )
             .unwrap();
         assert_eq!(claude_cfg.models, ["opus"]);
+        assert_eq!(claude_cfg.compaction.unwrap().summary_model, "opus");
 
         let explicit_cfg = daemon
             .turn_config(
