@@ -22,6 +22,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 - Settings > General: Providers is now one list (API and every agent) with a clear default, a "Make default" button
   and an on/off switch per agent. Every enabled agent's models show in the model picker, not only the
   default's. Rescan really re-checks what is installed.
+- Desktop: notices in a chat (compaction, learned skills, failed turns, ...) are plain lines instead of chips.
 - Desktop remembers the model picked for each chat across restarts.
 - Claude Code and OpenCode stay open between steps of a chat instead of starting again each time, and
   OpenCode and Oh My Pi replies now stream as they are written. Idle ones close after five minutes.
@@ -32,6 +33,8 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
   started by the desktop app: it now uses the login shell's `PATH`, also for `bash` and MCP servers.
 - OpenCode turns no longer leave sessions in your own OpenCode history (when the installed version
   supports it), and long conversations no longer hit the command-line length limit.
+- Desktop: a failed turn now says why in the chat (e.g. "Usage limit reached for this model" with the
+  provider's message) instead of only "Turn failed".
 - Tool calls made through an agent CLI had ids that repeated between steps.
 - Compaction in a chat using another provider asked it for the default provider's model.
 - Naming the default wot during onboarding now renames it instead of creating a second wot beside `default`.
