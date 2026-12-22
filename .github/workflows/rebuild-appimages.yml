@@ -5,6 +5,7 @@ name: Rebuild AppImages (one-off)
 # them as artifacts to attach to the release by hand. Deleted after use.
 
 on:
+  pull_request:
   workflow_dispatch:
 
 permissions:
