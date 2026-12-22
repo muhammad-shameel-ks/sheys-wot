@@ -566,6 +566,7 @@ impl WotsProvider for WotsHandle {
                 crate::bots::MAX_AGENTS_MD_BYTES / 1024
             ),
             BotError::Missing(n) => format!("no such wot: @{n}"),
+            e @ BotError::InvalidDisplayName => e.to_string(),
             BotError::Io(e) => format!("could not create @{name}: {e}"),
         })
     }
@@ -782,6 +783,7 @@ impl Daemon {
                 skill_count: u32::try_from(self.skills(&BotId(name.clone())).list().len())
                     .unwrap_or(u32::MAX),
                 appearance: self.bots.appearance(&name),
+                display_name: self.bots.display_name(&name),
                 id: BotId(name),
             })
             .collect()
@@ -1021,6 +1023,10 @@ impl Daemon {
             }
             Op::SetBotAppearance { bot, appearance } => {
                 self.bots.set_appearance(&bot.0, appearance)?;
+                Ok(Reply::Ack)
+            }
+            Op::SetBotName { bot, name } => {
+                self.bots.set_display_name(&bot.0, name.as_deref())?;
                 Ok(Reply::Ack)
             }
             Op::GetGlobalPrompt => Ok(Reply::GlobalPrompt(
@@ -2431,6 +2437,9 @@ impl Daemon {
         if let Err(e) = self.bots.forget_appearance(bot) {
             errors.push(format!("appearance: {e}"));
         }
+        if let Err(e) = self.bots.forget_display_name(bot) {
+            errors.push(format!("display name: {e}"));
+        }
         self.mcp.forget(bot);
         let mcp_file = self.mcp.layout().wot_path(bot);
         if let Err(e) = std::fs::remove_file(&mcp_file)
@@ -2600,6 +2609,7 @@ impl Daemon {
             self.tasks_dir.clone(),
             self.mcp.layout().wot_dir.clone(),
             self.bots.appearance_dir(),
+            self.bots.names_dir(),
         ] {
             collect(delete_contents_under(&dir), &mut errors);
         }
@@ -3250,6 +3260,9 @@ impl Daemon {
             prompt.push_str(&global);
         }
         prompt.push_str(&format!("\n\n{role_heading}\n\n"));
+        if let Some(name) = self.bots.display_name(&bot.0) {
+            prompt.push_str(&format!("Your name is {name}.\n\n"));
+        }
         let persona = self.bots.agents_md(&bot.0);
         let persona = persona.trim();
         if !persona.is_empty() {
@@ -3290,7 +3303,10 @@ impl Daemon {
             .names()
             .into_iter()
             .filter(|n| *n != bot.0)
-            .map(|n| format!("@{n}"))
+            .map(|n| match self.bots.display_name(&n) {
+                Some(name) => format!("@{n} ({name})"),
+                None => format!("@{n}"),
+            })
             .collect();
         // Frozen with the rest of the prompt at session start: only the
         // default wot manages wots; everyone else is told whom to ask.

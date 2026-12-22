@@ -372,7 +372,7 @@ pub fn modal_view(s: &State) -> El {
     let shared_label = if s.secrets_admin.form_shared {
         "Shared — every wot".to_string()
     } else {
-        format!("Private to @{bot}")
+        format!("Private to {}", s.bot_tag(&bot))
     };
     let mut add = col()
         .key("secrets-add")
@@ -659,7 +659,7 @@ pub fn view(s: &State) -> El {
         let bid = b.id.clone();
         chips = chips.child(mini_pill(
             &format!("secrets-bot/{}", b.id),
-            &prettify(&b.id),
+            &b.label(),
             b.id == bot,
             move |st: &mut State| {
                 st.secrets_admin.loaded_bot = bid.clone();
@@ -823,7 +823,8 @@ pub fn view(s: &State) -> El {
             .child(
                 col().key("secrets-empty").w_full().px(14.0).py(16.0).child(
                     text(format!(
-                        "No secrets for @{bot} yet. Click + Add secret above to store one."
+                        "No secrets for {} yet. Click + Add secret above to store one.",
+                        s.bot_tag(&bot)
                     ))
                     .font(body(13.0, 400.0))
                     .color(c(TEXT3))

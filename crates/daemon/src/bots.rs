@@ -8,6 +8,8 @@ use wot_protocol::BotAppearance;
 /// Upper bound for one bot's persona; it is part of every request's system prompt.
 pub const MAX_AGENTS_MD_BYTES: usize = 64 * 1024;
 const AGENTS_FILE: &str = "AGENTS.md";
+/// Longest display name, in characters.
+pub const MAX_DISPLAY_NAME_CHARS: usize = 40;
 
 /// The bot that exists out of the box (the CLI uses it).
 pub const DEFAULT_BOT: &str = "default";
@@ -23,6 +25,10 @@ pub enum BotError {
     Missing(String),
     #[error("Persona is too large (max {} KiB)", MAX_AGENTS_MD_BYTES / 1024)]
     TooLarge,
+    #[error(
+        "a display name is at most {MAX_DISPLAY_NAME_CHARS} characters, without control characters"
+    )]
+    InvalidDisplayName,
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -178,6 +184,43 @@ impl Bots {
         }
     }
 
+    /// Display names live beside the bots root too: `<data>/names/<id>`.
+    pub fn names_dir(&self) -> PathBuf {
+        self.root.with_file_name("names")
+    }
+
+    pub fn display_name(&self, name: &str) -> Option<String> {
+        let text = std::fs::read_to_string(self.names_dir().join(name)).ok()?;
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Save (or with `None` / blank, forget) a wot's display name.
+    pub fn set_display_name(&self, name: &str, display: Option<&str>) -> Result<(), BotError> {
+        if !self.exists(name) {
+            return Err(BotError::Missing(name.to_owned()));
+        }
+        let display = display.map(str::trim).unwrap_or_default();
+        if display.chars().count() > MAX_DISPLAY_NAME_CHARS || display.chars().any(char::is_control)
+        {
+            return Err(BotError::InvalidDisplayName);
+        }
+        if display.is_empty() {
+            self.forget_display_name(name)?;
+        } else {
+            std::fs::create_dir_all(self.names_dir())?;
+            write_atomic(&self.names_dir().join(name), display)?;
+        }
+        Ok(())
+    }
+
+    /// Delete a wot's display name (missing is fine).
+    pub fn forget_display_name(&self, name: &str) -> std::io::Result<()> {
+        match std::fs::remove_file(self.names_dir().join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// Make sure the built-in `default` wot exists. Best effort.
     pub fn ensure_default(&self) {
         if !self.exists(DEFAULT_BOT)
@@ -260,6 +303,33 @@ mod tests {
             Err(BotError::Missing(_))
         ));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn display_names_are_free_form_bounded_and_clearable() {
+        let tmp = std::env::temp_dir().join(format!("wot-names-{}", wot_protocol::TurnId::new()));
+        let bots = Bots::new(tmp.join("bots"));
+        bots.create("ada", "# ada").unwrap();
+        assert_eq!(bots.display_name("ada"), None);
+        bots.set_display_name("ada", Some("  Jarvis 🤖 ")).unwrap();
+        assert_eq!(bots.display_name("ada").as_deref(), Some("Jarvis 🤖"));
+        bots.set_appearance("ada", None).unwrap();
+        assert!(bots.display_name("ada").is_some(), "face reset keeps it");
+        bots.set_display_name("ada", Some(&"🤖".repeat(40)))
+            .unwrap();
+        for bad in ["a\nb", "a\u{7}", &"x".repeat(41)] {
+            assert!(matches!(
+                bots.set_display_name("ada", Some(bad)),
+                Err(BotError::InvalidDisplayName)
+            ));
+        }
+        bots.set_display_name("ada", Some("   ")).unwrap();
+        assert_eq!(bots.display_name("ada"), None);
+        assert!(matches!(
+            bots.set_display_name("ghost", Some("x")),
+            Err(BotError::Missing(_))
+        ));
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]

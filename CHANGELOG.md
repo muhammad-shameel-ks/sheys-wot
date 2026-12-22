@@ -15,6 +15,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 - `wot provider enable|disable <agent>` and `wot provider <agent> --path <file>`: turn an installed
   agent CLI on or off without changing the default, or point at one in an unusual place.
 - Model effort is now passed on to OpenCode and Oh My Pi, and Oh My Pi reports token usage.
+- Wots can have a free-form display name (spaces, unicode, emoji); the id used for @mentions is unchanged.
 
 ### Changed
 
@@ -33,6 +34,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
   supports it), and long conversations no longer hit the command-line length limit.
 - Tool calls made through an agent CLI had ids that repeated between steps.
 - Compaction in a chat using another provider asked it for the default provider's model.
+- Naming the default wot during onboarding now renames it instead of creating a second wot beside `default`.
 
 ## [0.1.0-beta.5] - 2026-12-22
 

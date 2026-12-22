@@ -1844,10 +1844,10 @@ fn rail_l3(s: &State) -> El {
         )
         .child(
             text(format!(
-                "{} · {} · @{}",
+                "{} · {} · {}",
                 fmt_ms(run.started_ms),
                 duration_str(run.started_ms, run.finished_ms),
-                run.bot
+                s.bot_tag(&run.bot)
             ))
             .key("jobs-rail-l3-meta")
             .font(body(13.0, 400.0))
@@ -2059,7 +2059,7 @@ pub fn rail_panel(s: &State) -> El {
                     .min_w(0.0)
                     .gap(2.0)
                     .child(
-                        text(format!("{}'s computer", prettify(&owner)))
+                        text(format!("{}'s computer", s.bot_label(&owner)))
                             .key("jobs-rail-title")
                             .font(body(16.0, 600.0))
                             .color(c(TEXT))
@@ -2713,7 +2713,7 @@ pub fn modal_view(s: &State) -> El {
                 ),
         )
         .child(
-            text(format!("for @{bot}"))
+            text(format!("for {}", s.bot_tag(&bot)))
                 .key("job-create-owner")
                 .mt(3.0)
                 .font(body(12.5, 500.0))
@@ -2900,7 +2900,7 @@ fn jobs_bot_chips(s: &State, active: &str) -> El {
         let id = b.id.clone();
         r = r.child(mini_pill(
             &format!("jobs-bot/{}", b.id),
-            &prettify(&b.id),
+            &b.label(),
             active == b.id,
             move |st: &mut State| select_page_bot(st, &id),
         ));
@@ -2908,7 +2908,7 @@ fn jobs_bot_chips(s: &State, active: &str) -> El {
     if s.bots.is_empty() && !active.is_empty() {
         r = r.child(mini_pill(
             "jobs-bot/current",
-            &prettify(active),
+            &s.bot_label(active),
             true,
             |_st: &mut State| {},
         ));

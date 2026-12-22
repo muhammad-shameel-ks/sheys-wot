@@ -48,12 +48,18 @@ fn load(s: &mut State, id: &str) {
         .find(|b| b.id == id)
         .map(|b| b.agents_md.clone())
         .unwrap_or_default();
+    let name = s
+        .bot(id)
+        .map(|b| b.display_name.clone())
+        .unwrap_or_default();
     let st = &mut s.settings;
     let (base, text) = st
         .persona_stash
         .remove(id)
         .unwrap_or_else(|| (saved.clone(), saved));
     st.persona_for = id.to_string();
+    st.name_draft = TextEdit::new(name);
+    st.name_error.clear();
     st.persona_base = base;
     st.persona_draft = TextEdit::new(text);
     st.persona_busy = false;
@@ -252,7 +258,7 @@ fn roster_row(s: &State, b: &Bot, idx: usize, selected: bool) -> El {
     let edited = (s.settings.persona_for == id && persona_dirty(s))
         || s.settings.persona_stash.contains_key(&id);
     let mut name = row().key(format!("{key}/name")).gap(8.0).center_y().child(
-        text(prettify(&id))
+        text(b.label())
             .font(body(13.5, 600.0))
             .color(c(TEXT))
             .shrink()
@@ -268,7 +274,7 @@ fn roster_row(s: &State, b: &Bot, idx: usize, selected: bool) -> El {
     let mut item = el()
         .key(key.clone())
         .role("button")
-        .label(format!("Show {}", prettify(&id)))
+        .label(format!("Show {}", b.label()))
         .focus_ring(1.5, 2.0, c(TEXT))
         .w_full()
         .radius(10.0)
@@ -404,7 +410,7 @@ fn identity(s: &State, b: &Bot, idx: usize) -> El {
         if sessions == 1 { "" } else { "s" }
     );
     let mut title = row().key("wots-detail-title").gap(8.0).center_y().child(
-        text(prettify(id))
+        text(b.label())
             .font(body(20.0, 600.0))
             .color(c(TEXT))
             .shrink()
@@ -489,7 +495,7 @@ fn persona_group(s: &State, b: &Bot) -> El {
     let (bw, bc) = field_border(st.persona_draft.focused, false);
     let editor = text_input(&st.persona_draft, body(14.0, 400.0))
         .key("wots-persona-editor")
-        .label(format!("Persona for {}", prettify(&b.id)))
+        .label(format!("Persona for {}", b.label()))
         .placeholder(
             "Who this wot is, what it works on, how it should reply\u{2026}",
             c(TEXT3),
@@ -579,6 +585,60 @@ fn fmt_count(n: usize) -> String {
     out
 }
 
+/// Save the name field as `persona_for`'s display name.
+fn save_name(s: &mut State) {
+    let id = s.settings.persona_for.clone();
+    let name = s.settings.name_draft.text.clone();
+    match crate::wot_admin::rename_bot(s, &id, &name) {
+        Ok(()) => s.settings.name_error.clear(),
+        Err(e) => s.settings.name_error = e,
+    }
+}
+
+fn name_group(s: &State, b: &Bot) -> El {
+    let st = &s.settings;
+    let mut line = row()
+        .key("wots-name-row")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            col().key("wots-name-field").grow(1.0).min_w(0.0).child(
+                crate::settings_page::text_field(
+                    "wots-name",
+                    &st.name_draft,
+                    "Display name",
+                    &b.id,
+                    |st: &mut State| &mut st.settings.name_draft,
+                )
+                .on_submit(|st: &mut State, _tx: &mut Tx| save_name(st)),
+            ),
+        );
+    if st.name_draft.text.trim() != b.display_name {
+        line = line.child(mini_pill("wots-name-save", "Rename", false, save_name));
+    }
+    let mut body_col = col()
+        .key("wots-name-body")
+        .w_full()
+        .gap(8.0)
+        .pt(12.0)
+        .pb(12.0)
+        .child(wrap(
+            "wots-name-explain",
+            &format!("Shown in the app. It is still mentioned as @{}.", b.id),
+        ))
+        .child(line);
+    if !st.name_error.is_empty() {
+        body_col = body_col.child(
+            text(st.name_error.clone())
+                .key("wots-name-error")
+                .font(body(13.0, 400.0))
+                .color(c(RED)),
+        );
+    }
+    group("wots-name-group", "Name", 1, vec![body_col])
+}
+
 fn default_group(b: &Bot) -> El {
     let control = if b.is_default {
         chip("wots-default-current", "Current default")
@@ -626,7 +686,7 @@ fn danger(s: &State, b: &Bot) -> El {
     };
     let mut rows = vec![row_control(
         "wots-delete-row",
-        &format!("Delete {}", prettify(&id)),
+        &format!("Delete {}", b.label()),
         summary,
         opener,
     )];
@@ -708,6 +768,7 @@ pub fn view(s: &State) -> El {
                 .gap(20.0)
                 .child(hairline("wots-detail-rule"))
                 .child(identity(s, b, idx))
+                .child(name_group(s, b))
                 .child(persona_group(s, b))
                 .child(default_group(b))
                 .child(danger(s, b)),

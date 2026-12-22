@@ -1064,7 +1064,7 @@ fn bot_chips(s: &State, prefix: &str, active: &str, memory: bool) -> El {
         let is_memory = memory;
         r = r.child(mini_pill(
             &format!("{prefix}-bot/{}", b.id),
-            &prettify(&b.id),
+            &b.label(),
             active == b.id,
             move |st: &mut State| {
                 if is_memory {
@@ -1100,7 +1100,7 @@ fn bot_chips(s: &State, prefix: &str, active: &str, memory: bool) -> El {
     if s.bots.is_empty() && !active.is_empty() {
         r = r.child(mini_pill(
             &format!("{prefix}-bot/current"),
-            &prettify(active),
+            &s.bot_label(active),
             true,
             |_st: &mut State| {},
         ));
@@ -1108,7 +1108,7 @@ fn bot_chips(s: &State, prefix: &str, active: &str, memory: bool) -> El {
     r
 }
 
-fn block_title(block: &MemoryBlock, bot: &str) -> String {
+fn block_title(block: &MemoryBlock, tag: &str) -> String {
     let file = format!("{}.md", block.name.to_uppercase());
     match block.name.as_str() {
         "user" => format!("{file} — shared with every wot"),
@@ -1116,14 +1116,14 @@ fn block_title(block: &MemoryBlock, bot: &str) -> String {
             if block.shared {
                 format!("{file} — shared with every wot")
             } else {
-                format!("{file} — private to @{bot}")
+                format!("{file} — private to {tag}")
             }
         }
         _ => {
             if block.shared {
                 format!("{file} — shared with every wot")
             } else {
-                format!("{file} — private to @{bot}")
+                format!("{file} — private to {tag}")
             }
         }
     }
@@ -1213,12 +1213,12 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn change_source_label(ch: &SkillChange) -> String {
+fn change_source_label(s: &State, ch: &SkillChange) -> String {
     match ch.source.as_deref() {
         Some("dream") => "dream".to_string(),
         Some("review") => "background review".to_string(),
         Some("housekeeping") => "housekeeping".to_string(),
-        _ => format!("@{}", ch.bot),
+        _ => s.bot_tag(&ch.bot),
     }
 }
 
@@ -2278,7 +2278,7 @@ fn mem_detail_pane(s: &State, f: &MemoryFact) -> El {
     let visibility = if f.shared {
         "All wots can use this".to_string()
     } else {
-        format!("Private to @{bot}")
+        format!("Private to {}", s.bot_tag(&bot))
     };
     let tags_value = if f.tags.is_empty() {
         None
@@ -2470,7 +2470,7 @@ fn mem_detail_pane(s: &State, f: &MemoryFact) -> El {
             );
         } else {
             let share_label = if was_shared {
-                format!("Make private to @{bot}")
+                format!("Make private to {}", s.bot_tag(&bot))
             } else {
                 "Share with every wot".to_string()
             };
@@ -2687,7 +2687,7 @@ pub fn memory_view(s: &State) -> El {
         .pb(24.0)
         .gap(12.0);
 
-    let bot_name = prettify(&bot);
+    let bot_name = s.bot_label(&bot);
     let face = match s.bot(&bot) {
         Some(b) => avatar(b, 28.0, 0, false),
         None => el()
@@ -3218,7 +3218,7 @@ pub fn memory_view(s: &State) -> El {
         );
     }
     for (idx, block) in m.blocks.iter().enumerate() {
-        let title = block_title(block, &bot);
+        let title = block_title(block, &s.bot_tag(&bot));
         let file = format!("{}.md", block.name.to_uppercase());
         let draft_len = m
             .block_drafts
@@ -3968,7 +3968,7 @@ fn change_card(s: &State, ch: &SkillChange, idx: usize) -> El {
         None
     };
     let source_text = || {
-        text(change_source_label(ch))
+        text(change_source_label(s, ch))
             .key(format!("change-source/{}", ch.id))
             .font(body(11.5, 400.0))
             .color(c(sub_fg))

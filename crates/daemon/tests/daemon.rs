@@ -1304,6 +1304,42 @@ async fn a_wots_face_is_saved_listed_and_reset() {
 }
 
 #[tokio::test]
+async fn naming_the_default_wot_keeps_one_wot_and_reaches_the_prompt() {
+    let env = start(vec![say("a"), say("b"), say("c")]).await;
+    let mut c = connect(&env).await;
+    let name = |n: Option<&str>| Op::SetBotName {
+        bot: BotId("default".into()),
+        name: n.map(str::to_owned),
+    };
+    let mut prompts = Vec::new();
+    for (i, n) in [None, Some("Jarvis 🤖"), Some("  ")]
+        .into_iter()
+        .enumerate()
+    {
+        c.request(name(n)).await.unwrap();
+        let s = new_session(&mut c, &env.ws).await;
+        subscribe(&mut c, &s, None).await;
+        send(&mut c, &s, "hi", &format!("k{i}"), TurnOptions::default())
+            .await
+            .unwrap();
+        drain(&mut c, ApprovalDecision::Deny).await;
+        prompts.push(env.llm.requests()[i].messages[0].content.clone().unwrap());
+        let ServerMessage::Bots { bots, .. } = c.request(Op::ListBots).await.unwrap() else {
+            panic!("expected bots");
+        };
+        assert_eq!(bots.len(), 1, "naming creates no wot");
+        assert_eq!(bots[0].id.0, "default");
+        assert_eq!(
+            bots[0].display_name.as_deref(),
+            n.map(str::trim).filter(|n| !n.is_empty())
+        );
+    }
+    assert!(prompts[1].contains("Your name is Jarvis 🤖."));
+    assert_eq!(prompts[0], prompts[2], "no name, no change");
+    assert!(c.request(name(Some(&"x".repeat(41)))).await.is_err());
+}
+
+#[tokio::test]
 async fn a_wot_messages_another_wot_by_starting_its_reply_with_a_mention() {
     let env = start(vec![
         say("@bob what is 2+2?"), // ada decides to ask bob
