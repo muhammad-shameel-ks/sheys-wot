@@ -286,7 +286,9 @@ impl Tool for BashTool {
                 .env_clear()
                 .env("TERM", "dumb");
             for key in PASSED_ENV {
-                if let Ok(v) = std::env::var(key) {
+                if key == "PATH" {
+                    cmd.env(key, crate::user_path::user_path());
+                } else if let Ok(v) = std::env::var(key) {
                     cmd.env(key, v);
                 }
             }

@@ -33,8 +33,12 @@ pub enum Op {
     ListModels,
     /// Ask the daemon to discover model providers: the API provider (key
     /// status + models) and installed agent CLIs (version, sign-in/plan,
-    /// available models). Replies `Providers`.
-    ListProviders,
+    /// available models). Replies `Providers`. Answers are cached for a few
+    /// minutes; `refresh` looks again now (after installing or signing in).
+    ListProviders {
+        #[serde(default)]
+        refresh: bool,
+    },
     /// Ask the daemon for the account's OpenCode Go rate-limit windows.
     /// Replies `GoUsage` (cached 300s daemon-side).
     GetGoUsage,
@@ -415,7 +419,7 @@ pub struct TurnOptions {
     pub max_steps: Option<u32>,
     #[serde(default)]
     pub mode: Option<ApprovalMode>,
-    /// Provider override (`"api"`, `"claude-code"`, `"opencode"`); `None` uses saved settings.
+    /// Provider override (`"api"`, `"claude-code"`, `"opencode"`, `"omp"`); `None` uses saved settings.
     #[serde(default)]
     pub provider: Option<String>,
 }

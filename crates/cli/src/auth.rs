@@ -9,8 +9,8 @@ use wot_core::credentials::{
 };
 use wot_core::llm::Effort;
 use wot_core::llm::agents::{self, AgentInfo};
+use wot_core::llm::claude_code;
 use wot_core::llm::opencode::{self, KeyCheckError, UsageReport};
-use wot_core::llm::{claude_code, opencode_cli};
 use wot_core::settings::{ModelProvider, SettingsStore};
 use wot_protocol::ApprovalMode;
 
@@ -261,7 +261,7 @@ pub async fn status() -> Result<()> {
         match loaded.provider_kind() {
             ModelProvider::ClaudeCode | ModelProvider::OpenCode | ModelProvider::Omp => {
                 let id = loaded.provider_kind().as_str();
-                match agent_info(id).await {
+                match agent_info(id, &settings).await? {
                     Some(info) if info.ready => {
                         let detail = if info.detail.is_empty() {
                             String::new()
@@ -332,7 +332,7 @@ pub async fn models(args: ModelsArgs) -> Result<()> {
     let loaded = settings.load()?;
     match loaded.provider_kind() {
         ModelProvider::ClaudeCode => {
-            let models: Vec<String> = agents::list_models("claude-code")
+            let models: Vec<String> = agents::list_models("claude-code", &loaded)
                 .await
                 .map(|ms| ms.into_iter().map(|m| m.id).collect())
                 .unwrap_or_else(|_| {
@@ -376,7 +376,7 @@ pub async fn models(args: ModelsArgs) -> Result<()> {
             return Ok(());
         }
         ModelProvider::Omp => {
-            let models: Vec<String> = agents::list_models("omp")
+            let models: Vec<String> = agents::list_models("omp", &loaded)
                 .await
                 .map_err(anyhow::Error::msg)?
                 .into_iter()
@@ -418,9 +418,12 @@ pub async fn models(args: ModelsArgs) -> Result<()> {
             return Ok(());
         }
         ModelProvider::OpenCode => {
-            let models = opencode_cli::list_models()
+            let models = agents::list_models("opencode", &loaded)
                 .await
-                .map_err(anyhow::Error::msg)?;
+                .map_err(anyhow::Error::msg)?
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<String>>();
             if !interactive {
                 for m in &models {
                     outln!("{m}");
@@ -975,11 +978,40 @@ pub fn guard(args: GuardArgs) -> Result<()> {
 /// installed agent CLI using its own sign-in/plan.
 #[derive(Args)]
 pub struct ProviderArgs {
-    /// Backend: api, claude-code, opencode, omp, or `list`; omit to show the current one
+    /// Backend: api, claude-code, opencode, omp; `list`; or `enable` / `disable` an agent. Omit to show the current one
     backend: Option<String>,
+    /// The agent to `enable` or `disable`
+    agent: Option<String>,
     /// Model for that backend (claude-code: sonnet/opus/…; opencode: id from `opencode models`; omp: selector from `omp models`)
     #[arg(long)]
     model: Option<String>,
+    /// Executable for that agent when it is not on your PATH (empty: back to PATH)
+    #[arg(long)]
+    path: Option<String>,
+}
+
+/// `wot provider enable|disable <agent>`.
+fn toggle_agent(settings: &SettingsStore, agent: Option<&str>, on: bool) -> Result<()> {
+    let word = if on { "enable" } else { "disable" };
+    let Some(agent) = agent else {
+        bail!("usage: wot provider {word} <claude-code|opencode|omp>");
+    };
+    let provider = parse_provider(agent)?;
+    if provider == ModelProvider::Api {
+        bail!("only installed agents can be turned on or off");
+    }
+    let was_default = settings.load()?.provider_kind() == provider;
+    settings
+        .set_agent_enabled(provider, on)
+        .context("saving the setting")?;
+    outln!("{} is {}", provider.label(), if on { "on" } else { "off" });
+    if was_default && !on {
+        outln!(
+            "{}",
+            ui::dim("It was the default; new chats use the API now.")
+        );
+    }
+    Ok(())
 }
 
 fn parse_provider(raw: &str) -> Result<ModelProvider> {
@@ -1002,12 +1034,14 @@ fn status_word(status: &str) -> &'static str {
         "not_installed" => "Not installed",
         "missing_key" => "Not signed in",
         "unsupported" => "Unavailable",
+        "disabled" => "Off",
+        "error" => "Not working",
         _ => "Unknown",
     }
 }
 
-async fn agent_info(id: &str) -> Option<AgentInfo> {
-    agents::probe_all().await.into_iter().find(|a| a.id == id)
+async fn agent_info(id: &str, settings: &SettingsStore) -> Result<Option<AgentInfo>> {
+    Ok(agents::probe_one(id, &settings.load()?).await)
 }
 
 fn choose_agent_model(
@@ -1056,7 +1090,7 @@ async fn provider_list(settings: &SettingsStore) -> Result<()> {
             None => ("Not signed in · run `wot login`".to_owned(), 0),
         }
     };
-    let (api, agents) = tokio::join!(api, agents::probe_all());
+    let (api, agents) = tokio::join!(api, agents::probe_all(&loaded));
     outln!("{}", ui::bold("providers"));
     let mark = if matches!(current, ModelProvider::Api) {
         "*"
@@ -1122,7 +1156,7 @@ pub async fn provider(args: ProviderArgs) -> Result<()> {
         match loaded.provider_kind() {
             ModelProvider::ClaudeCode | ModelProvider::OpenCode | ModelProvider::Omp => {
                 let id = loaded.provider_kind().as_str();
-                match agent_info(id).await {
+                match agent_info(id, &settings).await? {
                     Some(info) if info.ready => {
                         let detail = if info.detail.is_empty() {
                             String::new()
@@ -1162,7 +1196,37 @@ pub async fn provider(args: ProviderArgs) -> Result<()> {
         return Ok(());
     };
 
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "enable" => return toggle_agent(&settings, args.agent.as_deref(), true),
+        "disable" => return toggle_agent(&settings, args.agent.as_deref(), false),
+        _ => {}
+    }
+    if let Some(extra) = &args.agent {
+        bail!("unexpected argument {extra:?}");
+    }
     let provider = parse_provider(raw)?;
+    if let Some(path) = args.path.as_deref() {
+        if provider == ModelProvider::Api {
+            bail!("--path is for installed agents");
+        }
+        let path = path.trim();
+        let full = match path.strip_prefix("~/") {
+            Some(rest) => wot_core::paths::home_dir().join(rest),
+            None => path.into(),
+        };
+        if !path.is_empty() && !wot_core::user_path::is_executable(&full) {
+            bail!("{path} is not an executable file");
+        }
+        settings
+            .set_agent_path(provider, (!path.is_empty()).then_some(path))
+            .context("saving the path")?;
+    }
+    if provider != ModelProvider::Api {
+        // Choosing an agent is asking for it.
+        settings
+            .set_agent_enabled(provider, true)
+            .context("saving the setting")?;
+    }
     match provider {
         ModelProvider::Api => {
             settings
@@ -1191,8 +1255,8 @@ pub async fn provider(args: ProviderArgs) -> Result<()> {
             );
         }
         ModelProvider::ClaudeCode | ModelProvider::OpenCode | ModelProvider::Omp => {
-            let info = agent_info(provider.as_str())
-                .await
+            let info = agent_info(provider.as_str(), &settings)
+                .await?
                 .ok_or_else(|| anyhow::anyhow!("{} is not available", provider.label()))?;
             if !info.ready {
                 let issue = if info.detail.is_empty() {

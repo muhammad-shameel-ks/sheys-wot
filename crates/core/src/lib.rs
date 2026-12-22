@@ -21,6 +21,7 @@ pub mod state;
 pub mod store;
 pub mod stuck;
 pub mod tools;
+pub mod user_path;
 pub mod vault;
 
 #[cfg(any(test, feature = "testing"))]

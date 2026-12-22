@@ -138,7 +138,9 @@ impl Connection {
                     let mut cmd = tokio::process::Command::new(&command);
                     cmd.args(&args).env_clear().kill_on_drop(true);
                     for k in INHERITED_ENV {
-                        if let Some(v) = std::env::var_os(k) {
+                        if *k == "PATH" {
+                            cmd.env(k, crate::user_path::user_path());
+                        } else if let Some(v) = std::env::var_os(k) {
                             cmd.env(k, v);
                         }
                     }
