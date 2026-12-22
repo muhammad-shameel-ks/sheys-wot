@@ -5395,11 +5395,12 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             ses.status = "idle".into();
             ses.streaming_turn = None;
             ses.run_started_t = None;
+            let (title, detail) = turn_failure_text(&get_str(ev, "message"));
             ses.items.push(Item::Notice {
                 key: format!("notice/failed-{seq}"),
                 kind: "error".into(),
-                title: "Turn failed".into(),
-                detail: get_str(ev, "message"),
+                title: title.into(),
+                detail,
             });
             changed = true;
         }
@@ -8986,36 +8987,60 @@ fn memo_latest_avatar(
     })
 }
 
-/// Quiet context note for the two collapsed notes attached to a user
-/// turn (`memory_recalled` / `skills_changed`): no fill, border or box —
-/// one muted meta line at the column's left edge (drawn glyph, 12 px
-/// title, tiny chevron when there is detail) that toggles the detail
-/// under a left hairline. All other notice kinds keep the pill in
-/// `message_view`. The line is the press target only when detail is
-/// non-empty; hovering it lifts the title one text level (TEXT3 ->
-/// TEXT2) via the kit hover group (`group_color`, as in library B12).
-fn context_note_view(s: &State, key: &str, kind: &str, title: &str, detail: &str) -> El {
-    let (prefix, icon) = if kind == "memory" {
-        ("memory-note", NavIcon::Memory)
-    } else {
-        ("skills-note", NavIcon::Skills)
+/// Quiet line for every timeline notice (recalled memory, compaction, a
+/// failed turn, ...): no fill, border or box — a drawn glyph or status dot,
+/// a 13 px title, and a chevron when pressing it opens the detail under a
+/// left hairline. A failed turn is the exception that is never collapsed:
+/// brighter title, reason in view, press only to read an overlong one.
+/// Hovering lifts a muted title one text level (TEXT3 -> TEXT2) via the
+/// kit hover group (`group_color`, as in library B12).
+fn notice_view(s: &State, key: &str, kind: &str, title: &str, detail: &str) -> El {
+    let (prefix, icon) = match kind {
+        "memory" => ("memory-note", Some(NavIcon::Memory)),
+        "skills" => ("skills-note", Some(NavIcon::Skills)),
+        _ => ("notice-line", None),
     };
     let base = format!("{prefix}/{key}");
+    // Why a turn failed must not hide behind a click; only a long message is cut.
+    let is_error = kind == "error";
+    let long = is_error && detail.chars().count() > FAILURE_PREVIEW;
     let expanded = s.expanded.contains(key);
+    let open = expanded || is_error;
     let has_detail = !detail.is_empty();
+    let toggles = has_detail && (!is_error || long);
+    let detail = if long && !expanded {
+        let head: String = detail.chars().take(FAILURE_PREVIEW).collect();
+        format!("{head}\u{2026}")
+    } else {
+        detail.to_string()
+    };
     // Glyph: the existing 16 px nav icon drawn at 13 px in a 14 px slot.
+    // Kinds without one get a small status dot in the same slot.
     let glyph = el()
         .key(format!("{base}/glyph-slot"))
         .size(14.0, 14.0)
         .shrink()
         .center()
-        .child(nav_icon(icon, &format!("{base}/glyph"), TEXT3).scale(13.0 / 16.0));
+        .child(match icon {
+            Some(icon) => nav_icon(icon, &format!("{base}/glyph"), TEXT3).scale(13.0 / 16.0),
+            None => el()
+                .key("notice-dot")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(c(match kind {
+                    "compacted" => "#5aa9ff",
+                    "skill_learned" | "approval" => GREEN_OK,
+                    "error" => RED,
+                    "secret" => AMBER,
+                    _ => TEXT3,
+                })),
+        });
     let mut title_el = text(title.to_string())
         .key(format!("{base}/title"))
         .font(body(13.0, 500.0))
-        .color(c(TEXT3))
+        .color(c(if is_error { TEXT } else { TEXT3 }))
         .truncate();
-    if has_detail {
+    if toggles && !is_error {
         title_el = title_el.group_color(c(TEXT2));
     }
     let toggle = key.to_string();
@@ -9026,7 +9051,7 @@ fn context_note_view(s: &State, key: &str, kind: &str, title: &str, detail: &str
         .center_y()
         .child(glyph)
         .child(title_el);
-    if has_detail {
+    if toggles {
         // Chevron: the settings-dropdown chevron at 12 px (16 px slot
         // scaled down), rotating PI on SNAP when expanded.
         line = line.child(
@@ -9055,7 +9080,7 @@ fn context_note_view(s: &State, key: &str, kind: &str, title: &str, detail: &str
         .transition(enter_snap())
         .enter_in_instant()
         .child(line);
-    if expanded && has_detail {
+    if open && has_detail {
         // Detail: indented to the title's start (glyph slot + gap), a
         // 1 px BORDER2 hairline strip beside the muted detail text.
         col_el = col_el.child(
@@ -9076,7 +9101,11 @@ fn context_note_view(s: &State, key: &str, kind: &str, title: &str, detail: &str
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
-                        .child(rich_text(detail, c(TEXT3), body(13.0, 400.0))),
+                        .child(rich_text(
+                            &detail,
+                            c(if is_error { TEXT2 } else { TEXT3 }),
+                            body(13.0, 400.0),
+                        )),
                 ),
         );
     }
@@ -9522,76 +9551,49 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             kind,
             title,
             detail,
-        } => {
-            // The two collapsed context notes attached to a user turn
-            // (memory_recalled / skills_changed) render as a quiet meta
-            // line, not the pill below; every other notice kind keeps it.
-            if kind == "memory" || kind == "skills" {
-                return context_note_view(s, key, kind, title, detail);
-            }
-            let dot = match kind.as_str() {
-                "compacted" => "#5aa9ff",
-                "skill_learned" => GREEN_OK,
-                "error" => RED,
-                "secret" => AMBER,
-                "approval" => GREEN_OK,
-                _ => TEXT3,
-            };
-            let expanded = s.expanded.contains(key);
-            let mut col_el = col()
-                .key(key.clone())
-                .radius(14.0)
-                .fill(c("#171717"))
-                .border(1.0, c(BORDER2))
-                .px(12.0)
-                .py(7.0)
-                .max_w(640.0)
-                .motion(motion::REFLOW)
-                .transition(enter_snap())
-                .enter_in_instant()
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            el().key("notice-dot")
-                                .size(7.0, 7.0)
-                                .radius(3.5)
-                                .fill(c(dot))
-                                .motion(motion::SNAP),
-                        )
-                        .child(
-                            text(title.clone())
-                                .font(body(13.0, 500.0))
-                                .color(c(TEXT2))
-                                .truncate(),
-                        ),
-                );
-            if expanded && !detail.is_empty() {
-                col_el = col_el.child(
-                    rich_text(detail, c(TEXT3), body(13.0, 400.0))
-                        .mt(6.0)
-                        .w_full(),
-                );
-            }
-            let toggle = key.clone();
-            let col_el = if detail.is_empty() {
-                col_el
-            } else {
-                col_el.on_press(move |st: &mut State| {
-                    if !st.expanded.remove(&toggle) {
-                        st.expanded.insert(toggle.clone());
-                    }
-                })
-            };
-            row()
-                .key(format!("nrow/{key}"))
-                .w_full()
-                .justify_start()
-                .child(col_el)
-        }
+        } => notice_view(s, key, kind, title, detail),
     }
 }
+
+/// Headline and explanation for a failed turn: what went wrong in plain words, then the
+/// provider's own message without its wrapping.
+fn turn_failure_text(message: &str) -> (&'static str, String) {
+    let message = message.trim();
+    if message == "cancelled" {
+        return ("Stopped", String::new());
+    }
+    let (status, body) = message
+        .strip_prefix("provider returned ")
+        .and_then(|rest| rest.split_once(": "))
+        .and_then(|(status, body)| Some((status.parse::<u16>().ok()?, body)))
+        .map_or((None, message), |(status, body)| (Some(status), body));
+    // API providers answer with JSON around the message.
+    let detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            ["/error/message", "/message", "/error"]
+                .iter()
+                .find_map(|p| v.pointer(p)?.as_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| body.to_owned());
+    let lower = detail.to_ascii_lowercase();
+    let limit = ["usage limit", "limit reached", "quota"]
+        .iter()
+        .any(|w| lower.contains(w));
+    let title = match status {
+        Some(402 | 429) if limit => "Usage limit reached for this model",
+        None if lower.contains("usage limit") => "Usage limit reached for this model",
+        Some(402) => "This model needs credit or a subscription",
+        Some(429) => "Too many requests to this model right now",
+        Some(401) => "Not signed in to this provider",
+        Some(500..=599) => "The provider is having problems",
+        _ => "Turn failed",
+    };
+    (title, detail)
+}
+
+/// Longer failure messages are cut until the notice is opened.
+const FAILURE_PREVIEW: usize = 300;
 
 fn current_session_id(s: &State) -> String {
     match &s.sel {
@@ -15908,6 +15910,33 @@ fn overflow_md_scene(s: &mut State, stream: bool) {
     ses.rebuild_item_index();
 }
 
+/// A turn refused by the provider: headline plus reason.
+fn turn_failed_scene(s: &mut State) {
+    let id = current_session_id(s);
+    let ev = serde_json::json!({"session": id, "seq": 0, "event": {
+        "type": "turn_failed",
+        "message": "provider returned 429: Free usage limit reached. Connect a provider or \
+                    subscribe to OpenCode Go to keep going, or switch models.",
+    }});
+    if let Some(ses) = s.session_mut(&id) {
+        ses.approvals.clear();
+    }
+    if let Some(ses) = s.session_mut(&id) {
+        for (kind, title) in [
+            ("compacted", "Context compacted"),
+            ("skill_learned", "Learned skill: launch-email"),
+        ] {
+            ses.items.push(Item::Notice {
+                key: format!("notice/{kind}"),
+                kind: kind.into(),
+                title: title.into(),
+                detail: "More about this.".into(),
+            });
+        }
+    }
+    apply_delta(s, &ev);
+}
+
 /// Tool-detail proof frames: one expanded step per formatter — bash
 /// (stdout/stderr + exit), edit (red/green diff), http (request,
 /// response meta, body) and read (line-number gutter).
@@ -16012,6 +16041,7 @@ fn main() {
         scenes: &[
             ("launch", |_s: &mut State| {}),
             ("tools", tools_detail_scene),
+            ("turn-failed", turn_failed_scene),
             ("onboarding", |s: &mut State| onboarding::open(s)),
             ("onboarding-wot", |s: &mut State| onboarding::open_at(s, 1)),
             ("onboarding-prefs", |s: &mut State| {
@@ -17330,6 +17360,49 @@ mod tests {
         assert!(!provider_enabled(&r.state, "omp"));
         assert!(r.find("settings-provider-default-api").is_some());
         assert!(r.find("settings-val-model").is_some());
+    }
+
+    #[test]
+    fn a_failed_turn_says_why_without_a_click() {
+        let limit = "Free usage limit reached. Connect a provider or switch models.";
+        let of = |m: &str| turn_failure_text(m);
+        assert_eq!(
+            of(&format!("provider returned 429: {limit}")),
+            ("Usage limit reached for this model", limit.to_string())
+        );
+        assert_eq!(
+            of(r#"provider returned 429: {"error":{"message":"slow down"}}"#),
+            (
+                "Too many requests to this model right now",
+                "slow down".to_string()
+            )
+        );
+        assert_eq!(
+            of("provider returned 401: bad key").0,
+            "Not signed in to this provider"
+        );
+        assert_eq!(
+            of("provider returned 503: x").0,
+            "The provider is having problems"
+        );
+        // Only a limit when the provider refused for it, not when the text mentions one.
+        assert_eq!(of("provider returned 400: quota field").0, "Turn failed");
+        assert_eq!(of("boom"), ("Turn failed", "boom".to_string()));
+        assert_eq!(of("cancelled"), ("Stopped", String::new()));
+
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| turn_failed_scene(s));
+        for _ in 0..30 {
+            r.frame(1.0 / 60.0);
+        }
+        let height = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("notice/failed-0"))
+            .map(|e| e.rect[3])
+            .expect("the failure notice");
+        assert!(height > 45.0, "the reason is not shown: {height}");
     }
 
     #[test]
@@ -19589,7 +19662,7 @@ mod tests {
             text: "go".into(),
             reactions: Vec::new(),
         };
-        // Memory + skills: the quiet meta line, no pill/dot structure.
+        // Memory + skills: the quiet meta line with their own glyph.
         let mut r = note_runtime(vec![
             user(),
             Item::Notice {
@@ -19622,7 +19695,7 @@ mod tests {
         }
         assert!(
             r.find("notice-dot").is_none(),
-            "no pill dot for memory/skills notes"
+            "no status dot for memory/skills notes"
         );
         // Press the memory line: detail under its hairline appears.
         let (x, y) = r.find(mem).expect("memory line pressable");
@@ -19646,7 +19719,7 @@ mod tests {
         r.frame(1.0 / 60.0);
         assert!(r.state.expanded.contains("notice/skills-1"));
         assert!(r.find(&format!("{skills}/detail")).is_some());
-        // Other notice kinds keep the pill: compacted still renders the dot.
+        // Other kinds are the same line with a status dot.
         let r = note_runtime(vec![
             user(),
             Item::Notice {
@@ -19656,8 +19729,8 @@ mod tests {
                 detail: String::new(),
             },
         ]);
-        assert!(r.find("notice-dot").is_some(), "compacted keeps the pill");
-        assert!(r.find("compacted-note/notice/comp-1").is_none());
+        assert!(r.find("notice-dot").is_some(), "compacted has a dot");
+        assert!(r.find("notice-line/notice/comp-1").is_some());
     }
 
     #[test]
