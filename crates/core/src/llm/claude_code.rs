@@ -3,30 +3,30 @@
 //! Uses the installed `claude` executable and its own sign-in (Claude Pro/Max or a
 //! setup token) as the model. The daemon keeps the conversation, tools, approvals and
 //! memory: the CLI runs with its built-in tools and settings turned off, answers one
-//! model turn, and returns tool-use blocks through the existing `LlmEvent` stream.
-//! A tiny read-only stdio MCP server (`wotd --mcp-inventory`) shows the CLI the tool
-//! list without ever running a tool; every call comes back to our agent loop.
+//! model message at a time, and returns tool-use blocks through the existing `LlmEvent`
+//! stream. The process stays open between steps, so a step does not start a CLI or replay
+//! the history; tool calls come back to our agent loop over the same pipes.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, Write};
-use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 
 use super::cli_process::{TempDir, allowlisted_env};
+use super::live::{Pool, Seen};
 use super::{ChatMessage, ChatRequest, LlmBackend, LlmError, LlmEvent, LlmStream, TokenUsage};
 
 pub const TOOL_SERVER: &str = "wot";
 pub const TOOL_PREFIX: &str = "mcp__wot__";
 
 /// Curated models offered by the settings picker (aliases `claude --model` accepts).
-pub const MODELS: &[&str] = &["sonnet", "opus", "fable"];
+pub const MODELS: &[&str] = &["sonnet", "opus", "haiku", "fable"];
 
 const BRIDGE_ENV: &[(&str, &str)] = &[
     ("DISABLE_AUTOUPDATER", "1"),
@@ -35,101 +35,128 @@ const BRIDGE_ENV: &[(&str, &str)] = &[
     ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
     ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
     ("ENABLE_TOOL_SEARCH", "false"),
+    // A tool call may wait for the user's approval.
+    ("MCP_TOOL_TIMEOUT", "86400000"),
 ];
+
+/// One running `claude` process: the CLI keeps the conversation, our loop runs the tools.
+///
+/// The CLI asks for each tool through an in-process MCP server spoken over the same pipes. Such a
+/// call stays unanswered while our agent loop runs the tool (with approvals, however long they
+/// take); the next request brings the result and the CLI goes on where it stopped.
+pub struct Conversation {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    stderr: Arc<Mutex<String>>,
+    seen: Seen,
+    tools: Value,
+    offered: HashSet<String>,
+    /// Tool calls the CLI waits on: (tool use id, control request id, JSON-RPC id).
+    waiting: Vec<(String, Value, Value)>,
+    results: HashMap<String, String>,
+    _temp: TempDir,
+}
+
+/// Idle conversations, shared by every backend the daemon creates.
+#[derive(Clone, Default)]
+pub struct Conversations(Pool<Conversation>);
 
 pub struct ClaudeCodeBackend {
     command: String,
+    open: Conversations,
 }
 
 impl ClaudeCodeBackend {
-    pub fn new() -> Self {
-        Self {
-            command: std::env::var("WOT_CLAUDE_BIN")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "claude".to_owned()),
-        }
-    }
-
-    #[cfg(test)]
-    fn with_command(command: impl Into<String>) -> Self {
+    /// `command`: the executable to run (see `agents::locate`).
+    pub fn new(command: impl Into<String>, open: Conversations) -> Self {
         Self {
             command: command.into(),
+            open,
         }
     }
 
-    async fn start(&self, req: &ChatRequest) -> Result<LlmStream, LlmError> {
-        let offered: HashSet<String> = req.tools.iter().map(|t| t.name.clone()).collect();
-        let (system, frames) = build_frames(&req.messages)?;
-        let manifest = json!({
-            "tools": req.tools.iter().map(|t| json!({
-                "name": t.name,
-                "description": t.description,
-                "inputSchema": t.parameters,
-            })).collect::<Vec<_>>()
+    async fn start(&self, req: &ChatRequest, session: Option<&str>) -> Result<LlmStream, LlmError> {
+        // Requests without tools are one-off side jobs (summaries, reviews): nothing to keep.
+        let key = session.filter(|_| !req.tools.is_empty()).map(str::to_owned);
+        let kept = key.as_deref().and_then(|k| self.open.0.take(k));
+        let (mut conversation, frames) = match kept.and_then(|c| c.resume(&self.command, req)) {
+            Some(resumed) => resumed,
+            None => Conversation::open(&self.command, req)?,
+        };
+        let pool = self.open.0.clone();
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let done = tokio::select! {
+                done = conversation.step(&frames, &tx) => done,
+                // Stopped by the user: dropping the conversation kills the process.
+                () = tx.closed() => return,
+            };
+            match (done, key) {
+                // Kept before `tx` closes: the next step starts when this stream ends.
+                (Ok(true), Some(key)) => pool.put(&key, conversation),
+                (Ok(_), _) => {}
+                (Err(e), _) => {
+                    let _ = tx.send(Err(e)).await;
+                }
+            }
         });
+        Ok(rx)
+    }
+}
 
+impl LlmBackend for ClaudeCodeBackend {
+    fn stream<'a>(
+        &'a self,
+        req: &'a ChatRequest,
+        session_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<LlmStream, LlmError>> {
+        Box::pin(self.start(req, session_id))
+    }
+}
+
+impl Conversation {
+    /// Start a process and the frames that give it the whole conversation.
+    fn open(command: &str, req: &ChatRequest) -> Result<(Self, Vec<Value>), LlmError> {
+        let (system, history) = build_frames(&req.messages)?;
         let temp = TempDir::new("wot-claude-").map_err(io_llm)?;
         let cwd = temp.path().join("cwd");
         std::fs::create_dir_all(&cwd).map_err(io_llm)?;
 
-        let system_file = if !system.trim().is_empty() {
-            let p = temp.path().join("system.txt");
-            std::fs::write(&p, &system).map_err(io_llm)?;
-            Some(p)
-        } else {
-            None
+        let model = match req.model.trim() {
+            "" => "sonnet",
+            m => m,
         };
-        let mcp_config = if !req.tools.is_empty() {
-            let manifest_path = temp.path().join("tools.json");
-            std::fs::write(&manifest_path, manifest.to_string()).map_err(io_llm)?;
-            let config_path = temp.path().join("mcp.json");
-            let config = json!({
-                "mcpServers": {
-                    TOOL_SERVER: {
-                        "type": "stdio",
-                        "command": inventory_command(),
-                        "args": ["--mcp-inventory", manifest_path],
-                    }
-                }
-            });
-            std::fs::write(&config_path, config.to_string()).map_err(io_llm)?;
-            Some(config_path)
-        } else {
-            None
-        };
-
-        let model = req.model.trim();
-        let model = if model.is_empty() { "sonnet" } else { model };
-        let mut cmd = Command::new(&self.command);
-        cmd.arg("-p")
-            .arg("--input-format")
-            .arg("stream-json")
-            .arg("--output-format")
-            .arg("stream-json")
-            .arg("--verbose")
-            .arg("--include-partial-messages")
-            .arg("--model")
-            .arg(model)
-            .arg("--tools")
-            .arg("")
-            .arg("--strict-mcp-config")
-            .arg("--setting-sources")
-            .arg("")
-            .arg("--permission-mode")
-            .arg("dontAsk")
-            .arg("--max-turns")
-            .arg("1")
-            .arg("--disable-slash-commands")
-            .arg("--no-session-persistence");
-        if let Some(p) = &system_file {
-            cmd.arg("--system-prompt-file").arg(p);
+        let mut cmd = Command::new(command);
+        cmd.args(["-p", "--input-format", "stream-json"])
+            .args(["--output-format", "stream-json"])
+            .args(["--verbose", "--include-partial-messages"])
+            .args(["--model", model])
+            .args(["--tools", "", "--strict-mcp-config"])
+            .args(["--setting-sources", ""])
+            .args(["--permission-mode", "dontAsk"])
+            .args(["--disable-slash-commands", "--no-session-persistence"]);
+        if !system.trim().is_empty() {
+            let path = temp.path().join("system.txt");
+            std::fs::write(&path, &system).map_err(io_llm)?;
+            cmd.arg("--system-prompt-file").arg(path);
         }
-        if let Some(p) = &mcp_config {
-            cmd.arg("--mcp-config").arg(p);
+        let mut frames = Vec::with_capacity(history.len() + 1);
+        if !req.tools.is_empty() {
+            let config = json!({"mcpServers": {TOOL_SERVER: {"type": "sdk", "name": TOOL_SERVER}}});
+            // Only our own server: every call still goes through wot's approvals.
+            cmd.arg("--mcp-config")
+                .arg(config.to_string())
+                .args(["--allowedTools", "mcp__wot"]);
+            frames.push(json!({
+                "type": "control_request",
+                "request_id": "wot-init",
+                "request": {"subtype": "initialize", "sdkMcpServers": [TOOL_SERVER]},
+            }));
         }
+        frames.extend(history);
         if let Some(effort) = effort_flag(req.reasoning_effort) {
-            cmd.arg("--effort").arg(effort);
+            cmd.args(["--effort", effort]);
         }
 
         let mut extra = BRIDGE_ENV.to_vec();
@@ -145,241 +172,258 @@ impl ClaudeCodeBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-
         let mut child = cmd.spawn().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                LlmError::Api(format!(
-                    "Claude Code is not installed ({} not found). Install it and run `claude auth login`.",
-                    self.command
-                ))
+            LlmError::Api(if e.kind() == std::io::ErrorKind::NotFound {
+                format!("Claude Code is not installed ({command} not found). Install it and run `claude auth login`.")
             } else {
-                LlmError::Api(format!("could not start Claude Code: {e}"))
-            }
+                format!("could not start Claude Code: {e}")
+            })
         })?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(LlmError::Api("could not talk to Claude Code".to_owned()));
+        };
+        let stderr = Arc::new(Mutex::new(String::new()));
+        if let Some(pipe) = child.stderr.take() {
+            tokio::spawn(keep_tail(pipe, stderr.clone()));
+        }
+        let tools = req
+            .tools
+            .iter()
+            .map(|t| json!({"name": t.name, "description": t.description, "inputSchema": t.parameters}))
+            .collect();
+        let conversation = Self {
+            child,
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+            stderr,
+            seen: Seen::new(command, req),
+            tools,
+            offered: req.tools.iter().map(|t| t.name.clone()).collect(),
+            waiting: Vec::new(),
+            results: HashMap::new(),
+            _temp: temp,
+        };
+        Ok((conversation, frames))
+    }
 
-        let mut stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+    /// This conversation with what `req` adds to it, or `None` when it cannot go on from here.
+    fn resume(mut self, command: &str, req: &ChatRequest) -> Option<(Self, Vec<Value>)> {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return None;
+        }
+        let added = self.seen.new_messages(command, req)?;
+        let mut frames = Vec::new();
+        if self.seen.calls.is_empty() {
+            frames = build_frames(added).ok()?.1;
+        } else {
+            // A message next to the results (steering) cannot be slipped into the CLI's own turn.
+            for m in added {
+                let id = m.tool_call_id.clone().filter(|_| m.role == "tool")?;
+                self.results
+                    .insert(id, m.content.clone().unwrap_or_default());
+            }
+            if !self.seen.calls.iter().all(|c| self.results.contains_key(c)) {
+                return None;
+            }
+            for (call, request, rpc) in std::mem::take(&mut self.waiting) {
+                let result = tool_result(self.results.remove(&call)?);
+                frames.push(mcp_reply(&request, &rpc, result));
+            }
+        }
+        self.seen = Seen::new(command, req);
+        Some((self, frames))
+    }
 
-        let (tx, rx) = mpsc::channel(64);
-        let expect_tools = !req.tools.is_empty();
-        tokio::spawn(async move {
-            let _temp = temp;
-            let stderr_tail = Arc::new(Mutex::new(String::new()));
-            let stderr_task = stderr.map(|stderr| {
-                let tail = stderr_tail.clone();
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(stderr).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let mut buf = tail.lock().expect("stderr tail poisoned");
-                        buf.push_str(&line);
-                        buf.push('\n');
-                        if buf.len() > 4_000 {
-                            let keep = buf.len() - 2_000;
-                            let start = buf
-                                .char_indices()
-                                .find(|(i, _)| *i >= keep)
-                                .map(|(i, _)| i)
-                                .unwrap_or(0);
-                            buf.drain(..start);
-                        }
-                    }
-                })
-            });
+    async fn write(&mut self, frame: &Value) -> std::io::Result<()> {
+        let mut line = frame.to_string();
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).await?;
+        self.stdin.flush().await
+    }
 
-            let mut parser = StreamParser::new(offered, expect_tools);
-            let mut failed = false;
-            let mut frame_idx = 0usize;
-            let mut pending_ack = false;
-            let mut input_open = true;
-
-            if let Some(stdout) = stdout {
-                let mut lines = BufReader::new(stdout).lines();
-                loop {
-                    // Write history frames one at a time: a `shouldQuery:false` frame must
-                    // be acknowledged with an empty result before the next frame is sent.
-                    while input_open && !pending_ack && frame_idx < frames.len() {
-                        let frame = &frames[frame_idx];
-                        let is_ack =
-                            frame.get("shouldQuery").and_then(Value::as_bool) == Some(false);
-                        if let Some(s) = stdin.as_mut() {
-                            let mut line = frame.to_string();
-                            line.push('\n');
-                            if s.write_all(line.as_bytes()).await.is_err() {
-                                stdin = None;
-                                input_open = false;
-                                break;
-                            }
-                            let _ = s.flush().await;
-                        }
-                        frame_idx += 1;
-                        if is_ack {
-                            pending_ack = true;
-                        }
-                    }
-                    if input_open && frame_idx >= frames.len() {
-                        if let Some(mut s) = stdin.take() {
-                            let _ = s.shutdown().await;
-                        }
-                        input_open = false;
-                    }
-
-                    let line = tokio::select! {
-                        _ = tx.closed() => {
-                            let _ = child.kill().await;
-                            failed = true;
-                            break;
-                        }
-                        line = lines.next_line() => line,
-                    };
-                    let line = match line {
-                        Ok(Some(l)) => l,
-                        Ok(None) => {
-                            if pending_ack || frame_idx < frames.len() || input_open {
-                                let _ = tx
-                                    .send(Err(LlmError::Api(
-                                        "Claude Code exited while loading the conversation"
-                                            .to_owned(),
-                                    )))
-                                    .await;
-                                failed = true;
-                            }
-                            break;
-                        }
-                        Err(e) => {
-                            let _ = tx
-                                .send(Err(LlmError::Api(format!(
-                                    "reading Claude Code output: {e}"
-                                ))))
-                                .await;
-                            failed = true;
-                            break;
-                        }
-                    };
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let event: Value = match serde_json::from_str(line) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            let snippet: String = line.chars().take(200).collect();
-                            let _ = tx
-                                .send(Err(LlmError::Api(format!(
-                                    "Claude Code printed non-JSON output: {snippet}"
-                                ))))
-                                .await;
-                            failed = true;
-                            break;
-                        }
-                    };
-                    if pending_ack {
-                        if event.get("type").and_then(Value::as_str) == Some("result") {
-                            let empty = event.get("num_turns").and_then(Value::as_u64) == Some(0)
-                                && event.get("is_error").and_then(Value::as_bool) != Some(true);
-                            if !empty {
-                                let _ = tx
-                                    .send(Err(LlmError::Api(
-                                        "This Claude Code version cannot load conversation history. Run `claude update`."
-                                            .to_owned(),
-                                    )))
-                                    .await;
-                                failed = true;
-                                break;
-                            }
-                            pending_ack = false;
-                            continue;
-                        }
-                        if event.get("type").and_then(Value::as_str) != Some("system") {
-                            continue;
-                        }
-                    }
-                    match parser.push(&event) {
-                        Ok(events) => {
-                            for ev in events {
-                                if tx.send(Ok(ev)).await.is_err() {
-                                    let _ = child.kill().await;
-                                    failed = true;
-                                    break;
-                                }
-                            }
-                            if failed {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Err(e)).await;
-                            failed = true;
-                            break;
-                        }
-                    }
+    /// Send `frames` and stream one model message. `true`: the process can take the next step.
+    async fn step(
+        &mut self,
+        frames: &[Value],
+        tx: &mpsc::Sender<Result<LlmEvent, LlmError>>,
+    ) -> Result<bool, LlmError> {
+        let mut parser = StreamParser::new(self.offered.clone());
+        let mut frames = frames.iter();
+        // A history frame (`shouldQuery:false`) is confirmed with an empty result before the next.
+        let mut confirming = false;
+        while !parser.message_done {
+            while !confirming && let Some(frame) = frames.next() {
+                if self.write(frame).await.is_err() {
+                    return Err(self.exited().await);
                 }
+                confirming = frame.get("shouldQuery").and_then(Value::as_bool) == Some(false);
             }
-            if failed {
-                let _ = child.kill().await;
-            }
-            let status = child.wait().await.ok();
-            if let Some(t) = stderr_task {
-                let _ = t.await;
-            }
-            if failed {
-                return;
-            }
-            let tail = stderr_tail
-                .lock()
-                .expect("stderr tail poisoned")
-                .trim()
-                .to_owned();
-            match parser.finish(status, &tail) {
-                Ok(events) => {
-                    for ev in events {
-                        if tx.send(Ok(ev)).await.is_err() {
-                            return;
-                        }
-                    }
-                }
+            let line = match self.lines.next_line().await {
+                Ok(Some(l)) => l,
+                Ok(None) => return Err(self.exited().await),
                 Err(e) => {
-                    let _ = tx.send(Err(e)).await;
+                    return Err(LlmError::Api(format!("reading Claude Code output: {e}")));
+                }
+            };
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let event: Value = serde_json::from_str(line).map_err(|_| {
+                let snippet: String = line.chars().take(200).collect();
+                LlmError::Api(format!("Claude Code printed non-JSON output: {snippet}"))
+            })?;
+            match event.get("type").and_then(Value::as_str).unwrap_or("") {
+                "control_request" => {
+                    let is_call = self.control(&event).await?;
+                    // Without partial messages nothing else marks the end of the message.
+                    if is_call && parser.saw_tool && !parser.streamed_content {
+                        break;
+                    }
+                    continue;
+                }
+                "control_response" => {
+                    if event.pointer("/response/subtype").and_then(Value::as_str) == Some("error") {
+                        return Err(LlmError::Api(
+                            "This Claude Code version cannot use wot's tools. Run `claude update`."
+                                .to_owned(),
+                        ));
+                    }
+                    continue;
+                }
+                "result" if confirming => {
+                    let empty = event.get("num_turns").and_then(Value::as_u64) == Some(0)
+                        && event.get("is_error").and_then(Value::as_bool) != Some(true);
+                    if !empty {
+                        return Err(LlmError::Api(
+                            "This Claude Code version cannot load conversation history. Run `claude update`."
+                                .to_owned(),
+                        ));
+                    }
+                    confirming = false;
+                    continue;
+                }
+                kind if confirming && kind != "system" => continue,
+                _ => {}
+            }
+            for ev in parser.push(&event)? {
+                self.seen.note(&ev);
+                let _ = tx.send(Ok(ev)).await;
+            }
+        }
+        for ev in parser.finish() {
+            let _ = tx.send(Ok(ev)).await;
+        }
+        // After e.g. a length stop the CLI may go on by itself; our loop decides that.
+        Ok(parser.saw_tool || parser.saw_result)
+    }
+
+    /// Answer the CLI's side requests. `true` for a tool call, which is answered when our loop
+    /// has the result.
+    async fn control(&mut self, event: &Value) -> Result<bool, LlmError> {
+        let request = event.get("request_id").cloned().unwrap_or(Value::Null);
+        let message = event.pointer("/request/message");
+        let method = message
+            .and_then(|m| m.get("method"))
+            .and_then(Value::as_str);
+        let rpc = message.and_then(|m| m.get("id")).cloned();
+        let mut is_call = false;
+        let reply = match method {
+            None => json!({
+                "type": "control_response",
+                "response": {"subtype": "error", "request_id": request, "error": "Not supported"},
+            }),
+            Some("tools/call") => {
+                is_call = true;
+                let rpc = rpc.unwrap_or(Value::Null);
+                let call = message
+                    .and_then(|m| m.pointer("/params/_meta/claudecode~1toolUseId"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        LlmError::Api(
+                            "This Claude Code version is too old for wot. Run `claude update`."
+                                .to_owned(),
+                        )
+                    })?
+                    .to_owned();
+                match self.results.remove(&call) {
+                    Some(result) => mcp_reply(&request, &rpc, tool_result(result)),
+                    None => {
+                        self.waiting.push((call, request, rpc));
+                        return Ok(true);
+                    }
                 }
             }
-        });
-        Ok(rx)
+            Some(method) => {
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": message
+                            .and_then(|m| m.pointer("/params/protocolVersion"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("2025-06-18"),
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": TOOL_SERVER, "version": "1"},
+                    }),
+                    "tools/list" => json!({"tools": self.tools}),
+                    _ => json!({}),
+                };
+                mcp_reply(&request, &rpc.unwrap_or(json!(0)), result)
+            }
+        };
+        if self.write(&reply).await.is_err() {
+            return Err(self.exited().await);
+        }
+        Ok(is_call)
+    }
+
+    /// The process closed its pipes: say why.
+    async fn exited(&mut self) -> LlmError {
+        let status = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        let code = match status {
+            Ok(Ok(s)) => s.code().map(|c| c.to_string()),
+            _ => None,
+        };
+        let code = code.unwrap_or_else(|| "unknown".to_owned());
+        let tail = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
+        let detail: String = tail.trim().chars().take(500).collect();
+        let sep = if detail.is_empty() { "" } else { ": " };
+        LlmError::Api(format!(
+            "Claude Code exited without a reply (exit code {code}){sep}{detail}"
+        ))
     }
 }
 
-impl Default for ClaudeCodeBackend {
-    fn default() -> Self {
-        Self::new()
-    }
+fn tool_result(text: String) -> Value {
+    json!({"content": [{"type": "text", "text": text}]})
 }
 
-impl LlmBackend for ClaudeCodeBackend {
-    fn stream<'a>(
-        &'a self,
-        req: &'a ChatRequest,
-        _session_id: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<LlmStream, LlmError>> {
-        Box::pin(self.start(req))
+fn mcp_reply(request: &Value, rpc: &Value, result: Value) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request,
+            "response": {"mcp_response": {"jsonrpc": "2.0", "id": rpc, "result": result}},
+        },
+    })
+}
+
+/// Keep the last couple of KB the CLI wrote to stderr, for error messages.
+async fn keep_tail(pipe: ChildStderr, tail: Arc<Mutex<String>>) {
+    let mut lines = BufReader::new(pipe).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let mut buf = tail.lock().unwrap_or_else(PoisonError::into_inner);
+        buf.push_str(&line);
+        buf.push('\n');
+        if buf.len() > 4_000 {
+            let start = buf.ceil_char_boundary(buf.len() - 2_000);
+            buf.drain(..start);
+        }
     }
 }
 
 fn io_llm(e: std::io::Error) -> LlmError {
     LlmError::Api(format!("preparing Claude Code request: {e}"))
-}
-
-fn inventory_command() -> String {
-    if let Ok(bin) = std::env::var("WOTD_BIN")
-        && !bin.trim().is_empty()
-    {
-        return bin;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-        if name == "wotd" || name.starts_with("wotd-") {
-            return exe.to_string_lossy().into_owned();
-        }
-    }
-    "wotd".to_owned()
 }
 
 fn effort_flag(effort: Option<super::Effort>) -> Option<&'static str> {
@@ -530,6 +574,9 @@ struct StreamParser {
     saw_tool: bool,
     saw_output: bool,
     streamed_content: bool,
+    /// The model message is complete (and, unless it ends in tool calls, so is the CLI's turn).
+    message_done: bool,
+    saw_usage: bool,
     stop_reason: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
@@ -538,15 +585,16 @@ struct StreamParser {
 }
 
 impl StreamParser {
-    fn new(offered: HashSet<String>, expect_tools: bool) -> Self {
+    fn new(offered: HashSet<String>) -> Self {
         Self {
+            expect_tools: !offered.is_empty(),
             offered,
-            expect_tools,
             ..Self::default()
         }
     }
 
     fn apply_usage(&mut self, u: &Value) {
+        self.saw_usage = true;
         let n = |k: &str| u.get(k).and_then(Value::as_u64);
         if let Some(v) = n("input_tokens") {
             self.input_tokens = v;
@@ -686,6 +734,11 @@ impl StreamParser {
                             self.stop_reason = Some(reason.to_owned());
                         }
                     }
+                    // A plain end waits for the CLI's `result`; a tool call is answered by us.
+                    "message_stop" => {
+                        self.message_done = self.saw_tool
+                            || !matches!(self.stop_reason.as_deref(), None | Some("end_turn"));
+                    }
                     _ => {}
                 }
             }
@@ -752,15 +805,13 @@ impl StreamParser {
             }
             "result" => {
                 self.saw_result = true;
-                if let Some(u) = event.get("usage") {
+                self.message_done = true;
+                // Adds up every message of the CLI's turn: only a fallback for this one's usage.
+                if let Some(u) = event.get("usage").filter(|_| !self.saw_usage) {
                     self.apply_usage(u);
                 }
                 if event.get("is_error").and_then(Value::as_bool) == Some(true) {
-                    let subtype = event.get("subtype").and_then(Value::as_str).unwrap_or("");
-                    let turn_limit = self.saw_tool && subtype == "error_max_turns";
-                    if !turn_limit {
-                        return Err(cli_error(event, None));
-                    }
+                    return Err(cli_error(event, None));
                 }
             }
             _ => {}
@@ -768,25 +819,7 @@ impl StreamParser {
         Ok(out)
     }
 
-    fn finish(
-        &mut self,
-        status: Option<std::process::ExitStatus>,
-        stderr_tail: &str,
-    ) -> Result<Vec<LlmEvent>, LlmError> {
-        if !self.saw_result && !self.saw_output {
-            let code = status
-                .and_then(|s| s.code())
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "unknown".to_owned());
-            let detail = if stderr_tail.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", stderr_tail.chars().take(500).collect::<String>())
-            };
-            return Err(LlmError::Api(format!(
-                "Claude Code exited without a reply (exit code {code}){detail}"
-            )));
-        }
+    fn finish(&self) -> Vec<LlmEvent> {
         let mut out = Vec::new();
         let input = self
             .input_tokens
@@ -806,7 +839,7 @@ impl StreamParser {
                 .clone()
                 .unwrap_or_else(|| "stop".to_owned())
         }));
-        Ok(out)
+        out
     }
 }
 
@@ -876,62 +909,10 @@ fn value_text(v: &Value) -> String {
     }
 }
 
-/// Read-only stdio MCP server used only to show our tools to Claude Code. It lists the
-/// manifest and refuses every call, because the daemon's agent loop runs tools itself.
-pub fn run_mcp_inventory(manifest_path: &Path) -> std::io::Result<()> {
-    let raw = std::fs::read_to_string(manifest_path)?;
-    let manifest: Value = serde_json::from_str(&raw)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tools = manifest.get("tools").cloned().unwrap_or(manifest);
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(request) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let Some(id) = request.get("id").cloned() else {
-            continue; // notification
-        };
-        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = request.get("params").cloned().unwrap_or(Value::Null);
-        let response = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18"),
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": TOOL_SERVER, "version": "1"},
-                }
-            }),
-            "tools/list" => json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools}}),
-            "tools/call" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {"isError": true, "content": [{"type": "text", "text": "wot runs its tools itself."}]}
-            }),
-            "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": -32601, "message": "Method not found"}
-            }),
-        };
-        serde_json::to_writer(&mut stdout, &response)?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{FunctionCall, ToolCallMsg, ToolSpec};
+    use crate::llm::{FunctionCall, ToolCallMsg};
 
     #[test]
     fn frames_map_history_tools_and_results() {
@@ -995,9 +976,9 @@ mod tests {
     }
 
     #[test]
-    fn parser_streams_text_tool_and_usage_and_tolerates_tool_turn_limit() {
+    fn parser_streams_a_tool_message_and_its_own_usage() {
         let offered: HashSet<String> = ["bash".to_string()].into_iter().collect();
-        let mut p = StreamParser::new(offered, true);
+        let mut p = StreamParser::new(offered);
         let init = json!({
             "type":"system","subtype":"init",
             "tools":["mcp__wot__bash"],
@@ -1009,7 +990,7 @@ mod tests {
             json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"mcp__wot__bash","input":{}}}}),
             json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}}),
             json!({"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}}),
-            json!({"type":"result","subtype":"error_max_turns","is_error":true,"result":"max turns","usage":{"input_tokens":5,"output_tokens":7,"cache_read_input_tokens":2}}),
+            json!({"type":"stream_event","event":{"type":"message_stop"}}),
         ]
         .iter()
         .flat_map(|e| p.push(e).unwrap())
@@ -1022,7 +1003,8 @@ mod tests {
         assert!(events.iter().any(
             |e| matches!(e, LlmEvent::ToolCallDelta { arguments: Some(a), .. } if a.contains("ls"))
         ));
-        let tail = p.finish(None, "").unwrap();
+        assert!(p.message_done);
+        let tail = p.finish();
         assert!(matches!(
             tail[0],
             LlmEvent::Usage(TokenUsage {
@@ -1037,7 +1019,7 @@ mod tests {
     #[test]
     fn parser_falls_back_to_complete_assistant_message() {
         let offered: HashSet<String> = ["read".to_string()].into_iter().collect();
-        let mut p = StreamParser::new(offered, false);
+        let mut p = StreamParser::new(offered);
         let event = json!({
             "type":"assistant",
             "message":{
@@ -1055,11 +1037,11 @@ mod tests {
 
     #[test]
     fn parser_rejects_builtin_tools_and_surfaces_cli_errors() {
-        let mut p = StreamParser::new(HashSet::new(), false);
+        let mut p = StreamParser::new(HashSet::new());
         let init = json!({"type":"system","subtype":"init","tools":["Bash"]});
         assert!(matches!(p.push(&init), Err(LlmError::Api(msg)) if msg.contains("Bash")));
 
-        let mut p = StreamParser::new(HashSet::new(), false);
+        let mut p = StreamParser::new(HashSet::new());
         let err = json!({
             "type":"result","is_error":true,"subtype":"error_during_execution",
             "api_error_status":429,"result":"rate limited"
@@ -1071,13 +1053,28 @@ mod tests {
     }
 
     #[test]
-    fn backend_is_constructible_with_custom_command() {
-        let b = ClaudeCodeBackend::with_command("claude");
-        assert_eq!(b.command, "claude");
-        let _ = ToolSpec {
-            name: "x".into(),
-            description: "d".into(),
-            parameters: json!({}),
-        };
+    fn a_reply_waits_for_the_turn_result_and_keeps_its_own_usage() {
+        let mut p = StreamParser::new(HashSet::new());
+        let stream = |e: Value| json!({"type":"stream_event","event":e});
+        for e in [
+            json!({"type":"message_start","message":{"usage":{"input_tokens":5}}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
+            json!({"type":"message_stop"}),
+        ] {
+            p.push(&stream(e)).unwrap();
+        }
+        assert!(!p.message_done);
+        // The result adds up every step of the CLI's turn.
+        p.push(&json!({"type":"result","is_error":false,"usage":{"input_tokens":900,"output_tokens":70}}))
+            .unwrap();
+        assert!(p.message_done);
+        assert!(matches!(
+            p.finish()[0],
+            LlmEvent::Usage(TokenUsage {
+                input_tokens: 5,
+                output_tokens: 7,
+                ..
+            })
+        ));
     }
 }

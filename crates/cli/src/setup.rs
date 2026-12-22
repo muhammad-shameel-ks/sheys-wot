@@ -124,7 +124,7 @@ pub async fn setup() -> Result<()> {
 
     // 1. Model provider (API key or installed agent CLI).
     cliclack::log::step("1/5  Model provider")?;
-    let ready_agents: Vec<AgentInfo> = agents::probe_all()
+    let ready_agents: Vec<AgentInfo> = agents::probe_all(&initial)
         .await
         .into_iter()
         .filter(|a| a.ready)

@@ -100,6 +100,15 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   reads/workspace edits run, risky/credentialed go to guardian (deny → tool error; ask → run
   stops `blocked` with `Paused{needs_approval}`). Ops: `list_jobs`, `create_job`, `set_job`,
   `delete_job`, `run_job`, `list_runs`, `cancel_run`. CLI: `wot job list|add|runs|pause|resume|run|cancel|rm`.
+- **Agent CLIs as providers** (`core/src/llm/agents.rs`, `claude_code.rs`, `opencode_cli.rs`, `omp_cli.rs`):
+  not ACP; the CLI is a plain model, wot keeps tools, approvals and memory. Conversations stay open between steps
+  (`live.rs`: reused only when the next request is an exact continuation, else restarted from the log; 5 min idle,
+  max 4 per agent). Claude: one process per session, tools served over its pipes (`type: sdk` MCP), a call stays
+  unanswered until our loop has the result. OpenCode: one shared `opencode serve --stdio` (`opencode_server.rs`),
+  archived sessions deleted on close; falls back to `opencode run` per step. omp: one process per step. Found through the login shell's `PATH` (`core/src/user_path.rs`; app-launched daemons
+  inherit a bare one). `settings.agents.<id>.{enabled,path}` is separate from the default `provider`; every
+  enabled agent is in the model picker. Probes are cached in the daemon, `Op::ListProviders{refresh}` rescans.
+  Tests: `daemon/tests/agents.rs` (fake CLIs; `WOT_LIVE_AGENTS` + `--ignored` for real ones).
 - **MCP servers** (`core/src/mcp/`, `daemon/src/mcp.rs`, `cli/src/mcp.rs`): global
   `<config>/mcp.json` or per-wot `<data>/mcp/<wot>.json` (wot entry wins; `enabled:false` opts out;
   per-wot file is outside the workspace on purpose — server defs are code execution). Claude Code

@@ -6,122 +6,110 @@
 //! protocol as the OpenCode backend: our daemon keeps the conversation, tools,
 //! approvals and memory.
 
-use std::process::Stdio;
-
 use base64::Engine as _;
 use futures_util::future::BoxFuture;
+use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use super::cli_process::{TempDir, allowlisted_env};
-use super::prompt_protocol::{agent_prompt, format_transcript, reply_events, system_prompt};
-use super::{ChatRequest, LlmBackend, LlmError, LlmEvent, LlmStream};
+use super::cli_process::{TempDir, allowlisted_env, stream_with_input};
+use super::prompt_protocol::{
+    ReplyStream, agent_prompt, format_transcript, reply_events, system_prompt,
+};
+use super::{ChatRequest, Effort, LlmBackend, LlmError, LlmEvent, LlmStream, TokenUsage};
 
 pub struct OmpBackend {
     command: String,
 }
 
+fn thinking_flag(effort: Effort) -> &'static str {
+    match effort {
+        Effort::None => "off",
+        other => other.as_str(),
+    }
+}
+
 impl OmpBackend {
-    pub fn new() -> Self {
+    /// `command`: the executable to run (see `agents::locate`).
+    pub fn new(command: impl Into<String>) -> Self {
         Self {
-            command: std::env::var("WOT_OMP_BIN")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "omp".to_owned()),
+            command: command.into(),
         }
     }
 
     async fn start(&self, req: &ChatRequest) -> Result<LlmStream, LlmError> {
         let system = system_prompt(&req.messages);
         let (transcript, images) = format_transcript(&req.messages);
-        let prompt = agent_prompt(&system, &req.tools);
 
         let temp = TempDir::new("wot-omp-").map_err(io_llm)?;
         let cwd = temp.path().join("cwd");
         std::fs::create_dir_all(&cwd).map_err(io_llm)?;
+        // `--system-prompt` reads a file when given a path; the tool list is too big for an
+        // argument on Linux.
+        let system_file = temp.path().join("system.txt");
+        std::fs::write(&system_file, agent_prompt(&system, &req.tools)).map_err(io_llm)?;
 
-        let mut image_paths = Vec::new();
+        let model = match req.model.trim() {
+            "" => crate::settings::OMP_FALLBACK_MODEL,
+            m => m,
+        };
+        let input = if transcript.trim().is_empty() {
+            "Continue the conversation.".to_owned()
+        } else {
+            format!("{transcript}\n\nRespond to the final message using the JSON tool protocol.")
+        };
+
+        let mut cmd = Command::new(&self.command);
+        cmd.args([
+            "-p",
+            "--mode",
+            "json",
+            "--no-session",
+            "--no-extensions",
+            "--no-skills",
+            "--no-rules",
+            "--no-context-files",
+            "--no-tools",
+            "--no-lsp",
+            "--no-pty",
+        ])
+        .arg("--system-prompt")
+        .arg(&system_file)
+        .arg("--model")
+        .arg(model);
+        if let Some(effort) = req.reasoning_effort {
+            cmd.arg("--thinking").arg(thinking_flag(effort));
+        }
         for (i, image) in images.iter().enumerate() {
             let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(image) else {
                 continue;
             };
             let path = temp.path().join(format!("image-{i}.png"));
             if std::fs::write(&path, bytes).is_ok() {
-                image_paths.push(path);
+                cmd.arg(format!("@{}", path.display()));
             }
         }
-
-        let model = req.model.trim();
-        let model = if model.is_empty() {
-            crate::settings::OMP_FALLBACK_MODEL
-        } else {
-            model
-        };
-        let mut full_prompt = if transcript.trim().is_empty() {
-            "Continue the conversation.".to_owned()
-        } else {
-            format!("{transcript}\n\nRespond to the final message using the JSON tool protocol.")
-        };
-        for path in &image_paths {
-            full_prompt.push_str(&format!("\n@{}", path.display()));
-        }
-
-        let mut cmd = Command::new(&self.command);
-        cmd.arg("-p")
-            .arg("--no-session")
-            .arg("--no-extensions")
-            .arg("--no-skills")
-            .arg("--no-rules")
-            .arg("--no-context-files")
-            .arg("--no-tools")
-            .arg("--no-lsp")
-            .arg("--no-pty")
-            .arg("--system-prompt")
-            .arg(prompt)
-            .arg("--model")
-            .arg(model)
-            .arg(full_prompt)
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(allowlisted_env(&[]))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let child = cmd.spawn().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                LlmError::Api(format!(
-                    "Oh My Pi is not installed ({} not found). Install OMP and sign in with `omp login`.",
-                    self.command
-                ))
-            } else {
-                LlmError::Api(format!("could not start Oh My Pi: {e}"))
-            }
-        })?;
+        cmd.current_dir(&cwd).env_clear().envs(allowlisted_env(&[]));
 
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
             let _temp = temp;
-            let fut = child.wait_with_output();
-            tokio::pin!(fut);
-            let output = tokio::select! {
-                out = &mut fut => match out {
-                    Ok(o) => o,
-                    Err(e) => {
-                        let _ = tx
-                            .send(Err(LlmError::Api(format!("Oh My Pi failed: {e}"))))
-                            .await;
-                        return;
-                    }
-                },
-                _ = tx.closed() => return,
+            let mut reply = ReplyStream::default();
+            let on_line = |line: &str| delta_event(line, &mut reply);
+            let Some(out) = stream_with_input(cmd, input, &tx, on_line).await else {
+                return;
             };
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            match parse_output(&stdout, &stderr, output.status.success()) {
+            let events = match out {
+                Ok(o) => parse_output(
+                    &String::from_utf8_lossy(&o.stdout),
+                    &String::from_utf8_lossy(&o.stderr),
+                    o.status.success(),
+                ),
+                Err(e) => Err(LlmError::Api(format!("could not run Oh My Pi: {e}"))),
+            };
+            match events {
                 Ok(events) => {
-                    for ev in events {
+                    for ev in reply.rest(events) {
                         if tx.send(Ok(ev)).await.is_err() {
                             return;
                         }
@@ -133,12 +121,6 @@ impl OmpBackend {
             }
         });
         Ok(rx)
-    }
-}
-
-impl Default for OmpBackend {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -156,59 +138,134 @@ fn io_llm(e: std::io::Error) -> LlmError {
     LlmError::Api(format!("preparing Oh My Pi request: {e}"))
 }
 
-fn parse_output(stdout: &str, stderr: &str, success: bool) -> Result<Vec<LlmEvent>, LlmError> {
-    if !success {
-        let detail = stderr.trim();
-        let detail = if detail.is_empty() {
-            String::new()
-        } else {
-            format!(": {}", detail.chars().take(500).collect::<String>())
-        };
-        return Err(LlmError::Api(format!(
-            "Oh My Pi exited with an error{detail}"
-        )));
+/// The visible part of one `message_update` line.
+fn delta_event(line: &str, reply: &mut ReplyStream) -> Option<LlmEvent> {
+    // Every other line repeats whole messages: not worth parsing twice.
+    if !line.starts_with(r#"{"type":"message_update""#) {
+        return None;
     }
-    reply_events(stdout, "", None, "Oh My Pi returned no reply")
+    let v: Value = serde_json::from_str(line).ok()?;
+    let ev = v.get("assistantMessageEvent")?;
+    let delta = ev.get("delta")?.as_str().filter(|d| !d.is_empty())?;
+    match ev.get("type")?.as_str()? {
+        "text_delta" => reply.text(delta),
+        "thinking_delta" => Some(reply.reasoning(delta)),
+        _ => None,
+    }
+}
+
+/// Read the last finished assistant message from `--mode json` output.
+fn parse_output(stdout: &str, stderr: &str, success: bool) -> Result<Vec<LlmEvent>, LlmError> {
+    let message = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .filter(|v| v.get("type").and_then(Value::as_str) == Some("message_end"))
+        .filter_map(|mut v| v.get_mut("message").map(Value::take))
+        .rfind(|m| m.get("role").and_then(Value::as_str) == Some("assistant"));
+    let Some(message) = message else {
+        let detail: String = stderr.trim().chars().take(500).collect();
+        return Err(LlmError::Api(match (success, detail.is_empty()) {
+            (true, _) => "Oh My Pi returned no reply".to_owned(),
+            (false, true) => "Oh My Pi exited with an error".to_owned(),
+            (false, false) => format!("Oh My Pi exited with an error: {detail}"),
+        }));
+    };
+    if message.get("stopReason").and_then(Value::as_str) == Some("error") {
+        let why = message
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .unwrap_or("the model request failed");
+        let why: String = why.chars().take(2000).collect();
+        return Err(LlmError::Api(format!("Oh My Pi error: {why}")));
+    }
+    let join = |kind: &str| -> String {
+        let blocks = message.get("content").and_then(Value::as_array);
+        blocks
+            .into_iter()
+            .flatten()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some(kind))
+            .filter_map(|b| b.get(kind).and_then(Value::as_str))
+            .collect()
+    };
+    let usage = message.get("usage").map(|u| {
+        let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+        TokenUsage {
+            input_tokens: n("input") + n("cacheRead") + n("cacheWrite"),
+            output_tokens: n("output"),
+            cached_tokens: n("cacheRead"),
+        }
+    });
+    reply_events(
+        &join("text"),
+        &join("thinking"),
+        usage,
+        "Oh My Pi returned no reply",
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::LlmEvent;
 
     #[test]
-    fn parses_json_protocol_and_plain_text() {
-        let out = r#"{"reply":"done","tool_calls":[{"name":"bash","arguments":{"command":"ls"}}]}"#;
-        let events = parse_output(out, "", true).unwrap();
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, LlmEvent::TextDelta(t) if t == "done"))
+    fn message_updates_stream_the_reply() {
+        let mut reply = ReplyStream::default();
+        let mut line = |kind: &str, delta: &str| {
+            let v = serde_json::json!({"contentIndex": 0, "delta": delta, "type": kind});
+            let line = format!(r#"{{"type":"message_update","assistantMessageEvent":{v}}}"#);
+            delta_event(&line, &mut reply)
+        };
+        assert_eq!(
+            line("thinking_delta", "hm"),
+            Some(LlmEvent::ReasoningDelta("hm".into()))
         );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, LlmEvent::ToolCallDelta { name: Some(n), .. } if n == "bash"))
+        assert_eq!(line("text_delta", r#"{"reply":"#), None);
+        assert_eq!(
+            line("text_delta", r#""hel"#),
+            Some(LlmEvent::TextDelta("hel".into()))
         );
-        assert!(matches!(events.last(), Some(LlmEvent::Finish(r)) if r == "tool_calls"));
+        assert_eq!(delta_event(r#"{"type":"message_end"}"#, &mut reply), None);
+    }
+    use serde_json::json;
 
-        let fenced = "```json\n{\"reply\":\"hello\"}\n```";
-        let events = parse_output(fenced, "", true).unwrap();
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, LlmEvent::TextDelta(t) if t == "hello"))
-        );
+    fn end(message: Value) -> String {
+        [
+            json!({"type":"agent_start"}).to_string(),
+            json!({"type":"message_end","message":{"role":"user","content":[]}}).to_string(),
+            json!({"type":"message_end","message":message}).to_string(),
+        ]
+        .join("\n")
+    }
 
-        let plain = parse_output("just text", "", true).unwrap();
-        assert!(matches!(&plain[0], LlmEvent::TextDelta(t) if t == "just text"));
-        assert!(matches!(
-            parse_output("", "boom", false),
-            Err(LlmError::Api(msg)) if msg.contains("boom")
-        ));
-        assert!(matches!(
-            parse_output("", "", true),
-            Err(LlmError::Api(msg)) if msg.contains("no reply")
-        ));
+    #[test]
+    fn parses_reply_tools_thinking_and_usage() {
+        let out = end(json!({
+            "role":"assistant","stopReason":"stop",
+            "content":[
+                {"type":"thinking","thinking":"hmm"},
+                {"type":"text","text":r#"{"reply":"done","tool_calls":[{"name":"bash","arguments":{"command":"ls"}}]}"#}
+            ],
+            "usage":{"input":10,"output":4,"cacheRead":3,"cacheWrite":1}
+        }));
+        let events = parse_output(&out, "", true).unwrap();
+        assert!(events.contains(&LlmEvent::ReasoningDelta("hmm".into())));
+        assert!(events.contains(&LlmEvent::TextDelta("done".into())));
+        assert!(events.contains(&LlmEvent::Usage(TokenUsage {
+            input_tokens: 14,
+            output_tokens: 4,
+            cached_tokens: 3
+        })));
+        assert_eq!(events.last(), Some(&LlmEvent::Finish("tool_calls".into())));
+    }
+
+    #[test]
+    fn failures_say_why() {
+        let msg = |r: Result<Vec<LlmEvent>, LlmError>| r.unwrap_err().to_string();
+        assert!(msg(parse_output("", "Model not found", false)).contains("Model not found"));
+        assert!(msg(parse_output("", "", true)).contains("no reply"));
+        let out = end(
+            json!({"role":"assistant","stopReason":"error","errorMessage":"429 slow down","content":[]}),
+        );
+        assert!(msg(parse_output(&out, "", true)).contains("429 slow down"));
     }
 }

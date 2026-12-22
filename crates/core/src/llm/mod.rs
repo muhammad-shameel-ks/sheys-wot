@@ -5,10 +5,12 @@ pub mod claude_code;
 pub(crate) mod cli_process;
 pub mod dsml;
 pub mod embeddings;
+pub mod live;
 pub mod omp_cli;
 pub mod openai;
 pub mod opencode;
 pub mod opencode_cli;
+mod opencode_server;
 pub mod prompt_protocol;
 pub mod sse;
 

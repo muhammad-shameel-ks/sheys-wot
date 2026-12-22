@@ -14,9 +14,17 @@ kind: string, installed: boolean,
 /**
  * Can be selected as the active model backend right now.
  */
-ready: boolean, selected: boolean, version: string | null, 
+ready: boolean, selected: boolean, 
+/**
+ * Agents only: offered in the model picker. The user can turn a detected agent off.
+ */
+enabled: boolean, 
+/**
+ * Agents only: the executable that was found.
+ */
+path: string | null, version: string | null, 
 /**
  * `authenticated` | `available` | `signed_out` | `not_installed` |
- * `missing_key` | `unsupported`.
+ * `missing_key` | `unsupported` | `disabled` | `error`.
  */
 status: string, detail: string, models: Array<ModelInfo>, };

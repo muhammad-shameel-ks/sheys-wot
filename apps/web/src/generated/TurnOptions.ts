@@ -11,6 +11,6 @@ export type TurnOptions = {
  */
 models: Array<string>, effort: EffortChoice | null, max_steps: number | null, mode: ApprovalMode | null, 
 /**
- * Provider override (`"api"`, `"claude-code"`, `"opencode"`); `None` uses saved settings.
+ * Provider override (`"api"`, `"claude-code"`, `"opencode"`, `"omp"`); `None` uses saved settings.
  */
 provider: string | null, };

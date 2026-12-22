@@ -191,6 +191,10 @@ pub struct ModelInfo {
     pub provider: Option<String>,
 }
 
+fn yes() -> bool {
+    true
+}
+
 /// One provider row in the Providers panel: the API flow or an installed
 /// agent CLI. `status` is machine-readable so clients can label it; `detail`
 /// carries the human bit after ` · ` (plan/subscription, sign-in hint).
@@ -205,10 +209,16 @@ pub struct ProviderInfo {
     /// Can be selected as the active model backend right now.
     pub ready: bool,
     pub selected: bool,
+    /// Agents only: offered in the model picker. The user can turn a detected agent off.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Agents only: the executable that was found.
+    #[serde(default)]
+    pub path: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
     /// `authenticated` | `available` | `signed_out` | `not_installed` |
-    /// `missing_key` | `unsupported`.
+    /// `missing_key` | `unsupported` | `disabled` | `error`.
     pub status: String,
     #[serde(default)]
     pub detail: String,
