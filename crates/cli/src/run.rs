@@ -135,6 +135,13 @@ impl Printer {
                 call, ok, output, ..
             } => {
                 let (tool, args) = self.calls.remove(&call.0).unwrap_or_default();
+                if tool == "react" {
+                    // Low-key: just the emoji, no tool block.
+                    if ok && let Some(emoji) = args["emoji"].as_str() {
+                        outln!("{}", emoji.trim());
+                    }
+                    return None;
+                }
                 let mark = if ok { ui::green("⏺") } else { ui::red("✗") };
                 outln!(
                     "{mark} {} {}",

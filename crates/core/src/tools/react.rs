@@ -78,7 +78,9 @@ impl Tool for ReactTool {
             description: "React to the user's latest message with a single emoji, like a \
                 teammate in chat: 👍/👀 to acknowledge a request, ✅ when it's done, ❤️/😂 \
                 for thanks or humour, 🎉 for good news. Cheap and encouraged; call it alongside \
-                your other work. It never replaces a needed reply. Pass exactly one emoji."
+                your other work. It never replaces a needed reply. A message with text whose only \
+                call is `react` ends your turn, so if work remains, call those tools in the same \
+                message. Pass exactly one emoji."
                 .into(),
             parameters: json!({
                 "type": "object",
