@@ -149,7 +149,9 @@ pub(crate) fn reply_events(
             emitted = true;
         } else {
             emit_tool_calls(&calls, &mut events, &mut saw_tool);
-            emitted |= saw_tool;
+            // An empty protocol object is a valid "nothing more to say" (e.g. after `react`),
+            // never text to show.
+            emitted |= saw_tool || is_empty_reply(&obj);
         }
     }
     if !emitted && !raw.is_empty() {
@@ -342,6 +344,21 @@ fn emit_tool_calls(calls: &[Value], events: &mut Vec<LlmEvent>, saw_tool: &mut b
     }
 }
 
+/// A protocol object that carries neither text nor tool calls.
+fn is_empty_reply(obj: &Value) -> bool {
+    let blank = |v: &Value| match v {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    };
+    let mut fields = ["reply", "tool_calls", "toolCalls"]
+        .iter()
+        .filter_map(|k| obj.get(k))
+        .peekable();
+    fields.peek().is_some() && fields.all(blank)
+}
+
 fn parse_reply_object(raw: &str) -> Option<Value> {
     if raw.is_empty() {
         return None;
@@ -417,6 +434,26 @@ mod tests {
         // Plain text and other shapes arrive once, at the end.
         assert_eq!(streamed("plain {text}"), (vec![], "plain {text}".into()));
         assert_eq!(streamed(r#"{"text":"hi"}"#), (vec![], "hi".into()));
+    }
+
+    #[test]
+    fn an_empty_protocol_object_is_never_shown() {
+        for raw in [
+            r#"{"reply":"","tool_calls":[]}"#,
+            r#"{"reply":""}"#,
+            r#"{"tool_calls":[]}"#,
+            "```json\n{\"reply\":\"\",\"tool_calls\":null}\n```",
+        ] {
+            assert_eq!(streamed(raw), (vec![], String::new()), "{raw}");
+            let events = reply_events(raw, "", None, "").unwrap();
+            assert!(
+                matches!(&events[..], [LlmEvent::Finish(why)] if why == "stop"),
+                "{raw}"
+            );
+        }
+        // JSON that is not the protocol is still an answer; no output is still an error.
+        assert_eq!(streamed(r#"{"a":1}"#).1, r#"{"a":1}"#);
+        assert!(reply_events("", "", None, "none").is_err());
     }
 
     #[test]

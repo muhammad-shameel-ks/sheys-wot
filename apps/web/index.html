@@ -419,11 +419,14 @@ function onDelta(m) {
     case "user_message": items.push({ kind: "msg", turn: ev.turn, role: "user", text: ev.text }); ses.status = "running"; if (ses.kind === "chat" && !ses.title) ses.title = titleOf(ev.text); break;
     case "assistant_text_delta": {
       const last = items[items.length - 1];
-      if (last && last.kind === "msg" && last.role === "assistant" && last.turn === ev.turn) last.text += ev.text;
+      if (last && last.kind === "msg" && last.role === "assistant" && last.turn === ev.turn) last.text += (ses.stepBreak && last.text ? "\n\n" : "") + ev.text;
       else items.push({ kind: "msg", turn: ev.turn, role: "assistant", text: ev.text });
+      ses.stepBreak = false;
       break;
     }
-    case "tool_call_started": items.push({ kind: "tool", call: ev.call, tool: ev.tool, args: ev.args, done: false }); break;
+    case "tool_call_started":
+      ses.stepBreak = ev.tool === "react";   // low-key: no tool line, only a paragraph break
+      if (!ses.stepBreak) items.push({ kind: "tool", call: ev.call, tool: ev.tool, args: ev.args, done: false }); break;
     case "tool_call_finished": {
       const t = items.find((i) => i.kind === "tool" && i.call === ev.call);
       if (t) { t.done = true; t.ok = ev.ok; t.output = ev.output; t.diff = ev.diff || ""; }

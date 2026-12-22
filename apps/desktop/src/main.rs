@@ -607,6 +607,9 @@ struct Session {
     queue: Vec<QueuedMsg>,
     paused_reason: Option<String>,
     streaming_turn: Option<String>,
+    /// A hidden tool step (`react`) ended the last text: the turn's next
+    /// text starts a new paragraph instead of running on.
+    step_break: bool,
     /// Poll-clock time the current run started (stamped on the running
     /// transition in `poll`); drives the thinking-row elapsed (M-B3)
     /// and the finished "Worked N s" meta (M-B1). Cleared when the run
@@ -4993,6 +4996,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                 && ses.status == "running"
                 && matches!(ses.items.last(), Some(Item::Assistant { turn: t, .. }) if *t == turn);
             if !already {
+                let step_break = !text.is_empty() && std::mem::take(&mut ses.step_break);
                 ses.streaming_turn = Some(turn.clone());
                 match ses.items.last_mut() {
                     Some(Item::Assistant {
@@ -5001,6 +5005,10 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                         scan,
                         ..
                     }) if *t == turn => {
+                        if step_break && !tx.is_empty() {
+                            tx.push_str("\n\n");
+                            scan.feed("\n\n");
+                        }
                         tx.push_str(&text);
                         scan.feed(&text);
                     }
@@ -5041,21 +5049,27 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             } else {
                 format!("{tool} {detail}")
             };
-            let idx = ses.items.len();
-            ses.tool_index.entry(call.clone()).or_insert(idx);
-            // F5: phrases parsed once here, never per view.
-            let (phrase, intent) = tool_phrases(&label);
-            ses.items.push(Item::Tool {
-                diff: String::new(),
-                key: format!("tool/{call}"),
-                call,
-                label,
-                ok: None,
-                output: String::new(),
-                phrase,
-                intent,
-                guardian: None,
-            });
+            if tool == "react" {
+                // The emoji on the user's message is the whole UI: no row.
+                ses.step_break = true;
+            } else {
+                ses.step_break = false;
+                let idx = ses.items.len();
+                ses.tool_index.entry(call.clone()).or_insert(idx);
+                // F5: phrases parsed once here, never per view.
+                let (phrase, intent) = tool_phrases(&label);
+                ses.items.push(Item::Tool {
+                    diff: String::new(),
+                    key: format!("tool/{call}"),
+                    call,
+                    label,
+                    ok: None,
+                    output: String::new(),
+                    phrase,
+                    intent,
+                    guardian: None,
+                });
+            }
             changed = true;
             if let Some(u) = ses.usage.as_mut() {
                 u.tool_calls = u.tool_calls.saturating_add(1);
@@ -17960,6 +17974,41 @@ mod tests {
         assert!(stream_reflow_on(None));
         ses.streaming_turn = Some("t".into());
         assert!(!stream_reflow_on(Some(&ses)));
+    }
+
+    #[test]
+    fn react_shows_only_as_the_emoji() {
+        use serde_json::json;
+        let mut s = demo_state();
+        s.sessions.push(Session {
+            id: "r".into(),
+            ..Session::default()
+        });
+        let events = [
+            json!({"type": "user_message", "turn": "t", "text": "hi"}),
+            json!({"type": "assistant_text_delta", "turn": "t", "text": "Hey!"}),
+            json!({"type": "tool_call_started", "turn": "t", "call": "c", "tool": "react",
+                "args": {"emoji": "👋"}}),
+            json!({"type": "assistant_message_done", "turn": "t"}),
+            json!({"type": "message_reacted", "turn": "t", "emoji": "👋"}),
+            json!({"type": "tool_call_finished", "turn": "t", "call": "c", "ok": true,
+                "output": "Reacted"}),
+            json!({"type": "assistant_text_delta", "turn": "t", "text": "What's"}),
+            json!({"type": "assistant_text_delta", "turn": "t", "text": " up?"}),
+        ];
+        for (i, ev) in events.iter().enumerate() {
+            apply_delta(
+                &mut s,
+                &json!({"type": "delta", "seq": i + 1, "session": "r", "event": ev}),
+            );
+        }
+        let ses = s.session("r").unwrap();
+        assert!(
+            matches!(&ses.items[..], [Item::User { reactions, .. }, Item::Assistant { text, .. }]
+                if reactions == &["👋"] && text == "Hey!\n\nWhat's up?"),
+            "{:?}",
+            ses.items
+        );
     }
 
     #[test]

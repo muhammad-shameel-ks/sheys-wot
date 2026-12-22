@@ -1744,6 +1744,7 @@ impl Agent {
         let mut asm = ToolCallAssembler::default();
         let mut dsml = crate::llm::dsml::DsmlStreamFilter::default();
         let mut usage = None;
+        let mut replied = false;
         loop {
             let next = tokio::select! {
                 biased;
@@ -1775,6 +1776,7 @@ impl Agent {
                         for fev in dsml.push_text(&t) {
                             if let LlmEvent::TextDelta(ft) = &fev {
                                 text.push_str(ft);
+                                replied |= !ft.trim().is_empty();
                                 if text.len() >= FLUSH_BYTES || last_flush.elapsed() >= FLUSH_EVERY
                                 {
                                     self.flush_text(session, turn, &mut text, log)?;
@@ -1800,6 +1802,7 @@ impl Agent {
         for fev in dsml.finish() {
             if let LlmEvent::TextDelta(ft) = &fev {
                 text.push_str(ft);
+                replied |= !ft.trim().is_empty();
             }
             asm.push(&fev);
         }
@@ -1860,7 +1863,18 @@ impl Agent {
             )?;
             return Ok(StepResult::Done(TurnOutcome::Completed));
         }
+        // A reply that only also reacts is finished: `react` returns nothing to act on, and
+        // another step makes the model answer the same message twice.
+        let finished = replied && calls.iter().all(|(_, name, _)| name == "react");
         match self.exec_calls(session, turn, calls, cancel, log).await? {
+            CallFlow::Proceed if finished => {
+                self.append_logged(
+                    session,
+                    log,
+                    SessionEvent::TurnCompleted { turn: turn.clone() },
+                )?;
+                return Ok(StepResult::Done(TurnOutcome::Completed));
+            }
             CallFlow::Proceed => {}
             CallFlow::Cancelled => return self.finish_cancelled(session, turn, log),
             CallFlow::Blocked(detail) => {
@@ -3054,6 +3068,59 @@ mod tests {
             .clone()
             .unwrap();
         assert!(result.contains("Reacted 👍"), "{result}");
+    }
+
+    /// `text` and the calls of `script` in one model message.
+    fn say_and(
+        text: &str,
+        script: Result<Vec<LlmEvent>, LlmError>,
+    ) -> Result<Vec<LlmEvent>, LlmError> {
+        let mut events = script?;
+        events.insert(0, LlmEvent::TextDelta(text.into()));
+        Ok(events)
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_only_a_reaction_ends_the_turn() {
+        let react = || call("c1", "react", json!({"emoji": "👋"}));
+        let h = harness(
+            vec![say_and("Hey!", react()), say("again")],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |_| {},
+        );
+        assert_eq!(h.run("hi", "k").await, TurnOutcome::Completed);
+        assert_eq!(h.llm.requests().len(), 1);
+        let snap = h.journal.store().snapshot(&h.session).unwrap().0;
+        assert_eq!(snap.status, SessionStatus::Idle);
+        assert_eq!(snap.messages[0].reactions, ["👋"]);
+        assert_eq!(snap.messages[1].text, "Hey!");
+        // The next turn still sees the call answered.
+        assert_eq!(h.run("more", "k2").await, TurnOutcome::Completed);
+        let roles: Vec<_> = h.llm.requests()[1]
+            .messages
+            .iter()
+            .map(|m| m.role)
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "user"]);
+
+        // Any other tool next to it keeps the turn going.
+        let mut both = say_and("On it", react()).unwrap();
+        both.insert(
+            2,
+            LlmEvent::ToolCallDelta {
+                index: 1,
+                id: Some("c2".into()),
+                name: Some("read".into()),
+                arguments: Some(json!({"path": "nope.txt"}).to_string()),
+            },
+        );
+        let h = harness(
+            vec![Ok(both), say("done")],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |_| {},
+        );
+        assert_eq!(h.run("hi", "k").await, TurnOutcome::Completed);
+        assert_eq!(h.llm.requests().len(), 2);
     }
 
     #[tokio::test]
