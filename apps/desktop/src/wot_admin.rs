@@ -131,11 +131,38 @@ pub fn open_edit(s: &mut State, bot: &str) {
         None => {
             s.wot_admin.body_draft = TextEdit::new("");
             s.wot_admin.loaded_body.clear();
-            s.wot_admin.status = format!("Unknown wot @{bot}");
+            s.wot_admin.status = format!("Unknown wot {}", s.bot_tag(bot));
             s.wot_admin.error = true;
         }
     }
 }
+
+/// Set (or, when blank, clear) a wot's display name. The id is untouched.
+pub(crate) fn rename_bot(s: &mut State, bot: &str, raw: &str) -> Result<(), String> {
+    let name = raw.trim();
+    if name.chars().count() > MAX_DISPLAY_NAME || name.chars().any(char::is_control) {
+        return Err(format!("Name: up to {MAX_DISPLAY_NAME} characters."));
+    }
+    if s.bot(bot).map_or("", |b| b.display_name.as_str()) == name {
+        return Ok(());
+    }
+    let value = (!name.is_empty()).then_some(name);
+    let ok = send_op(
+        s,
+        serde_json::json!({ "type": "set_bot_name", "bot": bot, "name": value }),
+    );
+    if !s.demo && !ok {
+        return Err("Couldn't reach wotd — check that the daemon is running and try again.".into());
+    }
+    if let Some(b) = s.bots.iter_mut().find(|b| b.id == bot) {
+        b.display_name = name.to_string();
+        s.roster_gen = s.roster_gen.wrapping_add(1);
+    }
+    let _ = send_op(s, serde_json::json!({ "type": "list_bots" }));
+    Ok(())
+}
+
+pub(crate) const MAX_DISPLAY_NAME: usize = 40;
 
 pub fn open_global(s: &mut State) {
     s.wot_admin.open = true;
@@ -219,6 +246,7 @@ fn save(s: &mut State) {
                 } else {
                     s.bots.push(crate::Bot {
                         id: name.clone(),
+                        display_name: String::new(),
                         preview: String::new(),
                         status: "idle".to_string(),
                         is_default: false,
@@ -285,7 +313,7 @@ pub fn modal_view(s: &State) -> El {
             "Create wot",
         ),
         AdminMode::Edit => (
-            format!("Persona · @{}", s.wot_admin.bot),
+            format!("Persona · {}", s.bot_tag(&s.wot_admin.bot)),
             "This persona takes effect from the next turn. It is the wot's standing identity (AGENTS.md).",
             "Persona (AGENTS.md)",
             "Persona markdown (AGENTS.md)…",

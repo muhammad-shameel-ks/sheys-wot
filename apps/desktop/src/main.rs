@@ -306,6 +306,9 @@ fn parse_provider_entry(v: &serde_json::Value) -> Option<ProviderEntry> {
 #[derive(Clone, Debug, PartialEq)]
 struct Bot {
     id: String,
+    /// `BotInfo.display_name` (empty = unset): what the user sees. The
+    /// `id` stays the wire and @mention handle.
+    display_name: String,
     preview: String,
     status: String,
     is_default: bool,
@@ -320,6 +323,17 @@ struct Bot {
     /// demo seed / old daemons. First source for the picker's effective
     /// default model (see `effective_default_model`).
     model_role_default: String,
+}
+
+impl Bot {
+    /// The name shown to the user: the display name, else the prettified id.
+    fn label(&self) -> String {
+        if self.display_name.is_empty() {
+            prettify(&self.id)
+        } else {
+            self.display_name.clone()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1097,6 +1111,17 @@ impl State {
     /// Roster index for `id` from the cached index (0 when unknown).
     fn bot_idx(&self, id: &str) -> usize {
         self.bot_index.get(id).copied().unwrap_or(0)
+    }
+    /// Shown name for a wot id (prettified id when not in the roster).
+    fn bot_label(&self, id: &str) -> String {
+        self.bot(id).map_or_else(|| prettify(id), Bot::label)
+    }
+    /// Compact tag for a wot id: its display name, else `@id`.
+    fn bot_tag(&self, id: &str) -> String {
+        match self.bot(id) {
+            Some(b) if !b.display_name.is_empty() => b.display_name.clone(),
+            _ => format!("@{id}"),
+        }
     }
     fn default_bot(&self) -> String {
         self.bots
@@ -3807,6 +3832,7 @@ fn raster_bot_avatar(bot: &Bot) -> Pixels {
 fn demo_state() -> State {
     let mk_bot = |id: &str, preview: &str, is_default: bool| Bot {
         id: id.into(),
+        display_name: String::new(),
         preview: preview.into(),
         status: "idle".into(),
         is_default,
@@ -4437,6 +4463,7 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
             // a HashMap on every relist.
             let prev = s.bots.iter().find(|p| p.id == id);
             Bot {
+                display_name: get_str(b, "display_name"),
                 preview: prev.map(|p| p.preview.clone()).unwrap_or_default(),
                 status: prev
                     .map(|p| p.status.clone())
@@ -5467,6 +5494,7 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.demo_reply = None;
     s.bots = vec![Bot {
         id: "default".to_string(),
+        display_name: String::new(),
         preview: String::new(),
         status: "idle".to_string(),
         is_default: true,
@@ -8041,7 +8069,7 @@ fn mention_chip(key: String, bots: &[Bot], mention: &str) -> El {
     let mut label = mention.to_string();
     if let Some(bi) = mention_token_bot(bots, &mention[1..]) {
         chip = chip.child(avatar(&bots[bi], 18.0, bi, false));
-        label = prettify(&bots[bi].id);
+        label = bots[bi].label();
     }
     chip.child(text(label).font(body(13.0, 700.0)).color(c(TEXT)).shrink())
 }
@@ -8270,7 +8298,7 @@ fn slot_glyph(key: &str, kind: &str, color: Color) -> El {
 /// centred in the empty area (the caller spaces it vertically). No
 /// hero face, name line or guide — the pill carries the bot's name.
 fn empty_bot_view(s: &State) -> El {
-    let bot_name = prettify(&s.display_bot());
+    let bot_name = s.bot_label(&s.display_bot());
     match centre_bot_pill(s) {
         Some(pill) => row().key("empty-centre").w_full().center().child(pill),
         None => row().key("empty-centre").w_full().center().child(
@@ -9369,7 +9397,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .min_w(0.0)
                 .child(face)
                 .child(
-                    text(sender.clone())
+                    text(s.bot(sender).map_or_else(|| sender.clone(), Bot::label))
                         .font(body(13.0, 600.0))
                         .color(c(TEXT))
                         .shrink()
@@ -9842,7 +9870,7 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
     let selected = bot_row_selected(s, &bot.id);
     let id = bot.id.clone();
     // F11: prettified once per row (label + name text share it).
-    let pretty = prettify(&bot.id);
+    let pretty = bot.label();
     // Needs-approval row: the click goes straight to the awaiting session
     // (a main, or a legacy peer) where the card can be answered.
     let awaiting = awaiting_approval_session(s, &bot.id);
@@ -10210,10 +10238,7 @@ fn toggle_centre_menu(s: &mut State, tx: &mut Tx) {
 /// or prettified name, case-insensitive, substring fallback; empty
 /// query = all).
 fn centre_bot_matches(bots: &[Bot], query: &str) -> Vec<usize> {
-    let forms: Vec<Vec<String>> = bots
-        .iter()
-        .map(|b| vec![b.id.clone(), prettify(&b.id)])
-        .collect();
+    let forms: Vec<Vec<String>> = bots.iter().map(|b| vec![b.id.clone(), b.label()]).collect();
     filter_by_query(&forms, query)
 }
 
@@ -10433,7 +10458,11 @@ fn typed_mention_at_caret(
     if query.is_empty() || pill_ranges.iter().any(|r| r.start < caret && at < r.end) {
         return None;
     }
-    let bi = mention_token_bot(bots, &query)?;
+    let bi = mention_token_bot(bots, &query).or_else(|| {
+        let key = mention_key(&query);
+        bots.iter()
+            .position(|b| !key.is_empty() && mention_key(&b.display_name) == key)
+    })?;
     Some((at..caret, bi))
 }
 
@@ -12049,6 +12078,7 @@ fn popup_cache_fingerprint(s: &State) -> u64 {
     h = fnv_mix(h, s.bots.len() as u64);
     for b in &s.bots {
         h = fnv_str(h, &b.id);
+        h = fnv_str(h, &b.display_name);
     }
     h = fnv_str(h, &s.library.skills.loaded_bot);
     h = fnv_mix(h, s.library.skills.skills.len() as u64);
@@ -12096,7 +12126,7 @@ fn compute_popup_open(s: &State) -> Option<PopupOpen> {
             let forms: Vec<Vec<String>> = s
                 .bots
                 .iter()
-                .map(|b| vec![b.id.clone(), prettify(&b.id)])
+                .map(|b| vec![b.id.clone(), b.label()])
                 .collect();
             filter_by_query(&forms, &query)
                 .into_iter()
@@ -12195,7 +12225,7 @@ fn accept_popup_item(s: &mut State, item: PopupItem) {
         // plain trailing space, one undo step. The `@<id>` wire form
         // is restored at send by `serialize_draft_pills`.
         let id = s.bots[bi].id.clone();
-        let label = prettify(&id);
+        let label = s.bots[bi].label();
         let range = at..s.draft.text.len();
         let focused = s.draft.focused;
         s.draft.undo_group(|e| {
@@ -12416,7 +12446,7 @@ fn composer_on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 typed_mention_at_caret(&s.bots, &s.draft.text, caret, &ranges)
             {
                 let id = s.bots[bi].id.clone();
-                let label = prettify(&id);
+                let label = s.bots[bi].label();
                 let focused = s.draft.focused;
                 s.draft.undo_group(|e| {
                     e.replace_with_pill(range, id.clone(), &label);
@@ -12498,7 +12528,7 @@ fn mention_popup_row(s: &State, bi: usize, selected: bool) -> El {
     let mut r = el()
         .key(format!("mention-item/{}", b.id))
         .role("button")
-        .label(prettify(&b.id))
+        .label(b.label())
         .w_full()
         .h(36.0)
         .px(8.0)
@@ -12513,7 +12543,7 @@ fn mention_popup_row(s: &State, bi: usize, selected: bool) -> El {
         .on_press(move |st: &mut State| accept_popup_item(st, PopupItem::Bot(bi)))
         .child(avatar(b, 20.0, bi, b.status == "running"))
         .child(
-            text(prettify(&b.id))
+            text(b.label())
                 .font(body(13.0, 600.0))
                 .color(c(TEXT))
                 .grow(1.0)
@@ -14048,7 +14078,7 @@ fn centre_bot_pill(s: &State) -> Option<El> {
     let interactive = matches!(s.sel, Sel::Draft);
     let open = interactive && s.expanded.contains(CENTRE_BOT_MENU_KEY);
     // F11: prettified once (pill label + name text share it).
-    let cur_pretty = prettify(&cur.id);
+    let cur_pretty = cur.label();
     let mut pill = el()
         .key("centre-bot-pill")
         .label(cur_pretty.clone())
@@ -14142,7 +14172,7 @@ fn centre_bot_pill(s: &State) -> Option<El> {
             let bid = b.id.clone();
             let selected = cur_id == b.id;
             let kb_selected = kb_sel == Some(pos);
-            let b_pretty = prettify(&b.id);
+            let b_pretty = b.label();
             let mut row_el = el()
                 .key(format!("centre-bot-item/{}", b.id))
                 .role("button")
@@ -14273,7 +14303,7 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
     }
     let cid = chat.id.clone();
     let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
-    let tag = format!("@{}", chat.bot);
+    let tag = s.bot_tag(&chat.bot);
     let selected = matches!(&s.sel, Sel::Session(id) if id == &chat.id);
     // Lead with the chat wot's blob face at the 20px sender-cluster
     // size (plain Idle face via `avatar`, roster index for the
@@ -14417,6 +14447,17 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
         r = r.child(del);
     }
     r
+}
+
+/// Full-window scrim with `card` centred on it.
+fn overlay(key: &'static str, card: El) -> El {
+    el().key(key)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
+        .fill(c("#000000b3"))
+        .center()
+        .child(card)
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -14594,7 +14635,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     for (i, b) in s
         .bots
         .iter()
-        .filter(|b| q.is_empty() || b.id.contains(&q))
+        .filter(|b| q.is_empty() || b.id.contains(&q) || b.label().to_lowercase().contains(&q))
         .enumerate()
     {
         bot_list = bot_list.child(bot_row(s, b, i));
@@ -14775,9 +14816,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // ---- main
     let bot_id = s.display_bot();
     let bot = s.bot(&bot_id);
-    let bot_name = bot
-        .map(|b| prettify(&b.id))
-        .unwrap_or_else(|| prettify(&bot_id));
+    let bot_name = s.bot_label(&bot_id);
     let accent_hex = bot
         .map(|b| b.look.light.as_str())
         // No bot in context: neutral muted, never the global teal ACCENTS[0].
@@ -15715,15 +15754,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(card),
         );
     }
-    let overlay = |key: &'static str, card: El| {
-        el().key(key)
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .w_full()
-            .h_full()
-            .fill(c("#000000b3"))
-            .center()
-            .child(card)
-    };
     // Settings is a modal over Chat: the chat stays mounted underneath; the
     // rail, pane and save bar float in a rounded card centred in the main
     // area right of the sidebar, so the sidebar (and its gear) stays
@@ -15922,6 +15952,19 @@ fn main() {
             ("tools", tools_detail_scene),
             ("onboarding", |s: &mut State| onboarding::open(s)),
             ("onboarding-wot", |s: &mut State| onboarding::open_at(s, 1)),
+            ("onboarding-face", |s: &mut State| {
+                onboarding::open_at(s, 1);
+                s.onboarding.name = TextEdit::new("Nova \u{1F916}");
+                let bot = s.default_bot();
+                face_editor::open(s, &bot);
+            }),
+            ("onboarding-named", |s: &mut State| {
+                let bot = s.default_bot();
+                if let Some(b) = s.bots.iter_mut().find(|b| b.id == bot) {
+                    b.display_name = "Nova \u{1F916} the Great".into();
+                }
+                s.roster_gen = s.roster_gen.wrapping_add(1);
+            }),
             ("onboarding-prefs", |s: &mut State| {
                 onboarding::open_at(s, 2)
             }),
@@ -27673,6 +27716,7 @@ mod tests {
         fn loop_view(_: &(), _: &mut Cx<()>) -> El {
             let bot = Bot {
                 id: "launch-bot".into(),
+                display_name: String::new(),
                 preview: String::new(),
                 status: "idle".into(),
                 is_default: false,

@@ -134,6 +134,9 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   wot's next turn) and `delete` (attended only); `delete` always shows a card naming the wot, never session-approvable,
   never skipped by `yolo`/guardian (`agent.rs::always_ask`). Other wots' frozen prompt says to ask
   the default wot instead.
+- **Wot display names**: optional free-form `BotInfo.display_name` (`Op::SetBotName`, max 40 chars,
+  `<data>/names/<id>`, removed with the wot / wipe). The id stays the directory, @mention and memory
+  key. Onboarding names the default wot this way and creates none.
 - **Wot faces** (`protocol BotAppearance`, `daemon/src/bots.rs`, `apps/desktop/src/face_editor.rs`): the avatar
   blob is per-wot data at `<data>/appearance/<wot>.json` (outside the workspace; removed with the wot / wipe).
   Every field optional — unset = the client's name-derived face — clamped by `BotAppearance::sanitized`:

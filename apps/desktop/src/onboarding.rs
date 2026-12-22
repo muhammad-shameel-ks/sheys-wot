@@ -47,14 +47,11 @@ pub struct OnboardState {
     /// Key held after a network verification error so the user can choose "Save anyway".
     pub unverified_key: Option<String>,
     pub initial_default: String,
-    pub created_in_wizard: Option<String>,
     pub name: TextEdit,
     pub persona: TextEdit,
     persona_loaded: bool,
     /// Last auto-generated starter persona; kept synced with `name` until edited manually.
     persona_auto: Option<String>,
-    /// Unmodified persona loaded for `initial_default`, restored if user switches back to it.
-    persona_existing: Option<(String, String)>,
     pub model: String,
     pub effort: Option<String>,
     pub effort_touched: bool,
@@ -84,12 +81,10 @@ impl Default for OnboardState {
             verifying_key: false,
             unverified_key: None,
             initial_default: "default".to_string(),
-            created_in_wizard: None,
             name: TextEdit::new(""),
             persona: TextEdit::new(""),
             persona_loaded: false,
             persona_auto: None,
-            persona_existing: None,
             model: String::new(),
             effort: None,
             effort_touched: false,
@@ -350,11 +345,10 @@ pub fn open(s: &mut State) {
         .map(str::to_string)
         .or_else(|| s.settings.default_effort.clone());
 
-    let name_init = if initial_default == "default" {
-        String::new()
-    } else {
-        initial_default.clone()
-    };
+    let name_init = s
+        .bot(&initial_default)
+        .map(|b| b.display_name.clone())
+        .unwrap_or_default();
 
     s.onboarding = OnboardState {
         active: true,
@@ -495,82 +489,49 @@ fn starter_for(name: &str) -> String {
     format!("# {heading}\n\n{STARTER}\n")
 }
 
+/// The name the wizard's wot will go by: the typed display name, else its id.
+fn wot_name(o: &OnboardState) -> String {
+    match o.name.text.trim() {
+        "" => o.initial_default.clone(),
+        typed => typed.to_string(),
+    }
+}
+
 /// Keep the Step 1 starter persona's `# <name>` heading synced with the Name field until
-/// the user edits the persona text directly.
+/// the user edits the persona text directly. A custom persona is never rewritten.
 pub fn sync_starter(s: &mut State) {
     let o = &mut s.onboarding;
     if !o.active || o.step != STEP_WOT {
         return;
     }
-    let typed = o.name.text.trim();
-    let target = if typed.is_empty() { "default" } else { typed };
-    if let Some(prev) = o.persona_auto.clone() {
-        if o.persona.text != prev {
-            o.persona_auto = None;
-            o.persona_existing = None;
-            return;
-        }
-        if let Some((orig_bot, orig_text)) = o.persona_existing.as_ref()
-            && target == orig_bot
-        {
-            o.persona = TextEdit::new(orig_text.clone());
-            o.persona_auto = None;
-            return;
-        }
-        let want = starter_for(target);
-        if want != prev {
-            o.persona = TextEdit::new(want.clone());
-            o.persona_auto = Some(want);
-        }
+    let Some(prev) = o.persona_auto.as_ref() else {
+        return;
+    };
+    if o.persona.text != *prev {
+        o.persona_auto = None;
         return;
     }
-    if let Some((orig_bot, orig_text)) = o.persona_existing.as_ref() {
-        if o.persona.text != *orig_text {
-            o.persona_existing = None;
-            return;
-        }
-        if target != orig_bot {
-            let want = starter_for(target);
-            o.persona = TextEdit::new(want.clone());
-            o.persona_auto = Some(want);
-        }
+    let want = starter_for(&wot_name(o));
+    if want != *prev {
+        o.persona = TextEdit::new(want.clone());
+        o.persona_auto = Some(want);
     }
 }
 
 fn enter_wot_step(s: &mut State) {
     if !s.onboarding.persona_loaded {
-        let typed = s.onboarding.name.text.trim().to_string();
-        let target = if typed.is_empty() {
-            s.onboarding.initial_default.clone()
-        } else {
-            typed
-        };
-        let existing = s
-            .bots
-            .iter()
-            .find(|b| b.id == target)
-            .or_else(|| s.bots.iter().find(|b| b.id == "default"))
+        let id = s.onboarding.initial_default.clone();
+        let name = wot_name(&s.onboarding);
+        let text = s
+            .bot(&id)
             .map(|b| b.agents_md.clone())
-            .filter(|t| !t.trim().is_empty());
-        match existing {
-            Some(text) => {
-                let target_starter = starter_for(&target);
-                if text.trim() == target_starter.trim() {
-                    s.onboarding.persona_auto = Some(text.clone());
-                    s.onboarding.persona_existing = None;
-                } else {
-                    s.onboarding.persona_auto = None;
-                    s.onboarding.persona_existing = Some((target.clone(), text.clone()));
-                }
-                s.onboarding.persona = TextEdit::new(text);
-            }
-            None => {
-                let starter = starter_for(&target);
-                s.onboarding.persona_auto = Some(starter.clone());
-                s.onboarding.persona_existing = None;
-                s.onboarding.persona = TextEdit::new(starter);
-            }
-        }
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| starter_for(&name));
+        let is_starter = [&id, &name]
+            .iter()
+            .any(|n| text.trim() == starter_for(n).trim());
+        s.onboarding.persona_auto = is_starter.then(|| text.clone());
+        s.onboarding.persona = TextEdit::new(text);
         s.onboarding.persona_loaded = true;
     }
     sync_starter(s);
@@ -847,97 +808,40 @@ fn next(s: &mut State) {
     s.onboarding.step = (s.onboarding.step + 1).min(STEPS - 1);
 }
 
-/// Name empty / `default`: edit the built-in wot's persona. Any other name: create that wot
-/// (or update it if it's the current default / already created in this wizard run) and make it
-/// the default for quick chats.
+/// Name the current default wot (display name only; its id never changes and no wot is
+/// created) and save its persona. An empty name clears the display name.
 fn apply_wot(s: &mut State) -> Result<(), String> {
     sync_starter(s);
-    let typed = s.onboarding.name.text.trim().to_string();
-    let name = if typed.is_empty() {
-        "default".to_string()
-    } else {
-        typed
-    };
-    if !crate::wot_admin::valid_name(&name) {
-        return Err("Name: lowercase letters, digits, - or _ (max 32).".into());
-    }
+    let id = s.onboarding.initial_default.clone();
+    let typed = s.onboarding.name.text.clone();
+    let name = wot_name(&s.onboarding);
+    crate::wot_admin::rename_bot(s, &id, &typed)?;
+
     let body = s.onboarding.persona.text.replace("{name}", &name);
-    let already_exists = s.bots.iter().any(|b| b.id == name);
-    let editable_existing = name == "default"
-        || name == s.onboarding.initial_default
-        || s.onboarding.created_in_wizard.as_deref() == Some(name.as_str());
-
-    if already_exists && !editable_existing {
-        return Err(format!("@{name} already exists; pick another name."));
-    }
-
     let agents_md = if body.trim().is_empty() {
         starter_for(&name)
     } else {
         body
     };
-
-    if already_exists {
-        let current = s
-            .bots
-            .iter()
-            .find(|b| b.id == name)
-            .map(|b| b.agents_md.clone())
-            .unwrap_or_default();
-        if agents_md.trim() != current.trim() && !agents_md.trim().is_empty() {
-            let ok = send_op(
-                s,
-                serde_json::json!({ "type": "update_bot", "bot": name, "agents_md": agents_md }),
-            );
-            if !s.demo && !ok {
-                return Err(
-                    "Couldn't reach wotd — check that the daemon is running and try again.".into(),
-                );
-            }
-            if s.demo
-                && let Some(b) = s.bots.iter_mut().find(|b| b.id == name)
-            {
-                b.agents_md = agents_md.clone();
-            }
-        }
-    } else {
+    let current = s.bot(&id).map(|b| b.agents_md.trim().to_string());
+    if current.as_deref() != Some(agents_md.trim()) {
         let ok = send_op(
             s,
-            serde_json::json!({ "type": "create_bot", "name": name, "agents_md": agents_md }),
+            serde_json::json!({ "type": "update_bot", "bot": id, "agents_md": agents_md }),
         );
         if !s.demo && !ok {
             return Err(
                 "Couldn't reach wotd — check that the daemon is running and try again.".into(),
             );
         }
-        if s.demo {
-            s.bots.push(crate::Bot {
-                id: name.clone(),
-                preview: String::new(),
-                status: "idle".to_string(),
-                is_default: false,
-                look: crate::Look::derived(&name),
-                agents_md,
-                model_role_default: String::new(),
-            });
+        if s.demo
+            && let Some(b) = s.bots.iter_mut().find(|b| b.id == id)
+        {
+            b.agents_md = agents_md;
         }
-        s.onboarding.created_in_wizard = Some(name.clone());
+        let _ = send_op(s, serde_json::json!({ "type": "list_bots" }));
     }
-
-    let ok = send_op(
-        s,
-        serde_json::json!({ "type": "set_default_bot", "bot": name }),
-    );
-    if !s.demo && !ok {
-        return Err("Couldn't reach wotd — check that the daemon is running and try again.".into());
-    }
-    if s.demo {
-        for b in s.bots.iter_mut() {
-            b.is_default = b.id == name;
-        }
-    }
-    let _ = send_op(s, serde_json::json!({ "type": "list_bots" }));
-    s.onboarding.chosen = name;
+    s.onboarding.chosen = id;
     Ok(())
 }
 
@@ -1430,7 +1334,8 @@ fn onb_effort_field(s: &State) -> El {
 /// Escape closes any open onboarding dropdown first; otherwise returns to the previous step
 /// (unless a key verification request is in flight). Step 0 stays put.
 fn onboarding_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
-    if !matches!(ev.key, Key::Escape) {
+    // Escape belongs to the face editor while it covers the wizard.
+    if s.face_editor.open || !matches!(ev.key, Key::Escape) {
         return false;
     }
     if close_dropdowns(s) {
@@ -1447,29 +1352,46 @@ fn onboarding_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 fn preview_bot(s: &State) -> Option<Bot> {
     let o = &s.onboarding;
     if o.step == STEP_WOT {
-        let typed = o.name.text.trim();
-        let target = if typed.is_empty() { "default" } else { typed };
-        if let Some(existing) = s.bots.iter().find(|b| b.id == target) {
-            let mut b = existing.clone();
-            b.is_default = true;
-            return Some(b);
-        }
-        return Some(Bot {
-            id: target.to_string(),
-            preview: String::new(),
-            status: "idle".to_string(),
-            is_default: true,
-            look: crate::Look::derived(target),
-            agents_md: String::new(),
-            model_role_default: String::new(),
-        });
+        let mut b = s.bot(&o.initial_default).cloned()?;
+        b.is_default = true;
+        return Some(b);
     }
-    s.bots
-        .iter()
-        .find(|b| b.id == o.chosen)
+    s.bot(&o.chosen)
         .or_else(|| s.bots.iter().find(|b| b.is_default))
         .or(s.bots.first())
         .cloned()
+}
+
+/// The blob preview with its edit badge, opening the face editor over the wizard.
+fn editable_avatar(bot: &Bot) -> El {
+    let id = bot.id.clone();
+    el().key("onb-avatar")
+        .size(68.0, 60.0)
+        .child(avatar(bot, 56.0, 0, false))
+        .child(
+            el().key("onb-face-edit")
+                .absolute(42.0, 34.0)
+                .size(26.0, 26.0)
+                .center()
+                .radius(13.0)
+                .fill(c(SURFACE2))
+                .border(1.0, c(BORDER3))
+                .role("button")
+                .label("Edit face".to_string())
+                .focusable(true)
+                .press_on_return()
+                .focus_ring(1.5, 2.0, c(TEXT))
+                .hover_fill(c(BUBBLE_BOT))
+                .press_scale(0.95)
+                .motion(motion::SNAP)
+                .on_press(move |st: &mut State| crate::face_editor::open(st, &id))
+                .child(icons::icon(
+                    "onb-face-edit-icon",
+                    icons::Icon::Pencil,
+                    14.0,
+                    c(TEXT),
+                )),
+        )
 }
 
 pub fn view(s: &State) -> El {
@@ -1580,9 +1502,9 @@ pub fn view(s: &State) -> El {
         STEP_WOT => {
             content = content
                 .child(field(
-                    "Name (empty keeps the built-in \"default\")",
+                    "Name (optional, emoji welcome)",
                     "name",
-                    single_input_box(&o.name, "onb-name", "Wot name", "default", 44.0)
+                    single_input_box(&o.name, "onb-name", "Wot name", &o.initial_default, 44.0)
                         .autofocus()
                         .on_edit(|st: &mut State| &mut st.onboarding.name)
                         .on_submit(|st: &mut State, _tx: &mut Tx| next(st)),
@@ -1685,7 +1607,7 @@ pub fn view(s: &State) -> El {
                             .color(c(TEXT)),
                     )
                     .child(
-                        text(format!("Quick chats open with @{}", o.chosen))
+                        text(format!("Quick chats open with {}", s.bot_tag(&o.chosen)))
                             .key("onb-sum-wot")
                             .font(body(14.0, 400.0))
                             .color(c(TEXT)),
@@ -1786,7 +1708,11 @@ pub fn view(s: &State) -> El {
         .gap(20.0)
         .child(dots(o.step));
     if let Some(bot) = preview_bot(s) {
-        card = card.child(avatar(&bot, 56.0, 0, false));
+        card = card.child(if o.step == STEP_WOT {
+            editable_avatar(&bot)
+        } else {
+            avatar(&bot, 56.0, 0, false)
+        });
     }
     card = card
         .child(
@@ -1823,7 +1749,8 @@ pub fn view(s: &State) -> El {
     if (o.step == STEP_KEY && o.provider_tab == "installed") || o.step == STEP_PREFS {
         root = root.autofocus();
     }
-    root.child(el().key("onb-drag").h(40.0).w_full().shrink().window_drag())
+    let mut root = root
+        .child(el().key("onb-drag").h(40.0).w_full().shrink().window_drag())
         .child(
             col()
                 .key("onb-scroll")
@@ -1845,7 +1772,12 @@ pub fn view(s: &State) -> El {
                         .pb(36.0)
                         .child(card),
                 ),
-        )
+        );
+    // Last child, so it paints (and takes input) above the whole wizard.
+    if s.face_editor.open {
+        root = root.child(overlay("modal-overlay", crate::face_editor::modal_view(s)));
+    }
+    root
 }
 
 #[cfg(test)]
@@ -1940,32 +1872,25 @@ mod tests {
         // Enter on an empty key skips.
         next(&mut s);
         assert_eq!(s.onboarding.step, 1);
-        // Bad name stays put with an error.
-        s.onboarding.name = TextEdit::new("Bad Name");
+        // Over-long name stays put with an error.
+        s.onboarding.name = TextEdit::new("x".repeat(41));
         next(&mut s);
         assert_eq!(s.onboarding.step, 1);
         assert!(s.onboarding.error);
-        // An existing wot name (not created in wizard and not default) is refused.
-        let existing = s
-            .bots
-            .iter()
-            .find(|b| b.id != "default" && !b.is_default)
-            .unwrap()
-            .id
-            .clone();
-        s.onboarding.name = TextEdit::new(existing);
-        next(&mut s);
-        assert!(s.onboarding.error && s.onboarding.step == 1);
-        s.onboarding.name = TextEdit::new("scout");
+        // Any name renames the current default wot: nothing is created.
+        let ids: Vec<String> = s.bots.iter().map(|b| b.id.clone()).collect();
+        let default = s.default_bot();
+        s.onboarding.name = TextEdit::new("  Scout the Great \u{1F916} ");
         next(&mut s);
         assert_eq!(s.onboarding.step, 2);
-        assert_eq!(s.onboarding.chosen, "scout");
-        // Going back to step 1 and continuing again on the just-created wot succeeds.
+        assert_eq!(s.onboarding.chosen, default);
+        // Going back and continuing again is idempotent.
         back(&mut s);
-        assert_eq!(s.onboarding.step, 1);
         next(&mut s);
         assert_eq!(s.onboarding.step, 2);
-        assert_eq!(s.onboarding.chosen, "scout");
+        assert_eq!(s.bots.iter().map(|b| b.id.clone()).collect::<Vec<_>>(), ids);
+        assert_eq!(s.default_bot(), default);
+        assert_eq!(s.bot_label(&default), "Scout the Great \u{1F916}");
         passive_set(&mut s, false);
         next(&mut s);
         assert_eq!(s.onboarding.step, STEP_DONE);
@@ -1974,9 +1899,18 @@ mod tests {
         next(&mut s);
         next(&mut s);
         assert!(!s.onboarding.active, "finishing closes the wizard");
-        assert_eq!(s.draft_bot, "scout", "quick chats open with chosen wot");
-        assert_eq!(s.selected_bot, "scout");
+        assert_eq!(
+            s.draft_bot, default,
+            "quick chats open with the default wot"
+        );
+        assert_eq!(s.selected_bot, default);
         assert_eq!(s.sel, Sel::Draft);
+        // Re-opening prefills the display name; blanking it clears it.
+        open_at(&mut s, STEP_WOT);
+        assert_eq!(s.onboarding.name.text, "Scout the Great \u{1F916}");
+        s.onboarding.name = TextEdit::new("");
+        next(&mut s);
+        assert_eq!(s.bot(&default).unwrap().display_name, "");
     }
 
     #[test]
@@ -1985,6 +1919,7 @@ mod tests {
         let mut s = crate::demo_state();
         s.bots = vec![crate::Bot {
             id: "default".into(),
+            display_name: String::new(),
             preview: String::new(),
             status: "idle".into(),
             is_default: true,
@@ -2008,17 +1943,61 @@ mod tests {
         sync_starter(&mut s);
         assert_eq!(s.onboarding.persona.text, "# Custom\n\nMy rules.\n");
 
-        // Re-running setup over a custom default wot preserves it unless renamed, and restores on switch back.
+        // A custom persona survives a rename.
         let mut s2 = crate::demo_state();
         open_at(&mut s2, STEP_WOT);
         let orig = s2.onboarding.persona.text.clone();
         assert!(orig.starts_with("# launch-bot\n"));
         s2.onboarding.name = TextEdit::new("scout");
         sync_starter(&mut s2);
-        assert!(s2.onboarding.persona.text.starts_with("# scout\n\n"));
-        s2.onboarding.name = TextEdit::new("launch-bot");
-        sync_starter(&mut s2);
         assert_eq!(s2.onboarding.persona.text, orig);
+    }
+
+    #[test]
+    fn face_editor_opens_over_the_wizard_and_keeps_fields() {
+        let mut s = crate::demo_state();
+        open_at(&mut s, STEP_WOT);
+        s.onboarding.name = TextEdit::new("Nova");
+        let mut r = rune::Runtime::new(
+            s,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(crate::poll);
+        let settle = |r: &mut rune::Runtime<State>| {
+            for _ in 0..30 {
+                r.frame(1.0 / 60.0);
+            }
+        };
+        let click = |r: &mut rune::Runtime<State>, key: &str| {
+            let (x, y) = r.find(key).expect(key);
+            r.pointer_down(x, y);
+            r.pointer_up(x, y);
+        };
+        settle(&mut r);
+        click(&mut r, "onb-face-edit");
+        settle(&mut r);
+        assert!(r.state.face_editor.open);
+        assert_eq!(r.state.face_editor.bot, r.state.default_bot());
+        r.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        settle(&mut r);
+        assert!(!r.state.face_editor.open, "Escape closes the editor");
+        assert_eq!(r.state.onboarding.step, STEP_WOT, "not a step back");
+        // The editor's controls take input above the wizard.
+        click(&mut r, "onb-face-edit");
+        settle(&mut r);
+        click(&mut r, "face-cancel");
+        settle(&mut r);
+        assert!(!r.state.face_editor.open);
+        assert!(r.state.onboarding.active);
+        assert_eq!(r.state.onboarding.name.text, "Nova");
     }
 
     #[test]
@@ -2182,7 +2161,7 @@ mod tests {
 
         // Invalid name + Enter stays on the wot step with an error.
         r.update(|s, _| {
-            s.onboarding.name = TextEdit::new("Bad Name");
+            s.onboarding.name = TextEdit::new("x".repeat(41));
         });
         r.frame(1.0 / 60.0);
         for _ in 0..2 {
@@ -2203,7 +2182,7 @@ mod tests {
         }
         focus_and_enter(&mut r, "onb-name");
         assert_eq!(r.state.onboarding.step, 2, "name Enter continues");
-        assert_eq!(r.state.onboarding.chosen, "scout");
+        assert_eq!(r.state.bot_label(&r.state.onboarding.chosen), "scout");
     }
 
     #[test]

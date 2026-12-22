@@ -234,6 +234,10 @@ pub struct BotInfo {
     /// client's own default face for this name.
     #[serde(default)]
     pub appearance: Option<BotAppearance>,
+    /// Free-form name the user gave the wot (`Op::SetBotName`); `id` stays the
+    /// handle for @mentions, directories and memory. `None` = show the id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 /// How a wot's avatar face ("blob") looks. Purely presentational: the daemon only

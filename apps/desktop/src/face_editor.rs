@@ -430,6 +430,7 @@ fn preview_bot(s: &State) -> Bot {
     let f = &s.face_editor;
     Bot {
         id: format!("face-preview-{}", f.bot),
+        display_name: String::new(),
         preview: String::new(),
         status: "idle".into(),
         is_default: s.bots.iter().any(|b| b.id == f.bot && b.is_default),
@@ -489,7 +490,7 @@ fn preview_panel(s: &State) -> El {
                 ),
         )
         .child(
-            text(format!("@{}", f.bot))
+            text(s.bot_tag(&f.bot))
                 .key("face-name")
                 .font(body(14.0, 600.0))
                 .color(c(TEXT)),
@@ -851,7 +852,7 @@ fn controls(s: &State) -> El {
             row_el = row_el.child(
                 el().key(format!("face-copy-{}", b.id))
                     .role("button")
-                    .label(format!("Copy @{}'s face", b.id))
+                    .label(format!("Copy {}'s face", s.bot_tag(&b.id)))
                     .h(30.0)
                     .px(8.0)
                     .gap(6.0)
@@ -871,7 +872,7 @@ fn controls(s: &State) -> El {
                             .child(avatar(b, 18.0, 0, false)),
                     )
                     .child(
-                        text(format!("@{}", b.id))
+                        text(s.bot_tag(&b.id))
                             .font(body(12.0, 500.0))
                             .color(c(TEXT2)),
                     ),
@@ -914,7 +915,7 @@ pub fn modal_view(s: &State) -> El {
                 .center_y()
                 .gap(8.0)
                 .child(
-                    text(format!("Face · @{}", f.bot))
+                    text(format!("Face · {}", s.bot_tag(&f.bot)))
                         .key("face-title")
                         .font(body(16.5, 600.0))
                         .color(c(TEXT))

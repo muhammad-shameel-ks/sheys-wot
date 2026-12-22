@@ -10,6 +10,14 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ## [Unreleased]
 
+### Added
+
+- Wots can have a free-form display name (spaces, unicode, emoji); the id used for @mentions is unchanged.
+
+### Fixed
+
+- Naming the default wot during onboarding now renames it instead of creating a second wot beside `default`.
+
 ## [0.1.0-beta.5] - 2026-12-22
 
 ### Added
