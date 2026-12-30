@@ -808,114 +808,6 @@ pub async fn effort(args: EffortCmdArgs) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn key_shape_checks() {
-        assert!(key_shape_error("").is_some());
-        assert!(key_shape_error("   ").is_some());
-        assert!(key_shape_error("abc").is_some());
-        assert!(key_shape_error("has space inside").is_some());
-        assert!(key_shape_error("  sk-abcdefghijkl  ").is_none());
-    }
-
-    #[test]
-    fn usage_lines_skip_missing_windows() {
-        use wot_core::llm::opencode::Window;
-        let u = UsageReport {
-            rolling: Some(Window {
-                status: "ok".into(),
-                percent: 20.0,
-                resets_at: None,
-            }),
-            weekly: None,
-            monthly: Some(Window {
-                status: "rate-limited".into(),
-                percent: 100.0,
-                resets_at: Some("soon".into()),
-            }),
-        };
-        let lines = usage_lines(&u);
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("5-hour") && lines[0].contains("20% used"));
-        assert!(lines[1].contains("rate-limited") && lines[1].contains("resets soon"));
-    }
-
-    #[test]
-    fn effort_arg_covers_full_vocabulary() {
-        use clap::ValueEnum;
-        for (name, arg, effort) in [
-            ("none", EffortArg::None, Some(Effort::None)),
-            ("minimal", EffortArg::Minimal, Some(Effort::Minimal)),
-            ("low", EffortArg::Low, Some(Effort::Low)),
-            ("medium", EffortArg::Medium, Some(Effort::Medium)),
-            ("high", EffortArg::High, Some(Effort::High)),
-            ("xhigh", EffortArg::XHigh, Some(Effort::XHigh)),
-            ("max", EffortArg::Max, Some(Effort::Max)),
-            ("auto", EffortArg::Auto, None),
-        ] {
-            assert_eq!(EffortArg::from_str(name, false).unwrap(), arg, "{name}");
-            assert_eq!(arg.into_effort(), effort, "{name}");
-            // Non-auto names also parse through core `Effort::from_str`.
-            if name != "auto" {
-                assert_eq!(name.parse::<Effort>().unwrap().as_str(), name);
-            }
-        }
-        assert_eq!(
-            EffortArg::None.into_choice(),
-            wot_protocol::EffortChoice::None
-        );
-        assert_eq!(
-            EffortArg::XHigh.into_choice(),
-            wot_protocol::EffortChoice::XHigh
-        );
-        assert_eq!(
-            EffortArg::Max.into_choice(),
-            wot_protocol::EffortChoice::Max
-        );
-    }
-
-    #[test]
-    fn cli_ladder_follows_model_metadata() {
-        use wot_core::llm::opencode::ModelInfo;
-        let detailed = vec![
-            ModelInfo {
-                id: "deepseek-v4.1-flash".into(),
-                display_name: None,
-                efforts: vec!["low".into(), "high".into(), "max".into()],
-                reasoning: true,
-                context: Some(1_000_000),
-            },
-            ModelInfo {
-                id: "toggle".into(),
-                display_name: None,
-                efforts: vec![],
-                reasoning: true,
-                context: None,
-            },
-        ];
-        assert_eq!(
-            cli_effort_ladder(&detailed, "deepseek-v4.1-flash"),
-            [
-                None,
-                Some(Effort::Low),
-                Some(Effort::High),
-                Some(Effort::Max)
-            ]
-        );
-        // Toggle-only reasoning: Auto only.
-        assert_eq!(cli_effort_ladder(&detailed, "toggle"), [None]);
-        // Absent metadata: generic ladder.
-        assert_eq!(
-            cli_effort_ladder(&detailed, "unknown"),
-            generic_effort_ladder()
-        );
-        assert!(generic_effort_ladder().contains(&Some(Effort::XHigh)));
-    }
-}
-
 #[derive(Args)]
 pub struct PassiveArgs {
     /// `on` or `off`; omit to show the current setting
@@ -1312,4 +1204,112 @@ pub async fn provider(args: ProviderArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_shape_checks() {
+        assert!(key_shape_error("").is_some());
+        assert!(key_shape_error("   ").is_some());
+        assert!(key_shape_error("abc").is_some());
+        assert!(key_shape_error("has space inside").is_some());
+        assert!(key_shape_error("  sk-abcdefghijkl  ").is_none());
+    }
+
+    #[test]
+    fn usage_lines_skip_missing_windows() {
+        use wot_core::llm::opencode::Window;
+        let u = UsageReport {
+            rolling: Some(Window {
+                status: "ok".into(),
+                percent: 20.0,
+                resets_at: None,
+            }),
+            weekly: None,
+            monthly: Some(Window {
+                status: "rate-limited".into(),
+                percent: 100.0,
+                resets_at: Some("soon".into()),
+            }),
+        };
+        let lines = usage_lines(&u);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("5-hour") && lines[0].contains("20% used"));
+        assert!(lines[1].contains("rate-limited") && lines[1].contains("resets soon"));
+    }
+
+    #[test]
+    fn effort_arg_covers_full_vocabulary() {
+        use clap::ValueEnum;
+        for (name, arg, effort) in [
+            ("none", EffortArg::None, Some(Effort::None)),
+            ("minimal", EffortArg::Minimal, Some(Effort::Minimal)),
+            ("low", EffortArg::Low, Some(Effort::Low)),
+            ("medium", EffortArg::Medium, Some(Effort::Medium)),
+            ("high", EffortArg::High, Some(Effort::High)),
+            ("xhigh", EffortArg::XHigh, Some(Effort::XHigh)),
+            ("max", EffortArg::Max, Some(Effort::Max)),
+            ("auto", EffortArg::Auto, None),
+        ] {
+            assert_eq!(EffortArg::from_str(name, false).unwrap(), arg, "{name}");
+            assert_eq!(arg.into_effort(), effort, "{name}");
+            // Non-auto names also parse through core `Effort::from_str`.
+            if name != "auto" {
+                assert_eq!(name.parse::<Effort>().unwrap().as_str(), name);
+            }
+        }
+        assert_eq!(
+            EffortArg::None.into_choice(),
+            wot_protocol::EffortChoice::None
+        );
+        assert_eq!(
+            EffortArg::XHigh.into_choice(),
+            wot_protocol::EffortChoice::XHigh
+        );
+        assert_eq!(
+            EffortArg::Max.into_choice(),
+            wot_protocol::EffortChoice::Max
+        );
+    }
+
+    #[test]
+    fn cli_ladder_follows_model_metadata() {
+        use wot_core::llm::opencode::ModelInfo;
+        let detailed = vec![
+            ModelInfo {
+                id: "deepseek-v4.1-flash".into(),
+                display_name: None,
+                efforts: vec!["low".into(), "high".into(), "max".into()],
+                reasoning: true,
+                context: Some(1_000_000),
+            },
+            ModelInfo {
+                id: "toggle".into(),
+                display_name: None,
+                efforts: vec![],
+                reasoning: true,
+                context: None,
+            },
+        ];
+        assert_eq!(
+            cli_effort_ladder(&detailed, "deepseek-v4.1-flash"),
+            [
+                None,
+                Some(Effort::Low),
+                Some(Effort::High),
+                Some(Effort::Max)
+            ]
+        );
+        // Toggle-only reasoning: Auto only.
+        assert_eq!(cli_effort_ladder(&detailed, "toggle"), [None]);
+        // Absent metadata: generic ladder.
+        assert_eq!(
+            cli_effort_ladder(&detailed, "unknown"),
+            generic_effort_ladder()
+        );
+        assert!(generic_effort_ladder().contains(&Some(Effort::XHigh)));
+    }
 }
