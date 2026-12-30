@@ -283,6 +283,12 @@ pub(crate) async fn follow(
                         })
                         .await?;
                 }
+                if let SessionEvent::PairingRequested { request } = &event
+                    && interactive
+                    && let Err(e) = crate::remote::show_code(Some(request.id.clone())).await
+                {
+                    outln!("{e}");
+                }
                 if let SessionEvent::SecretRequested { request } = &event {
                     // Typed hidden, sent to the daemon, never printed or logged.
                     let value = if interactive {

@@ -366,6 +366,29 @@ pub enum Op {
         #[serde(default)]
         options: TurnOptions,
     },
+    /// Remote access: whether it is on, where, and which phones are paired. Replies `Remote`.
+    GetRemote,
+    /// Turn remote access on or off. `None` keeps the saved address / port. Replies `Remote`.
+    SetRemote {
+        enabled: bool,
+        /// Public address phones connect to (`wss://...`), forwarded to `port` on this machine.
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        port: Option<u16>,
+    },
+    /// Prove that the public address reaches this computer. Replies `RemoteCheck`.
+    CheckRemote,
+    /// Make a one-time pairing link. Replies `Pairing`. Refused while remote access is off.
+    PairDevice {
+        /// The id of a wot's `pairing_requested`: get the link made for it, not a new one.
+        #[serde(default)]
+        request: Option<String>,
+    },
+    /// Unpair a phone and drop its connection. Replies `Remote`.
+    RevokeDevice {
+        id: String,
+    },
     /// Debug reset: delete every wot, session, job/run, memory, shared
     /// skill, background task log, per-wot MCP config and vault secret,
     /// then recreate the built-in `default` wot fresh. Login credentials

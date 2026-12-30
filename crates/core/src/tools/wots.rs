@@ -869,6 +869,7 @@ mod tests {
                 delegator: None,
                 background: None,
                 sessions: None,
+                remote: None,
                 wots: Some(WotsCtx {
                     provider: fake.clone(),
                     bot: "ada".into(),

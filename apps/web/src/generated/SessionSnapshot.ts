@@ -2,6 +2,7 @@
 import type { BotId } from "./BotId";
 import type { Message } from "./Message";
 import type { Notice } from "./Notice";
+import type { PairingRequest } from "./PairingRequest";
 import type { PendingApproval } from "./PendingApproval";
 import type { QueuedMessage } from "./QueuedMessage";
 import type { SecretRequest } from "./SecretRequest";
@@ -28,4 +29,8 @@ pending_secrets: Array<SecretRequest>,
 /**
  * Messages waiting for the running turn to end, oldest first.
  */
-queue: Array<QueuedMessage>, };
+queue: Array<QueuedMessage>, 
+/**
+ * A phone pairing the wot started that is still open.
+ */
+pending_pairing: PairingRequest | null, };

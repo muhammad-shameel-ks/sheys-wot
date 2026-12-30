@@ -12,6 +12,8 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export, export_to = "../../../apps/web/src/generated/")]
+// Snapshots are rare and short-lived, so boxing them would only cost an allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum ServerMessage {
     Hello {
         protocol_version: u32,
@@ -74,6 +76,24 @@ pub enum ServerMessage {
         message: String,
         #[serde(default)]
         models: Vec<ModelInfo>,
+    },
+    /// Reply to `Op::GetRemote`, `Op::SetRemote` and `Op::RevokeDevice`.
+    Remote {
+        req_id: ReqId,
+        remote: crate::RemoteInfo,
+    },
+    /// Reply to `Op::CheckRemote`: whether the tunnel works, and what to do if not.
+    RemoteCheck {
+        req_id: ReqId,
+        ok: bool,
+        message: String,
+    },
+    /// Reply to `Op::PairDevice`: a secret, single-use link to show as a QR code.
+    Pairing {
+        req_id: ReqId,
+        link: String,
+        #[ts(type = "number")]
+        expires_at_ms: i64,
     },
     /// Reply to `Op::GetGlobalPrompt` (the user-defined global system prompt; empty when unset).
     GlobalPrompt {
@@ -555,6 +575,17 @@ pub struct SessionSnapshot {
     /// Messages waiting for the running turn to end, oldest first.
     #[serde(default)]
     pub queue: Vec<QueuedMessage>,
+    /// A phone pairing the wot started that is still open.
+    #[serde(default)]
+    pub pending_pairing: Option<PairingRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct PairingRequest {
+    pub id: String,
+    #[ts(type = "number")]
+    pub expires_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -569,7 +600,7 @@ pub struct QueuedMessage {
 #[ts(export, export_to = "../../../apps/web/src/generated/")]
 pub struct Notice {
     pub at_message: u32,
-    /// `compacted` | `skill_learned`.
+    /// `compacted` | `skill_learned` | `pairing`.
     pub kind: String,
     pub title: String,
     pub detail: String,
@@ -824,6 +855,19 @@ pub enum SessionEvent {
     SecretResolved {
         id: String,
         stored: bool,
+    },
+    /// The wot asked the user to pair a phone: show a QR code of the link from
+    /// `Op::PairDevice { request: id }` (never in the log). Nothing waits for it.
+    PairingRequested {
+        request: PairingRequest,
+    },
+    /// That request is over: `paired`, `expired` or `cancelled`.
+    PairingResolved {
+        id: String,
+        outcome: String,
+        /// The phone's own name for itself, when it paired.
+        #[serde(default)]
+        phone: Option<String>,
     },
     /// The guardian reviewed a call (an autonomous-secret use, an unattended
     /// risky call, or an `Other` call in attended auto mode). Kept for audit

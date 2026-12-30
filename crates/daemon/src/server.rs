@@ -21,7 +21,7 @@ use wot_protocol::{
 
 use crate::daemon::{Daemon, Reply};
 
-const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const OUTBOX: usize = 256;
 
 pub async fn serve(mut listener: crate::socket::Listener, daemon: Arc<Daemon>) {
@@ -60,7 +60,8 @@ where
             LinesCodecError::Io(_) => FrameError::Closed,
         })
     });
-    run_connection_with(daemon, token, frames, move |mut out_rx| async move {
+    let access = token.map_or(Access::Local, Access::Token);
+    run_connection_with(daemon, access, frames, move |mut out_rx| async move {
         while let Some(msg) = out_rx.recv().await {
             let Ok(mut line) = serde_json::to_string(&msg) else {
                 continue;
@@ -82,17 +83,98 @@ where
     W: FnOnce(mpsc::Receiver<ServerMessage>) -> F,
     F: Future<Output = ()> + Send + 'static,
 {
-    run_connection_with(daemon, None, frames, writer).await;
+    run_connection_with(daemon, Access::Local, frames, writer).await;
 }
 
-/// [`run_connection`] for a transport that must prove who it is: `token`, when set, has to be
-/// in the client's `Hello`.
-pub async fn run_connection_with<S, W, F>(
-    daemon: Arc<Daemon>,
-    token: Option<Arc<str>>,
-    frames: S,
-    writer: W,
-) where
+/// Who is on the other end of a connection, and so what it may do.
+pub enum Access {
+    /// A local client, let in by the operating system (socket mode, loopback page).
+    Local,
+    /// A local client that must show this token in its `Hello` (Windows).
+    Token(Arc<str>),
+    /// A paired phone, already authenticated by its key: see [`allowed_remotely`].
+    Phone,
+}
+
+/// Whether a paired phone may send `op`. Things that could lock the owner out, destroy data for
+/// good or run code with no approval card stay on the computer. No wildcard on purpose: a new op
+/// does not compile until someone decides. This is not a sandbox: a phone can chat with wots and
+/// answer their approval cards, which is as powerful as the commands it approves.
+fn allowed_remotely(op: &Op) -> bool {
+    match op {
+        Op::Hello { .. }
+        | Op::ListBots
+        | Op::ListModels
+        | Op::ListProviders { .. }
+        | Op::GetGoUsage
+        | Op::CreateBot { .. }
+        | Op::UpdateBot { .. }
+        | Op::SetBotAppearance { .. }
+        | Op::SetBotName { .. }
+        | Op::GetGlobalPrompt
+        | Op::SetGlobalPrompt { .. }
+        | Op::ListSessions
+        | Op::SetDefaultBot { .. }
+        | Op::StartChat { .. }
+        | Op::DeleteChat { .. }
+        | Op::ListMemory { .. }
+        | Op::ForgetMemory { .. }
+        | Op::SetMemoryBlock { .. }
+        | Op::ListSkills { .. }
+        | Op::RevertSkillChange { .. }
+        | Op::MoveSkill { .. }
+        | Op::MoveMemory { .. }
+        | Op::PinSkill { .. }
+        | Op::TidySkills { .. }
+        | Op::DeleteSkill { .. }
+        | Op::Compact { .. }
+        | Op::Dream { .. }
+        | Op::CreateSession { .. }
+        | Op::Subscribe { .. }
+        | Op::Unsubscribe { .. }
+        | Op::SendMessage { .. }
+        | Op::SendQueuedNow { .. }
+        | Op::RemoveQueued { .. }
+        | Op::ListSecrets { .. }
+        | Op::ListMcp { .. }
+        | Op::ListJobs { .. }
+        | Op::SetJob { .. }
+        | Op::DeleteJob { .. }
+        | Op::RunJob { .. }
+        | Op::ListRuns { .. }
+        | Op::CancelRun { .. }
+        | Op::Approve { .. }
+        | Op::Cancel { .. }
+        | Op::Resume { .. }
+        | Op::Undo { .. }
+        | Op::EditMessage { .. } => true,
+        // Declining is fine; handing over a value is not.
+        Op::SubmitSecret { value, .. } => value.is_none(),
+        // A script runs unattended as the user, with no card.
+        Op::CreateJob { kind, .. } => kind == "agent",
+        Op::CheckApiKey { .. }
+        | Op::DeleteBot { .. }
+        | Op::SetSecret { .. }
+        | Op::DeleteSecret { .. }
+        | Op::SetMcp { .. }
+        | Op::RemoveMcp { .. }
+        | Op::SetMcpEnabled { .. }
+        | Op::McpAuth { .. }
+        | Op::McpAuthCallback { .. }
+        | Op::McpSignOut { .. }
+        | Op::RefreshMcp { .. }
+        | Op::GetRemote
+        | Op::SetRemote { .. }
+        | Op::CheckRemote
+        | Op::PairDevice { .. }
+        | Op::RevokeDevice { .. }
+        | Op::WipeAllData => false,
+    }
+}
+
+/// [`run_connection`] for a peer that is not simply trusted because it is local.
+pub async fn run_connection_with<S, W, F>(daemon: Arc<Daemon>, access: Access, frames: S, writer: W)
+where
     S: Stream<Item = Result<String, FrameError>> + Unpin,
     W: FnOnce(mpsc::Receiver<ServerMessage>) -> F,
     F: Future<Output = ()> + Send + 'static,
@@ -105,7 +187,7 @@ pub async fn run_connection_with<S, W, F>(
         out,
         subs: HashMap::new(),
         greeted: false,
-        token,
+        access,
     };
     conn.run(frames).await;
 
@@ -122,8 +204,7 @@ struct Conn {
     out: mpsc::Sender<ServerMessage>,
     subs: HashMap<SessionId, JoinHandle<()>>,
     greeted: bool,
-    /// Required in `Hello` (transports without OS-level access control).
-    token: Option<Arc<str>>,
+    access: Access,
 }
 
 impl Conn {
@@ -197,9 +278,8 @@ impl Conn {
         if !self.greeted {
             return match op {
                 Op::Hello { ref token, .. }
-                    if self.token.as_deref().is_some_and(|want| {
-                        token.as_deref().map(str::as_bytes) != Some(want.as_bytes())
-                    }) =>
+                    if matches!(&self.access, Access::Token(want)
+                        if token.as_deref().map(str::as_bytes) != Some(want.as_bytes())) =>
                 {
                     self.error(
                         Some(req_id),
@@ -234,8 +314,47 @@ impl Conn {
             };
         }
 
+        if matches!(self.access, Access::Phone) && !allowed_remotely(&op) {
+            return self
+                .error(
+                    Some(req_id),
+                    ErrorCode::Unauthorized,
+                    "a paired phone cannot do this; do it on the computer",
+                )
+                .await;
+        }
+
         match op {
             Op::Hello { .. } => self.send(ServerMessage::Ack { req_id }).await,
+            op @ (Op::GetRemote | Op::SetRemote { .. } | Op::RevokeDevice { .. }) => {
+                match crate::remote::handle(&self.daemon, op).await {
+                    Ok(remote) => self.send(ServerMessage::Remote { req_id, remote }).await,
+                    Err(e) => self.error(Some(req_id), e.code, e.message).await,
+                }
+            }
+            Op::CheckRemote => {
+                let (ok, message) = match self.daemon.remote.check().await {
+                    Ok(m) => (true, m),
+                    Err(m) => (false, m),
+                };
+                self.send(ServerMessage::RemoteCheck {
+                    req_id,
+                    ok,
+                    message,
+                })
+                .await
+            }
+            Op::PairDevice { request } => match self.daemon.remote.link(request.as_deref()) {
+                Ok((link, expires_at_ms)) => {
+                    self.send(ServerMessage::Pairing {
+                        req_id,
+                        link,
+                        expires_at_ms,
+                    })
+                    .await
+                }
+                Err(e) => self.error(Some(req_id), e.code, e.message).await,
+            },
             Op::Subscribe { session, since_seq } => {
                 self.subscribe(req_id, session, since_seq).await
             }

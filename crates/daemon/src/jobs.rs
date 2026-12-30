@@ -667,6 +667,7 @@ impl Daemon {
                 delegator: None,
                 background: None,
                 wots: None,
+                remote: None,
                 sessions: None,
             };
             let result = tokio::select! {

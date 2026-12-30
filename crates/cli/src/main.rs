@@ -8,6 +8,7 @@ mod job;
 mod mcp;
 mod memory;
 mod prompt;
+mod remote;
 mod run;
 mod secret;
 mod sessions;
@@ -70,6 +71,12 @@ enum Cmd {
     Skills(skills::SkillsArgs),
     /// Open the web UI (starts the daemon if needed)
     Web(web::WebArgs),
+    /// Reach your wots from a phone through your own tunnel, end-to-end encrypted (on, off)
+    Remote(remote::RemoteArgs),
+    /// Show a one-time QR code that pairs a phone (after `wot remote on`)
+    Pair,
+    /// Paired phones (list, revoke)
+    Devices(remote::DevicesArgs),
     /// Start a quick chat with the default wot (or --bot): a new session, a scratch directory
     Chat(chat::ChatArgs),
     /// List wots, or delete one (list, rm)
@@ -115,6 +122,9 @@ async fn main() -> ExitCode {
         Cmd::Memory(a) => memory::memory(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Skills(a) => skills::skills(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Web(a) => web::web(a).await.map(|_| ExitCode::SUCCESS),
+        Cmd::Remote(a) => remote::remote(a).await.map(|_| ExitCode::SUCCESS),
+        Cmd::Pair => remote::pair().await.map(|_| ExitCode::SUCCESS),
+        Cmd::Devices(a) => remote::devices(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::Chat(a) => chat::chat(a).await,
         Cmd::Wots(a) => wots::wots(a).await.map(|_| ExitCode::SUCCESS),
         Cmd::DefaultBot(a) => chat::default_bot(a).map(|_| ExitCode::SUCCESS),

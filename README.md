@@ -179,8 +179,9 @@ built-in demo scenes (`--snap out.png --scene <name>`, debug build). The data is
   Anthropic or OpenAI API client yet, only driving the `claude`/`opencode`/`omp` CLIs.
 - **Keyword-only recall.** The embedding fusion code exists, but no embedding provider is wired
   up.
-- **No remote or mobile access.** Loopback only: no auth tokens, device pairing or push
-  notifications, and no mobile app. Approval cards can't wake your phone.
+- **No mobile app yet.** The daemon side is ready (encrypted remote access through your own tunnel,
+  QR pairing, revocable phones), but there is no app or push notifications. Approval cards can't
+  wake your phone.
 - **Unsigned macOS binaries.** You'll need `xattr -d com.apple.quarantine`.
 - **Pre-1.0 and churny.** Minor versions may break the protocol, settings or on-disk data. The
   desktop app sits on a pre-release GUI framework pinned by git rev.
@@ -228,8 +229,7 @@ The project started from a private blueprint (a 5-stage roadmap). Here's the hon
 | **5. Native desktop + power features** | GPU desktop app, ACP for Zed/JetBrains, stream rules (TTSR), repo map, browser takeover | ✅ desktop app (Rune, with full web-UI parity) · ❌ the rest |
 | **Extras, not in the original plan** | | ✅ sub-agents + steering, cron jobs, background tasks, MCP + OAuth, guardian, compaction tiers, message queue, wot faces, onboarding |
 
-Also open: daily per-wot spend caps, Git-tracked notes and skills, auth tokens and pairing for
-remote access, and auto-spawning the daemon from the desktop app.
+Also open: daily per-wot spend caps, Git-tracked notes and skills, and auto-spawning the daemon from the desktop app.
 
 ## Install
 

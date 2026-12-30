@@ -2034,11 +2034,12 @@ pub(crate) enum RailDest {
     Mcp,
     Jobs,
     Secrets,
+    Phones,
     Updates,
 }
 
 impl RailDest {
-    const ALL: [RailDest; 13] = [
+    const ALL: [RailDest; 14] = [
         RailDest::General,
         RailDest::Wots,
         RailDest::Basics,
@@ -2051,6 +2052,7 @@ impl RailDest {
         RailDest::Mcp,
         RailDest::Jobs,
         RailDest::Secrets,
+        RailDest::Phones,
         RailDest::Updates,
     ];
 
@@ -2068,6 +2070,7 @@ impl RailDest {
             RailDest::Mcp => "MCP Servers",
             RailDest::Jobs => "Jobs & Runs",
             RailDest::Secrets => "Secrets",
+            RailDest::Phones => "Phones",
             RailDest::Updates => "Updates",
         }
     }
@@ -2087,6 +2090,7 @@ impl RailDest {
                 | RailDest::Mcp
                 | RailDest::Jobs
                 | RailDest::Secrets
+                | RailDest::Phones
                 | RailDest::Updates
         )
     }
@@ -2096,7 +2100,7 @@ impl RailDest {
     }
 }
 
-const RAIL_LABELS: [&str; 13] = [
+const RAIL_LABELS: [&str; 14] = [
     "General",
     "Wots",
     "Basics",
@@ -2109,6 +2113,7 @@ const RAIL_LABELS: [&str; 13] = [
     "MCP Servers",
     "Jobs & Runs",
     "Secrets",
+    "Phones",
     "Updates",
 ];
 
@@ -3009,7 +3014,7 @@ fn rail_link(key: &str, icon: NavIcon, label: &'static str, dest: RailDest, sele
 }
 
 /// Page destinations listed under the Settings rail's "Pages" caption.
-pub(crate) const RAIL_PAGE_LINKS: [(&str, NavIcon, &str, RailDest); 6] = [
+pub(crate) const RAIL_PAGE_LINKS: [(&str, NavIcon, &str, RailDest); 7] = [
     (
         "settings-rail-memory",
         NavIcon::Memory,
@@ -3039,6 +3044,12 @@ pub(crate) const RAIL_PAGE_LINKS: [(&str, NavIcon, &str, RailDest); 6] = [
         NavIcon::Secrets,
         "Secrets",
         RailDest::Secrets,
+    ),
+    (
+        "settings-rail-phones",
+        NavIcon::Phones,
+        "Phones",
+        RailDest::Phones,
     ),
     (
         "settings-rail-updates",
@@ -4170,6 +4181,7 @@ fn page_view(s: &State, dest: RailDest, pane_w: f32) -> El {
         RailDest::Mcp => mcp_page::view(s),
         RailDest::Jobs => jobs_page::view(s, pane_w),
         RailDest::Secrets => secrets_page::view(s),
+        RailDest::Phones => phones_page::view(s),
         RailDest::Updates => updates_page::view(s),
         _ => el().key("settings-page-empty"),
     }

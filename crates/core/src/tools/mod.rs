@@ -11,6 +11,7 @@ pub mod internals;
 pub mod job;
 pub mod memory;
 pub mod react;
+pub mod remote;
 pub mod safe_bash;
 pub mod secret;
 pub mod sessions;
@@ -44,6 +45,8 @@ pub struct ToolCtx {
     pub background: Option<background::BgCtx>,
     /// Present when live wot/session state is available (adds the `wots` tool).
     pub wots: Option<wots::WotsCtx>,
+    /// Present when the wot may set up phone access.
+    pub remote: Option<remote::RemoteCtx>,
     /// Present when the wot may recall its own past sessions.
     pub sessions: Option<sessions::SessionsCtx>,
 }

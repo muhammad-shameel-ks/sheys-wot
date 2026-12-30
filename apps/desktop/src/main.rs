@@ -42,9 +42,12 @@ mod icons;
 mod ipc;
 mod jobs_page;
 mod library;
+mod links;
 mod markdown;
 mod mcp_page;
 mod onboarding;
+mod phones_page;
+mod qr;
 mod secrets_page;
 mod settings_page;
 mod tool_detail;
@@ -604,6 +607,8 @@ struct Session {
     visible_from: usize,
     approvals: Vec<Approval>,
     secrets: Vec<SecretReq>,
+    /// A phone pairing the wot started: its id and when it expires (epoch ms).
+    pairing: Option<(String, i64)>,
     queue: Vec<QueuedMsg>,
     paused_reason: Option<String>,
     streaming_turn: Option<String>,
@@ -1083,6 +1088,8 @@ struct State {
     mcp: mcp_page::McpState,
     jobs: jobs_page::JobsState,
     secrets_admin: secrets_page::SecretsState,
+    phones: phones_page::PhonesState,
+    links: links::LinksState,
     wot_admin: wot_admin::WotAdminState,
     face_editor: face_editor::FaceEditorState,
     onboarding: onboarding::OnboardState,
@@ -4031,6 +4038,8 @@ fn demo_state() -> State {
         mcp: mcp_page::McpState::default(),
         jobs: jobs_page::JobsState::default(),
         secrets_admin: secrets_page::SecretsState::default(),
+        phones: phones_page::PhonesState::default(),
+        links: links::LinksState::default(),
         wot_admin: wot_admin::WotAdminState::default(),
         face_editor: face_editor::FaceEditorState::default(),
         onboarding: onboarding::OnboardState::default(),
@@ -4833,6 +4842,7 @@ fn apply_snapshot_inner(
                 .collect()
         })
         .unwrap_or_default();
+    ses.pairing = phones_page::request_of(get(snap, "pending_pairing"));
     for sec in &ses.secrets {
         if !s.secret_drafts.iter().any(|(k, _)| k == &sec.id) {
             s.secret_drafts.push((sec.id.clone(), TextEdit::new("")));
@@ -5181,6 +5191,21 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             if ses.status == "awaiting_approval" {
                 ses.status = "running".into();
             }
+            changed = true;
+        }
+        "pairing_requested" => {
+            ses.pairing = phones_page::request_of(get(ev, "request"));
+            changed = true;
+        }
+        "pairing_resolved" => {
+            let id = get_str(ev, "id");
+            ses.pairing.take_if(|(open, _)| *open == id);
+            ses.items.push(Item::Notice {
+                key: format!("notice/pairing-{id}"),
+                kind: "pairing".into(),
+                title: phones_page::outcome(&get_str(ev, "outcome"), &get_str(ev, "phone")),
+                detail: String::new(),
+            });
             changed = true;
         }
         "guardian_review" => {
@@ -5538,6 +5563,7 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.mcp = mcp_page::McpState::default();
     s.jobs = jobs_page::JobsState::default();
     s.secrets_admin = secrets_page::SecretsState::default();
+    s.phones = phones_page::PhonesState::default();
     s.wot_admin = wot_admin::WotAdminState::default();
     s.face_editor = face_editor::FaceEditorState::default();
     s.sub_strip_fetch_session = None;
@@ -5775,7 +5801,10 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // the user is looking (the Settings footer, not just chat).
             let req = get_str(msg, "req_id");
             if let Some((kind, _)) = s.pending.remove(&req) {
-                if kind == "check_api_key" {
+                if kind.starts_with("phones_") {
+                    let why = std::mem::take(&mut s.error_note);
+                    phones_page::failed(s, &kind, why);
+                } else if kind == "check_api_key" {
                     let code = get_str(msg, "code");
                     let why = s.error_note.clone();
                     onboarding::handle_api_key_error(s, &code, &why);
@@ -5809,6 +5838,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
         "jobs" => jobs_page::handle_jobs(s, msg),
         "runs" => jobs_page::handle_runs(s, msg),
         "secrets" => secrets_page::handle_secrets(s, msg),
+        "remote" | "remote_check" | "pairing" => phones_page::handle(s, msg),
         "global_prompt" => {
             let a = wot_admin::handle_global(s, msg);
             let b = onboarding::handle_global(s, msg);
@@ -5933,6 +5963,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         list_all(s);
         s.last_list_t = t;
     }
+    if phones_page::tick(s, t) {
+        changed = true;
+    }
     // Jobs freshness (~10s): there is no jobs/runs broadcast, so while the
     // docked rail is open or the Jobs settings section is visible, re-list
     // jobs/runs periodically — a run finishing behind the chat clears its
@@ -5985,6 +6018,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             !(x.items.is_empty()
                 && x.approvals.is_empty()
                 && x.secrets.is_empty()
+                && x.pairing.is_none()
                 && x.status != "running"
                 && x.status != "paused")
         });
@@ -6095,6 +6129,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                     settings_page::RailDest::Mcp => mcp_page::on_open(s),
                     settings_page::RailDest::Jobs => jobs_page::on_open(s),
                     settings_page::RailDest::Secrets => secrets_page::on_open(s),
+                    settings_page::RailDest::Phones => phones_page::on_open(s),
                     settings_page::RailDest::Updates => updates_page::on_open(s),
                     _ => {}
                 }
@@ -8131,6 +8166,25 @@ fn wrap_text(
             if core.is_empty() {
                 continue;
             }
+            // Chat bodies: a web address opens, and offers a QR code, like in replies.
+            if bots.is_some()
+                && let Some((before, url, after)) = markdown::split_url(core)
+            {
+                let plain = |t: String| text(t).font(style).color(color).shrink();
+                if !before.is_empty() {
+                    row = row.child(plain(before.to_string()));
+                }
+                let link: std::sync::Arc<str> = url.into();
+                for (i, piece) in markdown::chunk_span_text(url).into_iter().enumerate() {
+                    let at = format!("{key}-link-{pi}-{wi}-{i}");
+                    row = row.child(markdown::link_piece(at, &link, piece, style, color));
+                }
+                let after = format!("{after}{}", if trailing_space { " " } else { "" });
+                if !after.is_empty() {
+                    row = row.child(plain(after));
+                }
+                continue;
+            }
             if core.chars().count() <= 28 {
                 if let Some(bots) = bots {
                     if let Some((mention, suffix)) = split_mention_word(core) {
@@ -8221,6 +8275,7 @@ enum NavIcon {
     Mcp,
     Jobs,
     Secrets,
+    Phones,
     Updates,
     Persona,
     Face,
@@ -8240,6 +8295,7 @@ impl NavIcon {
             Self::Mcp => icons::Icon::Plug,
             Self::Jobs => icons::Icon::Clock,
             Self::Secrets => icons::Icon::KeyRound,
+            Self::Phones => icons::Icon::Smartphone,
             Self::Updates => icons::Icon::ArrowUp,
             Self::Persona => icons::Icon::UserRound,
             Self::Face => icons::Icon::CircleFilled,
@@ -12429,7 +12485,11 @@ fn composer_preview_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 /// the page; used to hide the update popup and to keep root Escape
 /// fallbacks from stealing the modal's own dismissal.
 fn any_form_modal_open(s: &State) -> bool {
-    s.mcp.show_form || s.mcp.editing.is_some() || s.jobs.show_create || s.secrets_admin.show_form
+    s.mcp.show_form
+        || s.mcp.editing.is_some()
+        || s.jobs.show_create
+        || s.secrets_admin.show_form
+        || s.links.qr.is_some()
 }
 
 /// Settings, a form modal, wot-admin/face editor or onboarding is open.
@@ -15181,6 +15241,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
             let _ = i;
         }
+        if let Some((id, _)) = &x.pairing {
+            stream_inner = stream_inner.child(phones_page::pairing_card(s, id));
+        }
         if x.status == "running" {
             let running_tool = running_tool_label(x);
             let verb: String = if ses.map(|y| y.streaming_turn.is_some()).unwrap_or(false) {
@@ -15263,6 +15326,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         x.items.is_empty()
             && x.approvals.is_empty()
             && x.secrets.is_empty()
+            && x.pairing.is_none()
             && x.status != "running"
             && x.status != "paused"
     });
@@ -15887,7 +15951,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // MCP add/edit, Jobs create, Secrets add, Wot-admin and Face editor form
     // modals ride above Settings (they are opened from inside it). Only the
     // topmost modal in this priority chain is mounted/interactive.
-    let modal = if s.face_editor.open {
+    let modal = if let Some(url) = &s.links.qr {
+        Some(("modal-overlay", links::qr_modal(url)))
+    } else if s.face_editor.open {
         Some(("modal-overlay", face_editor::modal_view(s)))
     } else if s.wot_admin.open {
         Some(("modal-overlay", wot_admin::modal_view(s)))
@@ -15902,6 +15968,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     if let Some((key, card)) = modal {
         root = root.child(overlay(key, card));
+    } else if let Some(tip) = links::tip_view(s) {
+        root = root.child(tip);
     }
     root
 }
@@ -16428,6 +16496,27 @@ fn main() {
             }),
             ("secrets", |s: &mut State| {
                 open_settings_scene(s, settings_page::RailDest::Secrets);
+            }),
+            ("phones", |s: &mut State| {
+                open_settings_scene(s, settings_page::RailDest::Phones);
+            }),
+            ("phones-pair", |s: &mut State| {
+                open_settings_scene(s, settings_page::RailDest::Phones);
+                phones_page::demo_link(s);
+            }),
+            ("chat-qr", phones_page::chat_scene),
+            ("link-tip", |s: &mut State| {
+                phones_page::chat_scene(s);
+                if let Some(ses) = s.session_mut("demo-launch") {
+                    ses.pairing = None;
+                    ses.approvals.clear();
+                }
+                let url = "https://wot.example.com/guide".into();
+                links::hover(s, &url, "msg/phones-mention-0-link-4-0", true);
+            }),
+            ("link-qr", |s: &mut State| {
+                phones_page::chat_scene(s);
+                s.links.qr = Some("https://wot.example.com/guide".into());
             }),
             ("updates", updates_page::demo_scene),
             ("updates-popup", updates_page::demo_popup_scene),
@@ -21619,6 +21708,7 @@ mod tests {
                 settings_page::RailDest::Mcp => "mcp-page",
                 settings_page::RailDest::Jobs => "jobs-page",
                 settings_page::RailDest::Secrets => "secrets-page",
+                settings_page::RailDest::Phones => "phones-page",
                 settings_page::RailDest::Updates => "updates-page",
                 _ => unreachable!(),
             };

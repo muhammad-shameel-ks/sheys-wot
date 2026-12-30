@@ -94,6 +94,7 @@ pub fn fold_numbered_timed<'a>(
         notices: Vec::new(),
         queue: Vec::new(),
         pending_secrets: Vec::new(),
+        pending_pairing: None,
     };
 
     let mut active: Vec<(u64, i64, &'a SessionEvent)> = Vec::new();
@@ -216,6 +217,21 @@ pub fn fold_numbered_timed<'a>(
             }),
             SessionEvent::SecretRequested { request } => snap.pending_secrets.push(request.clone()),
             SessionEvent::SecretResolved { id, .. } => snap.pending_secrets.retain(|r| &r.id != id),
+            SessionEvent::PairingRequested { request } => {
+                snap.pending_pairing = Some(request.clone());
+            }
+            SessionEvent::PairingResolved { id, outcome, phone } => {
+                snap.pending_pairing.take_if(|p| &p.id == id);
+                snap.notices.push(Notice {
+                    at_message: snap.messages.len() as u32,
+                    kind: "pairing".into(),
+                    title: match phone {
+                        Some(phone) => format!("Paired with {phone}"),
+                        None => format!("Phone pairing {outcome}"),
+                    },
+                    detail: String::new(),
+                });
+            }
             SessionEvent::ApprovalRequested { approval } => {
                 snap.pending_approvals
                     .push(PendingApproval { ..approval.clone() });

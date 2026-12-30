@@ -543,6 +543,7 @@ mod tests {
             delegator: None,
             background: None,
             wots: None,
+            remote: None,
             sessions: None,
             memory: None,
         };
@@ -572,6 +573,7 @@ mod tests {
             delegator: None,
             background: None,
             wots: None,
+            remote: None,
             sessions: None,
             memory: None,
         };
@@ -601,6 +603,7 @@ mod tests {
             delegator: None,
             background: None,
             wots: None,
+            remote: None,
             sessions: None,
             memory: None,
         };
@@ -627,6 +630,7 @@ mod tests {
             delegator: None,
             background: None,
             wots: None,
+            remote: None,
             sessions: None,
             memory: None,
         };

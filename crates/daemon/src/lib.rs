@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod jobs;
 pub mod mcp;
 pub mod recover;
+pub mod remote;
 pub mod server;
 pub mod socket;
 pub mod tasks;

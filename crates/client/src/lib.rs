@@ -213,6 +213,9 @@ fn reply_req_id(msg: &ServerMessage) -> Option<&ReqId> {
         | ServerMessage::Providers { req_id, .. }
         | ServerMessage::GoUsage { req_id, .. }
         | ServerMessage::ApiKeyCheck { req_id, .. }
+        | ServerMessage::Remote { req_id, .. }
+        | ServerMessage::RemoteCheck { req_id, .. }
+        | ServerMessage::Pairing { req_id, .. }
         | ServerMessage::Runs { req_id, .. } => Some(req_id),
     }
 }

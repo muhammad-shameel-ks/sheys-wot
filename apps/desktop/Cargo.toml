@@ -26,6 +26,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "5def4f51c184f010bc150
     "virtual-list",
     "x11",
 ] }
+qrcodegen = "1.8.0"
 serde_json = "1"
 
 [profile.dev]
