@@ -578,6 +578,26 @@ pub struct SessionSnapshot {
     /// A phone pairing the wot started that is still open.
     #[serde(default)]
     pub pending_pairing: Option<PairingRequest>,
+    /// The wot's current todo list. A finished list is dropped by the user's next message.
+    #[serde(default)]
+    pub todos: Vec<TodoItem>,
+}
+
+/// One line of the wot's todo list (the `todo` tool).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct TodoItem {
+    pub text: String,
+    pub status: TodoStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Done,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -912,6 +932,11 @@ pub enum SessionEvent {
     MessageReacted {
         turn: TurnId,
         emoji: String,
+    },
+    /// The wot replaced its todo list (empty = cleared). Informational: the prompt rebuild
+    /// ignores it, since the `todo` call itself is in the history.
+    TodosUpdated {
+        todos: Vec<TodoItem>,
     },
     /// Old tool outputs were replaced by short stubs to free context (no model call). Prompt
     /// rebuilds apply the same stubs, so the history stays byte-identical afterwards.

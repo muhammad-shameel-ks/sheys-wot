@@ -10,6 +10,7 @@ import type { SessionId } from "./SessionId";
 import type { SessionStatus } from "./SessionStatus";
 import type { SessionUsage } from "./SessionUsage";
 import type { Spend } from "./Spend";
+import type { TodoItem } from "./TodoItem";
 
 export type SessionSnapshot = { id: SessionId, bot: BotId, status: SessionStatus, messages: Array<Message>, pending_approvals: Array<PendingApproval>, spend: Spend, 
 /**
@@ -33,4 +34,8 @@ queue: Array<QueuedMessage>,
 /**
  * A phone pairing the wot started that is still open.
  */
-pending_pairing: PairingRequest | null, };
+pending_pairing: PairingRequest | null, 
+/**
+ * The wot's current todo list. A finished list is dropped by the user's next message.
+ */
+todos: Array<TodoItem>, };

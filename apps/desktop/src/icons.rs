@@ -16,6 +16,7 @@ pub(crate) enum Icon {
     ChevronDown,
     ChevronLeft,
     ChevronRight,
+    Circle,
     CircleFilled,
     Clock,
     Copy,
@@ -24,6 +25,8 @@ pub(crate) enum Icon {
     Grid2x2,
     KeyRound,
     Layers,
+    LoaderCircle,
+    Maximize2,
     Monitor,
     Pencil,
     Plug,
@@ -57,6 +60,7 @@ impl Icon {
             Self::ChevronDown => &CHEVRON_DOWN,
             Self::ChevronLeft => &CHEVRON_LEFT,
             Self::ChevronRight => &CHEVRON_RIGHT,
+            Self::Circle => &CIRCLE,
             Self::CircleFilled => &CIRCLE_FILLED,
             Self::Clock => &CLOCK,
             Self::Copy => &COPY,
@@ -65,6 +69,8 @@ impl Icon {
             Self::Grid2x2 => &GRID_2X2,
             Self::KeyRound => &KEY_ROUND,
             Self::Layers => &LAYERS,
+            Self::LoaderCircle => &LOADER_CIRCLE,
+            Self::Maximize2 => &MAXIMIZE_2,
             Self::Monitor => &MONITOR,
             Self::Plug => &PLUG,
             Self::Plus => &PLUS,
@@ -161,6 +167,27 @@ static CHEVRON_RIGHT: rune::Icon = rune::Icon {
     name: "lucide-chevron-right",
     view: 24.0,
     body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m9 18 6-6-6-6" />"##,
+};
+
+static CIRCLE: rune::Icon = rune::Icon {
+    name: "lucide-circle-outline",
+    view: 24.0,
+    body: r##"<circle fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" cx="12" cy="12" r="10" />"##,
+};
+
+static LOADER_CIRCLE: rune::Icon = rune::Icon {
+    name: "lucide-loader-circle",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 1 1-6.219-8.56" />"##,
+};
+
+static MAXIMIZE_2: rune::Icon = rune::Icon {
+    name: "lucide-maximize-2",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 3h6v6" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m21 3-7 7" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m3 21 7-7" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 21H3v-6" />"##,
 };
 
 static CIRCLE_FILLED: rune::Icon = rune::Icon {

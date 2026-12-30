@@ -278,7 +278,8 @@ impl Daemon {
              - Never print or store credentials. For secrets the owner allowed, use \
              `{{{{secret:NAME}}}}` with `http`, or `secrets` with `bash` (see `secret` list).\n\
              - Finish with a short report: what you did, what you found, anything the owner should \
-             know. The last line must be `STATUS: success` or `STATUS: failed - <reason>`."
+             know. Only this last message is delivered, nothing you wrote before it, so put every \
+             result in it. The last line must be `STATUS: success` or `STATUS: failed - <reason>`."
         );
         self.compose_prompt(
             bot,
@@ -451,12 +452,12 @@ impl Daemon {
         // Only the Failed/Paused arms ever read the log, and each needs
         // just its newest matching event — load those rows lazily
         // instead of parsing the whole log on every outcome (the
-        // Completed arm reads only the last assistant text).
+        // Completed arm reads only the final message).
         let store = self.journal.store();
         match result {
             Ok(TurnOutcome::Completed) => {
                 let text = store
-                    .last_assistant_text(session)
+                    .final_assistant_message(session)
                     .ok()
                     .flatten()
                     .unwrap_or_default();
@@ -965,6 +966,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("a.txt"), "hello\n").unwrap();
         let step1 = Ok(vec![
+            LlmEvent::TextDelta("Reading the file first.".into()),
             LlmEvent::ToolCallDelta {
                 index: 0,
                 id: Some("c1".into()),
@@ -1084,7 +1086,10 @@ mod tests {
             .expect("run finishes")
             .expect("run present");
         assert_eq!(done.status, RunStatus::Succeeded);
-        assert!(done.report.contains("steered report"), "{}", done.report);
+        assert_eq!(
+            done.report, "steered report\nSTATUS: success",
+            "the final message only, not the notes before it"
+        );
 
         // The sub-agent's second provider request carries the steer
         // exactly once; the first predates it.

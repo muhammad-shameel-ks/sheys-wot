@@ -23,6 +23,9 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 - `wot provider enable|disable <agent>` and `wot provider <agent> --path <file>`: turn an installed
   agent CLI on or off without changing the default, or point at one in an unusual place.
 - Model effort is now passed on to OpenCode and Oh My Pi, and Oh My Pi reports token usage.
+- Wots keep a todo list for longer work (new `todo` tool), shown live in the desktop app above the message box.
+- Desktop: click a sub-agent to watch it work in a floating window, with its steps, a stop button and a link to
+  the full transcript.
 - Wots can have a free-form display name (spaces, unicode, emoji); the id used for @mentions is unchanged.
 
 ### Changed
@@ -30,6 +33,13 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 - Settings > General: Providers is now one list (API and every agent) with a clear default, a "Make default" button
   and an on/off switch per agent. Every enabled agent's models show in the model picker, not only the
   default's. Rescan really re-checks what is installed.
+- Desktop: sub-agents now share one collapsible panel with the todo list, attached to the message box. Finished and
+  failed ones stay listed until your next message, or until you close them: todos, finished agents and the whole
+  panel each have a close button.
+- Sub-agents and agent jobs report only their final message, no longer everything they wrote while working.
+- Desktop: a sub-agent's or background task's report is a slim divider in the chat with a View button, instead of a
+  long message that looked like yours.
+- Desktop: the `/`, `@`, model and usage popups attach to the message box in the same style and width.
 - Desktop: notices in a chat (compaction, learned skills, failed turns, ...) are plain lines instead of chips.
 - Emoji reactions no longer show a "Using react" tool row or count as a tool in the chat, only the emoji.
 - Desktop remembers the model picked for each chat across restarts.

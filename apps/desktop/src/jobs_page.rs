@@ -1061,7 +1061,7 @@ fn delete_job_armed(s: &mut State, id: &str) {
     }
 }
 
-fn cancel_run_now(s: &mut State, id: &str) {
+pub(crate) fn cancel_run_now(s: &mut State, id: &str) {
     if !s.connected {
         if let Some(r) = s.jobs.runs.iter_mut().find(|x| x.id == id) {
             r.status = "cancelled".to_string();

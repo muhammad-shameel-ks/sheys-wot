@@ -16,6 +16,7 @@ pub mod safe_bash;
 pub mod secret;
 pub mod sessions;
 pub mod skill;
+pub mod todo;
 pub mod websearch;
 pub mod wots;
 

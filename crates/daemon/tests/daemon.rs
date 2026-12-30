@@ -288,6 +288,8 @@ async fn two_clients_see_the_same_turn_and_approval_flows() {
     let s = new_session(&mut a, &env.ws).await;
     subscribe(&mut a, &s, None).await;
     subscribe(&mut b, &s, None).await;
+    // The ack comes before the snapshot: without this, B's snapshot may already hold event 1.
+    while !matches!(b.recv().await.unwrap(), ServerMessage::Snapshot { .. }) {}
 
     send(&mut a, &s, "make a file", "k1", TurnOptions::default())
         .await
