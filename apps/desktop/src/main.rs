@@ -44,6 +44,7 @@ mod ipc;
 mod jobs_page;
 mod library;
 mod links;
+mod live_md;
 mod markdown;
 mod mcp_page;
 mod onboarding;
@@ -617,6 +618,9 @@ struct Session {
     agents_since: i64,
     paused_reason: Option<String>,
     streaming_turn: Option<String>,
+    /// The on-screen reply that is still being revealed (`live_md`); outlives
+    /// `streaming_turn` until its last words are shown.
+    live: Option<live_md::LiveReply>,
     /// A hidden tool step (`react`) ended the last text: the turn's next
     /// text starts a new paragraph instead of running on.
     step_break: bool,
@@ -5045,8 +5049,12 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                         turn: t,
                         text: tx,
                         scan,
+                        key,
                         ..
                     }) if *t == turn => {
+                        if ses.live.as_ref().is_none_or(|l| l.key != *key) {
+                            ses.live = Some(live_md::LiveReply::new(key.clone(), tx.len()));
+                        }
                         if step_break && !tx.is_empty() {
                             tx.push_str("\n\n");
                             scan.feed("\n\n");
@@ -5054,13 +5062,17 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                         tx.push_str(&text);
                         scan.feed(&text);
                     }
-                    _ => ses.items.push(Item::Assistant {
-                        scan: scan_of(&text),
-                        key: format!("msg/{turn}"),
-                        turn,
-                        text,
-                        worked_s: None,
-                    }),
+                    _ => {
+                        let key = format!("msg/{turn}");
+                        ses.live = Some(live_md::LiveReply::new(key.clone(), 0));
+                        ses.items.push(Item::Assistant {
+                            scan: scan_of(&text),
+                            key,
+                            turn,
+                            text,
+                            worked_s: None,
+                        });
+                    }
                 }
                 // F1: the streaming row is excluded from memoization,
                 // but its revision still tracks every append so the
@@ -5073,7 +5085,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
         }
         "assistant_message_done" => {
             if ses.streaming_turn.is_some() {
-                changed = true; // plain streaming text swaps to markdown
+                changed = true; // the caret goes
             }
             ses.streaming_turn = None;
         }
@@ -5954,6 +5966,39 @@ fn ensure_secret_drafts(s: &mut State) -> bool {
     created
 }
 
+/// Reveal the next words of the replies on screen (see `live_md`); returns whether any moved.
+/// A reply nobody is looking at is not paced: it shows in full when opened.
+fn step_live_replies(s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    if s.sessions.iter().all(|x| x.live.is_none()) {
+        return false;
+    }
+    let current = s.cur().map(|x| x.id.clone());
+    let window = s.agent_window.run.as_ref().and_then(|r| r.session.clone());
+    let mut changed = false;
+    for ses in s.sessions.iter_mut().filter(|x| x.live.is_some()) {
+        let id = Some(&ses.id);
+        let on_screen = id == current.as_ref() || id == window.as_ref();
+        let Some(mut live) = ses.live.take().filter(|_| on_screen) else {
+            continue;
+        };
+        let streaming = ses.streaming_turn.as_deref() == live.key.strip_prefix("msg/");
+        let text = ses.items.iter().rev().find_map(|item| match item {
+            Item::Assistant { key, text, .. } if *key == live.key => Some(text),
+            _ => None,
+        });
+        let Some(text) = text else { continue };
+        let step = live.step(text, streaming, ambient_animations(), t);
+        changed |= step.changed;
+        if let Some(wait) = step.wake {
+            tx.wake_after(Duration::from_secs_f64(wait));
+        }
+        if !step.finished {
+            ses.live = Some(live);
+        }
+    }
+    changed
+}
+
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     s.clock_t = t;
     let mut changed = false;
@@ -6020,6 +6065,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         if apply_message_owned(s, m) {
             changed = true;
         }
+    }
+    if step_live_replies(s, t, tx) {
+        changed = true;
     }
     // Backfill drafts for any pending secret that has none (see
     // ensure_secret_drafts), before the view renders this frame.
@@ -6712,7 +6760,7 @@ fn item_row_key(item: &Item) -> String {
 /// token is pure cost; settled rows keep their own entrance
 /// transitions, and the container reflows only when nothing streams.
 fn stream_reflow_on(ses: Option<&Session>) -> bool {
-    ses.is_none_or(|x| x.streaming_turn.is_none())
+    ses.is_none_or(|x| x.streaming_turn.is_none() && x.live.is_none())
 }
 
 /// Whether the reported scroll offset sits at the bottom: within the
@@ -8860,11 +8908,16 @@ fn tool_group_view(s: &State, ses: &Session, start: usize, end: usize, accent_he
 // excluded (caret loop, per-token text): it rebuilds every token and
 // memoizes only once the turn finishes.
 
-/// Whether `item` is the actively-streaming assistant row.
-fn item_is_streaming(ses: &Session, item: &Item) -> bool {
-    matches!(item, Item::Assistant { key, .. }
-        if ses.streaming_turn.as_deref()
-            == Some(key.strip_prefix("msg/").unwrap_or("")))
+/// Whether `items[idx]` is the reply being written or still being revealed. A turn's texts
+/// share a key across tool calls, so only the last one counts.
+fn item_is_streaming(ses: &Session, idx: usize) -> bool {
+    let Item::Assistant { key, turn, .. } = &ses.items[idx] else {
+        return false;
+    };
+    (ses.streaming_turn.as_ref() == Some(turn) || ses.live.as_ref().is_some_and(|l| l.key == *key))
+        && !ses.items[idx + 1..]
+            .iter()
+            .any(|later| matches!(later, Item::Assistant { key: k, .. } if k == key))
 }
 
 /// Memo version for one transcript row: every input `message_view`
@@ -9087,7 +9140,7 @@ fn latest_avatar_memo_version(
 /// One settled transcript row, memoized (streaming rows excluded).
 fn memo_transcript_row(s: &State, ses: &Session, idx: usize, rel: usize) -> El {
     let item = &ses.items[idx];
-    if item_is_streaming(ses, item) {
+    if item_is_streaming(ses, idx) {
         return message_view(s, ses, item, idx);
     }
     let version = transcript_row_version(s, ses, idx, rel);
@@ -9393,11 +9446,9 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             key,
             text: txt,
             worked_s,
-            scan,
             ..
         } => {
-            let streaming = ses.streaming_turn.as_deref()
-                == Some(item.key().strip_prefix("msg/").unwrap_or(""));
+            let streaming = item_is_streaming(ses, idx);
             // No per-run leader face/name: bot identity is the floating
             // centre pill, so assistant items render bubble-free text
             // only (plus the closing Worked meta below).
@@ -9409,62 +9460,33 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .enter_in_instant()
                 .enter_delay((window_rel_idx(ses, idx) % 5) as f32 * 0.03)
                 .opacity(if ses.status == "paused" { 0.65 } else { 1.0 });
-            let mut body_col = col()
-                .key(format!("abody/{key}"))
-                .w_full()
-                .max_w(640.0)
-                // Perf-UI1: while streaming, plain text only — no
-                // markdown parse per token (the final frame at
-                // `assistant_message_done` parses once, from cache).
-                // Visual delta during the stream: raw markers/mentions
-                // until the turn completes. One exception: when the
-                // item's incremental `AssistantScan` (fed per delta at
-                // fold time, so this is an O(1) flag read, never a
-                // rescan) has flagged a >28-char token, the single
-                // `text()` would shape that token on one line past the
-                // window edge (probe: 4515pt) and hide the following
-                // words — chunk it with plain `wrap_text` instead.
-                // Short-token streams keep the single-text fast path.
-                // Finished messages: word-span markdown (cached parse)
-                // with the roster for @mention chips; over-long span
-                // words are chunked at render (markdown::chunk_span_text)
-                // so they wrap mid-token inside their box. This branch
-                // used to fall back to plain wrap_text for the whole
-                // message when a >28-char token (e.g. a link URL in the
-                // raw text) or an @mention appeared anywhere in it —
-                // which made **bold**/[links] render literally in
-                // exactly the messages that contained URLs or mentions.
-                .child(if streaming {
-                    if scan.long {
-                        wrap_text(
-                            &format!("md-plain-wrap/{key}"),
-                            txt,
-                            c(TEXT),
-                            body(15.0, 400.0),
-                            None,
-                        )
-                    } else {
-                        text(txt.clone())
-                            .key(format!("md-plain/{key}"))
-                            .font(body(15.0, 400.0))
-                            .color(c(TEXT))
-                            .w_full()
-                    }
-                } else {
-                    markdown::render_markdown_parsed(&s.md_parsed(key, txt), Some(&s.bots), key)
-                });
-            if streaming {
+            // Finished replies come from the parse cache; a live one is formatted as it grows
+            // (`live_md`), with the same elements, so completing it moves nothing.
+            let content = if streaming {
                 let mut caret = el()
                     .key("stream-caret")
-                    .mt(6.0)
+                    .mt(4.0)
                     .size(2.0, 14.0)
                     .radius(1.0)
                     .fill(c(TEXT3));
                 if ambient_animations() {
                     caret = caret.looping(LoopSpec::opacity(1.06, 0.0, 0.15, 1.0).fps(30.0));
                 }
-                body_col = body_col.child(caret);
-            }
+                match ses.live.as_ref().filter(|l| l.key == *key) {
+                    Some(live) => markdown::render_live(live, &s.bots, s.roster_gen, key, caret),
+                    None => {
+                        markdown::render_markdown_parsed(&s.md_parsed(key, txt), Some(&s.bots), key)
+                            .child(caret)
+                    }
+                }
+            } else {
+                markdown::render_markdown_parsed(&s.md_parsed(key, txt), Some(&s.bots), key)
+            };
+            let body_col = col()
+                .key(format!("abody/{key}"))
+                .w_full()
+                .max_w(640.0)
+                .child(content);
             inner = inner.child(body_col);
             if let Some(worked) = worked_s {
                 // Run scans run over the rendered window (absolute `idx`
@@ -16144,6 +16166,18 @@ fn main() {
             ("overflow-stream", |s: &mut State| {
                 overflow_md_scene(s, true)
             }),
+            // A reply caught mid-stream: formatted, its last bold still open.
+            ("streaming-markdown", |s: &mut State| {
+                overflow_md_scene(s, true);
+                if let Some(Item::Assistant { text, .. }) =
+                    s.cur_mut().and_then(|x| x.items.last_mut())
+                {
+                    *text = "## Release plan\n\nThe **build is green** and `wotd` is tagged.\n\n\
+                             | Step | State |\n|---|---|\n| Tests | done |\n\n\
+                             - Publish the notes\n- Tell the **team in"
+                        .into();
+                }
+            }),
             // Finished latest run: latest face + quiet action row.
             ("actions", |s: &mut State| {
                 s.sel = Sel::Session("demo-chat-1".into());
@@ -17879,8 +17913,8 @@ mod tests {
             json!({"type": "delta", "seq": seq, "session": "demo-launch",
                 "event": {"type": "assistant_text_delta", "turn": "live", "text": text}})
         };
-        r.update(|s, _| assert!(apply_delta(s, &delta(9201, "hel"))));
-        r.frame(1.0 / 60.0);
+        r.update(|s, _| assert!(apply_delta(s, &delta(9201, "hel "))));
+        settle_frames(&mut r, 10);
         assert_eq!(
             memo_of(&r, "arow/msg/live"),
             None,
@@ -17892,17 +17926,15 @@ mod tests {
                 .any(|e| e.text.as_deref() == Some("hel")),
             "first token rendered"
         );
-        r.update(|s, _| assert!(apply_delta(s, &delta(9202, "lo"))));
-        r.frame(1.0 / 60.0);
+        r.update(|s, _| assert!(apply_delta(s, &delta(9202, "lo "))));
+        settle_frames(&mut r, 10);
         assert_eq!(
             memo_of(&r, "arow/msg/live"),
             None,
             "still streaming, still unmemoized"
         );
         assert!(
-            r.elements()
-                .iter()
-                .any(|e| e.text.as_deref() == Some("hello")),
+            r.elements().iter().any(|e| e.text.as_deref() == Some("lo")),
             "second token appended in place"
         );
         r.update(|s, _| {
@@ -17912,7 +17944,7 @@ mod tests {
                     "event": {"type": "assistant_message_done", "turn": "live"}})
             ));
         });
-        r.frame(1.0 / 60.0);
+        settle_frames(&mut r, 10);
         assert!(
             memo_of(&r, "arow/msg/live").is_some(),
             "finished row memoizes"
@@ -18393,34 +18425,85 @@ mod tests {
         assert!(!Arc::ptr_eq(&a, &other), "different item key parses afresh");
     }
 
+    /// A reply is formatted while it streams, and completing it changes nothing
+    /// on screen but the caret.
     #[test]
-    fn streaming_assistant_renders_plain_fewer_elements() {
+    fn streaming_reply_is_formatted_and_completing_it_moves_nothing() {
+        use serde_json::json;
         let mut r = rt();
+        start_running(&mut r);
         r.frame(0.0);
-        let count_t1 = |r: &Runtime<State>| {
+        let text = "## Plan\n\nSome **bold** words and `code` here.\n\n- first item\n- second \
+                    item\n\n```sh\nmake test\n```\n\nA closing [link](https://example.com) line";
+        let words = |r: &Runtime<State>| -> Vec<(String, [f32; 4])> {
             r.elements()
-                .into_iter()
-                .filter(|e| !e.exiting && e.path.contains("msg%2Ft1"))
-                .count()
+                .iter()
+                .filter(|e| !e.exiting && e.path.contains("msg%2Flive"))
+                .filter_map(|e| Some((e.text.clone()?, e.rect)))
+                .collect()
         };
-        let done_count = count_t1(&r);
-        assert!(has_key(&r, "md"), "finished message renders markdown tree");
-        r.update(|s, _| {
-            if let Some(x) = s.cur_mut() {
-                x.streaming_turn = Some("t1".into());
-            }
-        });
-        r.frame(1.0 / 30.0);
-        r.frame(1.0 / 30.0);
-        let stream_count = count_t1(&r);
-        assert!(
-            has_key(&r, "md-plain/msg/t1"),
-            "streaming renders the plain-text path"
+        push_live_delta(
+            &r,
+            9401,
+            json!({"type": "assistant_text_delta", "turn": "live", "text": format!("{text} ")}),
         );
+        r.frame(1.0 / 60.0);
+        let first = words(&r).len();
+        settle_frames(&mut r, 120);
+        let live = words(&r);
+        assert!(first < live.len(), "a burst is revealed over frames");
+        assert!(has_key(&r, "stream-caret"), "still streaming");
+        for key in ["md-h0", "md-p1", "md-list2", "md-code3", "md-p4"] {
+            assert!(has_key(&r, key), "{key} formatted while streaming");
+        }
         assert!(
-            stream_count < done_count,
-            "plain streaming path builds fewer elements ({stream_count} < {done_count})"
+            live.iter().all(|(t, _)| !t.contains(['*', '`', '#', '['])),
+            "no raw markup: {live:?}"
         );
+        push_live_delta(
+            &r,
+            9402,
+            json!({"type": "assistant_message_done", "turn": "live"}),
+        );
+        settle_frames(&mut r, 30);
+        assert!(!has_key(&r, "stream-caret"), "complete");
+        let done = words(&r);
+        assert_eq!(live.len(), done.len());
+        for ((a, ra), (b, rb)) in live.iter().zip(&done) {
+            assert_eq!(a, b);
+            assert!(
+                ra.iter().zip(rb).all(|(x, y)| (x - y).abs() < 0.6),
+                "{a:?} moved: {ra:?} -> {rb:?}"
+            );
+        }
+    }
+
+    /// One turn writes before and after a tool call under the same key: only
+    /// the text being written is live.
+    #[test]
+    fn only_the_last_text_of_a_turn_is_live() {
+        use serde_json::json;
+        let mut r = rt();
+        start_running(&mut r);
+        r.frame(0.0);
+        for (seq, event) in [
+            json!({"type": "assistant_text_delta", "turn": "live", "text": "Looking now. "}),
+            json!({"type": "assistant_message_done", "turn": "live"}),
+            json!({"type": "tool_call_started", "turn": "live", "call": "c9", "tool": "bash", "args": {}}),
+            json!({"type": "assistant_text_delta", "turn": "live", "text": "Found it. "}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            push_live_delta(&r, 9450 + seq as u64, event);
+            r.frame(1.0 / 60.0);
+        }
+        let ses = r.state.cur().unwrap();
+        let live: Vec<bool> = (0..ses.items.len())
+            .filter(|&i| ses.items[i].key() == "msg/live")
+            .map(|i| item_is_streaming(ses, i))
+            .collect();
+        assert_eq!(live, [false, true]);
     }
 
     #[test]
@@ -18517,63 +18600,40 @@ mod tests {
     }
 
     #[test]
-    fn streaming_long_token_switches_to_chunked_plain_path() {
+    fn streaming_long_token_is_chunked_inside_the_window() {
         use serde_json::json;
         let mut r = rt();
         start_running(&mut r);
         r.frame(0.0);
-        let delta = |seq: u64, text: &str| {
-            json!({"type": "delta", "seq": seq, "session": "demo-launch",
-                "event": {"type": "assistant_text_delta", "turn": "live", "text": text}})
-        };
-        // Short-token stream: the Perf-UI1 single-text fast path.
-        r.update(|s, _| assert!(apply_delta(s, &delta(9501, "Live plain text "))));
-        r.frame(1.0 / 60.0);
-        assert!(
-            has_key(&r, "md-plain/msg/live"),
-            "short streaming keeps the single-text path"
-        );
+        let full = format!("Live plain text {} and tail words here ", "a".repeat(300));
+        // The token grows across delta boundaries.
+        for (seq, part) in [&full[..36], &full[36..200], &full[200..]]
+            .into_iter()
+            .enumerate()
+        {
+            push_live_delta(
+                &r,
+                9501 + seq as u64,
+                json!({"type": "assistant_text_delta", "turn": "live", "text": part}),
+            );
+            r.frame(1.0 / 60.0);
+        }
+        settle_frames(&mut r, 120);
         assert!(has_key(&r, "stream-caret"), "caret present while streaming");
-        // A token growing across delta boundaries flips the scan's long
-        // flag incrementally (20 chars: still short; +280: 300-char token).
-        r.update(|s, _| {
-            assert!(apply_delta(s, &delta(9502, &"a".repeat(20))));
-        });
-        r.frame(1.0 / 60.0);
-        assert!(
-            has_key(&r, "md-plain/msg/live"),
-            "20-char token still on the fast path"
-        );
-        let tail = " and tail words here";
-        r.update(|s, _| {
-            assert!(apply_delta(s, &delta(9503, &"a".repeat(280))));
-            assert!(apply_delta(s, &delta(9504, tail)));
-        });
-        r.frame(1.0 / 60.0);
-        let full = format!("Live plain text {} and tail words here", "a".repeat(300));
-        assert!(
-            !has_key(&r, "md-plain/msg/live"),
-            "long-token stream leaves the single-text path"
-        );
-        assert!(
-            has_key(&r, "stream-caret"),
-            "caret preserved after chunked body"
-        );
         let els = r.elements();
         let row_texts: Vec<&str> = els
             .iter()
             .filter(|e| !e.exiting && e.path.contains("msg%2Flive"))
             .filter_map(|e| e.text.as_deref())
             .collect();
-        assert!(!row_texts.is_empty(), "chunked stream renders text");
         assert!(
             row_texts.iter().all(|t| t.chars().count() <= 29),
             "no single text element wider than a 28-char chunk (+space): {row_texts:?}"
         );
         assert_eq!(
             row_texts.concat(),
-            full,
-            "chunked plain path concatenates losslessly"
+            full.trim_end(),
+            "chunks concatenate losslessly"
         );
         // Let the streaming bubble's SETTLE entrance finish: its 0.98→1
         // scale shrinks the reported rect relative to the unscaled text size.
@@ -25237,7 +25297,9 @@ mod tests {
             "stick-bottom stays pinned while following growth"
         );
 
-        // A manual scroll up stays where the reader puts it.
+        // A manual scroll up stays where the reader puts it (the burst is
+        // fully revealed first, so the bottom has stopped moving).
+        settle_frames(&mut r, 120);
         wheel_settled(&mut r, key, 120.0, 1);
         settle_frames(&mut r, 30);
         let (off2, max2) = scroll_y(&r, key);
