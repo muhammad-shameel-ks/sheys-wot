@@ -22,6 +22,7 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
 | `crates/protocol` | Wire types: `Op` (client → daemon), `ServerMessage` / `SessionEvent` (daemon → client). ts-rs generates TypeScript into `apps/web/src/generated/`. |
 | `crates/core` | Agent loop, tools, SQLite event log, LLM client, memory, skills, vault, guardian, MCP. No daemon or UI code. |
 | `crates/daemon` | `wotd`: Unix-socket server (NDJSON), WebSocket + web UI server, approvals, wots, @-routing, jobs, background work. |
+| `crates/remote` | End-to-end encryption for paired phones (Noise IK records, pairing link). No I/O. |
 | `crates/client` | Daemon connection (handshake, request matching) used by the CLI. |
 | `crates/cli` | `wot`: login, models, mode, passive, memory, skills, web, run, daemon control, jobs, mcp, secrets. |
 | `apps/desktop` | The real UI: native Rune app (`wot-desktop`), connects over the Unix socket. **Own Cargo workspace** (not in the root one, so Rune's git-pinned patches never slow the daemon gates). |
@@ -130,6 +131,19 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   `/oauth/callback` (state-matched, Host-checked) or paste via `wot mcp auth-callback`; tokens
   are vault values under reserved `MCP_OAUTH_` prefix (never listable/usable/readable by wots,
   auto-refresh, one sign-in shared globally). CLI: `wot mcp list|add|rm|enable|disable|refresh|auth|auth-callback|sign-out`.
+- **Remote access** (`crates/remote`, `daemon/src/remote.rs`, `cli/src/remote.rs`): off by default. `Op::SetRemote`
+  opens a second loopback listener (port 6769, path `/remote`) for the user's own tunnel; the web UI port has no login
+  and must never be tunnelled. One WebSocket binary message = one Noise record; inside is the ordinary JSON protocol,
+  run through the same `run_connection_with` with `Access::Phone`. The phone's key is its login (`Op::Hello.token`
+  unused); `Op::PairDevice` gives a single-use 10 min link (`wot://pair?k=..&c=..&u=..`). State:
+  `<data>/vault/remote.json` (0600, off limits to wots). `server.rs::allowed_remotely` decides per op what a phone may
+  send, with no wildcard: classify every new `Op`. Unpaired/revoked = close code 4401. CLI `wot remote [on|off]`,
+  `wot pair`, `wot devices [list|revoke]`, `wot remote check` (`Op::CheckRemote`: GET to the public URL with a nonce
+  only this daemon can answer; tunnel errors become advice). Default wot, attended only: `remote` tool
+  (`core/src/tools/remote.rs`: `status|on|check|pair|revoke|off`; `on` always shows a card, even in yolo). `pair`
+  logs `pairing_requested` and returns; clients fetch the link with `Op::PairDevice{request}`, so it is never in the
+  log or the prompt. The daemon ends it with `pairing_resolved` (`paired|expired|cancelled`) and sends the wot a
+  `[Phone pairing …]` message (also once for a bad code). `cargo run -p wot-daemon --example phone` stands in for the mobile app.
 - **Onboarding** (`wot setup` / `wot onboard`, `apps/desktop/src/onboarding.rs`): first-run wizard (API key,
   default wot name/persona, global prompt, passive learning; every step skippable). State is
   `Settings.onboarded: Option<bool>` in `settings.json` (no new op: CLI uses `SettingsStore`, desktop patches the
@@ -190,6 +204,10 @@ Durable events (arrive as `SessionEvent`s, and as `SessionSnapshot.notices` for 
 - `secret_requested` (`name`, `description`, `shared`, `hosts`) / `secret_resolved`: password
   field, send `submit_secret`; never echo the value or put it in chat; `pending_secrets` in
   snapshot for late joiners.
+- `pairing_requested` (`request.id`, `expires_at_ms`) / `pairing_resolved` (`outcome`, `phone`): get the link with
+  `Op::PairDevice{request: id}` and draw it as a QR code; never put the link in chat text. `pending_pairing` in
+  snapshot for late joiners. Phones may not fetch it.
+- Assistant text: a ```` ```qr ```` fence is drawn as a QR code of its content; links are clickable and offer a QR code.
 - `mcp_tools_changed` (`added`, `removed`, `tools`): quiet notice; server management is
   `Op::ListMcp`/`SetMcp`/... (reply `mcp`); `needs_auth` gets a sign-in button (`Op::McpAuth`
   → open link).
@@ -199,7 +217,7 @@ Durable events (arrive as `SessionEvent`s, and as `SessionSnapshot.notices` for 
   `delegate message`.
 - `todos_updated` (`todos: [{text, status: pending|in_progress|done}]`, the full list; `todos` in snapshot): the
   wot's own checklist, read-only for the user. An all-done list is dropped by the next real user message
-  (not `[Sub-agent`/`[Background task` deliveries); the daemon fold and clients apply the same rule.
+  (not `[Sub-agent`/`[Background task`/`[Phone pairing` deliveries); the daemon fold and clients apply the same rule.
 - Desktop activity panel (`activity.rs`), attached to the composer's top edge and collapsible: todos, then the
   sub-agents with `parent_session` == active session (via `list_runs`). Running ones always, finished ones until
   the next user message. Cron job runs have no parent and stay Jobs-page-only. The
@@ -249,7 +267,7 @@ Before finishing: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- 
 ## Not built yet
 
 Daily per-wot spend caps, sandbox (Seatbelt/Landlock), Anthropic/OpenAI subscription providers
-(should implement `compact_remote` + image support), auth tokens / pairing / push notifications,
+(should implement `compact_remote` + image support), the mobile app and push notifications,
 a real embedding provider, Git-tracked core notes and skills. Background dreaming/housekeeping
 changes are not announced in chats (only post-task skill review via `skill_learned`). Desktop:
 mic button is a visual stub; long-form editors use Rune's single-line-ish `TextEdit`; daemon

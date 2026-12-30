@@ -685,8 +685,9 @@ fn url_encode(s: &str) -> String {
     o
 }
 
+/// Replace `path` atomically with a file only this user can read, in a directory only they can open.
 #[cfg(unix)]
-fn write_private(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_private(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     std::fs::DirBuilder::new()
@@ -706,7 +707,7 @@ fn write_private(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_private(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_private(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(path, bytes)
 }

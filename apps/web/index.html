@@ -461,6 +461,8 @@ function onDelta(m) {
     }
     case "shaken": items.push({ kind: "note", text: "Freed context: " + ev.calls.length + " old tool output" + (ev.calls.length === 1 ? "" : "s") + " stubbed (" + ev.tokens_before + " → " + ev.tokens_after + " tokens)" }); break;
     case "mcp_tools_changed": items.push({ kind: "note", text: "MCP tools changed" + (ev.added.length ? ": +" + ev.added.join(", ") : "") + (ev.removed.length ? (ev.added.length ? " " : ": ") + "−" + ev.removed.join(", ") : "") }); break;
+    case "pairing_requested": items.push({ kind: "note", text: "Phone pairing started: scan the QR code in the desktop app" }); break;
+    case "pairing_resolved": items.push({ kind: "note", text: ev.phone ? "Paired with " + ev.phone : "Phone pairing " + ev.outcome }); break;
     case "skill_learned": items.push({ kind: "mark", mark: "learned", title: (ev.kind === "create" ? "Learned" : "Improved") + " skill " + ev.name + " (" + ev.scope + ")", text: ev.reason + "\n\nOpen Skills → Recent changes to see the diff or revert." }); break;
     case "message_queued": ses.queue = (ses.queue || []).concat([{ id: ev.id, text: ev.text }]); break;
     case "message_dequeued": ses.queue = (ses.queue || []).filter((q) => q.id !== ev.id); break;

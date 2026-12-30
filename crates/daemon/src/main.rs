@@ -128,6 +128,7 @@ async fn main() -> Result<()> {
             }
         }
     };
+    wot_daemon::remote::start_saved(&daemon).await;
     wait_for_signal().await;
     tracing::info!("shutting down");
     daemon.shutdown();

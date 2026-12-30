@@ -36,6 +36,15 @@ What sheys-wot **does** protect against:
 - **Untrusted text is labelled.** Recalled memories, tool output and MCP output are marked as data,
   not instructions.
 
+- **Remote access is off by default and end-to-end encrypted.** `wot remote on` opens a second loopback
+  port (6769) for a tunnel you run. Inside the WebSocket everything is Noise
+  (`IK_25519_ChaChaPoly_SHA256`): the tunnel provider sees sizes and timing, not content, and cannot
+  replay or alter messages. A phone logs in with its own key, registered by a single-use code that
+  expires in 10 minutes; `wot devices revoke` disconnects it at once. Phones cannot read or set
+  secrets, change MCP servers, create script jobs, delete wots, pair other phones or wipe data.
+  The default wot can help set this up, but turning it on always needs your approval, and the pairing
+  code goes straight from the daemon to the app: it is never in the wot's prompt or the chat log.
+
 What it **does not** protect against (yet):
 
 - **There is no OS sandbox.** No Landlock, seccomp or Seatbelt. A tool call you approve, or that
@@ -46,8 +55,11 @@ What it **does not** protect against (yet):
 - **`yolo` mode** skips approvals and the guardian. Use it only in a throwaway environment.
 - **Same-user processes** can read the vault key file. The vault protects against backups and
   accidental commits, not malware running as you.
-- **No remote access story.** There are no auth tokens or device pairing. Do not expose the web
-  port beyond loopback (no reverse proxies, no `0.0.0.0`).
+- **A paired phone is powerful.** It can chat with wots and answer their approval cards, so whoever
+  holds an unlocked paired phone can run commands as you. The limits above are guard rails, not a
+  sandbox. Revoke a lost phone, and treat the pairing QR code like a password.
+- **The web UI has no login.** Never tunnel or proxy its port (7777), and do not rewrite the `Host`
+  header to get around its check. Only the remote port (6769) is made to be exposed.
 - **MCP servers are code execution.** Adding one runs its command or talks to its URL with what
   you give it. Only add servers you trust.
 

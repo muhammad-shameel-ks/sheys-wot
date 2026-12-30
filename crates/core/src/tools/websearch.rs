@@ -1322,6 +1322,7 @@ mod tests {
             background: None,
             sessions: None,
             wots: None,
+            remote: None,
         }
     }
 

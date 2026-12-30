@@ -52,22 +52,41 @@ pub(crate) fn parse_todos(v: &serde_json::Value) -> Vec<Todo> {
 
 /// Whether a user-role message is an automatic report, not the user (mirrors the daemon's fold).
 pub(crate) fn is_delivery(text: &str) -> bool {
-    text.starts_with("[Background task") || text.starts_with("[Sub-agent")
+    ["[Background task", "[Sub-agent", "[Phone pairing"]
+        .iter()
+        .any(|p| text.starts_with(p))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryKind {
+    SubAgent,
+    Task,
+    Phone,
 }
 
 /// An automatic report, split into its header and body.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Delivery<'a> {
-    pub sub_agent: bool,
+    pub kind: DeliveryKind,
+    /// Empty when there is nothing to name (a pairing that failed).
     pub name: &'a str,
     pub status: &'a str,
     pub body: &'a str,
 }
 
 /// Reads the daemon's `[Sub-agent "name" finished: status]` and
-/// `[Background task "name" (id) finished: status]` headers. Anything else is `None` and stays an
-/// ordinary message.
+/// `[Background task "name" (id) finished: status]` headers, and its one-paragraph
+/// `[Phone pairing status: text]`. Anything else is `None` and stays an ordinary message.
 pub(crate) fn parse_delivery(text: &str) -> Option<Delivery<'_>> {
+    if let Some(rest) = text.strip_prefix("[Phone pairing ") {
+        let (status, body) = rest.strip_suffix(']')?.split_once(": ")?;
+        return matches!(status, "done" | "failed" | "expired").then_some(Delivery {
+            kind: DeliveryKind::Phone,
+            name: "",
+            status,
+            body: body.trim(),
+        });
+    }
     let (sub_agent, rest) = match text.strip_prefix("[Sub-agent \"") {
         Some(rest) => (true, rest),
         None => (false, text.strip_prefix("[Background task \"")?),
@@ -83,7 +102,11 @@ pub(crate) fn parse_delivery(text: &str) -> Option<Delivery<'_>> {
         who.rsplit_once("\" (")?.0
     };
     Some(Delivery {
-        sub_agent,
+        kind: if sub_agent {
+            DeliveryKind::SubAgent
+        } else {
+            DeliveryKind::Task
+        },
         name,
         status,
         body: body.trim(),
@@ -92,25 +115,28 @@ pub(crate) fn parse_delivery(text: &str) -> Option<Delivery<'_>> {
 
 impl Delivery<'_> {
     fn failed(&self) -> bool {
-        if self.sub_agent {
-            self.status == "failed"
-        } else {
-            !matches!(self.status, "exited 0" | "killed")
+        match self.kind {
+            DeliveryKind::SubAgent | DeliveryKind::Phone => self.status == "failed",
+            DeliveryKind::Task => !matches!(self.status, "exited 0" | "killed"),
         }
     }
 
     /// What happened, in plain words: "Subagent response", "Background task finished", ...
     pub(crate) fn title(&self) -> &'static str {
-        match (self.sub_agent, self.status) {
-            (true, "failed") => "Subagent failed",
-            (true, "blocked") => "Subagent needs approval",
-            (true, "incomplete") => "Subagent did not finish",
-            (true, "cancelled") => "Subagent stopped",
-            (true, _) => "Subagent response",
-            (false, "killed") => "Background task stopped",
-            (false, "timed out") => "Background task timed out",
-            (false, _) if self.failed() => "Background task failed",
-            (false, _) => "Background task finished",
+        use DeliveryKind::{Phone, SubAgent, Task};
+        match (self.kind, self.status) {
+            (Phone, "done") => "Phone paired",
+            (Phone, "failed") => "Phone pairing failed",
+            (Phone, _) => "Phone pairing code ran out",
+            (SubAgent, "failed") => "Subagent failed",
+            (SubAgent, "blocked") => "Subagent needs approval",
+            (SubAgent, "incomplete") => "Subagent did not finish",
+            (SubAgent, "cancelled") => "Subagent stopped",
+            (SubAgent, _) => "Subagent response",
+            (Task, "killed") => "Background task stopped",
+            (Task, "timed out") => "Background task timed out",
+            (Task, _) if self.failed() => "Background task failed",
+            (Task, _) => "Background task finished",
         }
     }
 }
@@ -153,7 +179,10 @@ pub(crate) fn delivery_view(s: &State, key: &str, d: &Delivery<'_>) -> El {
         line = line.child(
             el().key(format!("delivery-toggle/{key}"))
                 .role("button")
-                .label(format!("{word} {}", d.name))
+                .label(format!(
+                    "{word} {}",
+                    if d.name.is_empty() { d.title() } else { d.name }
+                ))
                 .h(24.0)
                 .px(10.0)
                 .center()
@@ -185,7 +214,7 @@ pub(crate) fn delivery_view(s: &State, key: &str, d: &Delivery<'_>) -> El {
         .child(line.child(rule("r")));
     if open && !d.body.is_empty() {
         // An agent writes markdown; a command's output is shown as it came.
-        let content = if d.sub_agent {
+        let content = if d.kind == DeliveryKind::SubAgent {
             markdown::render_markdown_parsed(&s.md_parsed(key, d.body), Some(&s.bots), key)
         } else {
             wrap_text(
@@ -1295,6 +1324,11 @@ mod tests {
         assert_eq!(title(&task("exited 0")), "Background task finished");
         assert_eq!(title(&task("exited 2")), "Background task failed");
         assert_eq!(title(&task("killed")), "Background task stopped");
+        let phone = parse_delivery("[Phone pairing done: \"Pixel\" is paired.]").unwrap();
+        assert_eq!(phone.title(), "Phone paired");
+        assert_eq!(phone.body, "\"Pixel\" is paired.");
+        assert_eq!(title("[Phone pairing failed: no]"), "Phone pairing failed");
+        assert!(parse_delivery("[Phone pairing tips: x]").is_none());
         assert!(parse_delivery("[Sub-agent ideas for tomorrow]").is_none());
         assert!(parse_delivery("hello").is_none());
     }

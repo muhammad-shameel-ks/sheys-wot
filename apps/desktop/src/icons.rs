@@ -31,11 +31,13 @@ pub(crate) enum Icon {
     Pencil,
     Plug,
     Plus,
+    QrCode,
     Search,
     Send,
     Settings,
     Shield,
     SlidersHorizontal,
+    Smartphone,
     Sparkles,
     SquareFilled,
     Star,
@@ -72,11 +74,13 @@ impl Icon {
             Self::Monitor => &MONITOR,
             Self::Plug => &PLUG,
             Self::Plus => &PLUS,
+            Self::QrCode => &QR_CODE,
             Self::Search => &SEARCH,
             Self::Send => &SEND,
             Self::Settings => &SETTINGS,
             Self::Shield => &SHIELD,
             Self::SlidersHorizontal => &SLIDERS_HORIZONTAL,
+            Self::Smartphone => &SMARTPHONE,
             Self::Sparkles => &SPARKLES,
             Self::SquareFilled => &SQUARE_FILLED,
             Self::Star => &STAR,
@@ -93,6 +97,18 @@ impl Icon {
 
 // Lucide ISC. Bodies are the published 24-unit geometry; the outer `<g>`
 // restates the attributes the `<svg>` root normally supplies.
+
+static QR_CODE: rune::Icon = rune::Icon {
+    name: "lucide-qr-code",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="5" height="5" x="3" y="3" rx="1" /><rect width="5" height="5" x="16" y="3" rx="1" /><rect width="5" height="5" x="3" y="16" rx="1" /><path d="M21 16h-3a2 2 0 0 0-2 2v3" /><path d="M21 21v.01" /><path d="M12 7v3a2 2 0 0 1-2 2H7" /><path d="M3 12h.01" /><path d="M12 3h.01" /><path d="M12 16v.01" /><path d="M16 12h1" /><path d="M21 12v.01" /><path d="M12 21v-1" /></g>"##,
+};
+
+static SMARTPHONE: rune::Icon = rune::Icon {
+    name: "lucide-smartphone",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2" /><path d="M12 18h.01" /></g>"##,
+};
 
 static ARROW_UP: rune::Icon = rune::Icon {
     name: "lucide-arrow-up",

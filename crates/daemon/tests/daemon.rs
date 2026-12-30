@@ -288,6 +288,8 @@ async fn two_clients_see_the_same_turn_and_approval_flows() {
     let s = new_session(&mut a, &env.ws).await;
     subscribe(&mut a, &s, None).await;
     subscribe(&mut b, &s, None).await;
+    // The ack comes before the snapshot: without this, B's snapshot may already hold event 1.
+    while !matches!(b.recv().await.unwrap(), ServerMessage::Snapshot { .. }) {}
 
     send(&mut a, &s, "make a file", "k1", TurnOptions::default())
         .await
@@ -4232,7 +4234,7 @@ async fn three_layer_system_prompts_apply_to_all_bots_and_sub_agents() {
     );
     assert!(
         def_sys.contains(
-            "Messages beginning `[Background task` or `[Sub-agent` are automatic deliveries"
+            "Messages beginning `[Background task`, `[Sub-agent` or `[Phone pairing` are automatic deliveries"
         ),
         "attended prompt explains bracket deliveries: {def_sys}"
     );

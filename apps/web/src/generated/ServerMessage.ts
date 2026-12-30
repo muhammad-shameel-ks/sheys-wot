@@ -11,6 +11,7 @@ import type { MemoryMessage } from "./MemoryMessage";
 import type { MemoryStats } from "./MemoryStats";
 import type { ModelInfo } from "./ModelInfo";
 import type { ProviderInfo } from "./ProviderInfo";
+import type { RemoteInfo } from "./RemoteInfo";
 import type { ReqId } from "./ReqId";
 import type { RunInfo } from "./RunInfo";
 import type { SecretInfo } from "./SecretInfo";
@@ -26,7 +27,7 @@ import type { SkillInfo } from "./SkillInfo";
  *
  * Handshake: `Hello` -> (client sends `Op::Hello`) -> `Snapshot` -> `Delta`...
  */
-export type ServerMessage = { "type": "hello", protocol_version: number, server_version: string, } | { "type": "snapshot", session: SessionSnapshot, seq: bigint, } | { "type": "delta", seq: bigint, session: SessionId, event: SessionEvent, } | { "type": "bots", req_id: ReqId, bots: Array<BotInfo>, } | { "type": "models", req_id: ReqId, models: Array<ModelInfo>, } | { "type": "providers", req_id: ReqId, providers: Array<ProviderInfo>, } | { "type": "go_usage", req_id: ReqId, windows: Array<GoWindow>, fetched_at_ms: number, error: string | null, message: string | null, } | { "type": "api_key_check", req_id: ReqId, ok: boolean, status: string, message: string, models: Array<ModelInfo>, } | { "type": "global_prompt", req_id: ReqId, prompt: string, } | { "type": "sessions", req_id: ReqId, sessions: Array<SessionSummary>, } | { "type": "ack", req_id: ReqId, } | { "type": "jobs", req_id: ReqId, jobs: Array<JobInfo>, } | { "type": "runs", req_id: ReqId, runs: Array<RunInfo>, } | { "type": "mcp", req_id: ReqId, servers: Array<McpServerInfo>, } | { "type": "mcp_auth", req_id: ReqId, url: string, } | { "type": "secrets", req_id: ReqId, secrets: Array<SecretInfo>, } | { "type": "memory", req_id: ReqId, blocks: Array<MemoryBlockInfo>, facts: Array<MemoryFact>, 
+export type ServerMessage = { "type": "hello", protocol_version: number, server_version: string, } | { "type": "snapshot", session: SessionSnapshot, seq: bigint, } | { "type": "delta", seq: bigint, session: SessionId, event: SessionEvent, } | { "type": "bots", req_id: ReqId, bots: Array<BotInfo>, } | { "type": "models", req_id: ReqId, models: Array<ModelInfo>, } | { "type": "providers", req_id: ReqId, providers: Array<ProviderInfo>, } | { "type": "go_usage", req_id: ReqId, windows: Array<GoWindow>, fetched_at_ms: number, error: string | null, message: string | null, } | { "type": "api_key_check", req_id: ReqId, ok: boolean, status: string, message: string, models: Array<ModelInfo>, } | { "type": "remote", req_id: ReqId, remote: RemoteInfo, } | { "type": "remote_check", req_id: ReqId, ok: boolean, message: string, } | { "type": "pairing", req_id: ReqId, link: string, expires_at_ms: number, } | { "type": "global_prompt", req_id: ReqId, prompt: string, } | { "type": "sessions", req_id: ReqId, sessions: Array<SessionSummary>, } | { "type": "ack", req_id: ReqId, } | { "type": "jobs", req_id: ReqId, jobs: Array<JobInfo>, } | { "type": "runs", req_id: ReqId, runs: Array<RunInfo>, } | { "type": "mcp", req_id: ReqId, servers: Array<McpServerInfo>, } | { "type": "mcp_auth", req_id: ReqId, url: string, } | { "type": "secrets", req_id: ReqId, secrets: Array<SecretInfo>, } | { "type": "memory", req_id: ReqId, blocks: Array<MemoryBlockInfo>, facts: Array<MemoryFact>, 
 /**
  * Matching past conversation snippets (only when a query was given).
  */

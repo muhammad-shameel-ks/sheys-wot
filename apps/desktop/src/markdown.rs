@@ -5,7 +5,8 @@
 //! - Blocks: ATX headings, fenced code, `-`/`*`/`1.` lists, `>` quotes,
 //!   `---`/`***` rules and blank-line separated paragraphs.
 //! - Inline: `**bold**`, `*italic*`, `` `code` `` and `[label](url)`
-//!   (the URL is dropped; the label renders as a mention-coloured link span).
+//!   (the label renders as a mention-coloured link span that opens the URL),
+//!   and bare `https://` addresses.
 //!   Markers toggle state, so unclosed markers simply run to the end of the
 //!   text. `**` is always consumed as bold before a single `*` is considered
 //!   for italic, and nothing inside a code span is a marker.
@@ -17,9 +18,10 @@
 //! `rich_text` split, which is what makes the flex-wrap row wrap at word
 //! boundaries. `@mentions` are recognised at render time, like `rich_text`.
 
-use crate::{BORDER, BORDER2, Bot, MENTION, TEXT, TEXT2, body, c};
-use rune::{Color, El, TextStyle, col, el, row, text};
+use crate::{BORDER, BORDER2, Bot, MENTION, State, TEXT, TEXT2, TEXT3, body, c, links, qr};
+use rune::{Color, El, TextStyle, Tx, col, el, row, text};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Colour for inline code spans.
 const CODE_COLOR: &str = "#7ee0c3";
@@ -57,6 +59,8 @@ pub enum Block {
     Heading(u8, String),
     Para(String),
     Code(String),
+    /// A ```` ```qr ```` fence: its text, drawn as a QR code.
+    Qr(String),
     List(Vec<ListItem>),
     Quote(String),
     Rule,
@@ -69,7 +73,8 @@ pub(crate) struct Span {
     pub(crate) bold: bool,
     pub(crate) code: bool,
     pub(crate) italic: bool,
-    pub(crate) link: bool,
+    /// Where a link goes. Empty when it is not a web address, so it only looks like one.
+    pub(crate) link: Option<Arc<str>>,
 }
 
 fn is_fence(line: &str) -> bool {
@@ -271,6 +276,7 @@ pub fn parse_blocks(source: &str) -> Vec<Block> {
             continue;
         }
         if is_fence(line) {
+            let qr = line.trim().trim_start_matches('`').trim() == "qr";
             i += 1;
             let mut body: Vec<&str> = Vec::new();
             while i < lines.len() && !is_fence(lines[i]) {
@@ -284,7 +290,11 @@ pub fn parse_blocks(source: &str) -> Vec<Block> {
             while code.ends_with('\n') {
                 code.truncate(code.len() - 1);
             }
-            blocks.push(Block::Code(code));
+            blocks.push(if qr && !code.trim().is_empty() {
+                Block::Qr(code.trim().to_string())
+            } else {
+                Block::Code(code)
+            });
             continue;
         }
         if let Some((level, text)) = heading(line) {
@@ -366,28 +376,85 @@ pub fn parse_blocks(source: &str) -> Vec<Block> {
     }
 }
 
-fn flush_span(
-    spans: &mut Vec<Span>,
-    buf: &mut String,
-    bold: bool,
-    code: bool,
-    italic: bool,
-    link: bool,
-) {
-    if !buf.is_empty() {
-        spans.push(Span {
-            text: std::mem::take(buf),
-            bold,
-            code,
-            italic,
-            link,
-        });
+fn flush_span(spans: &mut Vec<Span>, buf: &mut String, bold: bool, code: bool, italic: bool) {
+    if buf.is_empty() {
+        return;
+    }
+    let text = std::mem::take(buf);
+    let mut push = |text: &str, link: Option<Arc<str>>| {
+        if !text.is_empty() {
+            spans.push(Span {
+                text: text.to_string(),
+                bold,
+                code,
+                italic,
+                link,
+            });
+        }
+    };
+    match split_url(&text) {
+        Some((before, url, after)) => {
+            push(before, None);
+            push(url, Some(url.into()));
+            push(after, None);
+        }
+        None => push(&text, None),
     }
 }
 
-/// If `chars[start..]` is `[label](url)`, return the label and the index just
+/// Split a word around the bare web address in it, leaving the punctuation of the sentence out.
+pub(crate) fn split_url(word: &str) -> Option<(&str, &str, &str)> {
+    let start = word.find("https://").or_else(|| word.find("http://"))?;
+    let (before, rest) = word.split_at(start);
+    if before.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let mut url = rest
+        .split(|c: char| c.is_whitespace() || "<>\"`".contains(c))
+        .next()?;
+    while let Some(last) = url.chars().last() {
+        let closes =
+            |open, close| last == close && url.matches(close).count() > url.matches(open).count();
+        if !(".,;:!?'*".contains(last) || closes('(', ')') || closes('[', ']')) {
+            break;
+        }
+        url = &url[..url.len() - last.len_utf8()];
+    }
+    let host = url.split_once("://")?.1;
+    host.starts_with(char::is_alphanumeric)
+        .then(|| (before, url, &rest[url.len()..]))
+}
+
+/// One piece of link text: a press opens the address in the browser, resting on it shows the
+/// address and a QR code button (`links::tip_view`).
+pub(crate) fn link_piece(
+    key: String,
+    url: &Arc<str>,
+    piece: String,
+    style: TextStyle,
+    color: Color,
+) -> El {
+    let (open, tip, at) = (url.clone(), url.clone(), key.clone());
+    // The space that ends a word is not part of the link's line.
+    let line = rune::TextDecoration::underline(0..piece.trim_end().len());
+    text(piece)
+        .font(style)
+        .color(color)
+        .shrink()
+        .text_decoration(line)
+        .key(key)
+        .role("link")
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |st: &mut State, tx: &mut Tx| links::open(st, tx, &open))
+        .hover_delays(links::TIP_AFTER, links::TIP_LINGER)
+        .on_hover_change(move |st: &mut State, inside, _tx: &mut Tx| {
+            links::hover(st, &tip, &at, inside);
+        })
+}
+
+/// If `chars[start..]` is `[label](url)`, return the label, the URL and the index just
 /// past the closing `)`.
-fn parse_link(chars: &[char], start: usize) -> Option<(String, usize)> {
+fn parse_link(chars: &[char], start: usize) -> Option<(String, String, usize)> {
     let mut j = start + 1;
     while j < chars.len() && chars[j] != ']' {
         j += 1;
@@ -396,13 +463,19 @@ fn parse_link(chars: &[char], start: usize) -> Option<(String, usize)> {
         return None;
     }
     let mut k = j + 2;
-    while k < chars.len() && chars[k] != ')' {
+    let mut depth = 0;
+    while k < chars.len() && (chars[k] != ')' || depth > 0) {
+        depth += i32::from(chars[k] == '(') - i32::from(chars[k] == ')');
         k += 1;
     }
     if k >= chars.len() {
         return None;
     }
-    Some((chars[start + 1..j].iter().collect(), k + 1))
+    // `[label](url "title")`: only the address matters.
+    let inside: String = chars[j + 2..k].iter().collect();
+    let url = inside.split_whitespace().next().unwrap_or_default();
+    let label = chars[start + 1..j].iter().collect();
+    Some((label, url.to_string(), k + 1))
 }
 
 pub(crate) fn parse_spans(text: &str) -> Vec<Span> {
@@ -417,10 +490,14 @@ pub(crate) fn parse_spans(text: &str) -> Vec<Span> {
         let ch = chars[i];
         if !code {
             if ch == '[' {
-                if let Some((label, end)) = parse_link(&chars, i) {
-                    flush_span(&mut spans, &mut buf, bold, code, italic, false);
+                if let Some((label, url, end)) = parse_link(&chars, i) {
+                    flush_span(&mut spans, &mut buf, bold, code, italic);
+                    let web = ["https://", "http://", "mailto:"]
+                        .iter()
+                        .any(|scheme| url.starts_with(scheme));
+                    let link: Arc<str> = if web { url.into() } else { "".into() };
                     for mut span in parse_spans(&label) {
-                        span.link = true;
+                        span.link = Some(link.clone());
                         spans.push(span);
                     }
                     i = end;
@@ -428,12 +505,12 @@ pub(crate) fn parse_spans(text: &str) -> Vec<Span> {
                 }
                 // Not a link: `[` is literal text.
             } else if ch == '`' {
-                flush_span(&mut spans, &mut buf, bold, code, italic, false);
+                flush_span(&mut spans, &mut buf, bold, code, italic);
                 code = !code;
                 i += 1;
                 continue;
             } else if ch == '*' {
-                flush_span(&mut spans, &mut buf, bold, code, italic, false);
+                flush_span(&mut spans, &mut buf, bold, code, italic);
                 if i + 1 < chars.len() && chars[i + 1] == '*' {
                     bold = !bold;
                     i += 2;
@@ -444,7 +521,7 @@ pub(crate) fn parse_spans(text: &str) -> Vec<Span> {
                 continue;
             }
         } else if ch == '`' {
-            flush_span(&mut spans, &mut buf, bold, code, italic, false);
+            flush_span(&mut spans, &mut buf, bold, code, italic);
             code = false;
             i += 1;
             continue;
@@ -460,7 +537,7 @@ pub(crate) fn parse_spans(text: &str) -> Vec<Span> {
             let had_word = buf.chars().any(|c| !c.is_whitespace());
             buf.push(' ');
             if had_word {
-                flush_span(&mut spans, &mut buf, bold, code, italic, false);
+                flush_span(&mut spans, &mut buf, bold, code, italic);
             }
             i += 1;
             continue;
@@ -468,7 +545,7 @@ pub(crate) fn parse_spans(text: &str) -> Vec<Span> {
         buf.push(ch);
         i += 1;
     }
-    flush_span(&mut spans, &mut buf, bold, code, italic, false);
+    flush_span(&mut spans, &mut buf, bold, code, italic);
     spans
 }
 
@@ -491,7 +568,7 @@ fn span_style(span: &Span, base_color: Color, style: TextStyle) -> (TextStyle, C
     if span.code {
         colr = c(CODE_COLOR);
     }
-    if span.link {
+    if span.link.is_some() {
         colr = c(MENTION);
     }
     // @mentions: plain word spans only (the pre-existing rich_text rule).
@@ -499,7 +576,7 @@ fn span_style(span: &Span, base_color: Color, style: TextStyle) -> (TextStyle, C
     let is_mention = !span.bold
         && !span.code
         && !span.italic
-        && !span.link
+        && span.link.is_none()
         && trimmed.starts_with('@')
         && trimmed.len() > 1;
     if is_mention {
@@ -605,7 +682,7 @@ fn render_inline_spans(
             && !span.bold
             && !span.code
             && !span.italic
-            && !span.link
+            && span.link.is_none()
         {
             let trimmed = span.text.trim();
             if trimmed.len() > 1 {
@@ -628,8 +705,15 @@ fn render_inline_spans(
                 }
             }
         }
-        for piece in chunk_span_text(&span.text) {
-            out = out.child(text(piece).font(st).color(colr).shrink());
+        for (pi, piece) in chunk_span_text(&span.text).into_iter().enumerate() {
+            let link = span.link.as_ref().filter(|u| !u.is_empty());
+            out = out.child(match link {
+                Some(url) => {
+                    let key = format!("{chip_prefix}-link-{si}-{pi}");
+                    link_piece(key, url, piece, st, colr)
+                }
+                None => text(piece).font(st).color(colr).shrink(),
+            });
         }
     }
     out
@@ -689,7 +773,7 @@ impl ParsedMd {
                         }
                     }
                 }
-                Block::Code(_) | Block::Rule => {}
+                Block::Code(_) | Block::Qr(_) | Block::Rule => {}
             }
         }
         Self { blocks, spans }
@@ -765,6 +849,26 @@ pub(crate) fn render_markdown_parsed(
                     }
                 }
                 code_box
+            }
+            Block::Qr(content) => {
+                match qr::view(&format!("{key_prefix}-qr{idx}"), content, 240.0) {
+                    Some(code) => col()
+                        .key(format!("md-qr{idx}"))
+                        .gap(6.0)
+                        .items_start()
+                        .child(code)
+                        .child(render_inline_spans(
+                            &parse_spans(content),
+                            c(TEXT3),
+                            body(13.0, 400.0),
+                            None,
+                            &format!("{key_prefix}-mention-{idx}"),
+                        )),
+                    None => text("This is too long for a QR code.")
+                        .key(format!("md-qr{idx}"))
+                        .font(body(13.0, 400.0))
+                        .color(c(TEXT3)),
+                }
             }
             Block::List(items) => {
                 let mut list = col().key(format!("md-list{idx}")).w_full().gap(4.0);
@@ -980,8 +1084,8 @@ mod tests {
     fn spans_bold_word_tokens() {
         let spans = parse_spans("**hi** there");
         assert_eq!(texts(&spans), ["hi", " there"]);
-        assert!(spans[0].bold && !spans[0].code && !spans[0].italic && !spans[0].link);
-        assert!(!spans[1].bold && !spans[1].code && !spans[1].italic && !spans[1].link);
+        assert!(spans[0].bold && !spans[0].code && !spans[0].italic && spans[0].link.is_none());
+        assert!(!spans[1].bold && !spans[1].code && !spans[1].italic && spans[1].link.is_none());
 
         // A space inside a styled run stays with the word it follows.
         let spans = parse_spans("**hi there** friend");
@@ -1010,13 +1114,57 @@ mod tests {
         let spans = parse_spans("see [wot docs](https://example.com) now");
         let link_texts: Vec<&str> = spans
             .iter()
-            .filter(|s| s.link)
+            .filter(|s| s.link.is_some())
             .map(|s| s.text.as_str())
             .collect();
         assert_eq!(link_texts, ["wot ", "docs"]);
         assert!(spans.iter().all(|s| !s.text.contains("https")));
         assert!(spans.iter().all(|s| !s.text.contains('[')));
         assert_eq!(texts(&spans), ["see ", "wot ", "docs", " now"]);
+    }
+
+    #[test]
+    fn spans_keep_where_links_go() {
+        let links = |t: &str| -> Vec<(String, String)> {
+            parse_spans(t)
+                .into_iter()
+                .filter_map(|s| Some((s.text, s.link?.to_string())))
+                .collect()
+        };
+        let one = |a: &str, b: &str| vec![(a.to_string(), b.to_string())];
+        assert_eq!(
+            links("[Docs](https://x.io/a_(b))"),
+            one("Docs", "https://x.io/a_(b)")
+        );
+        assert_eq!(links("[a](https://x.io \"T\")"), one("a", "https://x.io"));
+        assert_eq!(links("[a](file:///etc/passwd)"), one("a", ""));
+        assert_eq!(
+            links("see (https://x.io/a)."),
+            one("https://x.io/a", "https://x.io/a")
+        );
+        assert_eq!(
+            links("run `http://x.io` now"),
+            one("http://x.io", "http://x.io")
+        );
+        assert!(links("https:// and nothttp://x.io").is_empty());
+        let text: String = parse_spans("go https://x.io/a, ok")
+            .iter()
+            .map(|s| &*s.text)
+            .collect();
+        assert_eq!(text, "go https://x.io/a, ok");
+    }
+
+    #[test]
+    fn a_qr_fence_is_its_own_block() {
+        assert_eq!(
+            parse_blocks("```qr\nhttps://x.io\n```"),
+            vec![Block::Qr("https://x.io".into())]
+        );
+        assert_eq!(
+            parse_blocks("```sh\nqr\n```"),
+            vec![Block::Code("qr".into())]
+        );
+        assert_eq!(parse_blocks("```qr\n```"), vec![Block::Code(String::new())]);
     }
 
     #[test]

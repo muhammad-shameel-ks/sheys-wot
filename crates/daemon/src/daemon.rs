@@ -329,6 +329,8 @@ pub struct Daemon {
     me: std::sync::Weak<Daemon>,
     /// API keys entrusted to wots (`<data>/vault`); values never leave the daemon.
     pub(crate) vault: Arc<wot_core::vault::Vault>,
+    /// Encrypted access for paired phones; off by default.
+    pub(crate) remote: crate::remote::Remote,
     /// MCP servers per wot (global `mcp.json` plus each wot's own); shared by every session.
     pub(crate) mcp: Arc<wot_core::mcp::hub::Hub>,
     /// Background shell tasks, in memory (`<data>/tasks` holds their output).
@@ -708,6 +710,8 @@ impl Daemon {
             jobs_cache: Mutex::new(None),
             me: me.clone(),
             vault,
+            // Beside the vault, which every wot tool already refuses to touch.
+            remote: crate::remote::Remote::new(shared_dir_for_vault.join("remote.json")),
             mcp,
             tasks: Mutex::new(HashMap::new()),
             tasks_dir: shared_dir_for_vault.with_file_name("tasks"),
@@ -1283,6 +1287,11 @@ impl Daemon {
             | Op::ListProviders { .. }
             | Op::GetGoUsage
             | Op::CheckApiKey { .. }
+            | Op::GetRemote
+            | Op::SetRemote { .. }
+            | Op::CheckRemote
+            | Op::PairDevice { .. }
+            | Op::RevokeDevice { .. }
             | Op::Dream { .. } => Err(OpError::new(ErrorCode::BadRequest, "not valid here")),
         }
     }
@@ -2597,6 +2606,7 @@ impl Daemon {
             &mut errors,
         );
         collect(self.jobs.wipe_all().map_err(|e| e.to_string()), &mut errors);
+        collect(self.remote.unpair_all().map_err(|e| e.message), &mut errors);
 
         // Delete the on-disk trees: every wot (workspace, persona, notes,
         // skills), quick-chat scratch dirs, shared notes/skills,
@@ -2809,6 +2819,16 @@ impl Daemon {
             bot: bot.0.clone(),
             is_default: bot.0 == self.default_bot(),
         });
+        // Setting up phone access is the default wot's job, with the user there to see it.
+        if !cfg.unattended && bot.0 == self.default_bot() {
+            cfg.remote = Some(wot_core::tools::remote::RemoteCtx {
+                provider: Arc::new(crate::remote::Handle {
+                    daemon: self.me.clone(),
+                    bot: bot.0.clone(),
+                    session: session.clone(),
+                }),
+            });
+        }
         cfg.vault = Some(wot_core::vault::VaultCtx {
             vault: self.vault.clone(),
             bot: bot.0.clone(),

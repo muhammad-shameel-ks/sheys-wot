@@ -11,12 +11,14 @@ mod event;
 mod ids;
 mod mcp;
 mod op;
+mod remote;
 mod secret;
 
 pub use event::*;
 pub use ids::*;
 pub use mcp::*;
 pub use op::*;
+pub use remote::*;
 pub use secret::*;
 
 /// Bumped on any breaking wire change. Checked during the `Hello` handshake.

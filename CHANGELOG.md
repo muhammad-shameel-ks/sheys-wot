@@ -12,6 +12,14 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Added
 
+- Remote access for phones through your own tunnel (`wot remote on wss://wot.example.com`), end-to-end encrypted so
+  the tunnel provider cannot read it. `wot pair` shows a one-time QR code; `wot devices list|revoke` manages paired
+  phones. Off by default. The mobile app itself does not exist yet.
+- The default wot can set up phone access with you: it walks through the tunnel, checks that it works, shows the
+  pairing QR code in the chat and is told when the phone is paired, failed or ran out of time. It never sees the code.
+- Settings > Phones: turn phone access on or off, check the tunnel (also `wot remote check`), pair, and unpair phones.
+- Links in chat open in the browser, and resting on one offers a QR code to open it on your phone. Wots can also draw
+  QR codes in chat.
 - `wot provider enable|disable <agent>` and `wot provider <agent> --path <file>`: turn an installed
   agent CLI on or off without changing the default, or point at one in an unusual place.
 - Model effort is now passed on to OpenCode and Oh My Pi, and Oh My Pi reports token usage.

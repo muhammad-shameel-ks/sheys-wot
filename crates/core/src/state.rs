@@ -27,9 +27,12 @@ pub fn next_status(current: SessionStatus, event: &SessionEvent) -> SessionStatu
     }
 }
 
-/// Whether a user-role message is an automatic report (background task, sub-agent), not the user.
+/// Whether a user-role message is an automatic report (background task, sub-agent, phone pairing),
+/// not the user.
 fn is_delivery(text: &str) -> bool {
-    text.starts_with("[Background task") || text.starts_with("[Sub-agent")
+    ["[Background task", "[Sub-agent", "[Phone pairing"]
+        .iter()
+        .any(|p| text.starts_with(p))
 }
 
 /// Filter out events superseded by `SessionEvent::Rewound` entries, keeping chronological order.
@@ -99,6 +102,7 @@ pub fn fold_numbered_timed<'a>(
         notices: Vec::new(),
         queue: Vec::new(),
         pending_secrets: Vec::new(),
+        pending_pairing: None,
         todos: Vec::new(),
     };
 
@@ -230,6 +234,21 @@ pub fn fold_numbered_timed<'a>(
             }),
             SessionEvent::SecretRequested { request } => snap.pending_secrets.push(request.clone()),
             SessionEvent::SecretResolved { id, .. } => snap.pending_secrets.retain(|r| &r.id != id),
+            SessionEvent::PairingRequested { request } => {
+                snap.pending_pairing = Some(request.clone());
+            }
+            SessionEvent::PairingResolved { id, outcome, phone } => {
+                snap.pending_pairing.take_if(|p| &p.id == id);
+                snap.notices.push(Notice {
+                    at_message: snap.messages.len() as u32,
+                    kind: "pairing".into(),
+                    title: match phone {
+                        Some(phone) => format!("Paired with {phone}"),
+                        None => format!("Phone pairing {outcome}"),
+                    },
+                    detail: String::new(),
+                });
+            }
             SessionEvent::ApprovalRequested { approval } => {
                 snap.pending_approvals
                     .push(PendingApproval { ..approval.clone() });
