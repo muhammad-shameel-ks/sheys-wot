@@ -9,6 +9,8 @@ use crate::{
 /// Everything the daemon sends to a client.
 ///
 /// Handshake: `Hello` -> (client sends `Op::Hello`) -> `Snapshot` -> `Delta`...
+// Messages are serialized one at a time, never held in bulk, so the size gap costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export, export_to = "../../../apps/web/src/generated/")]
@@ -555,6 +557,26 @@ pub struct SessionSnapshot {
     /// Messages waiting for the running turn to end, oldest first.
     #[serde(default)]
     pub queue: Vec<QueuedMessage>,
+    /// The wot's current todo list. A finished list is dropped by the user's next message.
+    #[serde(default)]
+    pub todos: Vec<TodoItem>,
+}
+
+/// One line of the wot's todo list (the `todo` tool).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct TodoItem {
+    pub text: String,
+    pub status: TodoStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Done,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -868,6 +890,11 @@ pub enum SessionEvent {
     MessageReacted {
         turn: TurnId,
         emoji: String,
+    },
+    /// The wot replaced its todo list (empty = cleared). Informational: the prompt rebuild
+    /// ignores it, since the `todo` call itself is in the history.
+    TodosUpdated {
+        todos: Vec<TodoItem>,
     },
     /// Old tool outputs were replaced by short stubs to free context (no model call). Prompt
     /// rebuilds apply the same stubs, so the history stays byte-identical afterwards.

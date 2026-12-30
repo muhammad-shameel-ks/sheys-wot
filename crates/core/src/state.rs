@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use wot_protocol::{
     BotId, CompactMethod, Message, Notice, PendingApproval, QueuedMessage, Role, SessionEvent,
-    SessionId, SessionSnapshot, SessionStatus, SessionUsage, Spend, TurnId,
+    SessionId, SessionSnapshot, SessionStatus, SessionUsage, Spend, TodoStatus, TurnId,
 };
 
 /// Status after applying one event. Also used by the store to keep the
@@ -25,6 +25,11 @@ pub fn next_status(current: SessionStatus, event: &SessionEvent) -> SessionStatu
         E::TurnCompleted { .. } | E::TurnFailed { .. } | E::Rewound { .. } => SessionStatus::Idle,
         _ => current,
     }
+}
+
+/// Whether a user-role message is an automatic report (background task, sub-agent), not the user.
+fn is_delivery(text: &str) -> bool {
+    text.starts_with("[Background task") || text.starts_with("[Sub-agent")
 }
 
 /// Filter out events superseded by `SessionEvent::Rewound` entries, keeping chronological order.
@@ -94,6 +99,7 @@ pub fn fold_numbered_timed<'a>(
         notices: Vec::new(),
         queue: Vec::new(),
         pending_secrets: Vec::new(),
+        todos: Vec::new(),
     };
 
     let mut active: Vec<(u64, i64, &'a SessionEvent)> = Vec::new();
@@ -144,13 +150,21 @@ pub fn fold_numbered_timed<'a>(
     let mut completed_turns: HashSet<TurnId> = HashSet::new();
     for (_, ts_ms, ev) in active {
         match ev {
-            SessionEvent::UserMessage { turn, text } => snap.messages.push(Message {
-                turn: turn.clone(),
-                role: Role::User,
-                text: text.clone(),
-                ts_ms,
-                reactions: Vec::new(),
-            }),
+            SessionEvent::UserMessage { turn, text } => {
+                // A finished list has served its purpose once the user moves on; an automatic
+                // delivery is not the user. Clients mirror this rule.
+                if !is_delivery(text) && snap.todos.iter().all(|t| t.status == TodoStatus::Done) {
+                    snap.todos.clear();
+                }
+                snap.messages.push(Message {
+                    turn: turn.clone(),
+                    role: Role::User,
+                    text: text.clone(),
+                    ts_ms,
+                    reactions: Vec::new(),
+                });
+            }
+            SessionEvent::TodosUpdated { todos } => snap.todos = todos.clone(),
             SessionEvent::MessageReacted { turn, emoji } => {
                 if let Some(m) = snap
                     .messages

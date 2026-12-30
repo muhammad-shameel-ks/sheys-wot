@@ -78,6 +78,8 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   and "approve for session" never covers them; `yolo` skips both. Hard limits: host allowlist,
   unreadable values, scrubbing. `bash` with an autonomous secret is judged, not host-pinned.
   CLI `wot secret list|set [--auto --host H]|delete`.
+- **Todos** (`core/src/tools/todo.rs`): `todo` replaces the wot's whole list; intercepted in `agent.rs` like `react`,
+  logged as `TodosUpdated`. Attended sessions only. An unfinished list is appended to a `Compacted` summary.
 - **Background tasks** (`daemon/src/tasks.rs`, `core/src/tools/background.rs`): `bash`
   `background: true` (optional `name`) detaches (same approval as bash, log
   `<data>/tasks/<id>.log`, 12 h cap, max 5 running per wot) and returns an id; completion
@@ -88,7 +90,7 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   sub-agent = fresh **unattended** run of a wot (`sessions.kind` = `sub`/`job`, hidden from chat
   lists) with the wot's workspace, read-only memory/skills, autonomous secrets, no
   job/delegate/messaging tools (max 4 running, 3 per wot). Outcome is a `runs` row (`RunInfo`:
-  running/succeeded/failed/blocked/incomplete/cancelled + report + transcript session); report
+  running/succeeded/failed/blocked/incomplete/cancelled + report + transcript session); report = the final message only,
   ends `STATUS: success|failed - why`. `delegate` picks `model`/`effort`/`tools` (narrow-only,
   never adds job/delegate/messaging), waits or `wait:false`; running sub-agents can be steered via
   `delegate message` (arrives at next step boundary, `SteerReceived`; finished/paused/blocked
@@ -195,10 +197,14 @@ Durable events (arrive as `SessionEvent`s, and as `SessionSnapshot.notices` for 
 - `sub`/`job` sessions are runs, not chats: show under their job/run (`list_runs` gives
   session id). Generic chat sends to run transcripts are rejected; steering is the parent wot's
   `delegate message`.
-- Desktop only, above composer below queued rows: live sub-agent strip — one row per RUNNING run
-  with `parent_session` == active session (refreshed via `list_runs`): title, resolved
-  `RunInfo.model`/`effort`, daemon-computed `context_pct` (null renders `—`), elapsed. Cron job
-  runs have no parent and stay Jobs-page-only. Display-only.
+- `todos_updated` (`todos: [{text, status: pending|in_progress|done}]`, the full list; `todos` in snapshot): the
+  wot's own checklist, read-only for the user. An all-done list is dropped by the next real user message
+  (not `[Sub-agent`/`[Background task` deliveries); the daemon fold and clients apply the same rule.
+- Desktop activity panel (`activity.rs`), attached to the composer's top edge and collapsible: todos, then the
+  sub-agents with `parent_session` == active session (via `list_runs`). Running ones always, finished ones until
+  the next user message. Cron job runs have no parent and stay Jobs-page-only. The
+  close buttons are view state only (`desktop.json` `activity_closed`): a closed list returns when its items change. Clicking one opens the floating
+  agent window: subscribes to the run's session with `since_seq: 0` (snapshots carry no tool calls) while open.
 
 `apps/desktop` mirrors `apps/web/index.html`'s fold step for step; wire shapes are read as JSON
 values so protocol additions are tolerated. Rune pin: update `rune` to the same `dev` rev and

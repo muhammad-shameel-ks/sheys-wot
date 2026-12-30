@@ -794,6 +794,38 @@ impl Store {
         Ok(Some(text))
     }
 
+    /// What the session's agent said last: only its final non-empty message, without the notes
+    /// it wrote between earlier steps of the same turn (`last_assistant_text` has all of them).
+    /// For sub-agent and job reports. Same active window as `last_assistant_text`.
+    pub fn final_assistant_message(&self, session: &SessionId) -> Result<Option<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "WITH rw AS (
+                 SELECT seq AS at, json_extract(payload, '$.to_seq') AS kept FROM events
+                 WHERE session_id = ?1 AND kind = 'rewound' ORDER BY seq DESC LIMIT 1),
+             active AS (
+                 SELECT seq, kind, payload FROM events
+                 WHERE session_id = ?1
+                   AND kind IN ('assistant_text_delta', 'assistant_message_done', 'user_message')
+                   AND NOT EXISTS (SELECT 1 FROM rw WHERE seq > kept AND seq <= at)),
+             last AS (
+                 SELECT max(seq) AS seq FROM active
+                 WHERE kind = 'assistant_text_delta'
+                   AND trim(json_extract(payload, '$.text'), char(9, 10, 13, 32)) != '')
+             SELECT json_extract(payload, '$.text') FROM active
+             WHERE kind = 'assistant_text_delta'
+               AND seq <= (SELECT seq FROM last)
+               AND seq > coalesce((SELECT max(seq) FROM active
+                                   WHERE kind != 'assistant_text_delta'
+                                     AND seq < (SELECT seq FROM last)), 0)
+             ORDER BY seq",
+        )?;
+        let parts = stmt
+            .query_map(params![session.0], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((!parts.is_empty()).then(|| parts.concat()))
+    }
+
     /// Messages still waiting in the session's queue, oldest first — the
     /// same fold a snapshot performs (`MessageQueued` appends,
     /// `MessageDequeued` removes by id; `Rewound` does not prune the
@@ -1678,6 +1710,36 @@ mod tests {
         let empty = s.create_session(&bot(), None).unwrap();
         assert_eq!(s.last_assistant_text(&empty).unwrap(), None);
         assert_eq!(s.last_assistant_text(&SessionId::new()).unwrap(), None);
+    }
+
+    #[test]
+    fn final_assistant_message_leaves_out_earlier_steps() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_session(&bot(), None).unwrap();
+        let t = TurnId::new();
+        let put = |e: SessionEvent| s.append(&id, &e, None).unwrap();
+        let say = |text: &str| SessionEvent::AssistantTextDelta {
+            turn: t.clone(),
+            text: text.into(),
+        };
+        let done = || SessionEvent::AssistantMessageDone { turn: t.clone() };
+        let last = || s.final_assistant_message(&id).unwrap();
+        assert_eq!(last(), None);
+        put(say("Looking")); // 1
+        put(say(" around."));
+        put(done()); // 3
+        assert_eq!(last().as_deref(), Some("Looking around."));
+        put(say("The "));
+        put(say("answer."));
+        put(done()); // 6
+        assert_eq!(last().as_deref(), Some("The answer."));
+        // A silent or blank last step does not hide the answer.
+        put(say("\n"));
+        put(done()); // 8
+        assert_eq!(last().as_deref(), Some("The answer."));
+        // Rewound messages are gone.
+        put(SessionEvent::Rewound { to_seq: 3 });
+        assert_eq!(last().as_deref(), Some("Looking around."));
     }
 
     #[test]
