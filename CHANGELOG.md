@@ -40,6 +40,8 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 - Desktop: a sub-agent's or background task's report is a slim divider in the chat with a View button, instead of a
   long message that looked like yours.
 - Desktop: the `/`, `@`, model and usage popups attach to the message box in the same style and width.
+- Desktop: replies are formatted while they stream and appear at a steady pace, instead of showing raw Markdown until
+  they finish.
 - Desktop: notices in a chat (compaction, learned skills, failed turns, ...) are plain lines instead of chips.
 - Emoji reactions no longer show a "Using react" tool row or count as a tool in the chat, only the emoji.
 - Desktop remembers the model picked for each chat across restarts.

@@ -18,8 +18,9 @@
 //! `rich_text` split, which is what makes the flex-wrap row wrap at word
 //! boundaries. `@mentions` are recognised at render time, like `rich_text`.
 
+use crate::live_md::LiveReply;
 use crate::{BORDER, BORDER2, Bot, MENTION, State, TEXT, TEXT2, TEXT3, body, c, links, qr};
-use rune::{Color, El, TextStyle, Tx, col, el, row, text};
+use rune::{Color, Curve, Easing, El, TextStyle, Transition, Tx, col, el, memo, row, text};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -77,7 +78,7 @@ pub(crate) struct Span {
     pub(crate) link: Option<Arc<str>>,
 }
 
-fn is_fence(line: &str) -> bool {
+pub(crate) fn is_fence(line: &str) -> bool {
     line.trim_start().starts_with("```")
 }
 
@@ -641,7 +642,18 @@ pub fn render_inline(source: &str, base_color: Color, style: TextStyle) -> El {
         style,
         None,
         "md-mention-0",
+        false,
     )
+}
+
+/// A word of a reply that is still arriving fades in; one that is re-parsed away just goes.
+fn fade_in(word: El) -> El {
+    word.transition(Transition::asymmetric(
+        Transition::opacity(),
+        Transition::none(),
+    ))
+    .transition_motion(Curve::tween(0.18, Easing::EASE_OUT), rune::Anim::INSTANT)
+    .enter_in_instant()
 }
 
 fn render_inline_spans(
@@ -650,6 +662,7 @@ fn render_inline_spans(
     style: TextStyle,
     bots: Option<&[Bot]>,
     chip_prefix: &str,
+    fade: bool,
 ) -> El {
     // `w_full` + `shrink`: inside a list/quote row this row is a flex
     // child next to the dot/bar, and a plain 100% width (no shrink)
@@ -707,13 +720,14 @@ fn render_inline_spans(
         }
         for (pi, piece) in chunk_span_text(&span.text).into_iter().enumerate() {
             let link = span.link.as_ref().filter(|u| !u.is_empty());
-            out = out.child(match link {
+            let word = match link {
                 Some(url) => {
                     let key = format!("{chip_prefix}-link-{si}-{pi}");
                     link_piece(key, url, piece, st, colr)
                 }
                 None => text(piece).font(st).color(colr).shrink(),
-            });
+            };
+            out = out.child(if fade { fade_in(word) } else { word });
         }
     }
     out
@@ -737,10 +751,10 @@ pub(crate) fn md_key(item_key: &str, source: &str) -> MdKey {
 /// Building `El`s from this still clones span strings (elements own
 /// their text), but skips `parse_blocks` + the `Vec<char>` span parse
 /// on every rebuild. Shared via `Arc` from the `State` cache.
-#[derive(Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ParsedMd {
-    blocks: Vec<Block>,
-    spans: HashMap<String, Vec<Span>>,
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) spans: HashMap<String, Vec<Span>>,
 }
 
 impl ParsedMd {
@@ -779,6 +793,20 @@ impl ParsedMd {
         Self { blocks, spans }
     }
 
+    /// [`Self::parse`] for a piece of a message: blank text has no blocks.
+    pub(crate) fn parse_part(source: &str) -> Self {
+        if source.trim().is_empty() {
+            Self::default()
+        } else {
+            Self::parse(source)
+        }
+    }
+
+    pub(crate) fn append(&mut self, next: Self) {
+        self.blocks.extend(next.blocks);
+        self.spans.extend(next.spans);
+    }
+
     fn spans_for(&self, text: &str) -> &[Span] {
         self.spans.get(text).map(|v| v.as_slice()).unwrap_or(&[])
     }
@@ -800,7 +828,70 @@ pub(crate) fn render_markdown_parsed(
 ) -> El {
     let mut out = col().key("md").w_full().gap(8.0);
     for (idx, block) in parsed.blocks.iter().enumerate() {
-        let el_block = match block {
+        out = out.child(render_block(parsed, idx, block, bots, key_prefix, None));
+    }
+    out
+}
+
+/// Render a reply that is still arriving, with the same elements and keys as the finished one so
+/// nothing moves when it completes. Blocks well behind the growing end are memoized on
+/// `roster_gen` (mention chips); the last two are rebuilt, and their new words fade in.
+pub(crate) fn render_live(
+    live: &LiveReply,
+    bots: &[Bot],
+    roster_gen: u64,
+    key_prefix: &str,
+    caret: El,
+) -> El {
+    let settled = live.settled.blocks.len();
+    let total = settled + live.tail.blocks.len();
+    let mut out = col().key("md").w_full().gap(8.0);
+    let blocks = (live.settled.blocks.iter().map(|b| (&live.settled, b)))
+        .chain(live.tail.blocks.iter().map(|b| (&live.tail, b)));
+    let mut caret = Some(caret);
+    for (idx, (parsed, block)) in blocks.enumerate() {
+        out = out.child(if idx < settled && idx + 2 < total {
+            memo(format!("{key_prefix}/md{idx}"), roster_gen, || {
+                // Wrapped: a memo replaces its root's key.
+                col().w_full().child(render_block(
+                    parsed,
+                    idx,
+                    block,
+                    Some(bots),
+                    key_prefix,
+                    None,
+                ))
+            })
+        } else {
+            let caret = if idx + 1 == total { caret.take() } else { None };
+            let growing = Some(Growing { caret });
+            render_block(parsed, idx, block, Some(bots), key_prefix, growing)
+        });
+    }
+    match caret {
+        Some(caret) => out.child(caret),
+        None => out,
+    }
+}
+
+/// A block of a reply that is still arriving.
+struct Growing {
+    /// Drawn after the last word; only in the last block.
+    caret: Option<El>,
+}
+
+fn render_block(
+    parsed: &ParsedMd,
+    idx: usize,
+    block: &Block,
+    bots: Option<&[Bot]>,
+    key_prefix: &str,
+    growing: Option<Growing>,
+) -> El {
+    let fade = growing.is_some();
+    let mut caret = growing.and_then(|g| g.caret);
+    let block_el = {
+        match block {
             Block::Heading(level, text) => {
                 let size =
                     HEADING_SIZES[((*level).max(1) as usize - 1).min(HEADING_SIZES.len() - 1)];
@@ -810,7 +901,9 @@ pub(crate) fn render_markdown_parsed(
                     body(size, 600.0),
                     bots,
                     &format!("{key_prefix}-mention-{idx}"),
+                    fade,
                 )
+                .children(caret.take())
                 .key(format!("md-h{idx}"))
                 .mt(4.0)
             }
@@ -820,7 +913,9 @@ pub(crate) fn render_markdown_parsed(
                 body(15.0, 400.0),
                 bots,
                 &format!("{key_prefix}-mention-{idx}"),
+                fade,
             )
+            .children(caret.take())
             .key(format!("md-p{idx}")),
             Block::Code(code) => {
                 // One text per visual row (see `code_line_chunks`): a
@@ -838,13 +933,12 @@ pub(crate) fn render_markdown_parsed(
                 let mut n = 0usize;
                 for line in code_line_chunks(code) {
                     for chunk in line {
-                        code_box = code_box.child(
-                            text(chunk)
-                                .key(format!("md-code{idx}-chunk{n}"))
-                                .font(body(12.5, 400.0).mono())
-                                .color(c(TEXT2))
-                                .w_full(),
-                        );
+                        let line = text(chunk)
+                            .key(format!("md-code{idx}-chunk{n}"))
+                            .font(body(12.5, 400.0).mono())
+                            .color(c(TEXT2))
+                            .w_full();
+                        code_box = code_box.child(if fade { fade_in(line) } else { line });
                         n += 1;
                     }
                 }
@@ -863,6 +957,7 @@ pub(crate) fn render_markdown_parsed(
                             body(13.0, 400.0),
                             None,
                             &format!("{key_prefix}-mention-{idx}"),
+                            false,
                         )),
                     None => text("This is too long for a QR code.")
                         .key(format!("md-qr{idx}"))
@@ -899,13 +994,23 @@ pub(crate) fn render_markdown_parsed(
                                 .mt(6.0),
                         ),
                     };
-                    list = list.child(row_el.child(render_inline_spans(
-                        parsed.spans_for(&item.text),
-                        c(TEXT),
-                        body(15.0, 400.0),
-                        bots,
-                        &format!("{key_prefix}-mention-{idx}-{j}"),
-                    )));
+                    list = list.child(
+                        row_el.child(
+                            render_inline_spans(
+                                parsed.spans_for(&item.text),
+                                c(TEXT),
+                                body(15.0, 400.0),
+                                bots,
+                                &format!("{key_prefix}-mention-{idx}-{j}"),
+                                fade,
+                            )
+                            .children(if j + 1 == items.len() {
+                                caret.take()
+                            } else {
+                                None
+                            }),
+                        ),
+                    );
                 }
                 list
             }
@@ -914,13 +1019,17 @@ pub(crate) fn render_markdown_parsed(
                 .w_full()
                 .gap(10.0)
                 .child(el().key("md-qbar").w(2.0).h_full().fill(c(MENTION)))
-                .child(render_inline_spans(
-                    parsed.spans_for(text),
-                    c(TEXT2),
-                    body(15.0, 400.0),
-                    bots,
-                    &format!("{key_prefix}-mention-{idx}"),
-                )),
+                .child(
+                    render_inline_spans(
+                        parsed.spans_for(text),
+                        c(TEXT2),
+                        body(15.0, 400.0),
+                        bots,
+                        &format!("{key_prefix}-mention-{idx}"),
+                        fade,
+                    )
+                    .children(caret.take()),
+                ),
             Block::Rule => el()
                 .key(format!("md-rule{idx}"))
                 .w_full()
@@ -941,6 +1050,7 @@ pub(crate) fn render_markdown_parsed(
                         style,
                         bots,
                         &mention_prefix,
+                        fade,
                     );
                     inline = match align {
                         TableAlign::Left => inline,
@@ -1028,10 +1138,17 @@ pub(crate) fn render_markdown_parsed(
                 }
                 table_box
             }
-        };
-        out = out.child(el_block);
+        }
+    };
+    // Code, tables and rules have no line of words to end with the caret.
+    match caret {
+        Some(caret) => col()
+            .key(format!("md-end{idx}"))
+            .w_full()
+            .child(block_el)
+            .child(caret),
+        None => block_el,
     }
-    out
 }
 
 #[cfg(test)]

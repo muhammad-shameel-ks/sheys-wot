@@ -96,7 +96,7 @@ releases its GPU/text/image caches plus the app caches cleared in `on_rest`.
 | Event | Animation |
 |---|---|
 | Message arrives (`user_message`, first `assistant_text_delta`) | Keyed bubble rises 8 pt + fades + scales .98 on `SETTLE`; siblings reflow on `REFLOW`; 30 ms stagger per row |
-| Streaming deltas | Text appends in place (no re-mount); bubble height rides `REFLOW`; blinking caret bar (`looping` opacity) until `assistant_message_done` |
+| Streaming deltas | Markdown is formatted as it arrives (`live_md.rs`): whole words are revealed at a steady pace and fade in over 180 ms, unfinished markup waits; blinking caret bar (`looping` opacity) after the last word until the text is complete, which moves nothing else |
 | Thinking (`running`, no stream yet) | Screenshot orbit: 3 dots on a renderer-owned `LoopSpec::rotation(1.4s)` wrapper + breathing core, entering 120 ms late on `SETTLE`; verb label crossfades on key change ("Exploring" / "Running bash" / "Writing") |
 | Tool call started/finished | Row slides in on `SNAP`; rim-dot spinner rotates (`looping`); on finish ✓ pops green / ✗ red gem shakes once (keyframe `Sequence`, glyph only); expandable output reflows |
 | `guardian_review` | Amber audit line mounts inside the tool row (`SNAP`) |
@@ -146,6 +146,7 @@ page title; a bot/chat click returns to Chat):
   (sidebar “Wots +”, chat-header Persona button, Settings page).
 - **Markdown** (`markdown.rs`): hand-rolled renderer for assistant bubbles and
   long-form bodies (headings, bold/italic/code/links, lists, quotes, fences).
+  `live_md.rs` feeds it a reply that is still streaming; only the growing end is parsed again.
 
 Every page seeds demo data when `wotd` is unreachable, so
 `--snap --scene settings|memory|skills|mcp|jobs|secrets|updates|updates-popup|persona` always works.
