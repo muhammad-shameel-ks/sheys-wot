@@ -1044,6 +1044,10 @@ impl Agent {
                         allow_edit: manage,
                     }));
                 }
+                if !cfg.unattended {
+                    // The list is for whoever watches the chat; nobody watches a run's.
+                    t = t.with(Box::new(crate::tools::todo::TodoTool));
+                }
                 if cfg.sessions.is_some() {
                     t = t.with(Box::new(crate::tools::sessions::SessionsTool));
                 }
@@ -1321,7 +1325,12 @@ impl Agent {
         };
         let out = compact::run(&cx, log, mode, focus).await?;
         let any = !out.events.is_empty();
-        for ev in out.events {
+        for mut ev in out.events {
+            if let SessionEvent::Compacted { summary, .. } = &mut ev
+                && let Some(list) = crate::tools::todo::carried(log)
+            {
+                summary.push_str(&list);
+            }
             let appended = self
                 .journal
                 .append(session, &ev, None)
@@ -2153,6 +2162,19 @@ impl Agent {
             return self.react_to_message(session, turn, &id, &args, log).await;
         }
 
+        if name == "todo" {
+            let (ok, output) = match crate::tools::todo::parse(&args) {
+                Ok(todos) => {
+                    let done = crate::tools::todo::summary(&todos);
+                    self.append_logged(session, log, SessionEvent::TodosUpdated { todos })?;
+                    (true, done)
+                }
+                Err(reason) => (false, reason),
+            };
+            self.append_logged(session, log, finished(ok, output))?;
+            return Ok(CallFlow::Proceed);
+        }
+
         // Credentials: "approve for session" never covers them. An autonomous secret is reviewed
         // by the guardian instead of asking; anything else asks as usual. Arg-named secrets
         // (`secrets_in_call`) and config-named ones (`Tool::secret_names`) merge here.
@@ -2831,7 +2853,7 @@ mod tests {
                 .unwrap()
                 .contains("wrote")
         );
-        assert_eq!(reqs[0].tools.len(), 5);
+        assert_eq!(reqs[0].tools.len(), 6);
         assert_eq!(
             h.journal
                 .store()
@@ -3068,6 +3090,33 @@ mod tests {
             .clone()
             .unwrap();
         assert!(result.contains("Reacted 👍"), "{result}");
+    }
+
+    #[tokio::test]
+    async fn todo_replaces_the_list_and_a_finished_one_goes_with_the_next_message() {
+        let list = |a: &str, b: &str| json!({"todos": [{"text": "read", "status": a}, {"text": "write", "status": b}]});
+        let h = harness(
+            vec![
+                call("c1", "todo", list("in_progress", "pending")),
+                call("c2", "todo", json!({"todos": [{"text": ""}]})),
+                say("half way"),
+                call("c3", "todo", list("done", "done")),
+                say("all done"),
+                say("hello"),
+            ],
+            Arc::new(AutoApprover(ApprovalDecision::Deny)),
+            |_| {},
+        );
+        let todos = || h.journal.store().snapshot(&h.session).unwrap().0.todos;
+        assert_eq!(h.run("go", "k1").await, TurnOutcome::Completed);
+        // The invalid call changed nothing.
+        assert_eq!(todos().len(), 2);
+        assert_eq!(todos()[0].status, wot_protocol::TodoStatus::InProgress);
+        // An unfinished list survives the next message; a finished one stays until then.
+        assert_eq!(h.run("carry on", "k2").await, TurnOutcome::Completed);
+        assert_eq!(todos()[1].status, wot_protocol::TodoStatus::Done);
+        assert_eq!(h.run("hi", "k3").await, TurnOutcome::Completed);
+        assert!(todos().is_empty());
     }
 
     /// `text` and the calls of `script` in one model message.
@@ -4408,6 +4457,13 @@ mod tests {
             |c| c.compaction = Some(summary_cfg(4_000)),
         );
         seed_long_history(&h);
+        let todos = vec![wot_protocol::TodoItem {
+            text: "port the parser".into(),
+            status: wot_protocol::TodoStatus::InProgress,
+        }];
+        h.journal
+            .append(&h.session, &SessionEvent::TodosUpdated { todos }, None)
+            .unwrap();
         let out = h
             .agent
             .run_turn(&h.session, "next", "k1", &CancellationToken::new())
@@ -4425,6 +4481,14 @@ mod tests {
         assert_eq!(reqs[0].model, "cheap");
         let msgs = &reqs[1].messages;
         assert!(msgs[1].content.as_deref().unwrap().contains("keep porting"));
+        assert!(
+            msgs[1]
+                .content
+                .as_deref()
+                .unwrap()
+                .ends_with("[in progress] port the parser"),
+            "the open todo list outlives the compaction"
+        );
         assert!(
             !msgs
                 .iter()
@@ -4740,7 +4804,7 @@ mod tests {
         assert_eq!(h.run("echo please", "k").await, TurnOutcome::Completed);
         let reqs = h.llm.requests();
         let names: Vec<_> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names.len(), 10, "{names:?}");
+        assert_eq!(names.len(), 11, "{names:?}");
         assert!(names.contains(&"mcp__fake__echo"));
         let kinds = h.kinds();
         assert_eq!(kinds[0], "user_message");
@@ -4828,7 +4892,7 @@ mod tests {
             },
         );
         h.run("first", "k1").await;
-        assert_eq!(h.llm.requests()[0].tools.len(), 6);
+        assert_eq!(h.llm.requests()[0].tools.len(), 7);
         assert!(!h.kinds().contains(&"mcp_tools_changed".to_owned()));
 
         // someone adds a server while the session is open
@@ -4844,7 +4908,7 @@ mod tests {
         let reqs = h.llm.requests();
         assert_eq!(
             reqs[1].tools.len(),
-            10,
+            11,
             "new tools reach the very next request"
         );
         let out = reqs[2].messages.last().unwrap().content.clone().unwrap();
@@ -4992,10 +5056,10 @@ mod tests {
             TurnOutcome::Completed
         );
         let reqs = h.llm.requests();
-        assert_eq!(reqs[0].tools.len(), 6, "5 built-in + the mcp tool");
+        assert_eq!(reqs[0].tools.len(), 7, "6 built-in + the mcp tool");
         assert_eq!(
             reqs[1].tools.len(),
-            10,
+            11,
             "the new tools arrive on the very next step"
         );
         let added = reqs[1].messages.last().unwrap().content.clone().unwrap();
@@ -5140,11 +5204,11 @@ mod tests {
             mcp_cfg(m.hub.clone()),
         );
         h.run("one", "k1").await;
-        assert_eq!(h.llm.requests()[0].tools.len(), 10);
+        assert_eq!(h.llm.requests()[0].tools.len(), 11);
         h.run("opt out", "k2").await;
         assert_eq!(
             h.llm.requests()[2].tools.len(),
-            6,
+            7,
             "the global server is off for this wot"
         );
         // other wots keep it
@@ -5153,7 +5217,7 @@ mod tests {
             .await;
         assert_eq!(m.hub.snapshot("other").len(), 4);
         h.run("opt back in", "k3").await;
-        assert_eq!(h.llm.requests().last().unwrap().tools.len(), 10);
+        assert_eq!(h.llm.requests().last().unwrap().tools.len(), 11);
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ import type { SessionId } from "./SessionId";
 import type { SessionStatus } from "./SessionStatus";
 import type { SessionUsage } from "./SessionUsage";
 import type { Spend } from "./Spend";
+import type { TodoItem } from "./TodoItem";
 
 export type SessionSnapshot = { id: SessionId, bot: BotId, status: SessionStatus, messages: Array<Message>, pending_approvals: Array<PendingApproval>, spend: Spend, 
 /**
@@ -28,4 +29,8 @@ pending_secrets: Array<SecretRequest>,
 /**
  * Messages waiting for the running turn to end, oldest first.
  */
-queue: Array<QueuedMessage>, };
+queue: Array<QueuedMessage>, 
+/**
+ * The wot's current todo list. A finished list is dropped by the user's next message.
+ */
+todos: Array<TodoItem>, };

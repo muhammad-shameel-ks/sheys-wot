@@ -37,6 +37,7 @@ use rune::{
     TextStyle, Transition, Tx, Waker, auto_grow, col, color, el, memo, row, text, text_input,
 };
 
+mod activity;
 mod face_editor;
 mod icons;
 mod ipc;
@@ -605,6 +606,10 @@ struct Session {
     approvals: Vec<Approval>,
     secrets: Vec<SecretReq>,
     queue: Vec<QueuedMsg>,
+    /// The wot's todo list, shown in the activity panel.
+    todos: Vec<activity::Todo>,
+    /// Finished sub-agents started before this (epoch ms) have left the activity panel.
+    agents_since: i64,
     paused_reason: Option<String>,
     streaming_turn: Option<String>,
     /// A hidden tool step (`react`) ended the last text: the turn's next
@@ -1065,6 +1070,10 @@ struct State {
     sub_strip_last_fetch_t: f64,
     sub_strip_seen_session: Option<String>,
     sub_strip_delegate_call: Option<String>,
+    /// Floating window with one sub-agent's live transcript.
+    agent_window: activity::AgentWindow,
+    /// Todo lists and sub-agents the user closed (see `activity::Closed`).
+    activity_closed: activity::Closed,
     last_list_t: f64,
     clock_t: f64,
     demo_reply: Option<(f64, String)>,
@@ -2816,8 +2825,11 @@ fn enforce_retained_item_caps(s: &mut State) {
         Sel::Session(id) => Some(id.clone()),
         Sel::Draft => None,
     };
+    // The agent window's transcript is on screen too.
+    let window_id = s.agent_window.run.as_ref().and_then(|r| r.session.clone());
     let evictable = |ses: &Session, current_id: &Option<String>| {
         current_id.as_deref() != Some(ses.id.as_str())
+            && window_id.as_deref() != Some(ses.id.as_str())
             && ses.status != "running"
             && ses.status != "awaiting_approval"
             && ses.status != "paused"
@@ -4017,6 +4029,8 @@ fn demo_state() -> State {
         sub_strip_last_fetch_t: -100.0,
         sub_strip_seen_session: None,
         sub_strip_delegate_call: None,
+        agent_window: Default::default(),
+        activity_closed: Default::default(),
         last_list_t: -10.0,
         clock_t: 0.0,
         demo_reply: None,
@@ -4405,6 +4419,7 @@ fn setup(s: &mut State, waker: Waker) {
     }
     load_model_favorites(s);
     s.session_models = load_session_models_at(&desktop_config_path());
+    s.activity_closed = activity::Closed::load_at(&desktop_config_path());
     updates_page::load_persisted(s);
     s.updates.waker = Some(waker.clone());
     if std::env::var_os("WOT_NO_UPDATE_CHECK").is_none() {
@@ -4849,6 +4864,12 @@ fn apply_snapshot_inner(
                 .collect()
         })
         .unwrap_or_default();
+    ses.todos = activity::parse_todos(get(snap, "todos"));
+    ses.agents_since = messages
+        .iter()
+        .rev()
+        .find(|m| get_str(m, "role") == "user" && !activity::is_delivery(&get_str(m, "text")))
+        .map_or(0, |m| get_i64(m, "ts_ms"));
     // Spend + usage record (absent on older daemons: spend zeros and
     // no record, deltas then accrue from live events only).
     if let Some(sp) = snap.get("spend") {
@@ -4910,6 +4931,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
     let ev = get(msg, "event");
     let etype = get_str(ev, "type");
     let suppress_snapshot = s.suppress_edit.clone();
+    let agents_running = etype == "user_message" && activity::has_running_agents(s, &sid);
     let mut suppressed_hit = false;
     let now = s.clock_t;
     let ses = match s.session_mut(&sid) {
@@ -4918,6 +4940,11 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
     };
     if seq > 0 && seq <= ses.seq {
         return false; // dedupe replayed deltas
+    }
+    // The agent window replays a run from its first event; a live delta left
+    // over from an earlier subscription would make the replay look seen.
+    if ses.seq == 0 && seq > 1 && ses.kind.as_deref() == Some("sub") {
+        return false;
     }
     ses.seq = seq.max(ses.seq);
     // Recency mirrors the daemon, which stamps `updated_ms` on every
@@ -4936,6 +4963,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
         "user_message" => {
             let turn = id_str(get(ev, "turn"));
             let text = get_str(ev, "text");
+            activity::on_user_message(ses, &text, at_ms, agents_running);
             if let Some(u) = ses.usage.as_mut() {
                 u.run_tokens = 0; // a new run starts (stuck::run_tokens boundary)
             }
@@ -4985,6 +5013,10 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                     }
                 }
             }
+        }
+        "todos_updated" => {
+            ses.todos = activity::parse_todos(get(ev, "todos"));
+            changed = true;
         }
         "assistant_text_delta" => {
             let turn = id_str(get(ev, "turn"));
@@ -5049,8 +5081,8 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             } else {
                 format!("{tool} {detail}")
             };
-            if tool == "react" {
-                // The emoji on the user's message is the whole UI: no row.
+            if tool == "react" || tool == "todo" {
+                // The emoji on the user's message, or the activity panel, is the whole UI.
                 ses.step_break = true;
             } else {
                 ses.step_break = false;
@@ -6059,6 +6091,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // delegate call in this transcript, and ~2s while a matching run shows
     // as running (see `maybe_refresh_subagent_strip`).
     maybe_refresh_subagent_strip(s, t);
+    changed |= activity::sync_window(s);
     // Settings modal open transition: load settings.json and ask for the
     // model/provider lists once per open (closing leaves no load work).
     if s.settings_open != s.last_settings_open {
@@ -8800,6 +8833,10 @@ fn transcript_row_version(s: &State, ses: &Session, idx: usize, rel: usize) -> u
         } => {
             h = fnv_mix(h, 1);
             h = fnv_mix(h, text.len() as u64);
+            if activity::is_delivery(text) {
+                let open = s.expanded.contains(&activity::delivery_key(key));
+                h = fnv_mix(h, open as u64);
+            }
             h = fnv_mix(h, reactions.len() as u64);
             for r in reactions {
                 h = fnv_str(h, r);
@@ -9172,6 +9209,9 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             reactions,
             ..
         } => {
+            if let Some(d) = activity::parse_delivery(txt) {
+                return activity::delivery_view(s, key, &d);
+            }
             let editing = s.editing.as_deref() == Some(item.key());
             // Claude-style user bubble (design §3): small dark raised
             // fill, body-white text, radius 18, ~70% of the 720 column.
@@ -10365,6 +10405,28 @@ fn centre_chevron(key: &str, open: bool) -> El {
         ))
 }
 
+/// Frame shared by everything that opens from the composer (activity panel, `/` and `@` popups,
+/// models, usage): a card that grows out of the bar's top edge, open at the bottom.
+fn attached_card(card: El) -> El {
+    card.grow(1.0)
+        .min_w(0.0)
+        .corners([16.0, 16.0, 0.0, 0.0])
+        .fill(c(SURFACE))
+        .border_sides([1.0, 1.0, 0.0, 1.0], c(BORDER2))
+}
+
+/// Seats an [`attached_card`] on the composer: centred, inset from the bar's rounded ends.
+fn attached_row(key: &str, card: El) -> El {
+    row().key(key.to_string()).w_full().center().child(
+        row()
+            .key(format!("{key}-inset"))
+            .w_full()
+            .max_w(720.0)
+            .px(40.0)
+            .child(card),
+    )
+}
+
 /// Which composer trigger the final token opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TriggerKind {
@@ -11531,14 +11593,14 @@ fn turn_options_json(s: &State) -> serde_json::Value {
 }
 
 /// The `back`-th most recent user message text (0 = last), for
-/// `/undo` recall. Relay items are user-role deliveries, not the
-/// user's own sends, so they are not recallable.
+/// `/undo` recall. Relay items and automatic reports are user-role
+/// deliveries, not the user's own sends, so they are not recallable.
 fn recall_target(items: &[Item], back: usize) -> Option<String> {
     items
         .iter()
         .rev()
         .filter_map(|it| match it {
-            Item::User { text, .. } => Some(text.clone()),
+            Item::User { text, .. } if !activity::is_delivery(text) => Some(text.clone()),
             _ => None,
         })
         .nth(back)
@@ -11685,6 +11747,7 @@ fn usage_stats(items: &[Item]) -> UsageStats {
     let mut st = UsageStats::default();
     for it in items {
         match it {
+            Item::User { text, .. } if activity::is_delivery(text) => {}
             Item::User { .. } | Item::Relay { .. } => st.user_msgs += 1,
             Item::Assistant { .. } => st.assistant_msgs += 1,
             Item::Tool { label, .. } => {
@@ -11870,77 +11933,7 @@ fn usage_progress(used: u64, window: u64) -> Option<f32> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Live sub-agent strip (above the composer, chat view only)
-//
-// One row per RUNNING run whose `parent_session` is the active session —
-// runs spawned from this chat. Cron job runs have no parent and stay on
-// the Jobs page. Display-only: no actions. Data is the latest `runs`
-// reply folded into `s.jobs.runs` (see `maybe_refresh_subagent_strip`);
-// the filter on parent + status is what makes a session switch or a
-// finished run hide the strip with no stale rows.
-
-/// Running runs spawned from `session_id`, in reply order (newest first).
-fn subagent_strip_runs<'a>(s: &'a State, session_id: &str) -> Vec<&'a jobs_page::RunRow> {
-    s.jobs
-        .runs
-        .iter()
-        .filter(|r| r.status == "running" && r.parent_session.as_deref() == Some(session_id))
-        .collect()
-}
-
-/// Strip title: the run's name, falling back to a clipped first line of
-/// its task when the name is empty/blank.
-fn subagent_run_title(run: &jobs_page::RunRow) -> String {
-    let name = run.name.trim();
-    if !name.is_empty() {
-        return name.to_string();
-    }
-    run.task
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("sub-agent")
-        .to_string()
-}
-
-/// Model label: the full resolved model id (the row truncates it), `—`
-/// when the daemon/row has none (script-shaped or pre-field rows).
-fn subagent_model_label(run: &jobs_page::RunRow) -> String {
-    run.model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .unwrap_or("\u{2014}")
-        .to_string()
-}
-
-/// Effort label: the wire value, lowercased; `auto` when unset (the
-/// model's own default — what the daemon resolves `None` effort to).
-fn subagent_effort_label(run: &jobs_page::RunRow) -> String {
-    run.effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-        .unwrap_or("auto")
-        .to_ascii_lowercase()
-}
-
-/// Context label: the daemon-computed percent rounded (`42%`), or `—`
-/// when unknown (no events/usage reported yet — never a fake 0%).
-fn subagent_context_label(context_pct: Option<f64>) -> String {
-    match context_pct {
-        Some(p) if p.is_finite() => format!("{}%", p.max(0.0).round() as i64),
-        _ => "\u{2014}".to_string(),
-    }
-}
-
-/// Context bar fraction (percent → clamped 0..1; >100% fills the bar).
-fn subagent_context_frac(context_pct: Option<f64>) -> Option<f32> {
-    context_pct
-        .filter(|p| p.is_finite())
-        .map(|p| (p as f32 / 100.0).clamp(0.0, 1.0))
-}
+// Activity panel freshness (the panel itself is `activity.rs`).
 
 /// The newest `delegate` tool call in a transcript: `(call id, finished)`.
 /// Reverse scan — delegate calls sit in the latest run at the tail.
@@ -11971,7 +11964,7 @@ fn maybe_refresh_subagent_strip(s: &mut State, t: f64) {
     };
     let (cur_id, bot) = (cur.id.clone(), cur.bot.clone());
     let delegate = last_delegate_tool(cur);
-    let shown_running = !subagent_strip_runs(s, &cur_id).is_empty();
+    let shown_running = activity::has_running_agents(s, &cur_id);
     let session_changed = s.sub_strip_fetch_session.as_deref() != Some(cur_id.as_str());
     let delegate_new = delegate.as_ref().is_some_and(|(call, _)| {
         s.sub_strip_seen_session.as_deref() != Some(cur_id.as_str())
@@ -11996,120 +11989,6 @@ fn maybe_refresh_subagent_strip(s: &mut State, t: f64) {
         s.sub_strip_fetch_session = Some(cur_id);
         s.sub_strip_last_fetch_t = t;
     }
-}
-
-/// The strip itself: `None` (no element, no layout reservation) when no
-/// running run was spawned from the active session.
-fn subagent_strip(s: &State) -> Option<El> {
-    let ses = s.cur()?;
-    let runs = subagent_strip_runs(s, &ses.id);
-    if runs.is_empty() {
-        return None;
-    }
-    let accent_hex = s
-        .bot(&ses.bot)
-        .map(|b| b.look.light.as_str())
-        .unwrap_or(TEXT3);
-    let mut col_el = col()
-        .key("subagent-strip")
-        .w_full()
-        .px(24.0)
-        .gap(6.0)
-        .pb(6.0);
-    for run in runs {
-        let id = run.id.clone();
-        let frac = subagent_context_frac(run.context_pct);
-        let mut bar = el()
-            .key(format!("subagent-strip-bar/{id}"))
-            .w(56.0)
-            .h(4.0)
-            .radius(2.0)
-            .fill(c(SURFACE2))
-            .shrink_by(0.0);
-        if let Some(frac) = frac {
-            bar = bar.child(
-                el().key(format!("subagent-strip-bar-fill/{id}"))
-                    .w(56.0 * frac)
-                    .h(4.0)
-                    .radius(2.0)
-                    .fill(c(usage_bar_color(frac))),
-            );
-        }
-        let row_el = row()
-            .key(format!("subagent-strip-row/{id}"))
-            .w_full()
-            .max_w(720.0)
-            .h(36.0)
-            .px(12.0)
-            .gap(8.0)
-            .center_y()
-            .radius(18.0)
-            .fill(c(SURFACE))
-            .border(1.0, c(BORDER2))
-            .child({
-                let dot = el()
-                    .key(format!("subagent-strip-dot/{id}"))
-                    .size(8.0, 8.0)
-                    .radius(4.0)
-                    .fill(c(accent_hex))
-                    .shrink_by(0.0);
-                if ambient_animations() {
-                    dot.looping(LoopSpec::opacity(1.6, 0.0, 0.35, 1.0).fps(30.0))
-                } else {
-                    dot
-                }
-            })
-            .child(
-                text(subagent_run_title(run))
-                    .key(format!("subagent-strip-title/{id}"))
-                    .font(body(13.0, 500.0))
-                    .color(c(TEXT))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(
-                text(subagent_model_label(run))
-                    .key(format!("subagent-strip-model/{id}"))
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT2))
-                    .max_w(160.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(
-                text(subagent_effort_label(run))
-                    .key(format!("subagent-strip-effort/{id}"))
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT3))
-                    .shrink_by(0.0),
-            )
-            .child(bar)
-            .child(
-                text(subagent_context_label(run.context_pct))
-                    .key(format!("subagent-strip-context/{id}"))
-                    .font(body(13.0, 400.0).features("'tnum' 1"))
-                    .color(c(TEXT2))
-                    .shrink_by(0.0),
-            )
-            .child(
-                text(jobs_page::duration_str(run.started_ms, None))
-                    .key(format!("subagent-strip-elapsed/{id}"))
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT3))
-                    .shrink_by(0.0),
-            );
-        col_el = col_el.child(
-            row()
-                .key(format!("subagent-strip-centre/{id}"))
-                .w_full()
-                .center()
-                .child(row_el),
-        );
-    }
-    Some(col_el)
 }
 
 /// Parse a settings token-count text field (comma-grouped ok).
@@ -12503,6 +12382,10 @@ fn root_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             updates_page::hide_popup(s);
             return true;
         }
+        if s.agent_window.run.is_some() {
+            activity::close_window(s);
+            return true;
+        }
     }
     false
 }
@@ -12679,18 +12562,15 @@ fn mention_popup_row(s: &State, bi: usize, selected: bool) -> El {
 fn composer_popup(s: &State) -> Option<El> {
     let open = popup_open(s)?;
     let sel = s.popup_sel.filter(|i| *i < open.items.len());
-    let mut card = col()
+    let mut card = attached_card(col())
         .key(if open.kind == TriggerKind::Mention {
             "mention-popup"
         } else {
             "slash-popup"
         })
-        .w(320.0)
         .px(6.0)
-        .py(6.0)
-        .radius(12.0)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
+        .pt(6.0)
+        .pb(8.0)
         .transition(enter_snap())
         .motion(motion::POP)
         .enter_in_instant();
@@ -12864,7 +12744,7 @@ fn composer_popup(s: &State) -> Option<El> {
     }
     // Outside press dismisses for this query (the Esc semantics,
     // `popup_dismissed`), non-blocking. The composer field band below
-    // the card (8px gap + bar) is exempt: clicking into the field to
+    // the card is exempt: clicking into the field to
     // place the caret keeps the popup, unlike a transcript press.
     let dismissed = trigger_key(&open.query, open.kind);
     let card = dismiss_outside(
@@ -12875,13 +12755,7 @@ fn composer_popup(s: &State) -> Option<El> {
             st.popup_sel = None;
         },
     );
-    Some(
-        row()
-            .key("composer-popup-row")
-            .w_full()
-            .center()
-            .child(card),
-    )
+    Some(attached_row("composer-popup-row", card))
 }
 
 /// Panel close button (drawn × in a 28px hit slot): closes both composer
@@ -13549,14 +13423,9 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
                 .child(effort_list),
         );
 
-    let card = row()
+    let card = attached_card(row())
         .key("models-panel")
-        .w_full()
-        .max_w(560.0)
         .max_h(panel_max_h(win_h))
-        .radius(14.0)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
         .transition(enter_snap())
         .motion(motion::POP)
         .on_key_preview(models_preview_key)
@@ -13574,15 +13443,11 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
         |p: PointerEvent| p.y > p.h && p.y <= p.h + 68.0 && p.x >= p.w * 0.35 && p.x <= p.w + 90.0,
         close_panels,
     );
-    Some(row().key("models-panel-row").w_full().center().child(card))
+    Some(attached_row("models-panel-row", card))
 }
 
-/// Fixed-column geometry for the U3 usage table (560px panel,
-/// 20px horizontal padding, 520px content: label 168 + gap 16 +
-/// bar 128 + gap 16 + value 192; every value's right edge lands
-/// at panel x540. The panel is CENTRED over the composer
-/// wrapper, like the /models panel — same centre as the composer).
-const USAGE_LABEL_W: f32 = 168.0;
+/// Usage table columns: the bar and value columns are fixed, the label takes
+/// the rest, so every value ends at the panel's inner edge at any width.
 const USAGE_BAR_W: f32 = 128.0;
 const USAGE_VALUE_W: f32 = 192.0;
 const USAGE_COL_GAP: f32 = 16.0;
@@ -13613,8 +13478,11 @@ fn usage_value_font() -> TextStyle {
 fn usage_label_cell(key: &str, label: &str, sublabel: Option<&str>) -> El {
     let mut cell = col()
         .key(key.to_string())
-        .w(USAGE_LABEL_W)
-        .shrink_by(0.0)
+        // Takes what the fixed bar and value columns leave, so values end
+        // at the panel's edge at any width.
+        .grow(1.0)
+        .flex_basis(0.0)
+        .min_w(0.0)
         .child(
             text(label.to_string())
                 .key(format!("{key}-text"))
@@ -13976,16 +13844,12 @@ fn usage_panel(s: &State, win_h: f32) -> Option<El> {
         format!("{} calls", usage_num(stats.mcp_calls as u64))
     };
 
-    let mut card = col()
+    let mut card = attached_card(col())
         .key("usage-panel")
-        .w(560.0)
         .max_h(panel_max_h(win_h))
         .shrink()
         .px(20.0)
         .py(16.0)
-        .radius(16.0)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
         .transition(enter_snap())
         .motion(motion::POP)
         .child(
@@ -14129,16 +13993,7 @@ fn usage_panel(s: &State, win_h: f32) -> Option<El> {
         },
         close_panels,
     );
-    Some(
-        row().key("usage-panel-row").w_full().center().child(
-            row()
-                .key("usage-panel-align")
-                .w_full()
-                .max_w(720.0)
-                .justify_center()
-                .child(card),
-        ),
-    )
+    Some(attached_row("usage-panel-row", card))
 }
 
 /// The single muted Go line when no window is resolved (or the
@@ -15070,7 +14925,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // ---- stream
     // Transcript content column: capped at 720 pt and centred by the
     // scroller's row wrapper (same width and centreline as the composer
-    // bar, queue rows and sub-agent strip). Replies sit left inside
+    // bar and queue rows). Replies sit left inside
     // that column, user bubbles right — at wide windows both stay near
     // the centre instead of hugging the sidebar and window edges.
     let mut stream_inner = col()
@@ -15448,7 +15303,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                         TEXT3,
                                     ))
                                     .child(
-                                        text(q.text.clone())
+                                        text(match activity::parse_delivery(&q.text) {
+                                            Some(d) => format!("{} \u{b7} {}", d.title(), d.name),
+                                            None => q.text.clone(),
+                                        })
                                             .key(format!("queue-text/{}", q.id))
                                             .font(body(13.0, 400.0))
                                             .color(c(TEXT3))
@@ -15506,13 +15364,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .truncate(),
             ),
         );
-    }
-
-    // ---- live sub-agents (below the queue rows, directly above the
-    // composer bar): running runs spawned from this session. Absent
-    // entirely (no box, no reservation) when none match.
-    if let Some(strip) = subagent_strip(s) {
-        main = main.child(strip);
     }
 
     // ---- composer: one pill, one trailing slot. The slot state is
@@ -15802,11 +15653,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .pb(16.0)
             .pt(8.0);
         if let Some(panel) = models_panel(s, win_h).or_else(|| usage_panel(s, win_h)) {
-            zone = zone
-                .child(panel)
-                .child(el().key("composer-popup-gap").h(8.0));
+            zone = zone.child(panel);
         } else if let Some(pop) = composer_popup(s) {
-            zone = zone.child(pop).child(el().key("composer-popup-gap").h(8.0));
+            zone = zone.child(pop);
+        } else if let Some(panel) = activity::panel(s, win_h) {
+            // Todos + sub-agents, attached to the composer's top edge. A
+            // popup takes its place while open: there is no room for both.
+            zone = zone.child(panel);
         }
         zone = zone.child(
             row()
@@ -15861,6 +15714,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .pin(None, Some(64.0), Some(24.0), None)
                 .child(card),
         );
+    }
+    // One sub-agent's live transcript: floats over the chat, below modals.
+    if let Some(win) = activity::window(s, win_w, win_h) {
+        root = root.child(win);
     }
     // Settings is a modal over Chat: the chat stays mounted underneath; the
     // rail, pane and save bar float in a rounded card centred in the main
@@ -16262,6 +16119,16 @@ fn main() {
                     ];
                 }
             }),
+            ("activity", |s: &mut State| activity::scene(s, false, false)),
+            ("activity-collapsed", |s: &mut State| {
+                activity::scene(s, true, false)
+            }),
+            ("deliveries", |s: &mut State| {
+                activity::delivery_scene(s);
+            }),
+            ("agent-window", |s: &mut State| {
+                activity::scene(s, false, true)
+            }),
             ("settings", |s: &mut State| s.settings_open = true),
             // Providers block with every row state: default, on, off,
             // signed out and not usable.
@@ -16442,6 +16309,15 @@ fn main() {
                 s.sel = Sel::Session("demo-launch".into());
                 s.expanded.insert(HEADER_MENU_KEY.into());
             }),
+            ("slash", |s: &mut State| {
+                s.draft.replace_text("/");
+                s.draft.focused = true;
+            }),
+            ("mention", |s: &mut State| {
+                s.draft.replace_text("@");
+                s.draft.focused = true;
+            }),
+            ("usage", |s: &mut State| open_panel(s, USAGE_PANEL_KEY)),
             // 3-pane `/model` popover open with multi-provider rail, starred
             // favorite, shortcut badges, Show more, and Reasoning column.
             ("models", |s: &mut State| {
@@ -20361,181 +20237,6 @@ mod tests {
         assert!(field[2] > 120.0, "field keeps usable width: {field:?}");
     }
 
-    fn strip_run(status: &str, parent: Option<&str>) -> jobs_page::RunRow {
-        jobs_page::RunRow {
-            id: "run-strip-1".into(),
-            bot: "launch-bot".into(),
-            kind: "delegate".into(),
-            job_id: None,
-            name: "Scout the launch thread".into(),
-            task: "look around".into(),
-            status: status.into(),
-            report: String::new(),
-            session: Some("sub-1".into()),
-            parent_session: parent.map(str::to_string),
-            started_ms: now_ms() - 91_200,
-            finished_ms: None,
-            model: Some("fake-sub-model".into()),
-            effort: Some("high".into()),
-            context_pct: Some(42.0),
-        }
-    }
-
-    fn text_of(r: &Runtime<State>, key: &str) -> Option<String> {
-        r.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
-            .and_then(|e| e.text)
-    }
-
-    #[test]
-    fn subagent_strip_labels_fall_back_honestly() {
-        let mut run = strip_run("running", Some("demo-launch"));
-        assert_eq!(subagent_run_title(&run), "Scout the launch thread");
-        run.name = "  ".into();
-        run.task = "\n  first line here\nsecond".into();
-        assert_eq!(subagent_run_title(&run), "first line here");
-        assert_eq!(subagent_model_label(&run), "fake-sub-model");
-        run.model = None;
-        assert_eq!(subagent_model_label(&run), "\u{2014}");
-        assert_eq!(subagent_effort_label(&run), "high");
-        run.effort = Some("HIGH".into());
-        assert_eq!(subagent_effort_label(&run), "high");
-        run.effort = None;
-        assert_eq!(subagent_effort_label(&run), "auto");
-        assert_eq!(subagent_context_label(Some(42.0)), "42%");
-        assert_eq!(subagent_context_label(Some(42.4)), "42%");
-        assert_eq!(subagent_context_label(Some(100.6)), "101%");
-        assert_eq!(subagent_context_label(None), "\u{2014}");
-        assert_eq!(subagent_context_frac(Some(150.0)), Some(1.0));
-        assert_eq!(subagent_context_frac(None), None);
-    }
-
-    #[test]
-    fn subagent_strip_visible_above_composer_at_900_and_1280() {
-        for (w, h) in [(900.0f32, 600.0f32), (1280.0, 800.0)] {
-            let mut r = rt_at(w, h);
-            r.frame(0.0);
-            r.update(|s, _| {
-                s.jobs.runs = vec![strip_run("running", Some("demo-launch"))];
-                if let Some(ses) = s.session_mut("demo-launch") {
-                    ses.queue.push(QueuedMsg {
-                        id: "q-strip".into(),
-                        text: "queued behind the turn".into(),
-                    });
-                }
-            });
-            settle_frames(&mut r, 10);
-            let strip = keyed_rect(&r, "subagent-strip")
-                .unwrap_or_else(|| panic!("strip visible at {w}x{h}"));
-            assert_inside(strip, [0.0, 0.0, w, h], "strip in window");
-            let row = keyed_rect(&r, "subagent-strip-row/run-strip-1").expect("strip row");
-            assert_inside(row, strip, "row inside strip");
-            assert_inside(row, [0.0, 0.0, w, h], "row in window");
-            // Below the queue rows, directly above the composer bar.
-            let queue = keyed_rect(&r, "queue/q-strip").expect("queue row");
-            assert!(
-                queue[1] + queue[3] <= strip[1] + 1.0,
-                "strip below queue: queue {queue:?} strip {strip:?}"
-            );
-            let bar = keyed_rect(&r, "composer-bar").expect("composer bar");
-            assert!(
-                strip[1] + strip[3] <= bar[1] + 1.0,
-                "strip above composer: strip {strip:?} bar {bar:?}"
-            );
-            for (key, want) in [
-                (
-                    "subagent-strip-title/run-strip-1",
-                    "Scout the launch thread",
-                ),
-                ("subagent-strip-model/run-strip-1", "fake-sub-model"),
-                ("subagent-strip-effort/run-strip-1", "high"),
-                ("subagent-strip-context/run-strip-1", "42%"),
-                ("subagent-strip-elapsed/run-strip-1", "1m 31s"),
-            ] {
-                assert_eq!(text_of(&r, key).as_deref(), Some(want), "{key} at {w}x{h}");
-                let rect = keyed_rect(&r, key).unwrap_or_else(|| panic!("{key} rect"));
-                assert_inside(rect, row, key);
-            }
-            assert!(keyed_rect(&r, "subagent-strip-dot/run-strip-1").is_some());
-            assert!(keyed_rect(&r, "subagent-strip-bar-fill/run-strip-1").is_some());
-        }
-    }
-
-    #[test]
-    fn subagent_strip_long_title_and_model_truncate_inside_row_at_900() {
-        let mut r = rt_at(900.0, 600.0);
-        r.frame(0.0);
-        r.update(|s, _| {
-            let mut run = strip_run("running", Some("demo-launch"));
-            run.name = format!("A very long sub-agent title {}", "segment ".repeat(30));
-            run.model = Some(format!("provider/{}", "m".repeat(90)));
-            s.jobs.runs = vec![run];
-        });
-        settle_frames(&mut r, 10);
-        let row = keyed_rect(&r, "subagent-strip-row/run-strip-1").expect("strip row");
-        assert_inside(row, [0.0, 0.0, 900.0, 600.0], "row in window at 900");
-        for key in [
-            "subagent-strip-title/run-strip-1",
-            "subagent-strip-model/run-strip-1",
-            "subagent-strip-effort/run-strip-1",
-            "subagent-strip-context/run-strip-1",
-            "subagent-strip-elapsed/run-strip-1",
-        ] {
-            let rect = keyed_rect(&r, key).unwrap_or_else(|| panic!("{key}"));
-            assert_inside(rect, row, key);
-        }
-        let bar = keyed_rect(&r, "composer-bar").expect("composer bar");
-        assert!(row[1] + row[3] <= bar[1] + 1.0, "row above composer");
-    }
-
-    #[test]
-    fn subagent_strip_hidden_without_matching_running_run() {
-        // No runs at all (seeded demo state has none for this session).
-        let mut r = rt_at(900.0, 600.0);
-        r.frame(0.0);
-        settle_frames(&mut r, 5);
-        assert!(!has_key(&r, "subagent-strip"), "no runs: no strip");
-
-        // Parent mismatch (cron-shaped / another chat's run).
-        r.update(|s, _| {
-            s.jobs.runs = vec![strip_run("running", Some("someone-elses-session"))];
-        });
-        settle_frames(&mut r, 10);
-        assert!(!has_key(&r, "subagent-strip"), "parent mismatch: no strip");
-
-        // No parent at all (cron job run).
-        r.update(|s, _| {
-            s.jobs.runs = vec![strip_run("running", None)];
-        });
-        settle_frames(&mut r, 10);
-        assert!(!has_key(&r, "subagent-strip"), "cron run: no strip");
-
-        // Matching but finished.
-        r.update(|s, _| {
-            s.jobs.runs = vec![strip_run("succeeded", Some("demo-launch"))];
-        });
-        settle_frames(&mut r, 10);
-        assert!(!has_key(&r, "subagent-strip"), "finished: no strip");
-
-        // Running -> visible -> leaves Running -> gone after the refresh.
-        r.update(|s, _| {
-            s.jobs.runs = vec![strip_run("running", Some("demo-launch"))];
-        });
-        settle_frames(&mut r, 10);
-        assert!(has_key(&r, "subagent-strip"), "running: strip shown");
-        r.update(|s, _| {
-            if let Some(run) = s.jobs.runs.first_mut() {
-                run.status = "succeeded".into();
-            }
-        });
-        settle_frames(&mut r, 10);
-        assert!(
-            !has_key(&r, "subagent-strip"),
-            "after leaving Running the strip disappears"
-        );
-    }
-
     #[test]
     fn approval_long_command_wraps_inside_card() {
         fn rect_of(r: &Runtime<State>, key: &str) -> [f32; 4] {
@@ -23260,6 +22961,39 @@ mod tests {
     }
 
     #[test]
+    fn every_composer_popup_sits_on_the_bar_at_one_width() {
+        for (w, h) in [(900.0, 600.0), (1280.0, 800.0)] {
+            for (key, open) in [
+                (
+                    "slash-popup",
+                    (|s| s.draft.replace_text("/")) as fn(&mut State),
+                ),
+                ("mention-popup", |s| s.draft.replace_text("@")),
+                ("models-panel", |s| open_panel(s, MODELS_PANEL_KEY)),
+                ("usage-panel", |s| open_panel(s, USAGE_PANEL_KEY)),
+            ] {
+                let mut r = rt_at(w, h);
+                r.frame(0.0);
+                r.update(|s, _| open(s));
+                settle_frames(&mut r, 60);
+                let card = keyed_rect(&r, key).unwrap_or_else(|| panic!("{key} at {w}x{h}"));
+                let bar = keyed_rect(&r, "composer-bar").expect("composer bar");
+                assert_inside(card, [0.0, 0.0, w, h], key);
+                if let Some(v) = keyed_rect(&r, "usage-row-messages-value") {
+                    let edge = card[0] + card[2] - 20.0;
+                    assert!((v[0] + v[2] - edge).abs() < 1.0, "values end at the edge");
+                }
+                let gap = bar[1] - (card[1] + card[3]);
+                assert!(gap.abs() <= 1.5, "{key} at {w}x{h}: gap {gap}");
+                assert!(
+                    (bar[2] - card[2] - 80.0).abs() < 16.0,
+                    "{key} at {w}x{h}: {card:?} vs bar {bar:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn usage_panel_fixed_columns_and_limited_bar() {
         use serde_json::json;
         let mut r = rt();
@@ -23281,15 +23015,14 @@ mod tests {
         // Count rows have no bar fill at all (blank bar column).
         assert!(!has_key(&r, "usage-row-tool-calls-bar-fill"));
         let panel = keyed_rect(&r, "usage-panel").expect("panel rect");
-        assert!((panel[2] - 560.0).abs() < 1.0, "panel w {}", panel[2]);
-        // Centred over the composer wrapper (not right-flush):
-        // panel centre x == wrapper centre x.
-        let align = keyed_rect(&r, "usage-panel-align").expect("align wrapper");
+        assert!((panel[2] - 640.0).abs() < 1.0, "panel w {}", panel[2]);
+        // Centred over the composer (not right-flush).
+        let align = keyed_rect(&r, "composer-bar").expect("composer bar");
         let panel_cx = panel[0] + panel[2] / 2.0;
         let align_cx = align[0] + align[2] / 2.0;
         assert!(
             (panel_cx - align_cx).abs() < 1.0,
-            "panel cx {panel_cx} vs wrapper cx {align_cx}"
+            "panel cx {panel_cx} vs composer cx {align_cx}"
         );
         assert!(
             panel[3] < 660.0,

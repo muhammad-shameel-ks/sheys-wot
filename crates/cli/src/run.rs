@@ -142,6 +142,17 @@ impl Printer {
                     }
                     return None;
                 }
+                if tool == "todo" && ok {
+                    for t in args["todos"].as_array().into_iter().flatten() {
+                        let mark = match t["status"].as_str() {
+                            Some("done") => ui::green("✓"),
+                            Some("in_progress") => ui::bold("▸"),
+                            _ => ui::dim("○"),
+                        };
+                        outln!("  {mark} {}", t["text"].as_str().unwrap_or_default());
+                    }
+                    return None;
+                }
                 let mark = if ok { ui::green("⏺") } else { ui::red("✗") };
                 outln!(
                     "{mark} {} {}",

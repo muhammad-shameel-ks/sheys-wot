@@ -161,7 +161,7 @@ pub(crate) fn previous_text(prev: Option<&SessionEvent>) -> Option<String> {
         Some(SessionEvent::Compacted {
             archive, summary, ..
         }) => Some(if archive.is_empty() {
-            summary.clone()
+            crate::tools::todo::without_carried(summary).to_owned()
         } else {
             archive.clone()
         }),
