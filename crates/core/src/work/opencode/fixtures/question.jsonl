@@ -1,0 +1,14 @@
+{"type": "session.inbox.enqueued", "data": {"inboxID": "msg_1", "sessionID": "ses_root", "item": {"type": "user", "payload": {"text": "Make a todo list with two items using your todo tool, then ask me with your question tool which color I prefer (red or blue)."}, "delivery": "steer"}}}
+{"type": "session.execution.started", "data": {"sessionID": "ses_root"}}
+{"type": "session.inbox.delivered", "data": {"sessionID": "ses_root", "inboxID": "msg_1"}}
+{"type": "session.tool.input.started", "data": {"sessionID": "ses_root", "id": "call_1", "name": "question"}}
+{"type": "session.tool.called", "data": {"sessionID": "ses_root", "id": "call_1", "input": {"questions": [{"question": "Which color do you prefer?", "header": "Color preference", "options": [{"label": "Red", "description": "I prefer red."}, {"label": "Blue", "description": "I prefer blue."}]}]}}}
+{"type": "form.created", "data": {"form": {"id": "frm_1", "sessionID": "ses_root", "title": "Questions", "metadata": {"kind": "question", "tool": {"messageID": "msg_2", "id": "call_1"}}, "fields": [{"key": "q0", "title": "Color preference", "description": "Which color do you prefer?", "type": "string", "options": [{"value": "Red", "label": "Red", "description": "I prefer red."}, {"value": "Blue", "label": "Blue", "description": "I prefer blue."}], "custom": true}]}}}
+{"type": "form.replied", "data": {"id": "frm_1", "sessionID": "ses_root", "answer": {"q0": "Red"}}}
+{"type": "session.tool.success", "data": {"sessionID": "ses_root", "id": "call_1", "content": [{"type": "text", "text": "User has answered your questions: \"Which color do you prefer?\"=\"Red\". You can now continue with the user's answers in mind."}], "metadata": {"answers": [["Red"]], "truncated": false}}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_root", "tokens": {"input": 524, "output": 89, "reasoning": 194, "cache": {"read": 22016, "write": 0}}, "cost": 0}}
+{"type": "session.text.delta", "data": {"sessionID": "ses_root", "ordinal": 0, "delta": "he second part worked: I asked via the `question` tool which"}}
+{"type": "session.text.delta", "data": {"sessionID": "ses_root", "ordinal": 0, "delta": " color you prefer, and you answered **Red**.\n\nBANANA"}}
+{"type": "session.text.ended", "data": {"sessionID": "ses_root", "ordinal": 0, "text": "ol which color you prefer, and you answered **Red**.\n\nBANANA"}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_root", "tokens": {"input": 333, "output": 97, "reasoning": 63, "cache": {"read": 22528, "write": 0}}, "cost": 0}}
+{"type": "session.execution.succeeded", "data": {"sessionID": "ses_root"}}

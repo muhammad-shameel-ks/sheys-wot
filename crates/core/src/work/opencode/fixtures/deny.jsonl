@@ -1,0 +1,13 @@
+{"type": "session.inbox.enqueued", "data": {"inboxID": "msg_1", "sessionID": "ses_root", "item": {"type": "user", "payload": {"text": "Run `echo denied-test` in the shell. If refused, just say refused."}, "delivery": "steer"}}}
+{"type": "session.execution.started", "data": {"sessionID": "ses_root"}}
+{"type": "session.inbox.delivered", "data": {"sessionID": "ses_root", "inboxID": "msg_1"}}
+{"type": "session.tool.input.started", "data": {"sessionID": "ses_root", "id": "call_1", "name": "shell"}}
+{"type": "session.tool.called", "data": {"sessionID": "ses_root", "id": "call_1", "input": {"command": "echo denied-test"}}}
+{"type": "permission.asked", "data": {"id": "per_1", "sessionID": "ses_root", "action": "shell", "resources": ["echo denied-test"], "save": ["echo *"], "source": {"type": "tool", "messageID": "msg_2", "id": "call_1"}}}
+{"type": "permission.replied", "data": {"sessionID": "ses_root", "requestID": "per_1", "reply": "reject"}}
+{"type": "session.tool.failed", "data": {"sessionID": "ses_root", "id": "call_1", "error": {"type": "permission.rejected", "message": "The user declined this. Continue without it."}}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_root", "tokens": {"input": 62, "output": 40, "reasoning": 0, "cache": {"read": 10240, "write": 0}}, "cost": 0}}
+{"type": "session.text.delta", "data": {"sessionID": "ses_root", "ordinal": 0, "delta": "Refused."}}
+{"type": "session.text.ended", "data": {"sessionID": "ses_root", "ordinal": 0, "text": "Refused."}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_root", "tokens": {"input": 140, "output": 5, "reasoning": 0, "cache": {"read": 10240, "write": 0}}, "cost": 0}}
+{"type": "session.execution.succeeded", "data": {"sessionID": "ses_root"}}

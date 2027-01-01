@@ -28,9 +28,12 @@ pub(crate) fn apply_appearance(s: &mut State, tx: &mut Tx, next: theme::Appearan
     if let Ok(mut m) = s.md_cache.lock() {
         m.clear();
     }
-    s.relay_widths.clear();
-    s.popup_cache = None;
-    s.popup_cache_key = 0;
+    s.each_pane(false, |s| {
+        s.relay_widths.clear();
+        s.popup_cache = None;
+        s.popup_cache_key = 0;
+        false
+    });
     clear_avatar_pixel_cache();
     if old.ui_font != s.appearance.ui_font || old.code_font != s.appearance.code_font {
         theme::register_bundled_fonts();
@@ -113,7 +116,7 @@ fn theme_card(idx: usize, selected: bool, width: f32) -> El {
         .gap(8.0)
         .px(8.0)
         .py(8.0)
-        .radius(12.0)
+        .radius(R_CARD)
         .fill(c(SURFACE))
         .border(
             if selected { 2.0 } else { 1.0 },
@@ -132,7 +135,7 @@ fn theme_card(idx: usize, selected: bool, width: f32) -> El {
         .key(format!("{key}/preview"))
         .w_full()
         .h(54.0)
-        .radius(8.0)
+        .radius(R_CHIP)
         .fill(p(Role::WindowBg))
         .border(1.0, p(Role::Border))
         .clip_rounded(8.0)
@@ -318,7 +321,7 @@ fn font_row(
         .px(12.0)
         .py(8.0)
         .gap(3.0)
-        .radius(10.0)
+        .radius(R_CONTROL)
         .fill(if selected { c(BUBBLE_BOT) } else { c(SURFACE2) })
         .border(1.0, if selected { c(TEXT) } else { c(BORDER) })
         .hover_fill(c(BUBBLE_BOT))
@@ -383,7 +386,7 @@ fn font_search_input(
         .w_full()
         .h(36.0)
         .px(12.0)
-        .radius(18.0)
+        .radius(R_CONTROL)
         .fill(c(SURFACE2))
         .border(bw, c(bc))
         .motion(motion::SNAP)
@@ -551,7 +554,7 @@ fn step_button(
         .size(32.0, 32.0)
         .center()
         .shrink()
-        .radius(16.0)
+        .radius(R_CONTROL)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .motion(motion::SNAP)
@@ -582,7 +585,7 @@ fn reset_pill(
         .px(11.0)
         .center()
         .shrink()
-        .radius(15.0)
+        .radius(R_CONTROL)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .motion(motion::SNAP)
@@ -774,7 +777,7 @@ fn sample_chat(s: &State) -> El {
     sample = sample.child(
         row().key("sample-user-row").w_full().justify_end().child(
             el().key("sample-user")
-                .radius(16.0)
+                .radius(R_CARD)
                 .fill(c(BUBBLE_BOT))
                 .px(12.0)
                 .py(8.0)
@@ -933,7 +936,7 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
             .px(14.0)
             .center()
             .shrink()
-            .radius(17.0)
+            .radius(R_CONTROL)
             .fill(c(SURFACE2))
             .border(1.0, c(BORDER3))
             .hover_fill(c(BUBBLE_BOT))

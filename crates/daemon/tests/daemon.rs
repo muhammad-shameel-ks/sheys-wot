@@ -4404,7 +4404,7 @@ async fn three_layer_system_prompts_apply_to_all_bots_and_sub_agents() {
     );
     assert!(
         def_sys.contains(
-            "Messages beginning `[Background task`, `[Sub-agent` or `[Phone pairing` are automatic deliveries"
+            "Messages beginning `[Background task`, `[Sub-agent`, `[Coding agent` or `[Phone pairing` are automatic deliveries"
         ),
         "attended prompt explains bracket deliveries: {def_sys}"
     );

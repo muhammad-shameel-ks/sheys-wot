@@ -10,6 +10,9 @@ import type { SecretValue } from "./SecretValue";
 import type { SessionId } from "./SessionId";
 import type { TurnId } from "./TurnId";
 import type { TurnOptions } from "./TurnOptions";
+import type { WorkAgentSpec } from "./WorkAgentSpec";
+import type { WorkPlacement } from "./WorkPlacement";
+import type { WorkTarget } from "./WorkTarget";
 
 /**
  * Commands a client can submit. The core is UI-agnostic: it only ever sees `Op`s.
@@ -49,4 +52,4 @@ url: string | null, port: number | null, } | { "type": "check_remote" } | { "typ
 /**
  * The id of a wot's `pairing_requested`: get the link made for it, not a new one.
  */
-request: string | null, } | { "type": "revoke_device", id: string, } | { "type": "wipe_all_data" };
+request: string | null, } | { "type": "revoke_device", id: string, } | { "type": "wipe_all_data" } | { "type": "list_work" } | { "type": "add_project", path: string, } | { "type": "remove_project", project: string, } | { "type": "list_branches", project: string, } | { "type": "start_work", project: string, placement: WorkPlacement, title: string | null, agent: WorkAgentSpec | null, idempotency_key: string, } | { "type": "rename_workspace", workspace: string, title: string, } | { "type": "archive_workspace", workspace: string, force: boolean, } | { "type": "archive_work_agent", session: SessionId, } | { "type": "answer_question", session: SessionId, question: string, answers: Array<Array<string>> | null, } | { "type": "get_work_changes", target: WorkTarget, } | { "type": "list_files", target: WorkTarget, query: string, } | { "type": "read_file", target: WorkTarget, path: string, } | { "type": "list_media", session: SessionId, } | { "type": "get_context_usage", session: SessionId, } | { "type": "open_terminal", target: WorkTarget, cols: number, rows: number, } | { "type": "watch_terminal", terminal: string, } | { "type": "unwatch_terminal", terminal: string, } | { "type": "terminal_input", terminal: string, data: string, } | { "type": "resize_terminal", terminal: string, cols: number, rows: number, } | { "type": "scroll_terminal", terminal: string, lines: number, } | { "type": "close_terminal", terminal: string, } | { "type": "work_tool", name: string, args: unknown, };

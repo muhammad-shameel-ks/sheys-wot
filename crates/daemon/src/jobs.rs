@@ -58,6 +58,30 @@ fn clip(s: &str, n: usize) -> String {
     s.trim().chars().take(n).collect()
 }
 
+/// Rules of unattended work, the body of a sub-agent's system prompt.
+pub(crate) fn sub_agent_body(bot: &BotId) -> String {
+    format!(
+        "# Working as a sub-agent\n\n\
+         - You run unattended: nobody can answer questions or approve anything. Do the task \
+         completely on your own. Make reasonable choices and say what you assumed.\n\
+         - You work in @{bot}'s workspace. You can recall memory and list/load skills \
+         (feedback allowed), not change them.\n\
+         - Reading and editing inside the workspace is free. Anything riskier (commands that \
+         change things, network calls, credentials) is reviewed by a guardian. If it refuses, do \
+         not look for another way around it: say so in your report.\n\
+         - You cannot message other wots, schedule jobs or start sub-agents. The agent that \
+         delegated to you may steer you mid-run: such a message arrives at your next step as a \
+         user message starting `[Steering message from the parent agent` — follow it (it may \
+         change or narrow the task) unless your original task forbids it.\n\
+         - You cannot create wots or add MCP servers; those need a watching user.\n\
+         - Never print or store credentials. For secrets the owner allowed, use \
+         `{{{{secret:NAME}}}}` with `http`, or `secrets` with `bash` (see `secret` list).\n\
+         - Finish with a short report: what you did, what you found, anything the owner should \
+         know. Only this last message is delivered, nothing you wrote before it, so put every \
+         result in it. The last line must be `STATUS: success` or `STATUS: failed - <reason>`."
+    )
+}
+
 impl Daemon {
     /// `(mtime, len)` of `jobs.json`, the cache key for [`Self::cached_jobs`].
     fn jobs_key(&self) -> Option<(SystemTime, u64)> {
@@ -257,36 +281,6 @@ impl Daemon {
             }
             None => false,
         }
-    }
-
-    /// The sub-agent's system prompt: global prompts + bot persona + rules of unattended work.
-    pub(crate) fn sub_agent_prompt(&self, bot: &BotId, session: &SessionId) -> String {
-        let body = format!(
-            "# Working as a sub-agent\n\n\
-             - You run unattended: nobody can answer questions or approve anything. Do the task \
-             completely on your own. Make reasonable choices and say what you assumed.\n\
-             - You work in @{bot}'s workspace. You can recall memory and list/load skills \
-             (feedback allowed), not change them.\n\
-             - Reading and editing inside the workspace is free. Anything riskier (commands that \
-             change things, network calls, credentials) is reviewed by a guardian. If it refuses, do \
-             not look for another way around it: say so in your report.\n\
-             - You cannot message other wots, schedule jobs or start sub-agents. The agent that \
-             delegated to you may steer you mid-run: such a message arrives at your next step as a \
-             user message starting `[Steering message from the parent agent` — follow it (it may \
-             change or narrow the task) unless your original task forbids it.\n\
-             - You cannot create wots or add MCP servers; those need a watching user.\n\
-             - Never print or store credentials. For secrets the owner allowed, use \
-             `{{{{secret:NAME}}}}` with `http`, or `secrets` with `bash` (see `secret` list).\n\
-             - Finish with a short report: what you did, what you found, anything the owner should \
-             know. Only this last message is delivered, nothing you wrote before it, so put every \
-             result in it. The last line must be `STATUS: success` or `STATUS: failed - <reason>`."
-        );
-        self.compose_prompt(
-            bot,
-            session,
-            &format!("# You are a sub-agent of @{bot}"),
-            &body,
-        )
     }
 
     /// Run a sub-agent in a new session. Returns at once with the (running) record.

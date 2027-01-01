@@ -11,6 +11,7 @@ import type { SessionStatus } from "./SessionStatus";
 import type { SessionUsage } from "./SessionUsage";
 import type { Spend } from "./Spend";
 import type { TodoItem } from "./TodoItem";
+import type { WorkQuestion } from "./WorkQuestion";
 
 export type SessionSnapshot = { id: SessionId, bot: BotId, status: SessionStatus, messages: Array<Message>, pending_approvals: Array<PendingApproval>, spend: Spend, 
 /**
@@ -38,4 +39,8 @@ pending_pairing: PairingRequest | null,
 /**
  * The wot's current todo list. A finished list is dropped by the user's next message.
  */
-todos: Array<TodoItem>, };
+todos: Array<TodoItem>, 
+/**
+ * Questions a coding agent waits on.
+ */
+pending_questions?: Array<WorkQuestion>, };

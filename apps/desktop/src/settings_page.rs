@@ -931,18 +931,21 @@ pub(crate) fn after_delete_wot(s: &mut State, name: &str) {
     s.bots.retain(|b| b.id != name);
     s.sessions.retain(|x| x.bot != name);
     let fallback = s.default_bot();
-    if s.selected_bot == name {
-        s.selected_bot = fallback.clone();
-        s.sel = Sel::Draft;
-    }
-    if s.draft_bot == name {
-        s.draft_bot = fallback;
-    }
-    if let Sel::Session(id) = &s.sel
-        && !s.sessions.iter().any(|x| &x.id == id)
-    {
-        s.sel = Sel::Draft;
-    }
+    s.each_pane(false, |s| {
+        if s.selected_bot == name {
+            s.selected_bot = fallback.clone();
+            s.sel = Sel::Draft;
+        }
+        if s.draft_bot == name {
+            s.draft_bot = fallback.clone();
+        }
+        if let Sel::Session(id) = &s.sel
+            && !s.sessions.iter().any(|x| &x.id == id)
+        {
+            s.sel = Sel::Draft;
+        }
+        false
+    });
     s.settings.status = format!("Deleted {label}");
     s.settings.status_error = false;
     list_all(s);
@@ -1325,15 +1328,6 @@ fn provider_switch(key: &str, label: &str, on: bool, enabled: bool, id: &str) ->
             }))
             .on_press(move |st: &mut State| toggle_agent(st, &id));
     }
-    if on {
-        track = track.child(
-            el().key(format!("{key}/rim"))
-                .absolute(6.0, 1.0)
-                .size(34.0, 1.0)
-                .radius(0.5)
-                .fill(c(TEXT2)),
-        );
-    }
     track.child(
         el().key(format!("{key}/thumb"))
             .absolute(if on { 23.0 } else { 3.0 }, 3.0)
@@ -1408,7 +1402,7 @@ fn provider_row(p: &ProviderEntry, is_default: bool, on: bool) -> El {
                 .px(9.0)
                 .center()
                 .shrink()
-                .radius(7.0)
+                .radius(R_CHIP)
                 .fill(c(SURFACE2))
                 .child(text("Default").font(body(12.0, 600.0)).color(c(TEXT))),
         );
@@ -1423,7 +1417,7 @@ fn provider_row(p: &ProviderEntry, is_default: bool, on: bool) -> El {
                 .px(9.0)
                 .center()
                 .shrink()
-                .radius(7.0)
+                .radius(R_CHIP)
                 .border(1.0, c(BORDER2))
                 .hover_fill(c(SURFACE2))
                 .press_scale(0.97)
@@ -1447,7 +1441,7 @@ fn provider_card(entries: Vec<El>, footer: El) -> El {
     let mut card = col()
         .key("settings-provider-list")
         .w_full()
-        .radius(14.0)
+        .radius(R_CARD)
         .fill(c(SURFACE))
         .border(1.0, c(BORDER));
     let any = !entries.is_empty();
@@ -1760,7 +1754,7 @@ pub(crate) fn searchable_cli_model_menu(
             .h(36.0)
             .px(10.0)
             .center_y()
-            .radius(8.0)
+            .radius(R_CHIP)
             .hover_fill(c(BUBBLE_BOT))
             .press_scale(0.97)
             .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -1807,7 +1801,7 @@ pub(crate) fn searchable_cli_model_menu(
     let menu = col()
         .key(key.to_string())
         .w_full()
-        .radius(12.0)
+        .radius(R_MENU)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .px(6.0)
@@ -2427,7 +2421,7 @@ pub(crate) fn dropdown_pill(
         .h(36.0)
         .px(12.0)
         .center_y()
-        .radius(18.0)
+        .radius(R_CONTROL)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2));
     let pill_key = key.to_string();
@@ -2480,7 +2474,7 @@ fn menu_option(
         .h(32.0)
         .px(10.0)
         .center_y()
-        .radius(8.0)
+        .radius(R_CHIP)
         .hover_fill(c(BUBBLE_BOT))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -2549,7 +2543,7 @@ pub(crate) fn dropdown_menu(
     let menu = col()
         .key(key.to_string())
         .w_full()
-        .radius(12.0)
+        .radius(R_MENU)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .px(6.0)
@@ -2598,7 +2592,7 @@ pub(crate) fn segmented(
         .px(3.0)
         .center_y()
         .gap(4.0)
-        .radius(18.0)
+        .radius(R_CONTROL)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER));
     for (i, (value, label, active)) in options.iter().enumerate() {
@@ -2613,7 +2607,7 @@ pub(crate) fn segmented(
             .min_w(0.0)
             .h(30.0)
             .center()
-            .radius(15.0)
+            .radius(R_CONTROL - 3.0)
             .hover_fill(c(if selected { BORDER3 } else { BUBBLE_BOT }))
             .press_scale(0.97)
             .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -2623,7 +2617,7 @@ pub(crate) fn segmented(
             seg = seg.child(
                 el().key("sel-pill")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .radius(15.0)
+                    .radius(R_CONTROL - 3.0)
                     .fill(c(BUBBLE_BOT))
                     .matched(format!("{key}/selection"))
                     .matched_in_place()
@@ -2814,7 +2808,7 @@ fn rail_item(key: &str, kind: &str, label: &'static str, dest: RailDest, selecte
         .h(34.0)
         .px(10.0)
         .center_y()
-        .radius(10.0)
+        .radius(R_CONTROL)
         .hover_fill(c(if selected { BUBBLE_BOT } else { SURFACE2 }))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -2830,7 +2824,7 @@ fn rail_item(key: &str, kind: &str, label: &'static str, dest: RailDest, selecte
         item = item.child(
             el().key("sel-pill")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(10.0)
+                .radius(R_CONTROL - 2.0)
                 .fill(c(BUBBLE_BOT))
                 .matched("settings-rail-selection")
                 .matched_in_place()
@@ -2871,7 +2865,7 @@ fn rail_link(key: &str, icon: NavIcon, label: &'static str, dest: RailDest, sele
         .h(34.0)
         .px(10.0)
         .center_y()
-        .radius(10.0)
+        .radius(R_CONTROL)
         .hover_fill(c(if selected { BUBBLE_BOT } else { SURFACE2 }))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -2881,7 +2875,7 @@ fn rail_link(key: &str, icon: NavIcon, label: &'static str, dest: RailDest, sele
         item = item.child(
             el().key("sel-pill")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(10.0)
+                .radius(R_CONTROL - 2.0)
                 .fill(c(BUBBLE_BOT))
                 .matched("settings-rail-selection")
                 .matched_in_place()
@@ -2958,7 +2952,7 @@ pub(crate) fn group(key: &str, title: &str, idx: usize, rows: Vec<El>) -> El {
     let mut block = col()
         .key(format!("{key}-block"))
         .w_full()
-        .radius(12.0)
+        .radius(R_CARD)
         .fill(c(SURFACE))
         .border(1.0, c(BORDER))
         .px(16.0)
@@ -3083,7 +3077,7 @@ pub(crate) fn text_field(
         .w_full()
         .h(36.0)
         .px(12.0)
-        .radius(18.0)
+        .radius(R_CONTROL)
         .fill(c(SURFACE2))
         .border(bw, c(bc))
         .motion(motion::SNAP)
@@ -3144,7 +3138,7 @@ fn tokens_row(s: &State) -> El {
         .w_full()
         .h(36.0)
         .px(12.0)
-        .radius(18.0)
+        .radius(R_CONTROL)
         .fill(c(SURFACE2))
         .border(bw, c(bc))
         .motion(motion::SNAP)
@@ -3747,7 +3741,7 @@ pub(crate) fn wipe_pill(
         .h(36.0)
         .px(16.0)
         .center()
-        .radius(18.0)
+        .radius(R_CONTROL)
         .border(1.5, c(RED))
         .fill(c(if filled && enabled { RED } else { SURFACE2 }))
         .motion(motion::SNAP);
@@ -3781,7 +3775,7 @@ fn danger_group(s: &State) -> El {
     let mut card = col()
         .key("settings-danger-zone")
         .w_full()
-        .radius(12.0)
+        .radius(R_CARD)
         .fill(c(SURFACE))
         .border(1.5, c(RED))
         .px(16.0)
@@ -3905,7 +3899,7 @@ fn save_pill(s: &State, dirty: bool) -> El {
         .w(104.0)
         .h(36.0)
         .center()
-        .radius(18.0)
+        .radius(R_CONTROL)
         .fill(c(fill))
         .motion(motion::SNAP);
     if enabled {
@@ -3972,7 +3966,7 @@ fn footer(s: &State, dirty: bool) -> El {
         .h(36.0)
         .px(16.0)
         .center()
-        .radius(18.0)
+        .radius(R_CONTROL)
         .border(1.0, c(if revert_enabled { BORDER2 } else { BORDER }));
     if revert_enabled {
         revert = revert
@@ -4107,7 +4101,7 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
                 })
                 .size(30.0, 30.0)
                 .center()
-                .radius(15.0)
+                .radius(R_CONTROL)
                 .fill(c(SURFACE2))
                 .border(1.0, c(BORDER2))
                 .hover_fill(c(BUBBLE_BOT))
@@ -4153,7 +4147,7 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
                 .label("Close settings".to_string())
                 .size(32.0, 32.0)
                 .center()
-                .radius(16.0)
+                .radius(R_CONTROL)
                 .fill(c(SURFACE2))
                 .border(1.0, c(BORDER2))
                 .hover_fill(c(BUBBLE_BOT))
@@ -4302,8 +4296,6 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
 /// The Settings card centres right of the icon rail, so the rail (and its
 /// gear) stays uncovered while the scrim still covers it.
 pub(crate) const MODAL_LEFT_OFFSET: f32 = crate::shell::RAIL_W;
-/// Docked routines rail + its divider and the surface's margin, when open.
-pub(crate) const DOCKED_RAIL_SPACE: f32 = 301.0 + crate::shell::INSET;
 /// Below this window width the modal leaves the rail uncovered only at
 /// the cost of a crushed pane, so it uses the full window instead.
 const MODAL_SIDEBAR_MIN_W: f32 = 1200.0;
@@ -4322,19 +4314,14 @@ pub(crate) fn modal_left_offset(win_w: f32) -> f32 {
 /// Settings as a floating modal card centred right of the icon rail; same rail, pane and pinned save bar as before.
 pub(crate) fn modal_view(s: &State, win_w: f32, win_h: f32) -> El {
     let left_offset = modal_left_offset(win_w);
-    let right_reserve = if left_offset > 0.0 && s.jobs.rail_open {
-        DOCKED_RAIL_SPACE
-    } else {
-        0.0
-    };
-    let avail_w = (win_w - left_offset - right_reserve).max(320.0);
+    let avail_w = (win_w - left_offset).max(320.0);
     let card_w = (avail_w - 48.0).clamp(320.0, 1120.0);
     let card_h = (win_h - 64.0).max(320.0);
     col()
         .key("settings-modal-card")
         .w(card_w)
         .h(card_h)
-        .radius(20.0)
+        .radius(R_MODAL)
         .fill(c(APP_BG))
         .border(1.0, c(BORDER2))
         .shadow(12.0, 40.0, c("#00000088"))

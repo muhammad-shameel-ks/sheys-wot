@@ -12,6 +12,13 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Added
 
+- Work (WIP): wots can start, follow and stop coding agents in your projects (new `work` tool), and coding agents can start
+  other agents (`wot` MCP tools). Starting one follows the chat's approval mode.
+- Desktop: Work section (WIP) for coding agents — projects and workspaces in the panel (search, filter, row menus, archive warnings), a New workspace flow on the normal composer with project/worktree/base pickers, agent transcripts with approval cards, queue, steer, todos and question cards, and a lineage view of agents started by chats or other agents (breadcrumb, sibling steps, child strip, family tree, shortcuts, waiting marks on ancestors).
+- Desktop: clicking a picture opens it inside the app, fitted to the window, with arrow keys through a message's pictures
+  and "Open in system viewer" for the usual one. Other files open as before.
+- Desktop: a resizable right side panel toggled from the chat header beside the context ring, with tabs for Review (diffs), Browser (local servers opened in your system browser), Terminal, Open file, Media, Context usage and Routines; its tabs have shortcuts (⌃⌘R/B/T/P/M/K on macOS, Ctrl+Shift+R/B/T/P/M/K elsewhere).
+- Desktop: Work workspaces get split panes with tabs for agents, terminals, files and changes; layouts, dividers and open tabs are saved per workspace.
 - Desktop: system notifications on macOS, Windows and Linux when a reply is finished, a wot needs you or a job is stuck,
   only while the app is in the background; pressing one opens the chat. Switches for them and their sound in Settings > General.
 - Desktop: code blocks show their language and a Copy button, and so do commands (a command on its own line, approval cards, bash details).
@@ -21,6 +28,9 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Changed
 
+- Desktop: the Wots item in the rail shows a wot's face (one waiting for you, else the default wot).
+- Desktop: squarer corners on buttons, inputs, cards, menus and modals, to match the app shell.
+- Desktop: QR codes in chat sit centred on their own, without a card.
 - Desktop: the thinking level is an animated slider, and stands apart from the model name in the message box.
 - Desktop: Settings uses the same model picker as the message box.
 - Desktop: a chat is accented in its wot's colour (links, list marks, your messages, main buttons, the model picker).
@@ -28,6 +38,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Fixed
 
+- Desktop: switches that are on no longer show a light line sticking out above them.
 - Windows: starting the desktop app or its background commands no longer opens a terminal window.
 
 ## [0.1.0-beta.6] - 2027-01-01

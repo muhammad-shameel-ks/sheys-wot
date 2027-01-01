@@ -26,6 +26,7 @@ pub mod title;
 pub mod tools;
 pub mod user_path;
 pub mod vault;
+pub mod work;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

@@ -186,7 +186,7 @@ pub(crate) fn delivery_view(s: &State, key: &str, d: &Delivery<'_>) -> El {
                 .h(24.0)
                 .px(10.0)
                 .center()
-                .radius(12.0)
+                .radius(R_CHIP)
                 .border(1.0, c(BORDER2))
                 .hover_fill(c(SURFACE2))
                 .shrink_by(0.0)
@@ -194,9 +194,9 @@ pub(crate) fn delivery_view(s: &State, key: &str, d: &Delivery<'_>) -> El {
                 .preserve_focus_on_press(true)
                 .motion(motion::SNAP)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
-                .on_press(move |st: &mut State| {
+                .on_press(pane::press(move |st: &mut State| {
                     toggle_expanded_key(st, &toggle);
-                })
+                }))
                 .child(
                     text(word.to_string())
                         .font(body(12.5, 600.0))
@@ -457,7 +457,7 @@ fn badge(key: String, label: String) -> El {
         .h(20.0)
         .px(7.0)
         .center()
-        .radius(6.0)
+        .radius(R_INNER)
         .fill(c(SURFACE2))
         .max_w(150.0)
         .shrink()
@@ -526,12 +526,12 @@ fn agent_row(run: &RunRow, open: bool, accent: Color) -> El {
         .px(8.0)
         .gap(8.0)
         .center_y()
-        .radius(8.0)
+        .radius(R_CHIP)
         .shrink_by(0.0)
         .hover_fill(c(SURFACE2))
         .motion(motion::SNAP)
         .preserve_focus_on_press(true)
-        .on_press(move |st: &mut State| {
+        .on_press(pane::press(move |st: &mut State| {
             if st
                 .agent_window
                 .run
@@ -542,7 +542,7 @@ fn agent_row(run: &RunRow, open: bool, accent: Color) -> El {
             } else {
                 open_window(st, pressed.clone());
             }
-        })
+        }))
         .child(run_glyph(
             &format!("activity-agent-glyph/{id}"),
             &run.status,
@@ -750,9 +750,9 @@ pub(crate) fn panel(s: &State, win_h: f32) -> Option<El> {
                 .gap(8.0)
                 .center_y()
                 .preserve_focus_on_press(true)
-                .on_press(move |st: &mut State| {
+                .on_press(pane::press(move |st: &mut State| {
                     toggle_expanded_key(st, &key);
-                })
+                }))
                 .child(header(todos, &runs, collapsed, accent))
                 .child(centre_chevron("activity-chevron", !collapsed))
                 .child(close_button("activity-close", "Close panel", Close::All)),
@@ -910,13 +910,13 @@ fn window_button(key: &str, label: &str, icon: El, on_press: impl Fn(&mut State)
         .help_above()
         .size(28.0, 28.0)
         .center()
-        .radius(14.0)
+        .radius(R_CHIP)
         .hover_fill(c(SURFACE2))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .preserve_focus_on_press(true)
-        .on_press(on_press)
+        .on_press(pane::press(on_press))
         .shrink_by(0.0)
         .child(icon)
 }
@@ -1100,7 +1100,7 @@ pub(crate) fn window(s: &State, win_w: f32, win_h: f32, motion_allowed: bool) ->
                 .w_full()
                 .px(12.0)
                 .py(10.0)
-                .radius(10.0)
+                .radius(R_CARD)
                 .fill(c(SURFACE2))
                 .shrink_by(0.0)
                 .child(wrap_text(
@@ -1146,7 +1146,7 @@ pub(crate) fn window(s: &State, win_w: f32, win_h: f32, motion_allowed: bool) ->
                     .label("Sub-agent activity")
                     .w(w)
                     .h(h)
-                    .radius(16.0)
+                    .radius(R_MODAL)
                     .fill(c(SURFACE))
                     .border(1.0, c(BORDER2))
                     .shadow(8.0, 32.0, c("#00000088"))

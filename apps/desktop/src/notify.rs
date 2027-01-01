@@ -190,11 +190,11 @@ fn news(s: &State, ses: &Session, before: &str) -> Option<String> {
     }
 }
 
-/// Chat title, or the wot's name in its own conversation.
+/// Title of the chat or coding agent, or the wot's name in its own conversation.
 fn title(s: &State, ses: &Session) -> String {
     ses.title
         .clone()
-        .filter(|t| ses.kind.as_deref() == Some("chat") && !t.trim().is_empty())
+        .filter(|t| matches!(ses.kind.as_deref(), Some("chat" | "work")) && !t.trim().is_empty())
         .unwrap_or_else(|| s.bot_label(&ses.bot))
 }
 

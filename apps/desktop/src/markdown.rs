@@ -20,8 +20,10 @@
 
 use crate::live_md::LiveReply;
 use crate::{
-    BORDER, BORDER2, Bot, MENTION, State, TEXT, TEXT2, TEXT3, body, c, icons, links, motion, qr,
+    BORDER, BORDER2, Bot, MENTION, State, TEXT, TEXT2, TEXT3, body, c, icons, links, motion, pane,
+    qr,
 };
+use crate::{R_CARD, R_INNER};
 use rune::{Color, Curve, Easing, El, TextStyle, Transition, Tx, col, el, memo, row, text};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -508,11 +510,13 @@ pub(crate) fn link_piece(
         .key(key)
         .role("link")
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |st: &mut State, tx: &mut Tx| links::open(st, tx, &open))
+        .on_press(pane::press_tx(move |st: &mut State, tx: &mut Tx| {
+            links::open(st, tx, &open)
+        }))
         .hover_delays(links::TIP_AFTER, links::TIP_LINGER)
-        .on_hover_change(move |st: &mut State, inside, _tx: &mut Tx| {
+        .on_hover_change(pane::told(move |st: &mut State, inside, _tx: &mut Tx| {
             links::hover(st, &tip, &at, inside);
-        })
+        }))
 }
 
 /// If `chars[start..]` is `[label](url)`, return the label, the URL and the index just
@@ -1020,7 +1024,7 @@ pub(crate) fn copy_button(id: &str, code: &str, ctx: &MdCtx) -> El {
         .px(8.0)
         .gap(5.0)
         .center_y()
-        .radius(7.0)
+        .radius(R_INNER)
         .hover_fill(c(BORDER2))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -1076,7 +1080,7 @@ pub(crate) fn code_block(
         .w_full()
         .fill(c("#101010"))
         .border(1.0, c(BORDER2))
-        .radius(12.0)
+        .radius(R_CARD)
         .gap(0.0)
         .child(
             row()
@@ -1124,12 +1128,16 @@ pub(crate) fn render_live(
     let mut caret = Some(caret);
     for (idx, (parsed, block)) in blocks.enumerate() {
         out = out.child(if idx < settled && idx + 2 < total {
-            memo(format!("{}/md{idx}", ctx.key_prefix), version, || {
-                // Wrapped: a memo replaces its root's key.
-                col()
-                    .w_full()
-                    .child(render_block(parsed, idx, block, ctx, None))
-            })
+            memo(
+                pane::key(format!("{}/md{idx}", ctx.key_prefix)),
+                version,
+                || {
+                    // Wrapped: a memo replaces its root's key.
+                    col()
+                        .w_full()
+                        .child(render_block(parsed, idx, block, ctx, None))
+                },
+            )
         } else {
             let caret = if idx + 1 == total { caret.take() } else { None };
             let growing = Some(Growing { caret });
@@ -1197,17 +1205,22 @@ fn render_block(
                 match qr::view(&format!("{key_prefix}-qr{idx}"), content, 240.0) {
                     Some(code) => col()
                         .key(format!("md-qr{idx}"))
-                        .gap(6.0)
-                        .items_start()
+                        .w_full()
+                        .py(8.0)
+                        .gap(8.0)
+                        .items_center()
                         .child(code)
-                        .child(render_inline_spans(
-                            &parse_spans(content),
-                            c(TEXT3),
-                            body(13.0, 400.0),
-                            ctx,
-                            &format!("{key_prefix}-mention-{idx}"),
-                            false,
-                        )),
+                        .child(
+                            render_inline_spans(
+                                &parse_spans(content),
+                                c(TEXT3),
+                                body(13.0, 400.0),
+                                ctx,
+                                &format!("{key_prefix}-mention-{idx}"),
+                                false,
+                            )
+                            .justify_center(),
+                        ),
                     None => text("This is too long for a QR code.")
                         .key(format!("md-qr{idx}"))
                         .font(body(13.0, 400.0))
@@ -1348,7 +1361,7 @@ fn render_block(
                     .w_full()
                     .fill(c("#101010"))
                     .border(1.0, c(BORDER2))
-                    .radius(12.0)
+                    .radius(R_CARD)
                     .gap(0.0)
                     .child(head)
                     .child(

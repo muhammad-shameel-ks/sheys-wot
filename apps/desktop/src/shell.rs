@@ -5,6 +5,7 @@
 //! [`Section`] id, its row, and for a panel one function that builds the list.
 
 use super::*;
+use crate::{R_CHIP, R_CONTROL, R_INNER, R_MENU};
 use settings_page::RailDest;
 
 /// Icon rail width.
@@ -19,13 +20,11 @@ pub(crate) const INSET: f32 = 8.0;
 /// `SURFACE_RADIUS - PANEL_PAD`.
 pub(crate) const SURFACE_RADIUS: f32 = 18.0;
 const PANEL_PAD: f32 = 8.0;
-const ROW_RADIUS: f32 = SURFACE_RADIUS - PANEL_PAD;
+pub(crate) const ROW_RADIUS: f32 = SURFACE_RADIUS - PANEL_PAD; // = R_CONTROL
 /// Panel header height; equal to the chat header's, so both rows of controls share a centreline.
 pub(crate) const HEADER_H: f32 = 56.0;
 /// Below this width the chat column is unusable, so the panel makes room for it.
-const MIN_MAIN_W: f32 = 400.0;
-/// Width of the docked routines rail with its divider.
-const DOCKED_W: f32 = 301.0;
+pub(crate) const MIN_MAIN_W: f32 = 400.0;
 const CHAT_ROW_H: f32 = 34.0;
 
 // ---------------------------------------------------------------- state
@@ -34,6 +33,7 @@ const CHAT_ROW_H: f32 = 34.0;
 pub(crate) enum Section {
     #[default]
     Chats,
+    Work,
     Wots,
     Jobs,
     Memory,
@@ -113,7 +113,29 @@ struct SectionDef {
     body: Body,
 }
 
-static SECTIONS: [SectionDef; 7] = [
+static SECTIONS: [SectionDef; 8] = [
+    SectionDef {
+        id: Section::Wots,
+        slug: "wots",
+        label: "Wots",
+        icon: icons::Icon::Bot,
+        body: Body::Panel(Panel {
+            list: wots_panel,
+            search_hint: "Search wots",
+            add_label: "New wot",
+            add: wot_admin::open_new,
+            filter: Some(Filter {
+                menu: wots_filter_menu,
+                active: |s| s.shell.wot_status != StatusFilter::All,
+            }),
+            waiting: |s| {
+                s.bots
+                    .iter()
+                    .filter(|b| wot_matches_status(s, b, StatusFilter::NeedsApproval))
+                    .count()
+            },
+        }),
+    },
     SectionDef {
         id: Section::Chats,
         slug: "chats",
@@ -139,25 +161,20 @@ static SECTIONS: [SectionDef; 7] = [
         }),
     },
     SectionDef {
-        id: Section::Wots,
-        slug: "wots",
-        label: "Wots",
-        icon: icons::Icon::Bot,
+        id: Section::Work,
+        slug: "work",
+        label: "Work",
+        icon: icons::Icon::Code,
         body: Body::Panel(Panel {
-            list: wots_panel,
-            search_hint: "Search wots",
-            add_label: "New wot",
-            add: wot_admin::open_new,
+            list: work_page::panel,
+            search_hint: "Search work",
+            add_label: "New workspace",
+            add: |s| work::open_new(s, None),
             filter: Some(Filter {
-                menu: wots_filter_menu,
-                active: |s| s.shell.wot_status != StatusFilter::All,
+                menu: work_page::filter_menu,
+                active: |s| s.work.status != StatusFilter::All,
             }),
-            waiting: |s| {
-                s.bots
-                    .iter()
-                    .filter(|b| wot_matches_status(s, b, StatusFilter::NeedsApproval))
-                    .count()
-            },
+            waiting: work::waiting,
         }),
     },
     SectionDef {
@@ -220,10 +237,14 @@ pub(crate) fn active_section(s: &State) -> Option<Section> {
     (!s.settings_open).then_some(s.shell.section)
 }
 
-/// Whether a panel fits beside a usable chat column (and the docked routines rail).
+/// What the side panel takes from the surface, its gap included.
+fn side_width(s: &State, win_w: f32) -> f32 {
+    side_panel::width(s, win_w - RAIL_W - INSET).map_or(0.0, |w| w + INSET)
+}
+
+/// Whether a panel fits beside a usable chat column (and the side panel).
 fn panel_fits(s: &State, win_w: f32) -> bool {
-    let docked = if s.jobs.rail_open { DOCKED_W } else { 0.0 };
-    win_w - RAIL_W - INSET - PANEL_W - 1.0 - docked >= MIN_MAIN_W
+    win_w - RAIL_W - INSET - PANEL_W - 1.0 - side_width(s, win_w) >= MIN_MAIN_W
 }
 
 pub(crate) fn panel_shown(s: &State, win_w: f32) -> bool {
@@ -255,11 +276,11 @@ pub(crate) fn load_collapsed_at(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Bring the panel back. In a window too narrow for both, the routines rail gives way to it.
+/// Bring the panel back. In a window too narrow for both, the side panel gives way to it.
 fn show_panel(s: &mut State, win_w: f32) {
     set_collapsed(s, false);
     if !panel_fits(s, win_w) {
-        jobs_page::close_rail(s);
+        side_panel::close(s);
     }
 }
 
@@ -279,12 +300,18 @@ pub(crate) fn set_section(s: &mut State, section: Section) {
 
 /// A conversation was opened: leave any page and show the section that lists it.
 pub(crate) fn follow_selection(s: &mut State) {
+    // A chat tab's content has no list to follow; a coding agent belongs to Work wherever it opens.
+    let work_agent = s.cur().is_some_and(|x| x.kind.as_deref() == Some("work"));
+    if s.id != pane::MAIN && !work_agent {
+        return;
+    }
     if s.shell.page {
         settings_page::close(s);
     }
     match s.cur().map(|x| x.kind.as_deref()) {
         Some(None) => set_section(s, Section::Wots),
         Some(Some("chat")) => set_section(s, Section::Chats),
+        Some(Some("work")) => set_section(s, Section::Work),
         None if s.draft_persistent => set_section(s, Section::Wots),
         None => set_section(s, Section::Chats),
         // Run transcripts are in neither list.
@@ -299,6 +326,11 @@ fn press_section(s: &mut State, def: &'static SectionDef, win_w: f32) {
         Body::Panel(_) => {
             if s.shell.page {
                 settings_page::close(s);
+            }
+            if def.id == Section::Work {
+                work::enter(s);
+            } else {
+                work::leave(s);
             }
             set_section(s, def.id);
             show_panel(s, win_w);
@@ -333,34 +365,32 @@ pub(crate) fn frame(s: &State, win_w: f32, content: El) -> El {
     } else {
         surface = surface.child(content);
     }
-    if s.jobs.rail_open {
-        surface = surface
-            .child(divider("jobs-rail-divider"))
-            .child(jobs_page::rail_panel(s));
+    let mut body = row()
+        .key("shell-body")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .pr(INSET)
+        .pb(INSET)
+        .child(rail(s, win_w))
+        .child(surface);
+    if let Some(w) = side_panel::width(s, win_w - RAIL_W - INSET) {
+        for part in side_panel::view(s, w) {
+            body = body.child(part);
+        }
     }
     col()
         .key("shell")
         .w_full()
         .h_full()
         .child(strip(s, win_w))
-        .child(
-            row()
-                .key("shell-body")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .pr(INSET)
-                .pb(INSET)
-                .child(rail(s, win_w))
-                .child(surface),
-        )
+        .child(body)
 }
 
 /// A page's share of the surface.
 pub(crate) fn page_width(s: &State, win_w: f32) -> f32 {
-    let docked = if s.jobs.rail_open { DOCKED_W } else { 0.0 };
-    win_w - RAIL_W - INSET - docked
+    win_w - RAIL_W - INSET - side_width(s, win_w)
 }
 
 /// Sidebar chat/group row height follows the text-size setting so text never clips.
@@ -412,7 +442,7 @@ fn strip(s: &State, win_w: f32) -> El {
                 .help(label)
                 .size(28.0, 28.0)
                 .center()
-                .radius(8.0)
+                .radius(R_CHIP)
                 .hover_fill(c(SURFACE2))
                 .press_scale(0.97)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -458,13 +488,16 @@ fn rail(s: &State, win_w: f32) -> El {
             Body::Panel(p) if listed != Some(def.id) => (p.waiting)(s),
             _ => 0,
         };
+        let key = format!("rail/{}", def.slug);
+        let face = (def.id == Section::Wots).then(|| rail_face(s)).flatten();
+        let glyph = face.unwrap_or_else(|| rail_icon(&key, def.icon, active == Some(def.id)));
         rail = rail.child(rail_item(
-            &format!("rail/{}", def.slug),
+            &key,
             &match waiting {
                 0 => def.label.to_string(),
-                n => format!("{} \u{b7} {n} waiting for approval", def.label),
+                n => format!("{} \u{b7} {n} waiting for you", def.label),
             },
-            def.icon,
+            glyph,
             active == Some(def.id),
             waiting > 0,
             move |st| press_section(st, def, win_w),
@@ -475,7 +508,7 @@ fn rail(s: &State, win_w: f32) -> El {
         rail = rail.child(rail_item(
             "daemon-retry",
             "Daemon not reachable \u{b7} Retry",
-            icons::Icon::RefreshCw,
+            rail_icon("daemon-retry", icons::Icon::RefreshCw, false),
             false,
             true,
             request_reconnect,
@@ -484,7 +517,11 @@ fn rail(s: &State, win_w: f32) -> El {
     rail = rail.child(rail_item(
         "settings-btn",
         "Settings",
-        icons::Icon::Settings,
+        rail_icon(
+            "settings-btn",
+            icons::Icon::Settings,
+            s.settings_open && !s.shell.page,
+        ),
         s.settings_open && !s.shell.page,
         false,
         |st| {
@@ -516,11 +553,35 @@ fn rail(s: &State, win_w: f32) -> El {
 }
 
 const RAIL_ITEM: f32 = 40.0;
+/// Not a size any other face is drawn at, so its accessory keys stay its own.
+const RAIL_FACE: f32 = 23.0;
+
+fn rail_icon(key: &str, icon: icons::Icon, selected: bool) -> El {
+    let tint = c(if selected { TEXT } else { TEXT2 });
+    icons::icon(&format!("{key}-icon"), icon, 19.0, tint)
+}
+
+/// The Wots item wears a face: a wot that waits for you, else the default one. `None` until the
+/// wots are listed.
+fn rail_face(s: &State) -> Option<El> {
+    let waiting = |b: &Bot| wot_matches_status(s, b, StatusFilter::NeedsApproval);
+    let (idx, bot) = s
+        .bots
+        .iter()
+        .enumerate()
+        .find(|(_, b)| waiting(b))
+        .or_else(|| s.bots.iter().enumerate().find(|(_, b)| b.is_default))?;
+    Some(
+        el().key(format!("rail-face/{}", bot.id))
+            .size(RAIL_FACE, RAIL_FACE)
+            .child(avatar(bot, RAIL_FACE, idx, false)),
+    )
+}
 
 fn rail_item(
     key: &str,
     label: &str,
-    icon: icons::Icon,
+    glyph: El,
     selected: bool,
     badge: bool,
     on_press: impl Fn(&mut State) + 'static,
@@ -547,12 +608,7 @@ fn rail_item(
         .motion(motion::SNAP)
         .focus_ring(1.5, 2.0, c(TEXT))
         .on_press(on_press)
-        .child(icons::icon(
-            &format!("{key}-icon"),
-            icon,
-            19.0,
-            c(if selected { TEXT } else { TEXT2 }),
-        ));
+        .child(glyph);
     if selected {
         item = item.fill(c(lit)).a11y_selected(true);
     }
@@ -698,7 +754,7 @@ fn panel(s: &State) -> El {
                         .grow(1.0)
                         .h(36.0)
                         .px(12.0)
-                        .radius(18.0)
+                        .radius(R_CONTROL)
                         .fill(c(SURFACE2))
                         .border(bw, c(bc))
                         .motion(motion::SNAP)
@@ -781,7 +837,7 @@ fn head_button(
         .size(32.0, 32.0)
         .center()
         .shrink_by(0.0)
-        .radius(16.0)
+        .radius(R_CONTROL)
         .fill(c(if on { SURFACE2 } else { SURFACE }))
         .border(1.0, c(if on { BORDER3 } else { BORDER2 }))
         .hover_fill(c(SURFACE2))
@@ -799,7 +855,7 @@ fn head_button(
         ))
 }
 
-fn empty_line(key: &str, words: &str) -> El {
+pub(crate) fn empty_line(key: &str, words: &str) -> El {
     text(words.to_string())
         .key(key.to_string())
         .ml(10.0)
@@ -812,14 +868,14 @@ fn empty_line(key: &str, words: &str) -> El {
 
 const FILTER_MENU_W: f32 = 196.0;
 
-fn filter_menu() -> El {
+pub(crate) fn filter_menu() -> El {
     col()
         .key("filter-menu")
         .w(FILTER_MENU_W)
         .max_h(360.0)
         .px(6.0)
         .py(6.0)
-        .radius(12.0)
+        .radius(R_MENU)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .shadow(2.0, 8.0, c("#00000055"))
@@ -843,7 +899,7 @@ fn filter_row(
         .h(32.0)
         .px(8.0)
         .gap(8.0)
-        .radius(6.0)
+        .radius(R_CHIP)
         .center_y()
         .shrink_by(0.0)
         .hover_fill(c(BUBBLE_BOT))
@@ -875,7 +931,11 @@ fn filter_row(
     r
 }
 
-fn status_rows(mut menu: El, now: StatusFilter, set: fn(&mut State, StatusFilter)) -> El {
+pub(crate) fn status_rows(
+    mut menu: El,
+    now: StatusFilter,
+    set: fn(&mut State, StatusFilter),
+) -> El {
     for (value, label) in StatusFilter::ALL {
         menu = menu.child(filter_row(
             format!("filter-status/{label}"),
@@ -1242,7 +1302,7 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
                     .h(24.0)
                     .px(10.0)
                     .center()
-                    .radius(12.0)
+                    .radius(R_CHIP)
                     .fill(c(SURFACE2))
                     .border(1.0, c(BORDER2))
                     .hover_fill(c(BUBBLE_BOT))
@@ -1264,7 +1324,8 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
     let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
     // The default wot answers most chats: only another one is worth naming.
     let tag = (chat.bot != s.default_bot()).then(|| s.bot_tag(&chat.bot));
-    let waiting = session_needs_approval(chat);
+    // Or an agent it started, which is a click away in the strip.
+    let waiting = session_needs_approval(chat) || lineage::waiting_below(s, &chat.id);
     let selected = matches!(&s.sel, Sel::Session(id) if id == &chat.id);
     let menu_open = s.chat_menu.as_ref().is_some_and(|m| m.session == chat.id);
     let renaming = s.chat_rename.as_ref().is_some_and(|r| r.session == chat.id);
@@ -1363,7 +1424,7 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
             .min_w(0.0)
             .h(26.0 * theme::text_scale())
             .px(6.0)
-            .radius(6.0)
+            .radius(R_INNER)
             .fill(c(SURFACE2))
             .border(1.0, c(BORDER3))
             .selection_style(rune::SelectionStyle::new(c(if dark {
@@ -1460,7 +1521,7 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
             .help(if menu_open { "" } else { "More actions" })
             .size(24.0, 24.0)
             .center()
-            .radius(12.0)
+            .radius(R_CHIP)
             .hover_fill(c(BUBBLE_BOT))
             .press_scale(0.97)
             .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -1567,7 +1628,7 @@ pub(crate) fn latest_line(ses: &Session) -> Option<String> {
 pub(crate) fn bot_row_selected(s: &State, bot_id: &str) -> bool {
     match &s.sel {
         Sel::Session(id) => s.session(id).is_some_and(|x| {
-            x.bot == bot_id && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job"))
+            x.bot == bot_id && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job" | "work"))
         }),
         // A wot without a conversation yet opens as a draft to it.
         Sel::Draft => s.draft_persistent && s.draft_bot == bot_id,
@@ -1731,6 +1792,9 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
 /// Centre of an empty transcript. A new chat greets like any assistant; the first message to
 /// a wot opened from Wots shows who it goes to.
 pub(crate) fn empty_chat(s: &State) -> El {
+    if work::composing(s) {
+        return work_page::hero(s);
+    }
     let hero = col().key("empty-centre").w_full().center().gap(8.0);
     let dm = s.draft_persistent || s.cur().is_some_and(|x| x.kind.as_deref() != Some("chat"));
     let bot_id = s.display_bot();
@@ -1860,7 +1924,13 @@ mod tests {
             match &def.body {
                 Body::Panel(_) => {
                     assert_eq!(text_of(&r, "panel-title").as_deref(), Some(def.label));
-                    assert!(has(&r, "composer"), "{}: chat beside the panel", def.slug);
+                    // Work without a project offers to add one instead.
+                    let beside = if def.id == Section::Work {
+                        "work-add-first"
+                    } else {
+                        "composer"
+                    };
+                    assert!(has(&r, beside), "{}: content beside the panel", def.slug);
                 }
                 Body::Page(_) => {
                     assert!(!has(&r, "sidebar"), "{}: page has no panel", def.slug);
@@ -1868,8 +1938,8 @@ mod tests {
                     assert!(!has(&r, "settings-modal-card"), "{}: no modal", def.slug);
                     tap(&mut r, "settings-back");
                     assert_eq!(page(&r.state), None, "{}: back leaves it", def.slug);
-                    assert_eq!(active_section(&r.state), Some(Section::Wots));
-                    assert!(has(&r, "composer"));
+                    assert_eq!(active_section(&r.state), Some(Section::Work));
+                    assert!(has(&r, "work-add-first"));
                 }
             }
         }
@@ -1890,22 +1960,22 @@ mod tests {
         assert_eq!(chats, keys.map(|k| rect(&r, k)));
         // The rail's first item and the chat header's controls line up with it.
         let cy = |b: [f32; 4]| b[1] + b[3] / 2.0;
-        for key in ["rail/chats", "overflow-btn", "centre-bot-pill"] {
+        for key in ["rail/wots", "overflow-btn", "centre-bot-pill"] {
             let off = cy(rect(&r, key)) - cy(chats[1]);
             assert!(off.abs() <= 1.0, "{key} off the header line by {off}");
         }
     }
 
     #[test]
-    fn surface_is_inset_and_holds_panel_content_and_docked_rail() {
+    fn surface_is_inset_and_side_panel_is_its_own_rounded_surface() {
         let mut r = rt_at(1400.0, 800.0);
         r.update(|s, _| jobs_page::show_rail_scene(s, 1, None, None));
         settle(&mut r);
         let s = rect(&r, "surface");
+        let p = rect(&r, "side-panel");
         assert_eq!([s[0], s[1]], [RAIL_W, STRIP_H]);
-        assert!((s[0] + s[2] - (1400.0 - INSET)).abs() < 1.0, "{s:?}");
         assert!((s[1] + s[3] - (800.0 - INSET)).abs() < 1.0, "{s:?}");
-        for key in ["sidebar", "stream-wrap", "composer", "jobs-rail"] {
+        for key in ["sidebar", "stream-wrap", "composer"] {
             let b = rect(&r, key);
             assert!(
                 b[0] >= s[0] - 0.5
@@ -1915,6 +1985,18 @@ mod tests {
                 "{key} inside the surface: {b:?} {s:?}"
             );
         }
+        assert!(
+            (p[0] - (s[0] + s[2]) - INSET).abs() < 1.5,
+            "panel sits to the right of the chat with a gap: surface {s:?} panel {p:?}"
+        );
+        assert!(
+            (p[0] + p[2] - (1400.0 - INSET)).abs() < 1.0,
+            "panel right edge on the window inset: {p:?}"
+        );
+        assert!(
+            (p[1] - STRIP_H).abs() < 0.5 && (p[1] + p[3] - (800.0 - INSET)).abs() < 1.0,
+            "panel spans the surface's height: {p:?}"
+        );
     }
 
     #[test]
@@ -1952,18 +2034,26 @@ mod tests {
     }
 
     #[test]
-    fn narrow_window_trades_the_panel_for_the_docked_rail() {
+    fn narrow_window_trades_the_section_panel_for_the_side_panel_and_back() {
         let mut r = rt_at(900.0, 600.0);
         assert!(
             has(&r, "sidebar"),
             "the minimum window still fits the panel"
         );
-        r.update(|s, _| jobs_page::show_rail_scene(s, 1, None, None));
-        settle(&mut r);
-        assert!(!has(&r, "sidebar") && has(&r, "jobs-rail"));
+        tap(&mut r, "side-toggle");
+        assert!(
+            !has(&r, "sidebar") && has(&r, "side-panel"),
+            "the side panel takes the room from the section panel"
+        );
         assert!(!r.state.shell.collapsed, "the user's choice is untouched");
-        tap(&mut r, "panel-toggle");
-        assert!(has(&r, "sidebar") && !has(&r, "jobs-rail"));
+        // A section rail press gives the room back to the section panel, so the side panel gives
+        // way until it is opened again.
+        tap(&mut r, "rail/wots");
+        assert!(
+            has(&r, "sidebar") && !has(&r, "side-panel"),
+            "the side panel yields to the section panel"
+        );
+        assert!(!r.state.side.open, "and remembers that it yielded");
     }
 
     #[test]
@@ -1979,6 +2069,25 @@ mod tests {
         // With the panel hidden nothing lists them: both badge.
         tap(&mut r, "panel-toggle");
         assert!(has(&r, "rail/chats-badge") && has(&r, "rail/wots-badge"));
+    }
+
+    #[test]
+    fn wots_item_wears_the_default_face_or_the_one_that_waits() {
+        let mut r = rt_at(1280.0, 800.0);
+        let default = r.state.default_bot();
+        assert!(has(&r, &format!("rail-face/{default}")));
+        assert!(rect(&r, "rail/wots")[1] < rect(&r, "rail/chats")[1]);
+        assert!(rect(&r, "rail/chats")[1] < rect(&r, "rail/work")[1]);
+        r.update(|s, _| history_scene(s));
+        settle(&mut r);
+        let s = &r.state;
+        let waits = s
+            .bots
+            .iter()
+            .find(|b| wot_matches_status(s, b, StatusFilter::NeedsApproval))
+            .map(|b| b.id.clone())
+            .expect("the scene has a wot waiting");
+        assert!(has(&r, &format!("rail-face/{waits}")));
     }
 
     #[test]

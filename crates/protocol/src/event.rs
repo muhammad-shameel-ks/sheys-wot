@@ -200,6 +200,79 @@ pub enum ServerMessage {
         #[serde(default)]
         unread: bool,
     },
+    /// Reply to `Op::ListWork` and the project ops.
+    Work {
+        req_id: ReqId,
+        projects: Vec<crate::ProjectInfo>,
+        workspaces: Vec<crate::WorkspaceInfo>,
+        agents: Vec<crate::WorkAgentInfo>,
+        terminals: Vec<crate::TerminalInfo>,
+    },
+    /// Something `Op::ListWork` lists changed. Unsolicited: only with [`crate::CAP_WORK`].
+    WorkChanged,
+    Branches {
+        req_id: ReqId,
+        branches: Vec<String>,
+    },
+    WorkStarted {
+        req_id: ReqId,
+        workspace: crate::WorkspaceInfo,
+        /// The coding agent, when one was asked for.
+        #[serde(default)]
+        agent: Option<crate::WorkAgentInfo>,
+    },
+    /// Reply to `Op::ArchiveWorkspace`. Not archived: `warnings` says what would be lost.
+    WorkArchive {
+        req_id: ReqId,
+        archived: bool,
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
+    WorkChanges {
+        req_id: ReqId,
+        changes: crate::WorkChanges,
+    },
+    WorkFiles {
+        req_id: ReqId,
+        files: Vec<String>,
+        #[serde(default)]
+        truncated: bool,
+    },
+    WorkFile {
+        req_id: ReqId,
+        path: String,
+        /// Absent for binary files.
+        #[serde(default)]
+        text: Option<String>,
+        #[ts(type = "number")]
+        size: u64,
+        /// Only the start of a large file.
+        #[serde(default)]
+        truncated: bool,
+    },
+    Media {
+        req_id: ReqId,
+        media: Vec<Attachment>,
+    },
+    ContextUsage {
+        req_id: ReqId,
+        usage: crate::ContextUsage,
+    },
+    Terminal {
+        req_id: ReqId,
+        terminal: crate::TerminalInfo,
+    },
+    /// New content of a watched terminal. Unsolicited.
+    TerminalOutput {
+        terminal: String,
+        frame: crate::TerminalFrame,
+    },
+    /// Reply to `Op::WorkTool`.
+    WorkTool {
+        req_id: ReqId,
+        ok: bool,
+        output: String,
+    },
     Error {
         req_id: Option<ReqId>,
         code: ErrorCode,
@@ -636,6 +709,9 @@ pub struct SessionSnapshot {
     /// The wot's current todo list. A finished list is dropped by the user's next message.
     #[serde(default)]
     pub todos: Vec<TodoItem>,
+    /// Questions a coding agent waits on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_questions: Vec<crate::WorkQuestion>,
 }
 
 /// One line of the wot's todo list (the `todo` tool).
@@ -1106,6 +1182,16 @@ pub enum SessionEvent {
     ApprovalResolved {
         approval: ApprovalId,
         approved: bool,
+    },
+    /// A coding agent (`kind = "work"`) asked the user something and waits.
+    QuestionRequested {
+        question: crate::WorkQuestion,
+    },
+    /// It was answered, or declined / withdrawn (`answers` absent).
+    QuestionResolved {
+        id: String,
+        #[serde(default)]
+        answers: Option<Vec<Vec<String>>>,
     },
     Usage {
         turn: TurnId,

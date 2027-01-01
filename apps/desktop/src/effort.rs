@@ -171,6 +171,7 @@ pub(crate) fn slider(
         ));
     }
     let values: Vec<String> = options.iter().map(|o| o.value.clone()).collect();
+    let set = pane::told(move |st: &mut State, wire: String, tx: &mut Tx| set(st, &wire, tx));
     let mut track = el()
         .key(format!("{prefix}-track"))
         .role("slider")
@@ -182,7 +183,7 @@ pub(crate) fn slider(
         .fill(c(BORDER2))
         .on_drag(move |st: &mut State, d: &mut Drag, tx: &mut Tx| {
             if matches!(d.phase, Phase::Down | Phase::Move) {
-                set(st, &values[stop_at(d.x, w, n)], tx);
+                set(st, values[stop_at(d.x, w, n)].clone(), tx);
                 // A drag lands its changes at once by default; here the glide is the point.
                 tx.animated();
             }
