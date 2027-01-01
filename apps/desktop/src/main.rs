@@ -52,6 +52,8 @@ mod live_md;
 mod markdown;
 mod mcp_page;
 mod onboarding;
+#[cfg_attr(not(test), expect(dead_code, reason = "tabs arrive with panes.rs"))]
+mod pane;
 mod phones_page;
 mod qr;
 mod secrets_page;
@@ -946,6 +948,10 @@ enum ChatMetaRollback {
 }
 
 struct State {
+    /// The chat views; `State` derefs to the one at hand (see `pane.rs`).
+    panes: pane::Panes,
+    /// Decoded previews of attached pictures.
+    images: Option<rune::ImageCache>,
     bots: Vec<Bot>,
     /// Roster index by bot id (rebuilt in `apply_bots`): replaces the
     /// per-chat `bots.iter().position(...)` scan in the sidebar.
@@ -960,11 +966,6 @@ struct State {
     /// only — folds/lists/local status mutations, never per view).
     bot_activity_gen: u64,
     bot_activity_fp: u64,
-    /// Composer popup model cache (LOW 10/11), computed once per poll in
-    /// `ensure_popup_cache` and read by `popup_open` (which otherwise
-    /// recomputed bot forms/prettify + slash skills on every call).
-    popup_cache_key: u64,
-    popup_cache: Option<PopupOpen>,
     /// Models the daemon has told us about (folded from a `models` reply;
     /// see `apply_message`), with each model's advertised effort ladder.
     /// Empty until a `list_models` reply lands; the Settings model pill and
@@ -1022,66 +1023,10 @@ struct State {
     /// Bumped on every folded `models` reply (F10): keys the Settings
     /// model-options cache.
     models_gen: u64,
-    selected_bot: String,
-    draft_bot: String,
-    /// This draft was opened by clicking a wot row that has no
-    /// persistent (kind-less) session yet: its first send creates
-    /// that main session via `CreateSession` + `SendMessage` instead
-    /// of a quick chat, so clicking the wot again later reopens the
-    /// same persistent chat. Set only by `open_bot`'s draft fallback;
-    /// `new_chat`/session opens clear it.
-    draft_persistent: bool,
-    sel: Sel,
-    draft: TextEdit,
-    /// Composer popup (@mention / slash): arrow-chosen flat row index;
-    /// `None` until arrows move, so plain Enter still sends.
-    popup_sel: Option<usize>,
-    /// Dismiss key (`"m:<query>"` / `"c:<query>"`) for the Esc-closed
-    /// composer popup; a changed query reopens it.
-    popup_dismissed: Option<String>,
-    /// Centre-bot menu search: the query edit (focused while the menu
-    /// is open so typing searches at once) and the keyboard selection
-    /// (index into the filtered bot list; `None` until arrows move).
-    /// Both reset on every menu close (`close_centre_menu`).
-    centre_query: TextEdit,
-    centre_sel: Option<usize>,
-    /// Provider chosen for the active session/draft (`None` = saved
-    /// default provider). Sticky within the session across sends.
-    draft_provider: Option<String>,
-    /// Model chosen for the active session/draft (`None` = saved
-    /// default model). Sticky within the session across sends.
-    draft_model: Option<String>,
-    /// `/models` panel search: the query edit (focused while the panel
-    /// is open so typing filters at once) and the keyboard highlight
-    /// (index into the visible model rows; `None` until arrows move,
-    /// then wrapping). Search and focus reset on panel close.
-    model_query: TextEdit,
-    model_sel: Option<usize>,
-    /// Highlighted row inside the Reasoning column when focused there.
-    effort_sel: Option<usize>,
-    /// Active left-rail tab in the 3-pane `/model` popover.
-    model_rail: ModelRailTab,
-    /// Keyboard focus column (`Models` search/list vs `Reasoning`).
-    model_focus: ModelPickerFocus,
-    /// Expanded state for lists > 4 items ("Show more") when search is empty.
-    model_show_all: bool,
     /// User-starred models persisted in `<config_dir>/desktop.json`.
     model_favorites: Vec<FavoriteModel>,
     /// Sticky per-session `(provider, model, effort)` selections.
     session_models: HashMap<String, SessionModelState>,
-    /// In-flight `(req_id, state)` for a newly started draft chat until
-    /// `session_created` supplies its real session id.
-    pending_chat_models: Option<(String, SessionModelState)>,
-    /// Thinking effort (wire string) chosen for the active session.
-    /// `None` = inherit Settings default effort; `Some("auto")` = explicitly
-    /// Auto (override any saved non-Auto default).
-    draft_effort: Option<String>,
-    /// `/undo` / Up-arrow recall walk: `Some(back)` = how many user
-    /// messages back from the most recent (0 = last). Reset on send,
-    /// session switch, and any typed text.
-    recall_back: Option<usize>,
-    edit_draft: TextEdit,
-    editing: Option<String>, // item key being edited (current session)
     conn_label: String,
     /// Server version from the daemon `Hello` (empty while offline);
     /// shown in the profile-row daemon status sublabel.
@@ -1098,11 +1043,6 @@ struct State {
     pending_delete_chats: HashMap<String, f64>,
     connected: bool,
     demo: bool,
-    error_note: String,
-    /// Poll-clock stamp of when `error_note` was set: the chat banner
-    /// is transient (retired by `poll` after `ERROR_NOTE_TTL`, and
-    /// cleared on send/session switch) instead of sticking forever.
-    error_note_at: f64,
     inbox: Arc<Mutex<VecDeque<serde_json::Value>>>,
     writer: Arc<Mutex<Option<DaemonStream>>>,
     req_seq: u64,
@@ -1122,79 +1062,23 @@ struct State {
     /// Last offset of the panel scroller, paired with a moved flag: scrolling closes the menu.
     chat_scroll_pos: Arc<Mutex<[f32; 2]>>,
     chat_scroll_moved: Arc<AtomicBool>,
-    /// First message stashed while a persistent-session create is in
-    /// flight (`create_persistent` pending kind): sent via
-    /// `SendMessage` when the `SessionCreated` reply lands.
-    pending_persistent_send: Option<(String, serde_json::Value)>,
     subscribed: HashSet<String>,
-    /// Secret input drafts, parallel to the current session's `secrets` order is NOT
-    /// guaranteed—keyed by request id; the parallel-vec index is resolved in the view.
-    secret_drafts: Vec<(String, TextEdit)>,
     /// Parsed-markdown cache (Perf-UI1): `(item key, text len, text
     /// hash)` → parsed blocks+spans, shared across rebuilds so the
     /// view doesn't re-parse every assistant message per token.
     /// Interior mutability because `view` takes `&State`. Bounded:
     /// cleared wholesale once it would exceed 512 entries.
     md_cache: Mutex<HashMap<markdown::MdKey, Arc<markdown::ParsedMd>>>,
-    expanded: HashSet<String>,
-    /// Measured relay-body widths (relay item key → laid-out width in
-    /// window points), fed by the relay body's `on_layout_tx` (M-D2).
-    /// The 3-line clamp budgets against the measured width once
-    /// reported; before the first report it falls back to
-    /// `RELAY_BODY_W`.
-    relay_widths: HashMap<String, f32>,
-    /// Last rendered summary (live-counter seq + parts) per group, so only a
-    /// live increase animates and opening/loading/expanding never does.
-    tool_summary_seen: Mutex<HashMap<String, tool_group::SummaryShown>>,
-    /// Session whose transcript scroller was last laid out (`None` on the
-    /// empty-draft column); a change means the scroller remounted for a
-    /// new session, so its layout report re-lands at the latest message
-    /// (see `messages_viewport_layout`).
-    messages_scroller_session: Option<String>,
-    /// Jump-to-latest button press, set by its `on_press` and consumed
-    /// by the next `poll` (which glides to the bottom; see the consume
-    /// site there).
-    jump_latest_pending: bool,
-    /// Jump-to-latest button visibility, recomputed by `poll` from the
-    /// scroll-pos cell (see the compute site there) and read by the view.
-    /// Stored (rather than read from the cell in the view) so poll can
-    /// flag `changed` on a flip — the cell mutates outside state
-    /// tracking, so nothing else rebuilds the view when the reader
-    /// scrolls up or lands at the bottom.
-    jump_latest_visible: bool,
-    /// Auto-expand latch for the transcript window: set when a
-    /// manual scroll-to-top auto-expands (`maybe_auto_expand_earlier`),
-    /// cleared once the reported offset leaves the near-top band (or
-    /// the session changes). Stops successive polls expanding step
-    /// after step before the anchor glide's programmatic reports land.
-    earlier_auto_latched: bool,
-    /// Last reported transcript scroll position (offset/max/source),
-    /// fed by its `on_scroll_offset` observer (the only scroller
-    /// observer that cannot touch state, hence the shared cell). The
-    /// `source` lets auto-expand ignore programmatic anchor glides
-    /// (`Direct`/`Momentum` is manual); offset/max drive the
-    /// jump-to-latest visibility and bottom-follow checks.
-    scroll_pos: Arc<Mutex<rune::ScrollPos>>,
     search_open: bool,
     search: TextEdit,
     shell: shell::ShellState,
     suppress_edit: Option<(String, String)>, // (turn, text) of a locally-applied edit
-    /// Sub-agent strip fetch state (see `maybe_refresh_subagent_strip`):
-    /// the session the last `list_runs` fetch was issued for, its
-    /// poll-clock stamp, and the last `delegate` tool call seen in it —
-    /// a change in any of these (plus the 2s cadence while a matching
-    /// run shows as running) is the only thing that re-lists runs.
-    sub_strip_fetch_session: Option<String>,
-    sub_strip_last_fetch_t: f64,
-    sub_strip_seen_session: Option<String>,
-    sub_strip_delegate_call: Option<String>,
     /// Floating window with one sub-agent's live transcript.
     agent_window: activity::AgentWindow,
     /// Todo lists and sub-agents the user closed (see `activity::Closed`).
     activity_closed: activity::Closed,
     last_list_t: f64,
     clock_t: f64,
-    demo_reply: Option<(f64, String)>,
     demo_turn: u64,
     demo_reply_idx: usize,
     /// Display bot last seen by poll (docked rail refresh + page hooks).
@@ -1222,7 +1106,6 @@ struct State {
     links: links::LinksState,
     wot_admin: wot_admin::WotAdminState,
     face_editor: face_editor::FaceEditorState,
-    attach: attachments::AttachState,
     onboarding: onboarding::OnboardState,
     updates: updates_page::UpdatesState,
 }
@@ -2837,8 +2720,8 @@ const MAX_ITEMS_PER_IDLE_SESSION: usize = 300;
 /// non-current sessions are cleared entirely (metadata kept).
 const MAX_TOTAL_RETAINED_ITEMS: usize = 20_000;
 
-/// Bound retained item history. The CURRENT session is exempt (its
-/// transcript is on screen; virtualized rendering is the streaming
+/// Bound retained item history. Sessions on screen are exempt (their
+/// transcripts are being read; virtualized rendering is the streaming
 /// track's), and so are running / awaiting-approval / paused sessions
 /// (their running-tool label is derived from items, and badges must
 /// never degrade). Everything else keeps only its last
@@ -2847,14 +2730,11 @@ const MAX_TOTAL_RETAINED_ITEMS: usize = 20_000;
 /// exceeds `MAX_TOTAL_RETAINED_ITEMS`, the largest idle non-current
 /// sessions are cleared item-by-item (largest first) until under it.
 fn enforce_retained_item_caps(s: &mut State) {
-    let current_id = match &s.sel {
-        Sel::Session(id) => Some(id.clone()),
-        Sel::Draft => None,
-    };
+    let panes = &s.panes;
     // The agent window's transcript is on screen too.
     let window_id = s.agent_window.run.as_ref().and_then(|r| r.session.clone());
-    let evictable = |ses: &Session, current_id: &Option<String>| {
-        current_id.as_deref() != Some(ses.id.as_str())
+    let evictable = |ses: &Session| {
+        !panes.shows(&ses.id)
             && window_id.as_deref() != Some(ses.id.as_str())
             && ses.status != "running"
             && ses.status != "awaiting_approval"
@@ -2862,7 +2742,7 @@ fn enforce_retained_item_caps(s: &mut State) {
             && ses.approvals.is_empty()
     };
     for ses in s.sessions.iter_mut() {
-        if evictable(ses, &current_id) && ses.items.len() > MAX_ITEMS_PER_IDLE_SESSION {
+        if evictable(ses) && ses.items.len() > MAX_ITEMS_PER_IDLE_SESSION {
             let drop = ses.items.len() - MAX_ITEMS_PER_IDLE_SESSION;
             ses.items.drain(..drop);
             let rd = drop.min(ses.revs.len());
@@ -2896,7 +2776,7 @@ fn enforce_retained_item_caps(s: &mut State) {
         }
         let mut victim: Option<usize> = None;
         for (i, ses) in s.sessions.iter().enumerate() {
-            if evictable(ses, &current_id) && !ses.items.is_empty() {
+            if evictable(ses) && !ses.items.is_empty() {
                 if victim.is_none_or(|v| ses.items.len() > s.sessions[v].items.len()) {
                     victim = Some(i);
                 }
@@ -3980,14 +3860,14 @@ fn demo_state() -> State {
         .map(|(i, b)| (b.id.clone(), i))
         .collect();
     let mut state = State {
+        panes: pane::Panes::new("launch-bot"),
+        images: None,
         bots,
         bot_index,
         roster_gen: 0,
         bot_activity_map: HashMap::new(),
         bot_activity_gen: 0,
         bot_activity_fp: 0,
-        popup_cache_key: 0,
-        popup_cache: None,
         models: Vec::new(),
         models_requested: false,
         providers: Vec::new(),
@@ -4013,38 +3893,14 @@ fn demo_state() -> State {
         bots_reply_seen: false,
         sessions_reply_fp: 0,
         sessions_reply_seen: false,
-        selected_bot: "launch-bot".into(),
-        draft_bot: "launch-bot".into(),
-        draft_persistent: false,
-        sel: Sel::Session("demo-launch".into()),
-        draft: TextEdit::new(""),
-        popup_sel: None,
-        popup_dismissed: None,
-        centre_query: TextEdit::new(""),
-        centre_sel: None,
-        draft_provider: None,
-        draft_model: None,
-        model_query: TextEdit::new(""),
-        model_sel: None,
-        effort_sel: None,
-        model_rail: ModelRailTab::Api,
-        model_focus: ModelPickerFocus::Models,
-        model_show_all: false,
         model_favorites: Vec::new(),
         session_models: HashMap::new(),
-        pending_chat_models: None,
-        draft_effort: None,
-        recall_back: None,
-        edit_draft: TextEdit::new(""),
-        editing: None,
         conn_label: "Demo · wotd not reachable yet".into(),
         daemon_version: String::new(),
         reconnect: Arc::new(AtomicBool::new(false)),
         pending_delete_chats: HashMap::new(),
         connected: false,
         demo: true,
-        error_note: String::new(),
-        error_note_at: 0.0,
         inbox: Arc::new(Mutex::new(VecDeque::new())),
         writer: Arc::new(Mutex::new(None)),
         req_seq: 0,
@@ -4056,31 +3912,16 @@ fn demo_state() -> State {
         rename_draft: TextEdit::new(""),
         chat_scroll_pos: Arc::new(Mutex::new([0.0, 0.0])),
         chat_scroll_moved: Arc::new(AtomicBool::new(false)),
-        pending_persistent_send: None,
         subscribed: HashSet::new(),
-        secret_drafts: Vec::new(),
         md_cache: Mutex::new(HashMap::new()),
-        expanded: HashSet::new(),
-        relay_widths: HashMap::new(),
-        tool_summary_seen: Mutex::new(HashMap::new()),
-        messages_scroller_session: None,
-        jump_latest_pending: false,
-        jump_latest_visible: false,
-        earlier_auto_latched: false,
-        scroll_pos: Arc::new(Mutex::new(rune::ScrollPos::default())),
         shell: Default::default(),
         search_open: false,
         search: TextEdit::new(""),
         suppress_edit: None,
-        sub_strip_fetch_session: None,
-        sub_strip_last_fetch_t: -100.0,
-        sub_strip_seen_session: None,
-        sub_strip_delegate_call: None,
         agent_window: Default::default(),
         activity_closed: Default::default(),
         last_list_t: -10.0,
         clock_t: 0.0,
-        demo_reply: None,
         demo_turn: 100,
         demo_reply_idx: 0,
         last_display_bot: String::new(),
@@ -4100,10 +3941,10 @@ fn demo_state() -> State {
         links: links::LinksState::default(),
         wot_admin: wot_admin::WotAdminState::default(),
         face_editor: face_editor::FaceEditorState::default(),
-        attach: Default::default(),
         onboarding: onboarding::OnboardState::default(),
         updates: updates_page::UpdatesState::default(),
     };
+    state.sel = Sel::Session("demo-launch".into());
     // Perf-UI1: seed the per-item scans + fold indexes for the demo
     // transcript so its first rebuild doesn't fall back to full scans.
     for ses in state.sessions.iter_mut() {
@@ -4545,9 +4386,12 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
     if s.demo {
         s.demo = false;
         s.sessions.retain(|x| !x.id.starts_with("demo-"));
-        if matches!(s.sel, Sel::Session(ref id) if id.starts_with("demo-")) {
-            s.sel = Sel::Draft;
-        }
+        s.each_pane(false, |s| {
+            if matches!(&s.sel, Sel::Session(id) if id.starts_with("demo-")) {
+                s.sel = Sel::Draft;
+            }
+            false
+        });
     }
     let new_bots: Vec<Bot> = arr
         .iter()
@@ -4593,14 +4437,15 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
         .enumerate()
         .map(|(i, b)| (b.id.clone(), i))
         .collect();
-    if s.bots.iter().all(|b| b.id != s.selected_bot) {
+    changed |= s.each_pane(false, |s| {
+        if s.bots.iter().any(|b| b.id == s.selected_bot) {
+            return false;
+        }
         let before = s.selected_bot.clone();
         s.selected_bot = s.default_bot();
         s.draft_bot = s.selected_bot.clone();
-        if s.selected_bot != before {
-            changed = true;
-        }
-    }
+        s.selected_bot != before
+    });
     if was_demo && s.sel == Sel::Draft && !s.draft_persistent {
         // The seed's wot stood in until now: the launch draft is the real default wot's.
         s.selected_bot = s.default_bot();
@@ -5696,6 +5541,7 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.settings.wipe_busy = false;
     s.settings.status = "Everything deleted. Fresh start.".to_string();
     s.settings.status_error = false;
+    s.panes.close_tabs();
     s.sessions.clear();
     s.subscribed.clear();
     s.bots_reply_seen = false;
@@ -5758,7 +5604,32 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     list_all(s);
 }
 
+/// Drop the text typed for secrets that are no longer asked for.
+fn prune_secret_drafts(s: &mut State) {
+    if s.secret_drafts.is_empty() {
+        return;
+    }
+    let has_stale = s.secret_drafts.iter().any(|(id, _)| {
+        !s.sessions
+            .iter()
+            .any(|x| x.secrets.iter().any(|y| &y.id == id))
+    });
+    if has_stale {
+        let live: HashSet<String> = s
+            .sessions
+            .iter()
+            .flat_map(|x| x.secrets.iter().map(|y| y.id.clone()))
+            .collect();
+        s.secret_drafts.retain(|(id, _)| live.contains(id));
+    }
+}
+
 fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
+    let req = get(msg, "req_id").as_str().unwrap_or_default();
+    s.for_request(req, |s| fold_message(s, msg))
+}
+
+fn fold_message(s: &mut State, msg: &serde_json::Value) -> bool {
     let t = get_str(msg, "type");
     match t.as_str() {
         "_update" => updates_page::handle_update(s, msg),
@@ -5800,8 +5671,11 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     s.connected = false;
                     s.daemon_version.clear();
                     s.subscribed.clear();
-                    attachments::restore_all(s);
-                    s.pending_persistent_send = None;
+                    s.each_pane(false, |s| {
+                        attachments::restore_all(s);
+                        s.pending_persistent_send = None;
+                        false
+                    });
                     if s.demo {
                         s.conn_label = "Demo · wotd not reachable yet".into();
                     } else {
@@ -5949,6 +5823,8 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // not a SessionSummary — the summary arrives via the next list_sessions.
             let req = get_str(msg, "req_id");
             let (kind, botarg) = s.pending.remove(&req).unwrap_or_default();
+            // A tab keeps its content when something else started this session.
+            let ours = s.id == pane::MAIN || s.panes.awaits(&req);
             if kind != "create_persistent" {
                 attachments::answered(s, &req);
             }
@@ -5982,6 +5858,9 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                         s,
                         serde_json::json!({ "type": "subscribe", "session": sid, "since_seq": null }),
                     );
+                }
+                if !ours {
+                    return true;
                 }
                 s.sel = Sel::Session(sid.clone());
                 if let Some((pending_req, saved)) = s.pending_chat_models.take() {
@@ -6028,20 +5907,11 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // but only when a draft is actually stale (Perf-UI1: no
             // per-token HashSet clone when nothing is pending/dangling).
             let changed = apply_delta(s, msg);
-            if changed && !s.secret_drafts.is_empty() {
-                let has_stale = s.secret_drafts.iter().any(|(id, _)| {
-                    !s.sessions
-                        .iter()
-                        .any(|x| x.secrets.iter().any(|y| &y.id == id))
+            if changed {
+                s.each_pane(false, |s| {
+                    prune_secret_drafts(s);
+                    false
                 });
-                if has_stale {
-                    let live: HashSet<String> = s
-                        .sessions
-                        .iter()
-                        .flat_map(|x| x.secrets.iter().map(|y| y.id.clone()))
-                        .collect();
-                    s.secret_drafts.retain(|(id, _)| live.contains(id));
-                }
             }
             changed
         }
@@ -6207,12 +6077,10 @@ fn step_live_replies(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if s.sessions.iter().all(|x| x.live.is_none()) {
         return false;
     }
-    let current = s.cur().map(|x| x.id.clone());
     let window = s.agent_window.run.as_ref().and_then(|r| r.session.clone());
     let mut changed = false;
     for ses in s.sessions.iter_mut().filter(|x| x.live.is_some()) {
-        let id = Some(&ses.id);
-        let on_screen = id == current.as_ref() || id == window.as_ref();
+        let on_screen = s.panes.shows(&ses.id) || window.as_ref() == Some(&ses.id);
         let Some(mut live) = ses.live.take().filter(|_| on_screen) else {
             continue;
         };
@@ -6234,23 +6102,8 @@ fn step_live_replies(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
-    s.clock_t = t;
-    let mut changed = false;
-    // Minimum window size follows the zoom scale so the 900x600 layout minimum always fits
-    // (Rune's zoom divides window points by scale for the view).
-    if (s.window_limits_scale - s.appearance.scale).abs() > 0.0005 {
-        s.window_limits_scale = s.appearance.scale;
-        tx.set_window_size_limits(
-            Some((900.0 * s.appearance.scale, 600.0 * s.appearance.scale)),
-            None,
-        );
-    }
-    if !s.error_note.is_empty() && t - s.error_note_at >= ERROR_NOTE_TTL {
-        s.error_note.clear();
-        changed = true;
-    }
-    // Demo reply (offline seed stays alive).
+/// The offline seed's canned answer, once its time has come (it keeps the demo alive).
+fn demo_reply_due(s: &mut State, t: f64) -> bool {
     if let Some((at, text)) = s.demo_reply.clone() {
         if t >= at {
             s.demo_reply = None;
@@ -6276,51 +6129,16 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                 ses.streaming_turn = None;
                 bump_session_activity(ses, now_ms());
             }
-            changed = true;
+            return true;
         }
     }
-    // Periodic re-list (no push for roster changes; same 3s cadence as the web UI).
-    if s.connected && t - s.last_list_t > 3.0 {
-        list_all(s);
-        s.last_list_t = t;
-    }
-    if phones_page::tick(s, t) {
-        changed = true;
-    }
-    // Jobs freshness (~10s): there is no jobs/runs broadcast, so while the
-    // docked rail is open or the Jobs settings section is visible, re-list
-    // jobs/runs periodically — a run finishing behind the chat clears its
-    // pulse without a page revisit. Guarded offline: `refresh_now` no-ops
-    // when disconnected (demo seed stays local).
-    if s.connected
-        && t - s.jobs.last_refresh_t >= 10.0
-        && (s.jobs.rail_open || settings_page::on_page(s, settings_page::RailDest::Jobs))
-    {
-        jobs_page::refresh_now(s);
-    }
-    let mut drained: Vec<serde_json::Value> = Vec::new();
-    if let Ok(mut q) = s.inbox.lock() {
-        while let Some(m) = q.pop_front() {
-            drained.push(m);
-        }
-    }
-    let had_drained = !drained.is_empty();
-    for m in drained {
-        if apply_message_owned(s, m) {
-            changed = true;
-        }
-    }
-    if step_live_replies(s, t, tx) {
-        changed = true;
-    }
-    // Backfill drafts for any pending secret that has none (see
-    // ensure_secret_drafts), before the view renders this frame.
-    if ensure_secret_drafts(s) {
-        changed = true;
-    }
-    if attachments::tick(s, t, tx) {
-        changed = true;
-    }
+    false
+}
+
+/// Per poll, for each transcript on screen: the jump-to-latest button and the window growing at
+/// the top. Returns whether anything visible changed.
+fn tick_transcript(s: &mut State, tx: &mut Tx) -> bool {
+    let mut changed = false;
     // Jump-to-latest button press (set by `on_press`, consumed on the
     // first poll after it): glide to the bottom. Landing at the max
     // re-attaches stick-bottom follow.
@@ -6358,9 +6176,68 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // Transcript-window auto-expand: a manual scroll into the near-top
     // band loads the next earlier step (latched + programmatic-gated
     // inside; see `maybe_auto_expand_earlier`).
-    if maybe_auto_expand_earlier(s, tx) {
+    changed | maybe_auto_expand_earlier(s, tx)
+}
+
+fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    s.clock_t = t;
+    let mut changed = false;
+    // Minimum window size follows the zoom scale so the 900x600 layout minimum always fits
+    // (Rune's zoom divides window points by scale for the view).
+    if (s.window_limits_scale - s.appearance.scale).abs() > 0.0005 {
+        s.window_limits_scale = s.appearance.scale;
+        tx.set_window_size_limits(
+            Some((900.0 * s.appearance.scale, 600.0 * s.appearance.scale)),
+            None,
+        );
+    }
+    changed |= s.each_pane(false, |s| {
+        let over = !s.error_note.is_empty() && t - s.error_note_at >= ERROR_NOTE_TTL;
+        if over {
+            s.error_note.clear();
+        }
+        over
+    });
+    changed |= s.each_pane(false, |s| demo_reply_due(s, t));
+    // Periodic re-list (no push for roster changes; same 3s cadence as the web UI).
+    if s.connected && t - s.last_list_t > 3.0 {
+        list_all(s);
+        s.last_list_t = t;
+    }
+    if phones_page::tick(s, t) {
         changed = true;
     }
+    // Jobs freshness (~10s): there is no jobs/runs broadcast, so while the
+    // docked rail is open or the Jobs settings section is visible, re-list
+    // jobs/runs periodically — a run finishing behind the chat clears its
+    // pulse without a page revisit. Guarded offline: `refresh_now` no-ops
+    // when disconnected (demo seed stays local).
+    if s.connected
+        && t - s.jobs.last_refresh_t >= 10.0
+        && (s.jobs.rail_open || settings_page::on_page(s, settings_page::RailDest::Jobs))
+    {
+        jobs_page::refresh_now(s);
+    }
+    let mut drained: Vec<serde_json::Value> = Vec::new();
+    if let Ok(mut q) = s.inbox.lock() {
+        while let Some(m) = q.pop_front() {
+            drained.push(m);
+        }
+    }
+    let had_drained = !drained.is_empty();
+    for m in drained {
+        if apply_message_owned(s, m) {
+            changed = true;
+        }
+    }
+    if step_live_replies(s, t, tx) {
+        changed = true;
+    }
+    // Backfill drafts for any pending secret that has none (see
+    // ensure_secret_drafts), before the view renders this frame.
+    changed |= s.each_pane(false, ensure_secret_drafts);
+    changed |= s.each_pane(false, |s| attachments::tick(s, t, tx));
+    changed |= s.each_pane(true, |s| tick_transcript(s, tx));
     // Idle ticks with &mut State, every cycle (cheap expiry checks
     // inside): Memory pending-forget flush (B-C1/OQ1 — library owns the
     // logic, this is only the call) and deferred chat-delete flush
@@ -6379,7 +6256,10 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // cache-aware running-tool lookup) — both fingerprint-gated.
     ensure_transcript_tool_cache(s);
     ensure_bot_activity(s);
-    ensure_popup_cache(s);
+    s.each_pane(true, |s| {
+        ensure_popup_cache(s);
+        false
+    });
     // F2/F7/F10: page-scoped ensures only — the Memory/Skills filter
     // caches (and the Jobs/Settings views' caches) are read solely by
     // their own page (Jobs also by the docked rail), so fingerprinting
@@ -6425,7 +6305,10 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // Sub-agent strip freshness: re-list runs on session switch, on a new
     // delegate call in this transcript, and ~2s while a matching run shows
     // as running (see `maybe_refresh_subagent_strip`).
-    maybe_refresh_subagent_strip(s, t);
+    s.each_pane(true, |s| {
+        maybe_refresh_subagent_strip(s, t);
+        false
+    });
     changed |= activity::sync_window(s);
     // Settings modal open transition: load settings.json and ask for the
     // model/provider lists once per open (closing leaves no load work).
@@ -6937,7 +6820,7 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
 /// session was left at. The no-session/empty-draft column keeps the
 /// plain `"messages"` key (that column is not a scroller).
 fn messages_scroller_key(session_id: &str) -> String {
-    format!("messages/{session_id}")
+    pane::key(format!("messages/{session_id}"))
 }
 
 /// Whether the transcript scroller's last reported motion was
@@ -6990,6 +6873,9 @@ const LOAD_EARLIER_STEP_ITEMS: usize = 60;
 /// far below the viewport top — the sentinel button's own height, so the
 /// row the reader was looking at stays put when earlier rows insert above.
 const LOAD_EARLIER_ANCHOR_GAP: f32 = 32.0;
+/// Transcript column: space above the first row, and between rows.
+const STREAM_TOP: f32 = 4.0;
+const STREAM_GAP: f32 = 10.0;
 /// Near-top band (reported scroll offset) that auto-expands the window on
 /// manual scroll. Kept inside the sentinel pill's own height band so the
 /// pill stays pressable while the reader is merely approaching the top;
@@ -7106,13 +6992,35 @@ fn expand_earlier(s: &mut State, tx: &mut Tx) {
         ses.visible_from = new_from;
         first_old_key
     };
+    keep_place_elsewhere(s, &first_old_key, tx);
     if pinned {
         if let Some(id) = s.cur().map(|x| x.id.clone()) {
             tx.scroll_to_bottom_instant(messages_scroller_key(&id));
         }
     } else {
-        tx.scroll_key_to(first_old_key, LOAD_EARLIER_ANCHOR_GAP);
+        tx.scroll_key_to(pane::key(first_old_key), LOAD_EARLIER_ANCHOR_GAP);
     }
+}
+
+/// The window of a session is shared: other panes on the same one keep what they show in place
+/// when `first_old_key`, their first row until now, gets rows above it.
+fn keep_place_elsewhere(s: &mut State, first_old_key: &str, tx: &mut Tx) {
+    let (asked, sel) = (s.id, s.sel.clone());
+    s.each_pane(true, |s| {
+        if s.id == asked || s.sel != sel {
+            return false;
+        }
+        if scroll_at_bottom(s) {
+            if let Sel::Session(id) = &sel {
+                tx.scroll_to_bottom_instant(messages_scroller_key(id));
+            }
+        } else {
+            let offset = s.scroll_pos.lock().map_or(0.0, |p| p.offset[1]);
+            let top = STREAM_TOP + LOAD_EARLIER_ANCHOR_GAP + STREAM_GAP;
+            tx.scroll_key_to(pane::key(first_old_key.into()), top - offset);
+        }
+        false
+    });
 }
 
 /// Auto-expand trigger, run from `poll`: a manual scroll into the
@@ -7183,7 +7091,9 @@ fn load_earlier_view(sid: &str) -> El {
                 .press_scale(0.97)
                 .motion(motion::SNAP)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
-                .on_press(move |st: &mut State, tx: &mut Tx| expand_earlier(st, tx))
+                .on_press(pane::press_tx(move |st: &mut State, tx: &mut Tx| {
+                    expand_earlier(st, tx)
+                }))
                 .child(
                     text("Load earlier messages".to_string())
                         .font(body(13.0, 400.0))
@@ -7296,7 +7206,7 @@ fn edit_message_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) {
         s.editing = None;
         s.draft.focused = true;
-        tx.focus("composer", false);
+        pane::focus(s, tx, "composer");
         return true;
     }
     false
@@ -7526,7 +7436,7 @@ fn chat_rename_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if s.connected {
                 list_all(s);
             }
-            tx.focus("composer", false);
+            pane::focus(s, tx, "composer");
             true
         }
         _ => false,
@@ -7690,9 +7600,17 @@ fn defer_chat_delete(s: &mut State, sid: &str, now: f64) {
     }
     s.pending_delete_chats
         .insert(sid.to_string(), chat_delete_deadline(now));
-    if s.sel == Sel::Session(sid.to_string()) {
-        s.sel = Sel::Draft;
-    }
+    leave_session(s, sid);
+}
+
+/// `sid` is going away: panes showing it fall back to an empty draft.
+pub(crate) fn leave_session(s: &mut State, sid: &str) {
+    s.each_pane(false, |s| {
+        if matches!(&s.sel, Sel::Session(id) if id == sid) {
+            s.sel = Sel::Draft;
+        }
+        false
+    });
 }
 
 /// Undo a pending chat delete (SB-C2): drop the pending entry so the
@@ -7755,9 +7673,7 @@ fn delete_chat(s: &mut State, sid: &str) -> bool {
             .insert(req, ("chat_delete".into(), sid.to_string()));
     }
     s.sessions.retain(|x| x.id != sid);
-    if s.sel == Sel::Session(sid.to_string()) {
-        s.sel = Sel::Draft;
-    }
+    leave_session(s, sid);
     true
 }
 
@@ -8006,7 +7922,6 @@ fn latest_avatar_view(
     let face_wrap = el().key("latest-face").absolute(4.0, 4.0).size(28.0, 28.0);
     let slot = slot.child(face_wrap.child(face));
     row()
-        .key("latest-avatar-row")
         .w_full()
         .justify_start()
         .ml(-4.0)
@@ -8053,7 +7968,7 @@ fn action_button(
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
-        .on_press(on_press)
+        .on_press(pane::press_tx(on_press))
         .child(icon)
 }
 
@@ -8088,11 +8003,11 @@ fn message_actions_view(s: &State, ses: &Session) -> Option<El> {
             let k = ck.clone();
             tx.copy_then(
                 copy_text.clone(),
-                move |st: &mut State, res, _tx: &mut Tx| {
+                pane::told(move |st: &mut State, res: Result<_, _>, _tx: &mut Tx| {
                     if res.is_ok() {
                         st.expanded.insert(format!("copied/{k}"));
                     }
-                },
+                }),
             );
         },
     );
@@ -8923,7 +8838,7 @@ fn pill_button(
         .motion(motion::SNAP)
         .shrink()
         .min_w(0.0)
-        .on_press(on_press)
+        .on_press(pane::press(on_press))
         .child(
             text(label)
                 .font(body(13.5, 600.0))
@@ -9024,7 +8939,7 @@ fn queue_icon_button(
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .preserve_focus_on_press(true)
-        .on_press(on_press)
+        .on_press(pane::press(on_press))
         .shrink()
         .child(glyph)
 }
@@ -9324,8 +9239,10 @@ fn memo_transcript_row(s: &State, ses: &Session, idx: usize, rel: usize) -> El {
         return message_view(s, ses, item, idx);
     }
     let version = transcript_row_version(s, ses, idx, rel);
-    let id = item_row_key(item);
-    memo(id, version, || message_view(s, ses, item, idx))
+    let id = pane::key(item_row_key(item));
+    memo(id.clone(), version, || {
+        message_view(s, ses, item, idx).key(id)
+    })
 }
 
 /// The latest-run avatar row, memoized. Its two call sites (before
@@ -9341,8 +9258,9 @@ fn memo_latest_avatar(
     accent_hex: &str,
 ) -> El {
     let version = latest_avatar_memo_version(s, ses, bot, working, expr, settle, accent_hex);
-    memo("latest-avatar-row", version, || {
-        latest_avatar_view(bot, working, expr, settle, accent_hex)
+    let id = pane::key("latest-avatar-row".into());
+    memo(id.clone(), version, || {
+        latest_avatar_view(bot, working, expr, settle, accent_hex).key(id)
     })
 }
 
@@ -9428,9 +9346,9 @@ fn notice_view(s: &State, key: &str, kind: &str, title: &str, detail: &str) -> E
             .press_scale(0.97)
             .motion(motion::SNAP)
             .token_press_motion(motion::INSTANT, motion::SNAP)
-            .on_press(move |st: &mut State| {
+            .on_press(pane::press(move |st: &mut State| {
                 toggle_expanded_key(st, &toggle);
-            });
+            }));
     }
     let mut col_el = col()
         .key(key.to_string())
@@ -9516,15 +9434,15 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                     .align_y(Align::Center)
                     .grow(1.0)
                     .h(34.0)
-                    .on_edit(|st: &mut State| &mut st.edit_draft)
-                    .on_input_key(edit_message_on_key)
-                    .on_submit(|st: &mut State, _tx: &mut Tx| {
+                    .on_edit(pane::field(|p| Some(&mut p.edit_draft)))
+                    .on_input_key(pane::given(edit_message_on_key))
+                    .on_submit(pane::press_tx(|st: &mut State, _tx: &mut Tx| {
                         let (sid, k) = (
                             current_session_id(st),
                             st.editing.clone().unwrap_or_default(),
                         );
                         save_edit(st, &sid, &k);
-                    });
+                    }));
                 let sid_save = ses.id.clone();
                 let key_save = key.clone();
                 let save_btn = pill_button(
@@ -9566,7 +9484,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 // Hover affordance is press-based here (no per-element hover state in
                 // the view): a small ghost "Edit" pill under the bubble opens the morph.
                 let k2 = key.clone();
-                bubble = bubble.on_press(move |st: &mut State| begin_edit(st, &k2));
+                bubble = bubble.on_press(pane::press(move |st: &mut State| begin_edit(st, &k2)));
             }
             wrap = wrap.child(bubble);
             if !reactions.is_empty() && !editing {
@@ -9819,16 +9737,18 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                                 // width so the clamp budgets against
                                 // the real measure. Unchanged widths
                                 // (scroll moves included) are live-only.
-                                .on_layout_tx(move |st: &mut State, rect: [f32; 4], tx: &mut Tx| {
-                                    let w = rect[2];
-                                    let old = st.relay_widths.get(&relay_layout_key).copied();
-                                    match old {
-                                        Some(old) if (old - w).abs() <= 0.5 => tx.live_only(),
-                                        _ => {
-                                            st.relay_widths.insert(relay_layout_key.clone(), w);
+                                .on_layout_tx(pane::told(
+                                    move |st: &mut State, rect: [f32; 4], tx: &mut Tx| {
+                                        let w = rect[2];
+                                        let old = st.relay_widths.get(&relay_layout_key).copied();
+                                        match old {
+                                            Some(old) if (old - w).abs() <= 0.5 => tx.live_only(),
+                                            _ => {
+                                                st.relay_widths.insert(relay_layout_key.clone(), w);
+                                            }
                                         }
-                                    }
-                                })
+                                    },
+                                ))
                                 .child(wrap_text(
                                     &format!("relay-wrap/{key}"),
                                     &shown,
@@ -9864,11 +9784,11 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                                 .press_scale(0.97)
                                 .motion(motion::SNAP)
                                 .token_press_motion(motion::INSTANT, motion::SNAP)
-                                .on_press(move |st: &mut State| {
+                                .on_press(pane::press(move |st: &mut State| {
                                     if !st.expanded.remove(&on_key) {
                                         st.expanded.insert(on_key.clone());
                                     }
-                                })
+                                }))
                                 .child(
                                     text(if show_all {
                                         "Show less".to_string()
@@ -10099,7 +10019,9 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
         .fill(c("#101010"))
         .border(1.0, c(BORDER3))
         .motion(motion::SNAP)
-        .on_edit(move |st: &mut State| &mut st.secret_drafts[idx].1);
+        .on_edit(pane::field(move |p| {
+            p.secret_drafts.get_mut(idx).map(|(_, text)| text)
+        }));
     let (sid1, req1) = (sid.clone(), req.clone());
     let submit = pill_button(
         "secret-submit".into(),
@@ -10189,7 +10111,7 @@ fn mini_pill(key: &str, label: &str, accent: bool, on_press: impl Fn(&mut State)
         .press_scale(0.96)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
-        .on_press(on_press)
+        .on_press(pane::press(on_press))
         .shrink()
         .min_w(0.0)
         .child(
@@ -10240,6 +10162,7 @@ where
     F: Fn(PointerEvent) -> bool + 'static,
     C: Fn(&mut State) + 'static,
 {
+    let close = pane::press(close);
     el.on_any_press(move |s: &mut State, _btn, p, _tx| {
         if p.x >= 0.0 && p.y >= 0.0 && p.x <= p.w && p.y <= p.h {
             return;
@@ -10511,7 +10434,7 @@ fn toggle_centre_menu(s: &mut State, tx: &mut Tx) {
     if s.expanded.contains(CENTRE_BOT_MENU_KEY) {
         close_centre_menu(s);
         s.draft.focused = true;
-        tx.focus("composer", false);
+        pane::focus(s, tx, "composer");
     } else {
         s.expanded.insert(CENTRE_BOT_MENU_KEY.to_string());
         s.centre_query.clear();
@@ -10520,7 +10443,7 @@ fn toggle_centre_menu(s: &mut State, tx: &mut Tx) {
         // Explicit focus: Rune remembers this TextEdit model as an unmounted
         // focused field after the menu closes, so the model flag alone does
         // not steal focus back from the composer on reopen.
-        tx.focus("centre-bot-search", false);
+        pane::focus(s, tx, "centre-bot-search");
     }
 }
 
@@ -10549,12 +10472,12 @@ fn centre_menu_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let i = s.centre_sel.filter(|&i| i < n).unwrap_or(0);
             let bid = s.bots[filtered[i]].id.clone();
             select_centre_bot(s, &bid);
-            tx.focus("composer", false);
+            pane::focus(s, tx, "composer");
             true
         }
         Key::Escape => {
             close_centre_menu(s);
-            tx.focus("composer", false);
+            pane::focus(s, tx, "composer");
             true
         }
         Key::Down => {
@@ -12636,7 +12559,7 @@ fn root_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.connected {
             list_all(s);
         }
-        tx.focus("composer", false);
+        pane::focus(s, tx, "composer");
         return true;
     }
     if !matches!(ev.key, Key::Escape) {
@@ -12653,7 +12576,7 @@ fn root_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.search_open && s.search.focused {
             close_sidebar_search(s);
             s.draft.focused = true;
-            tx.focus("composer", false);
+            pane::focus(s, tx, "composer");
             return true;
         }
         // Editing a user message: Escape cancels the edit and returns
@@ -12662,7 +12585,7 @@ fn root_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.editing.is_some() {
             s.editing = None;
             s.draft.focused = true;
-            tx.focus("composer", false);
+            pane::focus(s, tx, "composer");
             return true;
         }
     }
@@ -12679,7 +12602,7 @@ fn root_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.search_open {
             close_sidebar_search(s);
             s.draft.focused = true;
-            tx.focus("composer", false);
+            pane::focus(s, tx, "composer");
             return true;
         }
         if update_popup_visible(s) {
@@ -12835,7 +12758,9 @@ fn mention_popup_row(s: &State, bi: usize, selected: bool) -> El {
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .preserve_focus_on_press(true)
-        .on_press(move |st: &mut State| accept_popup_item(st, PopupItem::Bot(bi)))
+        .on_press(pane::press(move |st: &mut State| {
+            accept_popup_item(st, PopupItem::Bot(bi))
+        }))
         .child(avatar(b, 20.0, bi, b.status == "running"))
         .child(
             text(b.label())
@@ -12921,7 +12846,9 @@ fn composer_popup(s: &State) -> Option<El> {
                     .token_press_motion(motion::INSTANT, motion::SNAP)
                     .motion(motion::SNAP)
                     .preserve_focus_on_press(true)
-                    .on_press(move |st: &mut State| accept_popup_item(st, PopupItem::Command(ci)));
+                    .on_press(pane::press(move |st: &mut State| {
+                        accept_popup_item(st, PopupItem::Command(ci))
+                    }));
                 if cmd.action == SlashAction::Recall {
                     r = r.child(undo_icon(&format!("slash-undo-icon/{}", cmd.name)));
                 }
@@ -12988,7 +12915,9 @@ fn composer_popup(s: &State) -> Option<El> {
                     .token_press_motion(motion::INSTANT, motion::SNAP)
                     .motion(motion::SNAP)
                     .preserve_focus_on_press(true)
-                    .on_press(move |st: &mut State| accept_popup_item(st, PopupItem::Skill(si)))
+                    .on_press(pane::press(move |st: &mut State| {
+                        accept_popup_item(st, PopupItem::Skill(si))
+                    }))
                     .child(nav_icon(
                         NavIcon::Skills,
                         &format!("slash-skill-icon/{}", sk.name),
@@ -13076,11 +13005,11 @@ fn panel_close_btn(key: &str, icon_key: &str, label: &str) -> El {
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .preserve_focus_on_press(true)
-        .on_press(|st: &mut State, tx: &mut Tx| {
+        .on_press(pane::press_tx(|st: &mut State, tx: &mut Tx| {
             close_panels(st);
             st.draft.focused = true;
-            tx.focus("composer", false);
-        })
+            pane::focus(st, tx, "composer");
+        }))
         .shrink()
         .child(delete_icon(icon_key, TEXT3))
 }
@@ -13109,7 +13038,7 @@ fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 select_draft_model_choice(s, choice);
                 close_panels(s);
                 s.draft.focused = true;
-                tx.focus("composer", false);
+                pane::focus(s, tx, "composer");
                 return true;
             }
             false
@@ -13119,11 +13048,11 @@ fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.model_focus = ModelPickerFocus::Reasoning;
                 s.model_query.focused = false;
                 s.effort_sel = thinking.iter().position(|o| o.active).or(Some(0));
-                tx.focus("models-reasoning-col", false);
+                pane::focus(s, tx, "models-reasoning-col");
             } else {
                 s.model_focus = ModelPickerFocus::Models;
                 s.model_query.focused = true;
-                tx.focus("model-search", false);
+                pane::focus(s, tx, "model-search");
             }
             true
         }
@@ -13134,13 +13063,13 @@ fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.model_focus = ModelPickerFocus::Reasoning;
             s.model_query.focused = false;
             s.effort_sel = thinking.iter().position(|o| o.active).or(Some(0));
-            tx.focus("models-reasoning-col", false);
+            pane::focus(s, tx, "models-reasoning-col");
             true
         }
         Key::Left if s.model_focus == ModelPickerFocus::Reasoning => {
             s.model_focus = ModelPickerFocus::Models;
             s.model_query.focused = true;
-            tx.focus("model-search", false);
+            pane::focus(s, tx, "model-search");
             true
         }
         Key::Down => {
@@ -13205,14 +13134,14 @@ fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.model_focus = ModelPickerFocus::Reasoning;
                 s.model_query.focused = false;
                 s.effort_sel = next_thinking.iter().position(|o| o.active).or(Some(0));
-                tx.focus("models-reasoning-col", false);
+                pane::focus(s, tx, "models-reasoning-col");
                 true
             }
             ModelPickerFocus::Reasoning => {
                 if thinking.is_empty() {
                     close_panels(s);
                     s.draft.focused = true;
-                    tx.focus("composer", false);
+                    pane::focus(s, tx, "composer");
                     return true;
                 }
                 let i = s
@@ -13221,7 +13150,7 @@ fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     .or_else(|| thinking.iter().position(|o| o.active))
                     .unwrap_or(0);
                 select_draft_effort(s, Some(thinking[i].value.clone()));
-                tx.focus("composer", false);
+                pane::focus(s, tx, "composer");
                 true
             }
         },
@@ -13229,7 +13158,7 @@ fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             ModelPickerFocus::Reasoning => {
                 s.model_focus = ModelPickerFocus::Models;
                 s.model_query.focused = true;
-                tx.focus("model-search", false);
+                pane::focus(s, tx, "model-search");
                 true
             }
             ModelPickerFocus::Models => {
@@ -13241,7 +13170,7 @@ fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 } else {
                     close_panels(s);
                     s.draft.focused = true;
-                    tx.focus("composer", false);
+                    pane::focus(s, tx, "composer");
                     true
                 }
             }
@@ -13264,13 +13193,12 @@ fn panel_max_h(win_h: f32) -> f32 {
     (win_h - shell::STRIP_H - shell::INSET - 192.0 * theme::text_scale()).max(220.0)
 }
 
-fn models_panel(s: &State, win_h: f32) -> Option<El> {
+fn models_panel(s: &State, room: pane::Room) -> Option<El> {
     if !s.expanded.contains(MODELS_PANEL_KEY) {
         return None;
     }
     // The card gives way to what attached files add to the composer.
-    let full_h = win_h;
-    let win_h = win_h - attachments::strip_height(s);
+    let win_h = room.win_h - attachments::strip_height(s);
     const RAIL_BLUE: &str = "#3b82f6";
     let cur_prov = active_provider(s);
     let cur_model = picker_chosen_model(s);
@@ -13311,10 +13239,10 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
             .token_press_motion(motion::INSTANT, motion::SNAP)
             .motion(motion::SNAP)
             .preserve_focus_on_press(true)
-            .on_press(move |st: &mut State, tx: &mut Tx| {
+            .on_press(pane::press_tx(move |st: &mut State, tx: &mut Tx| {
                 select_model_rail_tab(st, tab);
-                tx.focus("model-search", false);
-            })
+                pane::focus(st, tx, "model-search");
+            }))
             .child(icon);
         if active {
             btn = btn.child(
@@ -13341,10 +13269,10 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
                 .press_scale(0.96)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
-                .on_press(|st: &mut State| {
+                .on_press(pane::press(|st: &mut State| {
                     close_panels(st);
                     settings_page::open_at(st, settings_page::RailDest::Basics);
-                })
+                }))
                 .child(icons::icon(
                     "model-rail/add-provider-icon",
                     icons::Icon::Plus,
@@ -13390,7 +13318,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
                 .grow(1.0)
                 .h(34.0)
                 .autofocus()
-                .on_edit(|st: &mut State| &mut st.model_query),
+                .on_edit(pane::field(|p| Some(&mut p.model_query))),
         );
 
     let mid_focused = s.model_focus == ModelPickerFocus::Models || s.model_query.focused;
@@ -13480,12 +13408,12 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
             .token_press_motion(motion::INSTANT, motion::SNAP)
             .motion(motion::SNAP)
             .preserve_focus_on_press(true)
-            .on_press(move |st: &mut State, tx: &mut Tx| {
+            .on_press(pane::press_tx(move |st: &mut State, tx: &mut Tx| {
                 select_draft_model_choice(st, click_choice.clone());
                 st.model_focus = ModelPickerFocus::Models;
                 st.model_query.focused = true;
-                tx.focus("model-search", false);
-            })
+                pane::focus(st, tx, "model-search");
+            }))
             .child(settings_page::provider_icon(
                 Some(model_icon_provider(&choice.provider, &choice.id)),
                 &format!("{item_key}/icon"),
@@ -13527,9 +13455,9 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
             .token_press_motion(motion::INSTANT, motion::SNAP)
             .motion(motion::SNAP)
             .preserve_focus_on_press(true)
-            .on_press(move |st: &mut State| {
+            .on_press(pane::press(move |st: &mut State| {
                 toggle_favorite(st, &star_prov, &star_id);
-            })
+            }))
             .shrink()
             .child(icons::icon(
                 &format!("{star_key}/glyph"),
@@ -13592,9 +13520,9 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .preserve_focus_on_press(true)
-                .on_press(|st: &mut State| {
+                .on_press(pane::press(|st: &mut State| {
                     st.model_show_all = true;
-                })
+                }))
                 .child(
                     text("Show more".to_string())
                         .font(body(13.0, 400.0))
@@ -13651,10 +13579,10 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
             .token_press_motion(motion::INSTANT, motion::SNAP)
             .motion(motion::SNAP)
             .preserve_focus_on_press(true)
-            .on_press(move |st: &mut State, tx: &mut Tx| {
+            .on_press(pane::press_tx(move |st: &mut State, tx: &mut Tx| {
                 select_draft_effort(st, Some(wire_val.clone()));
-                tx.focus("composer", false);
-            })
+                pane::focus(st, tx, "composer");
+            }))
             .child(
                 text(label)
                     .font(body(13.0, if opt.active { 600.0 } else { 500.0 }))
@@ -13741,7 +13669,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
         .max_h(panel_max_h(win_h))
         .transition(enter_snap())
         .motion(motion::POP)
-        .on_key_preview(models_preview_key)
+        .on_key_preview(pane::given(models_preview_key))
         .child(rail)
         .child(el().key("models-div-1").w(1.0).fill(c(BORDER)))
         .child(mid_col)
@@ -13753,7 +13681,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
     // close-then-reopen.
     let card = dismiss_outside(
         card,
-        move |p: PointerEvent| composer::on_toolbar(&p, full_h),
+        move |p: PointerEvent| composer::on_toolbar(&p, room.bottom),
         close_panels,
     );
     Some(attached_row("models-panel-row", card))
@@ -14017,13 +13945,12 @@ fn usage_section_header(key: &str, label: &str) -> El {
 /// open via `open_panel`). Unreported fields render honest `—`
 /// text with a blank bar column, never a fake 0% track or seeded
 /// numbers.
-fn usage_panel(s: &State, win_h: f32) -> Option<El> {
+fn usage_panel(s: &State, room: pane::Room) -> Option<El> {
     if !s.expanded.contains(USAGE_PANEL_KEY) {
         return None;
     }
     // The card gives way to what attached files add to the composer.
-    let full_h = win_h;
-    let win_h = win_h - attachments::strip_height(s);
+    let win_h = room.win_h - attachments::strip_height(s);
     let stats = s.cur().map(usage_stats_for).unwrap_or_default();
     let dash = "\u{2014}";
     let window = stats
@@ -14308,7 +14235,7 @@ fn usage_panel(s: &State, win_h: f32) -> Option<El> {
     // via its toggle, which closes this panel in `open_panel`.
     let card = dismiss_outside(
         card,
-        move |p: PointerEvent| composer::on_toolbar(&p, full_h),
+        move |p: PointerEvent| composer::on_toolbar(&p, room.bottom),
         close_panels,
     );
     Some(attached_row("usage-panel-row", card))
@@ -14336,6 +14263,9 @@ fn usage_go_unavailable_row(line: &str) -> El {
 /// The pill on the chat header's centreline, in new and started chats alike.
 /// Pinned out of flow from the stream wrap so it paints and hits above both.
 fn pill_overlay(s: &State) -> Option<El> {
+    if s.id != pane::MAIN {
+        return None;
+    }
     Some(
         row()
             .key("centre-pill-overlay")
@@ -14406,7 +14336,9 @@ fn centre_bot_pill(s: &State) -> Option<El> {
             .press_scale(0.97)
             .token_press_motion(motion::INSTANT, motion::SNAP)
             .preserve_focus_on_press(true)
-            .on_press(move |st: &mut State, tx: &mut Tx| toggle_centre_menu(st, tx))
+            .on_press(pane::press_tx(move |st: &mut State, tx: &mut Tx| {
+                toggle_centre_menu(st, tx)
+            }))
             .child(centre_chevron("centre-bot-chevron", open));
     }
     // The pill hugs its content and the menu card sits under it in-flow.
@@ -14452,8 +14384,8 @@ fn centre_bot_pill(s: &State) -> Option<El> {
                 .border(search_bw, c(search_bc))
                 .motion(motion::SNAP)
                 .autofocus()
-                .on_edit(|st: &mut State| &mut st.centre_query)
-                .on_input_key(centre_menu_on_key),
+                .on_edit(pane::field(|p| Some(&mut p.centre_query)))
+                .on_input_key(pane::given(centre_menu_on_key)),
         );
         if filtered.is_empty() {
             menu = menu.child(
@@ -14488,7 +14420,9 @@ fn centre_bot_pill(s: &State) -> Option<El> {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .preserve_focus_on_press(true)
-                .on_press(move |st: &mut State| select_centre_bot(st, &bid))
+                .on_press(pane::press(move |st: &mut State| {
+                    select_centre_bot(st, &bid)
+                }))
                 .child(avatar(b, 24.0, idx, b.status == "running"))
                 .child(
                     text(b_pretty)
@@ -14550,7 +14484,7 @@ fn overlay(key: &'static str, card: El) -> El {
 }
 
 /// The chat column: header, transcript, queue and composer.
-fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
+fn chat_view(s: &State, cx: &mut Cx<State>, room: pane::Room) -> El {
     // ---- main
     let bot_id = s.display_bot();
     let bot = s.bot(&bot_id);
@@ -14602,7 +14536,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
                 .press_scale(0.97)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
-                .on_press(|st: &mut State| jobs_page::toggle_rail(st))
+                .on_press(pane::press(|st: &mut State| jobs_page::toggle_rail(st)))
                 .shrink()
                 .child(nav_icon(
                     NavIcon::Monitor,
@@ -14661,11 +14595,11 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
                 .press_scale(0.97)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
-                .on_press(move |st: &mut State| {
+                .on_press(pane::press(move |st: &mut State| {
                     if !st.expanded.remove(&menu_toggle) {
                         st.expanded.insert(menu_toggle.clone());
                     }
-                })
+                }))
                 .shrink()
                 .child(nav_icon(
                     NavIcon::Overflow,
@@ -14709,9 +14643,9 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
         .key("stream-inner")
         .w_full()
         .max_w(720.0)
-        .pt(4.0)
+        .pt(STREAM_TOP)
         .pb(16.0)
-        .gap(10.0);
+        .gap(STREAM_GAP);
     // F4: no REFLOW container animation while a turn streams (it
     // re-lays-out the whole window per token); settled frames keep it.
     if stream_reflow_on(ses) {
@@ -14925,7 +14859,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
             .px(24.0)
             // Measure the pane here too, so the height is already known
             // on the first scrolled frame (a first send leaves draft).
-            .on_layout_tx(messages_viewport_layout)
+            .on_layout_tx(pane::told(messages_viewport_layout))
             .child(el().key("empty-top-space").w_full().grow(1.0))
             .child(shell::empty_chat(s))
             .child(el().key("empty-bottom-space").w_full().grow(1.0))
@@ -14955,7 +14889,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
                     .full_at(32.0)
                     .with_end(ScrollFade::strength(16.0)),
             )
-            .on_layout_tx(messages_viewport_layout)
+            .on_layout_tx(pane::told(messages_viewport_layout))
             // Record each frame's scroll position for auto-expand's
             // programmatic check and the jump-to-latest button's
             // visibility (see the overlay assembly below).
@@ -15016,7 +14950,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
             .press_scale(0.97)
             .token_press_motion(motion::INSTANT, motion::SNAP)
             .preserve_focus_on_press(true)
-            .on_press(|st: &mut State| st.jump_latest_pending = true)
+            .on_press(pane::press(|st: &mut State| st.jump_latest_pending = true))
             .child(centre_chevron("jump-latest-chevron", false));
         if !jump_visible {
             // Hidden must not take presses: opacity 0 alone still hits
@@ -15052,7 +14986,11 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
     // pinned card paints and hits above the transcript, like the
     // centre-pill overlay; closed it is the zero-height slot, so ordering
     // changes no layout.
-    main = main.child(header).child(stream).child(menu_slot);
+    main = match s.id {
+        pane::MAIN => main.child(header).child(stream).child(menu_slot),
+        // A tab strip sits where the header would be.
+        _ => main.child(stream),
+    };
 
     // ---- queue + error (above composer)
     {
@@ -15170,7 +15108,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
     }
 
     // ---- composer (composer.rs); files dropped anywhere on the chat attach to it
-    main = main.child(composer::zone(s, win_h, cx.is_reduced_motion()));
+    main = main.child(composer::zone(s, room, cx.is_reduced_motion()));
     main = attachments::drop_target(s, main);
     main
 }
@@ -15208,7 +15146,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (win_w, win_h) = cx.window_size();
     let content = match shell::page(s) {
         Some(_) => settings_page::view(s, shell::page_width(s, win_w)),
-        None => chat_view(s, cx, win_h),
+        None => chat_view(s, cx, pane::Room::window(win_h)),
     };
     let mut root = row()
         .key("root")
@@ -15830,9 +15768,11 @@ fn on_rest(s: &mut State, _tx: &mut Tx) -> bool {
     for ses in s.sessions.iter_mut() {
         ses.tool_cache = None;
     }
-    s.popup_cache = None;
-    s.popup_cache_key = 0;
-    false
+    s.each_pane(false, |s| {
+        s.popup_cache = None;
+        s.popup_cache_key = 0;
+        false
+    })
 }
 
 /// Chat-row menu proof scenes (added for the row three-dot menu).
@@ -22665,7 +22605,8 @@ mod tests {
     fn typed_space_converts_mention_to_pill() {
         let mut s = demo_state();
         s.draft.replace_text("@data-bot");
-        s.draft.set_caret(s.draft.text.len());
+        let end = s.draft.text.len();
+        s.draft.set_caret(end);
         s.draft.focused = true;
         let mut tx = Tx::default();
         let consumed = composer_on_key(

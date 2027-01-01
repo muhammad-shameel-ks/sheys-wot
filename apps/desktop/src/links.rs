@@ -20,6 +20,8 @@ struct Tip {
     url: Arc<str>,
     /// The piece of link text the tip sits on.
     anchor: String,
+    /// The pane that text is in (`None`: the main one).
+    pane: Option<pane::PaneId>,
     /// What the pointer is on now: a piece of the link, or the tip itself.
     on: String,
 }
@@ -30,11 +32,14 @@ const TIP_KEY: &str = "link-tip";
 pub(crate) fn hover(s: &mut State, url: &Arc<str>, key: &str, inside: bool) {
     match &mut s.links.tip {
         // Along the words of one link the tip stays where it is.
-        Some(tip) if inside && tip.url == *url => tip.on = key.to_string(),
+        Some(tip) if inside && tip.url == *url && (key == TIP_KEY || tip.pane == pane::here()) => {
+            tip.on = key.to_string()
+        }
         _ if inside => {
             s.links.tip = Some(Tip {
                 url: url.clone(),
                 anchor: key.to_string(),
+                pane: pane::here(),
                 on: key.to_string(),
             });
         }
@@ -62,11 +67,14 @@ fn close_qr(s: &mut State) {
 pub(crate) fn tip_view(s: &State) -> Option<El> {
     let tip = s.links.tip.as_ref()?;
     let (hovered, shown) = (tip.url.clone(), tip.url.clone());
+    let mut card = row()
+        .key(TIP_KEY)
+        .anchored(tip.anchor.clone(), Side::Top, Align::Start, 6.0);
+    if let Some(id) = tip.pane {
+        card = card.anchored_scope(pane::root_key(id));
+    }
     Some(
-        row()
-            .key(TIP_KEY)
-            .anchored(tip.anchor.clone(), Side::Top, Align::Start, 6.0)
-            .max_w(420.0)
+        card.max_w(420.0)
             .h(36.0)
             .pl(12.0)
             .pr(4.0)

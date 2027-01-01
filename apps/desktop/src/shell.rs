@@ -279,6 +279,9 @@ pub(crate) fn set_section(s: &mut State, section: Section) {
 
 /// A conversation was opened: leave any page and show the section that lists it.
 pub(crate) fn follow_selection(s: &mut State) {
+    if s.id != pane::MAIN {
+        return; // a tab's content has no list to follow
+    }
     if s.shell.page {
         settings_page::close(s);
     }

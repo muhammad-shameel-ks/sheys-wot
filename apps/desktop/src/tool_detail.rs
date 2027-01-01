@@ -20,7 +20,7 @@ use rune::{Color, El, col, row, text};
 use serde_json::Value;
 
 use crate::{
-    BORDER2, GREEN_OK, RED, SURFACE2, State, TEXT, TEXT2, TEXT3, body, c, toggle_expanded_key,
+    BORDER2, GREEN_OK, RED, SURFACE2, State, TEXT, TEXT2, TEXT3, body, c, pane, toggle_expanded_key,
 };
 
 /// Visual rows a panel shows before "Show all".
@@ -320,9 +320,9 @@ fn panel(
                 .w_full()
                 .px(10.0)
                 .pt(4.0)
-                .on_press(move |st: &mut State| {
+                .on_press(pane::press(move |st: &mut State| {
                     toggle_expanded_key(st, &toggle);
-                })
+                }))
                 .child(text(label).font(body(12.0, 500.0)).color(c(TEXT2))),
         );
     }

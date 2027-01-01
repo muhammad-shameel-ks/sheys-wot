@@ -948,18 +948,21 @@ pub(crate) fn after_delete_wot(s: &mut State, name: &str) {
     s.bots.retain(|b| b.id != name);
     s.sessions.retain(|x| x.bot != name);
     let fallback = s.default_bot();
-    if s.selected_bot == name {
-        s.selected_bot = fallback.clone();
-        s.sel = Sel::Draft;
-    }
-    if s.draft_bot == name {
-        s.draft_bot = fallback;
-    }
-    if let Sel::Session(id) = &s.sel
-        && !s.sessions.iter().any(|x| &x.id == id)
-    {
-        s.sel = Sel::Draft;
-    }
+    s.each_pane(false, |s| {
+        if s.selected_bot == name {
+            s.selected_bot = fallback.clone();
+            s.sel = Sel::Draft;
+        }
+        if s.draft_bot == name {
+            s.draft_bot = fallback.clone();
+        }
+        if let Sel::Session(id) = &s.sel
+            && !s.sessions.iter().any(|x| &x.id == id)
+        {
+            s.sel = Sel::Draft;
+        }
+        false
+    });
     s.settings.status = format!("Deleted {label}");
     s.settings.status_error = false;
     list_all(s);

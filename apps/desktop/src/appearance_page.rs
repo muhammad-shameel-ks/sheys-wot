@@ -28,9 +28,12 @@ pub(crate) fn apply_appearance(s: &mut State, tx: &mut Tx, next: theme::Appearan
     if let Ok(mut m) = s.md_cache.lock() {
         m.clear();
     }
-    s.relay_widths.clear();
-    s.popup_cache = None;
-    s.popup_cache_key = 0;
+    s.each_pane(false, |s| {
+        s.relay_widths.clear();
+        s.popup_cache = None;
+        s.popup_cache_key = 0;
+        false
+    });
     clear_avatar_pixel_cache();
     if old.ui_font != s.appearance.ui_font || old.code_font != s.appearance.code_font {
         theme::register_bundled_fonts();
