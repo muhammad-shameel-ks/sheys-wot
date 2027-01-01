@@ -915,7 +915,7 @@ fn window_button(key: &str, label: &str, icon: El, on_press: impl Fn(&mut State)
 }
 
 /// The transcript rows, with the same builders as the chat so steps look and expand the same.
-fn window_rows(s: &State, ses: &Session, accent: &str) -> El {
+fn window_rows(s: &State, ses: &Session, accent: &str, animate: bool) -> El {
     let mut rows = col().key("agent-window-rows").w_full().gap(10.0);
     let vis = window_from(ses);
     if vis > 0 {
@@ -927,10 +927,13 @@ fn window_rows(s: &State, ses: &Session, accent: &str) -> El {
         );
     }
     let none = HashSet::new();
-    let ranges: HashMap<usize, usize> = tool_activity_ranges(&ses.items[vis..], &none)
-        .into_iter()
-        .map(|(a, b)| (vis + a, vis + b))
-        .collect();
+    let mut meta = HashMap::new();
+    for it in &ses.items[vis..] {
+        if let Item::Tool { call, label, .. } = it {
+            meta.insert(call.clone(), tool_group::tool_meta(label));
+        }
+    }
+    let groups = tool_group::window_groups(ses, &none, &meta);
     // The first message is the task, shown above the rows.
     let mut idx = if vis == 0 && matches!(ses.items.first(), Some(Item::User { .. })) {
         1
@@ -938,9 +941,9 @@ fn window_rows(s: &State, ses: &Session, accent: &str) -> El {
         vis
     };
     while idx < ses.items.len() {
-        if let Some(&end) = ranges.get(&idx) {
-            rows = rows.child(memo_tool_group(s, ses, idx, end, accent));
-            idx = end;
+        if let Some(info) = groups.get(&idx) {
+            rows = rows.child(tool_group::memo_tool_group(s, ses, info, accent, animate));
+            idx = info.end;
         } else {
             rows = rows.child(memo_transcript_row(s, ses, idx, idx - vis));
             idx += 1;
@@ -956,7 +959,7 @@ fn window_rows(s: &State, ses: &Session, accent: &str) -> El {
     rows
 }
 
-pub(crate) fn window(s: &State, win_w: f32, win_h: f32) -> Option<El> {
+pub(crate) fn window(s: &State, win_w: f32, win_h: f32, animate: bool) -> Option<El> {
     let run = s.agent_window.run.as_ref()?;
     let ses = run.session.as_deref().and_then(|id| s.session(id));
     let accent_hex = s.bot(&run.bot).map(|b| b.look.light.as_str()).unwrap_or("");
@@ -1098,7 +1101,7 @@ pub(crate) fn window(s: &State, win_w: f32, win_h: f32) -> Option<El> {
     }
     let has_rows = ses.is_some_and(|x| x.items.len() > 1);
     if let Some(ses) = ses {
-        content = content.child(window_rows(s, ses, accent_hex));
+        content = content.child(window_rows(s, ses, accent_hex, animate));
     }
     if !has_rows && !running && !run.report.trim().is_empty() {
         // No transcript to show (e.g. it failed before its first step): the report says why.

@@ -59,6 +59,7 @@ mod settings_page;
 mod shell;
 mod theme;
 mod tool_detail;
+mod tool_group;
 mod updates;
 mod updates_page;
 mod wot_admin;
@@ -392,6 +393,7 @@ enum Item {
         /// directly-built fixtures — the view then falls back to the
         /// derivation (identical strings).
         phrase: String,
+        #[allow(dead_code)]
         intent: String,
         ok: Option<bool>,
         output: String,
@@ -600,6 +602,10 @@ struct Session {
     /// Bumped on every tool-cache recompute (session-local; tests prove
     /// repeated views/polls without a fingerprint change are free).
     tool_cache_gen: u64,
+    /// Live tool-start counter tagging the group that just grew (count
+    /// animation gate): only a fresh live increase may roll digits.
+    live_count_group: Option<String>,
+    live_count_seq: u64,
     /// Client transcript window: index into `items` of the first row
     /// the view builds. `apply_snapshot` snaps it to the last user
     /// boundary at/before `len − TRANSCRIPT_WINDOW_ITEMS` (0 = full),
@@ -848,8 +854,12 @@ struct ToolCache {
     fp: u64,
     /// Call ids with a pending approval card (excluded from groups).
     approval_calls: HashSet<String>,
-    /// Absolute range start → `(start, end)` for each tool group.
-    ranges_by_start: HashMap<usize, (usize, usize)>,
+    /// Render-start absolute index → visible group info (stable first key,
+    /// range, summary).
+    groups: HashMap<usize, tool_group::GroupInfo>,
+    /// Parsed per-call metadata (kind/name/arg), reused across rebuilds so
+    /// arguments are never re-parsed on view frames.
+    meta_by_call: HashMap<String, tool_group::ToolMeta>,
     /// Oldest unfinished tool of the latest run while running.
     executing: Option<usize>,
     /// First assistant/tool item of the latest run.
@@ -1044,6 +1054,9 @@ struct State {
     /// reported; before the first report it falls back to
     /// `RELAY_BODY_W`.
     relay_widths: HashMap<String, f32>,
+    /// Last rendered summary (live-counter seq + parts) per group, so only a
+    /// live increase animates and opening/loading/expanding never does.
+    tool_summary_seen: Mutex<HashMap<String, tool_group::SummaryShown>>,
     /// Session whose transcript scroller was last laid out (`None` on the
     /// empty-draft column); a change means the scroller remounted for a
     /// new session, so its layout report re-lands at the latest message
@@ -2671,6 +2684,11 @@ fn ensure_transcript_tool_cache(s: &mut State) {
         if ses.tool_cache.as_ref().is_some_and(|c| c.fp == fp) {
             continue;
         }
+        let old_meta = ses
+            .tool_cache
+            .take()
+            .map(|c| c.meta_by_call)
+            .unwrap_or_default();
         let vis = window_from(ses);
         let approval_calls: HashSet<String> = ses
             .approvals
@@ -2678,17 +2696,26 @@ fn ensure_transcript_tool_cache(s: &mut State) {
             .map(|a| a.call.clone())
             .filter(|c| !c.is_empty())
             .collect();
-        let ranges_by_start: HashMap<usize, (usize, usize)> =
-            tool_activity_ranges(&ses.items[vis..], &approval_calls)
-                .into_iter()
-                .map(|(a, b)| (vis + a, (vis + a, vis + b)))
-                .collect();
+        // Parse metadata once per call; carry it forward across rebuilds so
+        // streaming deltas/finishes never re-parse arguments.
+        let mut meta_by_call: HashMap<String, tool_group::ToolMeta> = HashMap::new();
+        for it in &ses.items[vis..] {
+            if let Item::Tool { call, label, .. } = it {
+                let meta = old_meta
+                    .get(call)
+                    .cloned()
+                    .unwrap_or_else(|| tool_group::tool_meta(label));
+                meta_by_call.insert(call.clone(), meta);
+            }
+        }
+        let groups = tool_group::window_groups(ses, &approval_calls, &meta_by_call);
         let latest_run_abs = latest_run_start(&ses.items[vis..]).map(|r| vis + r);
         let executing = executing_tool_index(ses);
         ses.tool_cache = Some(ToolCache {
             fp,
             approval_calls,
-            ranges_by_start,
+            groups,
+            meta_by_call,
             executing,
             latest_run_abs,
             expr: Expr::Idle,
@@ -2709,25 +2736,6 @@ fn cached_executing_tool_index(ses: &Session) -> Option<usize> {
     match &ses.tool_cache {
         Some(c) => c.executing,
         None => executing_tool_index(ses),
-    }
-}
-
-/// Cached step phrase for a tool item; empty cache fields (directly
-/// built fixtures) fall back to the label derivation — same string.
-fn tool_item_phrase<'a>(phrase: &'a str, label: &'a str) -> Cow<'a, str> {
-    if phrase.is_empty() {
-        Cow::Owned(tool_step_phrase(label))
-    } else {
-        Cow::Borrowed(phrase)
-    }
-}
-
-/// Cached group intent phrase; same fallback rule as `tool_item_phrase`.
-fn tool_item_intent<'a>(intent: &'a str, label: &'a str) -> Cow<'a, str> {
-    if intent.is_empty() {
-        Cow::Owned(tool_intent_phrase(label))
-    } else {
-        Cow::Borrowed(intent)
     }
 }
 
@@ -3959,6 +3967,7 @@ fn demo_state() -> State {
         md_cache: Mutex::new(HashMap::new()),
         expanded: HashSet::new(),
         relay_widths: HashMap::new(),
+        tool_summary_seen: Mutex::new(HashMap::new()),
         messages_scroller_session: None,
         jump_latest_pending: false,
         jump_latest_visible: false,
@@ -5084,6 +5093,20 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                     intent,
                     guardian: None,
                 });
+                // Tag the group whose summary just grew so the view may
+                // roll only these live count changes.
+                let approval_calls: HashSet<String> = ses
+                    .approvals
+                    .iter()
+                    .map(|a| a.call.clone())
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                if let Some(group) =
+                    tool_group::trailing_group_first_key(&ses.items, &approval_calls)
+                {
+                    ses.live_count_group = Some(group);
+                    ses.live_count_seq = ses.live_count_seq.wrapping_add(1);
+                }
             }
             changed = true;
             if let Some(u) = ses.usage.as_mut() {
@@ -6833,7 +6856,12 @@ fn expand_earlier(s: &mut State, tx: &mut Tx) {
         if from == 0 {
             return;
         }
-        let first_old_key = item_row_key(&ses.items[from]);
+        let first_old_key = ses
+            .tool_cache
+            .as_ref()
+            .and_then(|c| c.groups.get(&from))
+            .map(|g| format!("tool-group-row/{}", g.first_key))
+            .unwrap_or_else(|| item_row_key(&ses.items[from]));
         let new_from = expanded_window_start(&ses.items, from, LOAD_EARLIER_STEP_ITEMS);
         if new_from == from {
             return;
@@ -7753,9 +7781,11 @@ fn tool_is_groupable(item: &Item, approval_calls: &HashSet<String>) -> bool {
     matches!(item, Item::Tool { call, .. } if !approval_calls.contains(call))
 }
 
-/// Ranges of consecutive groupable tool items in `items`. Any non-tool
-/// item (assistant text, user, relay, notice, date) breaks a run, and
-/// an approval-pending tool both breaks and is excluded from the run.
+/// Ranges of activity groups in `items`. A group starts at a groupable
+/// tool and includes later tool calls in the same turn plus assistant
+/// text sitting between them; text after the last tool (the answer) is
+/// excluded. Any non-tool/non-assistant item, an approval-pending tool or
+/// a failed turn notice breaks the run and stays visible.
 fn tool_activity_ranges(items: &[Item], approval_calls: &HashSet<String>) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut i = 0;
@@ -7765,11 +7795,24 @@ fn tool_activity_ranges(items: &[Item], approval_calls: &HashSet<String>) -> Vec
             continue;
         }
         let start = i;
-        i += 1;
-        while i < items.len() && tool_is_groupable(&items[i], approval_calls) {
-            i += 1;
+        let mut last_tool = i;
+        let mut k = i + 1;
+        while k < items.len() {
+            match &items[k] {
+                Item::Assistant { .. } => {
+                    // Tentative: only inside the group if another tool
+                    // follows before the run breaks.
+                    k += 1;
+                }
+                _ if tool_is_groupable(&items[k], approval_calls) => {
+                    last_tool = k;
+                    k += 1;
+                }
+                _ => break,
+            }
         }
-        ranges.push((start, i));
+        ranges.push((start, last_tool + 1));
+        i = last_tool + 1;
     }
     ranges
 }
@@ -8582,355 +8625,11 @@ pub(crate) fn accent_color(hex: &str) -> Color {
     if hex.is_empty() { c(TEXT3) } else { fixed(hex) }
 }
 
-/// Current bot's light accent end for a session's tool steps (`""` when the bot is unknown, so
-/// `accent_color` uses the themed neutral muted fallback — never ACCENTS[0]).
-pub(crate) fn session_accent_hex<'a>(s: &'a State, ses: &Session) -> &'a str {
-    s.bot(&ses.bot)
-        .map(|bot| bot.look.light.as_str())
-        .unwrap_or("")
-}
-
 /// Resolved accent colour for a session (wot accent fixed, unknown bot neutral muted).
 pub(crate) fn session_accent_color(s: &State, ses: &Session) -> Color {
     s.bot(&ses.bot)
         .map(|bot| fixed(&bot.look.light))
         .unwrap_or_else(|| c(TEXT3))
-}
-
-/// Running-step glyph: Lucide `asterisk` in the chat wot's accent. The
-/// child key stays `-spin` because the transcript tests and motion code
-/// use it to tell running from finished.
-fn tool_asterisk(key: &str, accent_hex: &str) -> El {
-    let mut slot = el().key(key.to_string()).size(16.0, 16.0).shrink();
-    slot = slot.child(icons::icon(
-        &format!("{key}-spin"),
-        icons::Icon::Asterisk,
-        16.0,
-        accent_color(accent_hex),
-    ));
-    slot
-}
-
-/// Completed-step glyph: Lucide `check` (child key `-short` kept for the
-/// existing transcript tests).
-fn tool_check_icon(key: &str, colour: &str) -> El {
-    let mut slot = el().key(key.to_string()).size(16.0, 16.0).shrink();
-    slot = slot.child(icons::icon(
-        &format!("{key}-short"),
-        icons::Icon::Check,
-        16.0,
-        c(colour),
-    ));
-    slot
-}
-
-/// Failed-step glyph: Lucide `x`.
-fn tool_cross_icon(key: &str, colour: &str) -> El {
-    let mut slot = el().key(key.to_string()).size(16.0, 16.0).shrink();
-    slot = slot.child(icons::icon(
-        &format!("{key}-mark"),
-        icons::Icon::X,
-        16.0,
-        c(colour),
-    ));
-    slot
-}
-
-/// One grouped tool-activity step. Collapsed it is a single borderless
-/// line (glyph + human phrase + chevron); expanded (`s.expanded` under
-/// the item key `tool/{call}`) a detail block indents under the label:
-/// tool-name chip, wrapped args, status line, output tail, and the
-/// guardian verdict line when present. No text-gradient sweep exists in
-/// the kit for labels (only avatar shape gradients), so the running
-/// label shimmers with an opacity pulse .55-1 at fps30 instead.
-fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex: &str) -> El {
-    let (key, call, label, phrase, ok, output, diff, guardian) = match item {
-        Item::Tool {
-            key,
-            call,
-            label,
-            phrase,
-            ok,
-            output,
-            diff,
-            guardian,
-            ..
-        } => (key, call, label, phrase, ok, output, diff, guardian),
-        _ => {
-            return el().key("tool-step-empty").size(16.0, 16.0).shrink();
-        }
-    };
-    // F5: fold-time cached phrase (fallback derivation when empty).
-    let phrase: String = tool_item_phrase(phrase, label).into_owned();
-    let expanded = s.expanded.contains(key);
-    // A stale unfinished row (idle session, older run) is not running:
-    // it takes the completed-style glyph and says "Stopped".
-    let stale = ok.is_none() && !tool_pending_live(ses, idx);
-    let glyph_ok = if stale { Some(true) } else { *ok };
-    let (glyph, fg, weight) = match glyph_ok {
-        None => (
-            tool_asterisk(&format!("tool-glyph/{call}"), accent_hex),
-            TEXT,
-            600.0,
-        ),
-        Some(true) => (
-            tool_check_icon(&format!("tool-glyph/{call}"), TEXT3),
-            TEXT3,
-            400.0,
-        ),
-        Some(false) => (
-            tool_cross_icon(&format!("tool-glyph/{call}"), RED),
-            TEXT2,
-            400.0,
-        ),
-    };
-    let label_el = text(phrase.clone())
-        .key(format!("tool-label/{call}"))
-        .font(body(13.5, weight))
-        .color(c(fg))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .truncate();
-    let toggle = key.clone();
-    let header = row()
-        .key(format!("tool-step/{call}"))
-        .role("button")
-        .label(phrase)
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .on_press(move |st: &mut State| {
-            toggle_expanded_key(st, &toggle);
-        })
-        .child(glyph)
-        .child(label_el)
-        .child(centre_chevron(&format!("tool-chevron/{call}"), expanded));
-    let mut step = col()
-        .key(key.clone())
-        .w_full()
-        .motion(motion::REFLOW)
-        .transition(enter_snap())
-        .enter_in_instant()
-        .enter_delay((window_rel_idx(ses, idx) % 5) as f32 * 0.03)
-        .child(header);
-    if expanded {
-        let tool_name = tool_name_of(label);
-        let status_line = match *ok {
-            None if stale => "Stopped",
-            None => "Running",
-            Some(true) => "Done",
-            Some(false) => "Failed",
-        };
-        let view = tool_detail::ToolView {
-            key,
-            call,
-            tool: tool_name,
-            args: tool_args_of(label),
-            ok: if stale { Some(false) } else { *ok },
-            output,
-            diff,
-        };
-        let mut status_row = row()
-            .key(format!("tool-chip-row/{call}"))
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                el().key(format!("tool-chip/{call}"))
-                    .px(8.0)
-                    .py(3.0)
-                    .center()
-                    .radius(6.0)
-                    .fill(c(SURFACE2))
-                    .shrink()
-                    .child(
-                        text(if tool_name.is_empty() {
-                            "tool".to_string()
-                        } else {
-                            tool_name.to_string()
-                        })
-                        .font(body(12.5, 600.0).mono())
-                        .color(c(TEXT2)),
-                    ),
-            )
-            .child(
-                text(status_line.to_string())
-                    .key(format!("tool-status/{call}"))
-                    .font(body(12.5, 500.0))
-                    .color(tool_detail::status_colour(if stale { None } else { *ok })),
-            );
-        if let Some(extra) = tool_detail::status_extra(&view) {
-            status_row = status_row.child(
-                text(format!("· {extra}"))
-                    .key(format!("tool-status-extra/{call}"))
-                    .font(body(12.5, 400.0).mono())
-                    .color(c(TEXT3))
-                    .shrink(),
-            );
-        }
-        let mut detail = col()
-            .key(format!("tool-detail/{call}"))
-            .w_full()
-            .ml(24.0)
-            .mt(6.0)
-            .mb(4.0)
-            .gap(8.0)
-            .motion(motion::REFLOW)
-            .transition(enter_snap())
-            .enter_in_instant()
-            .child(status_row);
-        for block in tool_detail::detail_blocks(s, &view) {
-            detail = detail.child(block);
-        }
-        if let Some(verdict) = guardian {
-            detail = detail.child(
-                text(verdict.clone())
-                    .key(format!("guardian/{call}"))
-                    .font(body(13.0, 500.0))
-                    .color(c(AMBER)),
-            );
-        }
-        step = step.child(detail);
-    }
-    step
-}
-
-/// One activity group: consecutive tool steps between non-tool items,
-/// rendered borderless as a single column (no per-tool cards).
-///
-/// A single-step group renders its step row directly, exactly as
-/// before. A multi-step group collapses to one summary line by default
-/// — status glyph + live intent phrase (`tool_intent_phrase` of the
-/// latest running step, else the last step) + "· N tools" + chevron —
-/// and pressing it (`s.expanded` under the group key, its own namespace
-/// apart from the step keys, so per-step expansion survives) reveals
-/// the step rows below, each still toggling its own detail. The
-/// summary row carries no enter of its own: the group container's
-/// REFLOW enter covers the whole group, collapsed or expanded.
-fn tool_group_view(s: &State, ses: &Session, start: usize, end: usize, accent_hex: &str) -> El {
-    let first_key = ses.items[start].key().to_string();
-    let group_key = format!("tool-group/{first_key}");
-    let n = end - start;
-    let mut group = col()
-        .key(group_key.clone())
-        .w_full()
-        .max_w(640.0)
-        .gap(4.0)
-        .motion(motion::REFLOW)
-        .transition(enter_snap())
-        .enter_in_instant();
-    let mut show_steps = true;
-    if n >= 2 {
-        let mut latest_running: Option<&Item> = None;
-        let mut last_item: Option<&Item> = None;
-        let mut last_ok: Option<Option<bool>> = None;
-        // Running (accent asterisk + shimmer) only while the session is
-        // executing a tool of THIS group; a stale unfinished row (idle
-        // session after a stop, or an older run) renders completed-style.
-        // F5: executing index + intent phrase come from the poll cache
-        // / fold-time item fields, never a rescan or args re-parse.
-        let executing = cached_executing_tool_index(ses).filter(|i| (start..end).contains(i));
-        let any_running = executing.is_some();
-        if let Some(it) = executing.map(|i| &ses.items[i]) {
-            latest_running = Some(it);
-        }
-        for item in &ses.items[start..end] {
-            if let Item::Tool { ok, .. } = item {
-                last_item = Some(item);
-                last_ok = Some(*ok);
-            }
-        }
-        let intent = match latest_running.or(last_item) {
-            Some(Item::Tool { intent, label, .. }) => tool_item_intent(intent, label).into_owned(),
-            _ => tool_intent_phrase(""),
-        };
-        // Glyph + intent style follow the step label styles: running is
-        // the accent asterisk in TEXT 600, a latest-step failure the red
-        // cross in TEXT2 400, all-done the muted check in TEXT3 400.
-        let (glyph, fg, weight) = if any_running {
-            (
-                tool_asterisk(&format!("tool-group-glyph/{first_key}"), accent_hex),
-                TEXT,
-                600.0,
-            )
-        } else if last_ok == Some(Some(false)) {
-            (
-                tool_cross_icon(&format!("tool-group-glyph/{first_key}"), RED),
-                TEXT2,
-                400.0,
-            )
-        } else {
-            (
-                tool_check_icon(&format!("tool-group-glyph/{first_key}"), TEXT3),
-                TEXT3,
-                400.0,
-            )
-        };
-        let mut intent_el = text(intent.clone())
-            .key(format!("tool-group-intent/{first_key}"))
-            .font(body(13.5, weight))
-            .color(c(fg))
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .truncate();
-        if any_running && ambient_animations() {
-            // Shimmer only while a step runs. Low/high are swapped so
-            // phase 0 — the first beat, and the Reduce Motion hold —
-            // is opacity 1.0, dipping to 0.55 mid-cycle.
-            intent_el = intent_el.looping(LoopSpec::opacity(1.4, 0.0, 1.0, 0.55).fps(30.0));
-        }
-        let expanded = s.expanded.contains(&group_key);
-        show_steps = expanded;
-        let toggle = group_key.clone();
-        let summary = row()
-            .key(format!("tool-group-summary/{first_key}"))
-            .role("button")
-            .label(intent)
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .on_press(move |st: &mut State| {
-                toggle_expanded_key(st, &toggle);
-            })
-            .child(glyph)
-            .child(intent_el)
-            .child(
-                text(format!("· {n} tools"))
-                    .key(format!("tool-group-count/{first_key}"))
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT3))
-                    .shrink(),
-            )
-            .child(centre_chevron(
-                &format!("tool-group-chevron/{first_key}"),
-                expanded,
-            ));
-        group = group.child(summary);
-    }
-    if show_steps {
-        if n >= 2 {
-            let mut steps = col()
-                .key(format!("tool-group-steps/{first_key}"))
-                .w_full()
-                .pl(24.0)
-                .gap(4.0);
-            for idx in start..end {
-                steps = steps.child(tool_step_view(s, ses, &ses.items[idx], idx, accent_hex));
-            }
-            group = group.child(steps);
-        } else {
-            for idx in start..end {
-                group = group.child(tool_step_view(s, ses, &ses.items[idx], idx, accent_hex));
-            }
-        }
-    }
-    row()
-        .key(format!("tool-group-row/{first_key}"))
-        .w_full()
-        .justify_start()
-        .child(group)
 }
 
 // --- Transcript row memoization (F1) -----------------------------------
@@ -9090,68 +8789,6 @@ fn transcript_row_version(s: &State, ses: &Session, idx: usize, rel: usize) -> u
     h
 }
 
-/// Memo version for one tool activity group: every input
-/// `tool_group_view`/`tool_step_view` reads over `[start, end)`.
-fn tool_group_memo_version(
-    s: &State,
-    ses: &Session,
-    start: usize,
-    end: usize,
-    accent_hex: &str,
-) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_str(h, &ses.id);
-    h = fnv_mix(h, ses.items_gen);
-    h = fnv_mix(h, start as u64);
-    h = fnv_mix(h, (end - start) as u64);
-    h = fnv_mix(h, window_rel_idx(ses, start) as u64);
-    h = fnv_mix(h, s.appearance_gen);
-    h = fnv_str(h, accent_hex);
-    h = fnv_str(h, &ses.status);
-    h = fnv_mix(
-        h,
-        cached_executing_tool_index(ses)
-            .map(|i| i as u64)
-            .unwrap_or(u64::MAX),
-    );
-    h = fnv_mix(
-        h,
-        s.expanded
-            .contains(&format!("tool-group/{}", ses.items[start].key())) as u64,
-    );
-    for idx in start..end {
-        h = fnv_mix(h, ses.rev_at(idx));
-        if let Item::Tool {
-            key,
-            ok,
-            output,
-            diff,
-            guardian,
-            ..
-        } = &ses.items[idx]
-        {
-            h = fnv_mix(h, diff.len() as u64);
-            // Format only for an expanded step (no per-frame alloc otherwise).
-            h = fnv_mix(
-                h,
-                (s.expanded.contains(key) && s.expanded.contains(&format!("{key}-all"))) as u64,
-            );
-            h = fnv_mix(
-                h,
-                match ok {
-                    None => 0,
-                    Some(true) => 1,
-                    Some(false) => 2,
-                },
-            );
-            h = fnv_mix(h, output.len() as u64);
-            h = fnv_mix(h, guardian.is_some() as u64);
-            h = fnv_mix(h, s.expanded.contains(key) as u64);
-        }
-    }
-    h
-}
-
 /// Memo version for the latest-run avatar row: bot identity/accent/
 /// shape, expression, working flag and settle generation.
 fn latest_avatar_memo_version(
@@ -9191,15 +8828,6 @@ fn memo_transcript_row(s: &State, ses: &Session, idx: usize, rel: usize) -> El {
     let version = transcript_row_version(s, ses, idx, rel);
     let id = item_row_key(item);
     memo(id, version, || message_view(s, ses, item, idx))
-}
-
-/// One tool activity group, memoized as a unit.
-fn memo_tool_group(s: &State, ses: &Session, start: usize, end: usize, accent_hex: &str) -> El {
-    let version = tool_group_memo_version(s, ses, start, end, accent_hex);
-    let id = format!("tool-group-row/{}", ses.items[start].key());
-    memo(id, version, || {
-        tool_group_view(s, ses, start, end, accent_hex)
-    })
 }
 
 /// The latest-run avatar row, memoized. Its two call sites (before
@@ -9759,7 +9387,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
         }
         // A lone tool item (the stream loop renders consecutive tools as
         // one group via `tool_group_view`): the same borderless step.
-        Item::Tool { .. } => tool_step_view(s, ses, item, idx, session_accent_hex(s, ses)),
+        Item::Tool { .. } => tool_group::tool_step_view(s, ses, item, idx),
         Item::Notice {
             key,
             kind,
@@ -14263,6 +13891,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
         .map(|b| b.look.light.as_str())
         // No bot in context: neutral themed muted, never the global teal ACCENTS[0].
         .unwrap_or("");
+    let animate_tool_chrome = ambient_animations() && !cx.is_reduced_motion();
     let ses = s.cur();
 
     // Chat header (Sidebar/Messages winners, centre-only identity):
@@ -14423,11 +14052,12 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
         // Transcript window: only `items[visible_from..]` builds rows.
         let vis = window_from(x);
         let window = &x.items[vis..];
-        let fallback_by_start: HashMap<usize, (usize, usize)>;
+        let fallback_groups: HashMap<usize, tool_group::GroupInfo>;
         let fallback_approvals: HashSet<String>;
-        let (range_by_start, approval_calls): (&HashMap<usize, (usize, usize)>, &HashSet<String>) =
+        let fallback_meta: HashMap<String, tool_group::ToolMeta>;
+        let (groups, approval_calls): (&HashMap<usize, tool_group::GroupInfo>, &HashSet<String>) =
             match &x.tool_cache {
-                Some(c) => (&c.ranges_by_start, &c.approval_calls),
+                Some(c) => (&c.groups, &c.approval_calls),
                 None => {
                     fallback_approvals = x
                         .approvals
@@ -14435,11 +14065,18 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
                         .map(|approval| approval.call.clone())
                         .filter(|call| !call.is_empty())
                         .collect();
-                    fallback_by_start = tool_activity_ranges(window, &fallback_approvals)
-                        .into_iter()
-                        .map(|(a, b)| (vis + a, (vis + a, vis + b)))
+                    fallback_meta = window
+                        .iter()
+                        .filter_map(|it| match it {
+                            Item::Tool { call, label, .. } => {
+                                Some((call.clone(), tool_group::tool_meta(label)))
+                            }
+                            _ => None,
+                        })
                         .collect();
-                    (&fallback_by_start, &fallback_approvals)
+                    fallback_groups =
+                        tool_group::window_groups(x, &fallback_approvals, &fallback_meta);
+                    (&fallback_groups, &fallback_approvals)
                 }
             };
         // Latest working avatar (design §3): the wot's face once, before
@@ -14473,9 +14110,15 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
                     accent_hex,
                 ));
             }
-            if let Some(&(start, end)) = range_by_start.get(&idx) {
-                stream_inner = stream_inner.child(memo_tool_group(s, x, start, end, accent_hex));
-                rel = end - vis;
+            if let Some(info) = groups.get(&idx) {
+                stream_inner = stream_inner.child(tool_group::memo_tool_group(
+                    s,
+                    x,
+                    info,
+                    accent_hex,
+                    animate_tool_chrome,
+                ));
+                rel = info.end - vis;
                 continue;
             }
             let pending_approval = matches!(
@@ -14902,7 +14545,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     // One sub-agent's live transcript: floats over the chat, below modals.
-    if let Some(win) = activity::window(s, win_w, win_h) {
+    if let Some(win) = activity::window(
+        s,
+        win_w,
+        win_h,
+        ambient_animations() && !cx.is_reduced_motion(),
+    ) {
         root = root.child(win);
     }
     // Settings is a modal over Chat: the chat stays mounted underneath; the
@@ -15108,6 +14756,373 @@ fn tools_detail_scene(s: &mut State) {
     s.expanded.insert("tool-group/tool/td-edit".into());
 }
 
+#[derive(Clone, Copy)]
+enum ToolGroupScene {
+    Collapsed,
+    Running,
+    Expanded,
+    Failed,
+    Single,
+    Many,
+    LongCommand,
+    Narrow,
+}
+
+fn tool_scene_tool(call: &str, label: String, ok: Option<bool>, output: &str) -> Item {
+    let (phrase, intent) = tool_phrases(&label);
+    Item::Tool {
+        key: format!("tool/{call}"),
+        call: call.into(),
+        label,
+        phrase,
+        intent,
+        ok,
+        output: output.into(),
+        diff: String::new(),
+        guardian: None,
+    }
+}
+
+fn tool_scene_text(key: &str, turn: &str, text: &str) -> Item {
+    Item::Assistant {
+        scan: scan_of(text),
+        key: key.into(),
+        turn: turn.into(),
+        text: text.into(),
+        worked_s: None,
+    }
+}
+
+fn tool_group_scene(s: &mut State, scene: ToolGroupScene) {
+    s.sel = Sel::Session("demo-launch".into());
+    let now = s.clock_t;
+    let mut expand_keys: Vec<String> = Vec::new();
+    let Some(ses) = s.session_mut("demo-launch") else {
+        return;
+    };
+    ses.approvals.clear();
+    ses.secrets.clear();
+    ses.queue.clear();
+    ses.streaming_turn = None;
+    ses.status = "idle".into();
+    ses.visible_from = 0;
+    ses.live_count_group = None;
+    ses.live_count_seq = 0;
+    let mut items = vec![Item::User {
+        key: "msg/g-user".into(),
+        turn: "g-user".into(),
+        text: "Can you tidy up the build and check the launch copy?".into(),
+        reactions: Vec::new(),
+    }];
+    match scene {
+        ToolGroupScene::Collapsed => {
+            for i in 0..67 {
+                items.push(tool_scene_tool(
+                    &format!("g-cmd-{i}"),
+                    format!(
+                        "bash {}",
+                        serde_json::json!({"command": format!("cargo test -p crate-{i} --quiet")})
+                    ),
+                    Some(true),
+                    "",
+                ));
+            }
+            for i in 0..11 {
+                items.push(tool_scene_tool(
+                    &format!("g-read-{i}"),
+                    format!(
+                        "read {}",
+                        serde_json::json!({"path": format!("src/module_{i}.rs")})
+                    ),
+                    Some(true),
+                    "",
+                ));
+            }
+            for i in 0..4 {
+                items.push(tool_scene_tool(
+                    &format!("g-search-{i}"),
+                    format!(
+                        "grep {}",
+                        serde_json::json!({"pattern": format!("TODO-{i}")})
+                    ),
+                    Some(true),
+                    "",
+                ));
+            }
+            items.push(tool_scene_text(
+                "msg/g-final",
+                "g-final",
+                "All set — everything passes and the launch copy is ready.",
+            ));
+        }
+        ToolGroupScene::Running => {
+            items.push(tool_scene_tool(
+                "g-r1",
+                format!(
+                    "bash {}",
+                    serde_json::json!({"command": "cargo test --workspace"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-r2",
+                format!("read {}", serde_json::json!({"path": "src/main.rs"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-r3",
+                format!(
+                    "bash {}",
+                    serde_json::json!({"command": "cargo clippy --all-targets"})
+                ),
+                None,
+                "",
+            ));
+            ses.status = "running".into();
+            ses.run_started_t = Some(now - 6.0);
+        }
+        ToolGroupScene::Expanded => {
+            items.push(tool_scene_tool(
+                "g-e1",
+                format!(
+                    "bash {}",
+                    serde_json::json!({"command": "git -C ../chat-titles status --short | head; git -C ../chat-titles log --oneline -1"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_text(
+                "msg/g-mid",
+                "g-mid",
+                "The old agent hadn't written any code, so nothing is lost by closing it. I'll start a new one with the same prompt, set to max.",
+            ));
+            items.push(tool_scene_tool(
+                "g-e2",
+                format!(
+                    "mcp__agents__archive_agent {}",
+                    serde_json::json!({"id": "a6fbc17c-4df5-4b29-b029-34be1f8aac92"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-e3",
+                format!("read {}", serde_json::json!({"path": "docs/launch.md"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-e4",
+                format!("edit {}", serde_json::json!({"path": "docs/launch.md"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-e5",
+                format!(
+                    "websearch {}",
+                    serde_json::json!({"query": "pendel arc launch"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_text(
+                "msg/g-e-final",
+                "g-e-final",
+                "Done — the notes are updated and the launch copy reads cleanly.",
+            ));
+            expand_keys.push("tool-group/tool/g-e1".into());
+        }
+        ToolGroupScene::Failed => {
+            items.push(tool_scene_tool(
+                "g-f1",
+                format!("bash {}", serde_json::json!({"command": "cargo test --workspace"})),
+                Some(false),
+                "exit: 101\n--- stdout ---\nfailures:\n    deploy_shows_release_copy\n--- stderr ---\nerror: test failed\n",
+            ));
+            items.push(tool_scene_tool(
+                "g-f2",
+                format!("read {}", serde_json::json!({"path": "src/deploy.rs"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-f3",
+                format!(
+                    "memory {}",
+                    serde_json::json!({"action": "recall", "query": "launch"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_text(
+                "msg/g-f-final",
+                "g-f-final",
+                "One test is failing; I'm checking the release copy now.",
+            ));
+            expand_keys.push("tool-group/tool/g-f1".into());
+            expand_keys.push("tool/g-f1".into());
+        }
+        ToolGroupScene::Single => {
+            items.push(tool_scene_tool(
+                "g-s1",
+                format!(
+                    "bash {}",
+                    serde_json::json!({"command": "cargo test -p launch --quiet"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_text(
+                "msg/g-s-final",
+                "g-s-final",
+                "The launch tests pass.",
+            ));
+        }
+        ToolGroupScene::Many => {
+            for i in 0..2 {
+                items.push(tool_scene_tool(
+                    &format!("g-m-cmd-{i}"),
+                    format!(
+                        "bash {}",
+                        serde_json::json!({"command": format!("cargo check -p part-{i}")})
+                    ),
+                    Some(true),
+                    "",
+                ));
+            }
+            items.push(tool_scene_tool(
+                "g-m-read",
+                format!("read {}", serde_json::json!({"path": "src/part_0.rs"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-edit",
+                format!("edit {}", serde_json::json!({"path": "src/part_0.rs"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-write",
+                format!("write {}", serde_json::json!({"path": "NOTES.md"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-grep",
+                format!("grep {}", serde_json::json!({"pattern": "TODO"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-web",
+                format!(
+                    "websearch {}",
+                    serde_json::json!({"query": "changelog format"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-mem",
+                format!(
+                    "memory {}",
+                    serde_json::json!({"action": "recall", "query": "build"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-skill",
+                format!(
+                    "skill {}",
+                    serde_json::json!({"action": "load", "name": "release-notes"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-mcp",
+                format!(
+                    "mcp__github__search_code {}",
+                    serde_json::json!({"q": "version"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_text(
+                "msg/g-m-final",
+                "g-m-final",
+                "Everything checks out; here is the short summary.",
+            ));
+            expand_keys.push("tool-group/tool/g-m-cmd-0".into());
+        }
+        ToolGroupScene::LongCommand => {
+            items.push(tool_scene_tool(
+                "g-l1",
+                format!(
+                    "bash {}",
+                    serde_json::json!({"command": "git -C ../chat-titles log --oneline --decorate --stat --all --since=2026-01-01 --pretty=format:'%h %ad %s' --date=short | head -n 40 | tee /tmp/chat-titles-log.txt"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-l2",
+                format!("read {}", serde_json::json!({"path": "docs/design.md"})),
+                Some(true),
+                "",
+            ));
+            expand_keys.push("tool-group/tool/g-l1".into());
+        }
+        ToolGroupScene::Narrow => {
+            for i in 0..2 {
+                items.push(tool_scene_tool(
+                    &format!("g-n-cmd-{i}"),
+                    format!(
+                        "bash {}",
+                        serde_json::json!({"command": format!("cargo test -p wot-desktop --lib tool_group_case_{i}")})
+                    ),
+                    Some(true),
+                    "",
+                ));
+            }
+            items.push(tool_scene_tool(
+                "g-n-read",
+                format!(
+                    "read {}",
+                    serde_json::json!({"path": "apps/desktop/src/tool_group.rs"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-n-edit",
+                format!(
+                    "edit {}",
+                    serde_json::json!({"path": "apps/desktop/src/tool_group.rs"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_text(
+                "msg/g-n-mid",
+                "g-n-mid",
+                "The summary stays one line and the steps wrap their text inside the narrower column.",
+            ));
+            expand_keys.push("tool-group/tool/g-n-cmd-0".into());
+        }
+    }
+    ses.items = items;
+    ses.rebuild_item_index();
+    for key in expand_keys {
+        s.expanded.insert(key);
+    }
+}
+
 /// Window rested (Rune: 2 s with no frame, or hidden/covered): drop
 /// app caches of what isn't on screen. Rune has already released its own
 /// GPU/text/image caches. Poll rebuilds the derived transcript/popup
@@ -15170,6 +15185,30 @@ fn main() {
                 new_chat(s);
             }),
             ("tools", tools_detail_scene),
+            ("tool-group-collapsed", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Collapsed)
+            }),
+            ("tool-group-running", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Running)
+            }),
+            ("tool-group-expanded", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Expanded)
+            }),
+            ("tool-group-failed", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Failed)
+            }),
+            ("tool-group-single", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Single)
+            }),
+            ("tool-group-many", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Many)
+            }),
+            ("tool-group-long", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::LongCommand)
+            }),
+            ("tool-group-900", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Narrow)
+            }),
             ("turn-failed", turn_failed_scene),
             ("onboarding", |s: &mut State| onboarding::open(s)),
             ("onboarding-wot", |s: &mut State| onboarding::open_at(s, 1)),
@@ -17374,7 +17413,11 @@ mod tests {
         ensure_transcript_tool_cache(&mut s);
         let ses = s.session("demo-launch").unwrap();
         let cache = ses.tool_cache.as_ref().expect("cache built");
-        let mut got_ranges: Vec<(usize, usize)> = cache.ranges_by_start.values().copied().collect();
+        let mut got_ranges: Vec<(usize, usize)> = cache
+            .groups
+            .values()
+            .map(|g| (g.render_start, g.end))
+            .collect();
         got_ranges.sort();
         assert_eq!(got_ranges, want_ranges, "ranges match legacy derivation");
         assert!(cache.approval_calls.contains("tool/c3"));
@@ -18694,8 +18737,6 @@ mod tests {
         {
             let ses = st.session_mut("demo-launch").expect("demo session");
             ses.approvals.clear();
-            // A running tool only animates in a running session (the
-            // executing-tool rule), so the fixture really runs.
             ses.status = "running".into();
             ses.streaming_turn = None;
             ses.items = vec![
@@ -18751,28 +18792,29 @@ mod tests {
             r.find("tool-group/tool/c1").is_some(),
             "consecutive tools render as one group"
         );
-        // Multi-step groups collapse to the summary line by default: the
-        // latest running step (c2, still running) drives the intent text,
-        // and no step rows render until the group is pressed open.
-        assert!(r.find("tool-group-summary/tool/c1").is_some());
-        let intent = r
+        let summary = "tool-group-summary/tool/c1";
+        assert!(r.find(summary).is_some(), "collapsed summary");
+        let label = r
             .elements()
             .into_iter()
-            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-intent/tool/c1"))
-            .expect("summary intent text");
-        assert_eq!(intent.text.as_deref(), Some("Reading main.rs"));
-        assert!(intent.loop_phase.is_some(), "running intent shimmers");
+            .find(|e| !e.exiting && e.key.as_deref() == Some(summary))
+            .and_then(|e| e.label)
+            .unwrap_or_default();
+        assert_eq!(label, "Ran 1 command and read 1 file");
+        let sheen = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-sheen/tool/c1"))
+            .expect("running summary sweep sheen");
+        assert!(sheen.loop_phase.is_some(), "sheen sweeps while running");
         assert!(r.find("tool-step/c1").is_none(), "steps hidden collapsed");
         assert!(r.find("tool-step/c2").is_none());
-        assert!(r.find("tool-glyph/c1").is_none());
         assert!(r.find("tool-detail/c1").is_none(), "collapsed by default");
         assert!(
             r.find("guardian/c1").is_none(),
             "guardian line lives in the expanded detail"
         );
-        let (x, y) = r
-            .find("tool-group-summary/tool/c1")
-            .expect("summary header pressable");
+        let (x, y) = r.find(summary).expect("summary header pressable");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
@@ -18781,6 +18823,22 @@ mod tests {
         assert!(r.find("tool-step/c2").is_some());
         assert!(r.find("tool-glyph/c1").is_some());
         assert!(r.find("tool-glyph/c2").is_some());
+        assert_eq!(
+            r.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-step-name/c1"))
+                .and_then(|e| e.text)
+                .as_deref(),
+            Some("Shell")
+        );
+        assert_eq!(
+            r.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-step-arg/c1"))
+                .and_then(|e| e.text)
+                .as_deref(),
+            Some("ls -la")
+        );
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
@@ -18798,8 +18856,7 @@ mod tests {
             r.find("tool-out/c1").is_some(),
             "bash output renders in the detail's output panel"
         );
-        // Pressing again collapses via the same factored toggle, without
-        // touching the group's own expanded state.
+        // Pressing again collapses the detail without touching the group.
         let (x, y) = r.find("tool-step/c1").expect("step header pressable");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
@@ -18817,8 +18874,6 @@ mod tests {
             {
                 let ses = st.session_mut("demo-launch").expect("demo session");
                 ses.approvals.clear();
-                // A running tool only animates in a running session (the
-                // executing-tool rule), so the fixture really runs.
                 ses.status = "running".into();
                 ses.streaming_turn = None;
                 ses.items = items;
@@ -18858,9 +18913,8 @@ mod tests {
                 .into_iter()
                 .find(|e| !e.exiting && e.key.as_deref() == Some(key))
         };
-        // Three steps, the last still running a weather curl: the summary
-        // shows that step's intent (no raw command), shimmers, counts the
-        // tools, and hides every step row until pressed.
+        // Three steps, the last still running: natural summary, sweeping
+        // sheen while running, steps hidden until pressed.
         let mut r = group_runtime(vec![
             user(),
             tool(
@@ -18886,23 +18940,18 @@ mod tests {
             ),
         ]);
         let summary = "tool-group-summary/tool/c1";
-        let intent_key = "tool-group-intent/tool/c1";
         assert!(r.find(summary).is_some(), "collapsed summary line");
-        let intent = by_key(&r, intent_key).expect("intent text element");
-        assert_eq!(intent.text.as_deref(), Some("Checking the weather"));
-        assert!(
-            intent.loop_phase.is_some(),
-            "shimmer loop phases on the intent key while running"
-        );
         assert_eq!(
-            by_key(&r, "tool-group-count/tool/c1")
-                .and_then(|e| e.text)
-                .as_deref(),
-            Some("· 3 tools")
+            by_key(&r, summary).and_then(|e| e.label).as_deref(),
+            Some("Ran 2 commands and used memory")
         );
         assert!(
-            by_key(&r, "tool-group-glyph/tool/c1-spin").is_some(),
-            "running summary glyph is the static asterisk"
+            by_key(&r, "tool-group-sheen/tool/c1").is_some_and(|e| e.loop_phase.is_some()),
+            "running summary sheen sweeps"
+        );
+        assert!(
+            by_key(&r, "tool-group-glyph/tool/c1").is_some(),
+            "collapsed summary uses the wrench glyph"
         );
         for call in ["c1", "c2", "c3"] {
             assert!(
@@ -18931,7 +18980,7 @@ mod tests {
             by_key(&r, "tool-chip/c3").is_some(),
             "pressing a step expands its detail chip"
         );
-        // All-done variant: check glyph, last step's intent, no shimmer.
+        // All-done variant: no sheen, natural summary, same step style.
         let r = group_runtime(vec![
             user(),
             tool("c1", "bash {\"command\":\"ls -la\"}", Some(true)),
@@ -18941,14 +18990,14 @@ mod tests {
                 Some(true),
             ),
         ]);
-        let intent = by_key(&r, intent_key).expect("intent text element");
-        assert_eq!(intent.text.as_deref(), Some("Reading main.rs"));
-        assert!(intent.loop_phase.is_none(), "no shimmer once done");
-        assert!(
-            by_key(&r, "tool-group-glyph/tool/c1-short").is_some(),
-            "all-done summary glyph is the check"
+        assert_eq!(
+            by_key(&r, summary).and_then(|e| e.label).as_deref(),
+            Some("Ran 1 command and read 1 file")
         );
-        assert!(by_key(&r, "tool-group-glyph/tool/c1-spin").is_none());
+        assert!(
+            by_key(&r, "tool-group-sheen/tool/c1").is_none(),
+            "no sweep once finished"
+        );
         // Single-step group: the step row renders directly, no summary.
         let r = group_runtime(vec![
             user(),
@@ -18957,6 +19006,12 @@ mod tests {
         assert!(r.find("tool-group/tool/c1").is_some());
         assert!(r.find(summary).is_none(), "one tool gets no double level");
         assert!(r.find("tool-step/c1").is_some());
+        assert_eq!(
+            by_key(&r, "tool-step-name/c1")
+                .and_then(|e| e.text)
+                .as_deref(),
+            Some("Shell")
+        );
     }
 
     #[test]
@@ -27642,38 +27697,41 @@ mod tests {
             r.frame(0.0);
             r
         };
-        let intent = |r: &Runtime<State>| {
+        let sheen = |r: &Runtime<State>| {
             r.elements()
                 .into_iter()
-                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-intent/tool/c1"))
-                .expect("intent")
+                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-sheen/tool/c1"))
         };
-        let spin = |r: &Runtime<State>| {
+        let label = |r: &Runtime<State>| {
             r.elements()
-                .iter()
-                .any(|e| e.key.as_deref() == Some("tool-group-glyph/tool/c1-spin"))
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-summary/tool/c1"))
+                .and_then(|e| e.label)
         };
         // Running: c2 executes (c3 is queued behind it).
         let r = mk("running");
-        let i = intent(&r);
-        assert_eq!(i.text.as_deref(), Some("Reading a.rs"));
-        assert!(i.loop_phase.is_some(), "executing group shimmers");
-        assert!(spin(&r), "running asterisk");
+        assert_eq!(
+            label(&r).as_deref(),
+            Some("Ran 1 command, read 1 file, and edited 1 file")
+        );
+        assert!(
+            sheen(&r).is_some_and(|e| e.loop_phase.is_some()),
+            "executing group sweeps"
+        );
         // Idle after a stop: same rows, nothing animates.
         let mut r = mk("idle");
-        let i = intent(&r);
-        assert!(i.loop_phase.is_none(), "stale row must not shimmer");
-        assert!(!spin(&r), "stale row shows the completed-style glyph");
+        assert!(sheen(&r).is_none(), "stale row must not sweep");
         r.update(|st, _| {
             st.expanded.insert("tool-group/tool/c1".into());
             st.expanded.insert("tool/c2".into());
         });
         r.frame(0.5);
+        assert!(r.find("tool-step/tool/c1").is_some());
+        assert!(r.find("tool-step/tool/c2").is_some());
+        assert!(r.find("tool-step/tool/c3").is_some());
         assert!(
-            !r.elements()
-                .iter()
-                .any(|e| e.key.as_deref() == Some("tool-glyph/c2-spin")),
-            "stale step row is static"
+            r.find("tool-glyph/tool/c2").is_some(),
+            "step kind icon renders"
         );
         assert!(
             r.elements()
@@ -27937,5 +27995,1356 @@ mod tests {
         assert_eq!(op["type"], "send_queued_now", "send-now icon op type");
         assert_eq!(op["session"], "demo-launch", "send-now icon op session");
         assert_eq!(op["id"], "q1", "send-now icon op carries its row id");
+    }
+    // ---- Grouped tool activity: summary, grouping, count animation ----
+
+    fn tg_user() -> Item {
+        Item::User {
+            key: "msg/u-g".into(),
+            turn: "u-g".into(),
+            text: "go".into(),
+            reactions: Vec::new(),
+        }
+    }
+
+    fn tg_tool(call: &str, label: String, ok: Option<bool>) -> Item {
+        let (phrase, intent) = tool_phrases(&label);
+        Item::Tool {
+            diff: String::new(),
+            key: format!("tool/{call}"),
+            call: call.into(),
+            label,
+            phrase,
+            intent,
+            ok,
+            output: String::new(),
+            guardian: None,
+        }
+    }
+
+    fn tg_bash(call: &str, ok: Option<bool>) -> Item {
+        tg_tool(
+            call,
+            format!("bash {}", serde_json::json!({"command": "ls"})),
+            ok,
+        )
+    }
+
+    fn tg_asst(key: &str, text: &str) -> Item {
+        Item::Assistant {
+            scan: scan_of(text),
+            key: key.into(),
+            turn: key.into(),
+            text: text.into(),
+            worked_s: None,
+        }
+    }
+
+    fn tg_runtime(items: Vec<Item>, status: &str) -> Runtime<State> {
+        let mut st = demo_state();
+        {
+            let ses = st.session_mut("demo-launch").expect("demo session");
+            ses.approvals.clear();
+            ses.secrets.clear();
+            ses.queue.clear();
+            ses.status = status.into();
+            ses.streaming_turn = None;
+            ses.visible_from = 0;
+            ses.live_count_group = None;
+            ses.live_count_seq = 0;
+            ses.items = items;
+            ses.rebuild_item_index();
+        }
+        let mut r = Runtime::new(
+            st,
+            view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(poll);
+        r.frame(0.0);
+        r
+    }
+
+    fn tg_push_delta(r: &Runtime<State>, seq: u64, event: serde_json::Value) {
+        r.state.inbox.lock().unwrap().push_back(serde_json::json!({
+            "type": "delta", "seq": seq, "session": "demo-launch", "event": event
+        }));
+    }
+
+    fn tg_summary_label(r: &Runtime<State>, key: &str) -> Option<String> {
+        r.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .and_then(|e| e.label)
+    }
+
+    #[test]
+    fn tool_group_summary_wording_and_plurals() {
+        use tool_group::{format_count, summarize_labels};
+        let summary = |labels: &[String]| {
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            summarize_labels(&refs, 0).text
+        };
+        let cmd = || format!("bash {}", serde_json::json!({"command": "ls"}));
+        let read = |p: &str| format!("read {}", serde_json::json!({"path": p}));
+        let edit = |p: &str| format!("edit {}", serde_json::json!({"path": p}));
+        let write = |p: &str| format!("write {}", serde_json::json!({"path": p}));
+        let grep = || format!("grep {}", serde_json::json!({"pattern": "todo"}));
+        let web = || format!("websearch {}", serde_json::json!({"query": "q"}));
+        let http = |u: &str| format!("http {}", serde_json::json!({"url": u}));
+        let memory = || format!("memory {}", serde_json::json!({"action": "recall"}));
+        let skill = || {
+            format!(
+                "skill {}",
+                serde_json::json!({"action": "load", "name": "s"})
+            )
+        };
+        let delegate = || format!("delegate {}", serde_json::json!({"name": "a"}));
+        let mcp = || format!("mcp__github__search_code {}", serde_json::json!({"q": "x"}));
+        let job = || format!("job {}", serde_json::json!({"action": "list"}));
+
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1000), "1,000");
+        assert_eq!(format_count(1_234_567), "1,234,567");
+        assert_eq!(summary(&[cmd()]), "Ran 1 command");
+        assert_eq!(summary(&[cmd(), cmd()]), "Ran 2 commands");
+        assert_eq!(summary(&[read("a"), read("b")]), "Read 2 files");
+        assert_eq!(summary(&[read("a"), read("a")]), "Read 1 file");
+        assert_eq!(summary(&[edit("a"), edit("b")]), "Edited 2 files");
+        assert_eq!(summary(&[edit("a"), edit("a")]), "Edited 1 file");
+        assert_eq!(summary(&[write("a"), write("b")]), "Created 2 files");
+        assert_eq!(summary(&[grep(), grep()]), "Searched 2 times");
+        assert_eq!(summary(&[grep()]), "Searched 1 time");
+        assert_eq!(summary(&[web(), web()]), "Searched the web");
+        assert_eq!(
+            summary(&[http("https://a.test"), http("https://b.test")]),
+            "Fetched 2 pages"
+        );
+        assert_eq!(summary(&[http("https://a.test")]), "Fetched 1 page");
+        assert_eq!(summary(&[memory(), memory()]), "Used memory");
+        assert_eq!(summary(&[skill(), skill()]), "Loaded 2 skills");
+        assert_eq!(summary(&[skill()]), "Loaded 1 skill");
+        assert_eq!(summary(&[delegate(), delegate()]), "Started 2 sub-agents");
+        assert_eq!(summary(&[delegate()]), "Started 1 sub-agent");
+        assert_eq!(summary(&[mcp(), mcp()]), "Used 2 MCP tools");
+        assert_eq!(summary(&[mcp()]), "Used 1 MCP tool");
+        assert_eq!(summary(&[job(), job()]), "Used 2 other tools");
+        // A read with no known path cannot dedupe: each call counts.
+        assert_eq!(
+            summary(&["read {}".to_string(), "read {}".to_string()]),
+            "Read 2 files"
+        );
+        // Natural join: two parts with "and", three with the Oxford comma,
+        // and only the first word of the sentence is capitalised.
+        assert_eq!(
+            summary(&[cmd(), read("a")]),
+            "Ran 1 command and read 1 file"
+        );
+        assert_eq!(
+            summary(&[cmd(), read("a"), grep()]),
+            "Ran 1 command, read 1 file, and searched 1 time"
+        );
+        assert_eq!(
+            summary(&[cmd(), web(), memory()]),
+            "Ran 1 command, searched the web, and used memory"
+        );
+        assert_eq!(
+            summary(&[cmd(), read("a"), grep(), http("https://a.test")]),
+            "Ran 1 command, read 1 file, searched 1 time, and fetched 1 page"
+        );
+        // Parts are ordered by first appearance.
+        assert_eq!(
+            summary(&[web(), cmd(), read("a")]),
+            "Searched the web, ran 1 command, and read 1 file"
+        );
+        // Cap: keep the first four categories, fold the rest into other tools.
+        let many: Vec<String> = vec![
+            cmd(),
+            read("a"),
+            edit("a"),
+            write("a"),
+            grep(),
+            web(),
+            http("https://a.test"),
+            memory(),
+            skill(),
+            delegate(),
+            mcp(),
+            job(),
+        ];
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let capped = summarize_labels(&refs, 0);
+        assert_eq!(capped.parts.len(), tool_group::SUMMARY_PART_MAX);
+        let kinds: Vec<_> = capped.parts.iter().map(|p| p.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                tool_group::SummaryKind::Commands,
+                tool_group::SummaryKind::ReadFiles,
+                tool_group::SummaryKind::EditedFiles,
+                tool_group::SummaryKind::CreatedFiles,
+                tool_group::SummaryKind::Other,
+            ]
+        );
+        assert_eq!(
+            capped.text,
+            "Ran 1 command, read 1 file, edited 1 file, created 1 file, and used 8 other tools"
+        );
+        let total: u64 = capped.parts.iter().map(|p| p.count).sum();
+        assert_eq!(total, many.len() as u64, "no tool is lost in the cap");
+        // Failure count rides alongside, not in the sentence.
+        let failed_labels = [cmd(), cmd()];
+        let failed_refs: Vec<&str> = failed_labels.iter().map(String::as_str).collect();
+        let failed = summarize_labels(&failed_refs, 1);
+        assert_eq!(failed.failed, 1);
+        assert_eq!(failed.text, "Ran 2 commands");
+    }
+
+    #[test]
+    fn tool_group_step_names_arguments_and_icons() {
+        use tool_group::{ToolKind, tool_meta};
+        let js = |v: serde_json::Value| v.to_string();
+        let meta = |tool: &str, args: serde_json::Value| {
+            let label = if args.is_null() {
+                tool.to_string()
+            } else {
+                format!("{tool} {args}")
+            };
+            tool_meta(&label)
+        };
+        let m = meta(
+            "bash",
+            serde_json::json!({"command": "  cargo   test\nsecond"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Command, "Shell", "cargo test")
+        );
+        let m = meta("read", serde_json::json!({"path": "/repo/src/a.rs"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Read, "Read", "/repo/src/a.rs")
+        );
+        assert_eq!(m.file.as_deref(), Some("/repo/src/a.rs"));
+        let m = meta("write", serde_json::json!({"path": "b.md"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Create, "Write", "b.md")
+        );
+        let m = meta("edit", serde_json::json!({"path": "b.md"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.file.as_deref()),
+            (ToolKind::Edit, "Edit", Some("b.md"))
+        );
+        let m = meta("grep", serde_json::json!({"pattern": "todo"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Search, "Search", "todo")
+        );
+        let m = meta("glob", serde_json::json!({"pattern": "**/*.rs"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Search, "Search", "**/*.rs")
+        );
+        let m = meta("websearch", serde_json::json!({"query": "launch plans"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::WebSearch, "Web search", "launch plans")
+        );
+        let m = meta("http", serde_json::json!({"url": "https://example.com/a"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Fetch, "Fetch", "https://example.com/a")
+        );
+        let m = meta(
+            "memory",
+            serde_json::json!({"action": "recall", "query": "launch"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Memory, "Memory", "launch")
+        );
+        let m = meta(
+            "skill",
+            serde_json::json!({"action": "load", "name": "weekly"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Skill, "Skill", "weekly")
+        );
+        let m = meta("delegate", serde_json::json!({"name": "audit"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::SubAgent, "Delegate", "audit")
+        );
+        let m = meta(
+            "job",
+            serde_json::json!({"action": "create", "name": "nightly"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Job, "Job", "nightly")
+        );
+        let m = meta(
+            "secret",
+            serde_json::json!({"action": "request", "name": "API_KEY"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Secret, "Secret", "API_KEY")
+        );
+        let m = meta("task", serde_json::json!({"action": "list"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Background task", "list")
+        );
+        let m = meta(
+            "todo",
+            serde_json::json!({"todos": [{"text": "write tests"}]}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Todo", "write tests")
+        );
+        let m = meta("react", serde_json::json!({"emoji": "👍"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Reaction", "👍")
+        );
+        let m = meta("wots", serde_json::json!({"action": "list"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Wots", "list")
+        );
+        let m = meta("remote", serde_json::json!({"action": "status"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Remote", "status")
+        );
+        let m = meta(
+            "sessions",
+            serde_json::json!({"action": "search", "query": "launch"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Sessions", "launch")
+        );
+        // MCP names humanise server + tool words.
+        let m = meta(
+            "mcp__github__search_code",
+            serde_json::json!({"q": "launch"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Mcp, "Github search code", "launch")
+        );
+        let m = meta(
+            "mcp__linear__create_issue",
+            serde_json::json!({"title": "Bug"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Mcp, "Linear create issue", "Bug")
+        );
+        // Unknown tool falls back to humanised name + bare argument.
+        let m = meta("frobnicate", serde_json::json!("now"));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Frobnicate", "now")
+        );
+        let m = meta("custom_search", serde_json::json!(null));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Custom search", "")
+        );
+        let _ = js(serde_json::json!({}));
+        // One distinct drawn icon per kind.
+        let kinds = [
+            ToolKind::Command,
+            ToolKind::Read,
+            ToolKind::Edit,
+            ToolKind::Create,
+            ToolKind::Search,
+            ToolKind::WebSearch,
+            ToolKind::Fetch,
+            ToolKind::Memory,
+            ToolKind::Skill,
+            ToolKind::SubAgent,
+            ToolKind::Job,
+            ToolKind::Secret,
+            ToolKind::Mcp,
+            ToolKind::Other,
+        ];
+        for i in 0..kinds.len() {
+            for j in i + 1..kinds.len() {
+                assert_ne!(
+                    kinds[i].icon(),
+                    kinds[j].icon(),
+                    "icon for {:?} must differ from {:?}",
+                    kinds[i],
+                    kinds[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_group_ranges_include_between_text_and_leave_answer_out() {
+        let items = vec![
+            tg_user(),                                 // 0
+            tg_bash("c1", Some(true)),                 // 1
+            tg_asst("msg/mid", "between calls"),       // 2
+            tg_bash("c2", Some(true)),                 // 3
+            tg_asst("msg/answer", "the final answer"), // 4
+            Item::Relay {
+                key: "msg/r1".into(),
+                sender: "data-bot".into(),
+                text: "hi".into(),
+                ts_ms: 0,
+            }, // 5
+            tg_bash("c3", Some(true)),                 // 6
+            Item::Notice {
+                key: "notice/n1".into(),
+                kind: "compacted".into(),
+                title: "Context compacted".into(),
+                detail: String::new(),
+            }, // 7
+            tg_bash("c4", Some(true)),                 // 8
+            tg_bash("c5", Some(true)),                 // 9 (pending approval)
+            tg_bash("c6", Some(true)),                 // 10
+            Item::Date("Today".into()),                // 11
+            tg_bash("c7", Some(true)),                 // 12
+        ];
+        let approvals: HashSet<String> = ["c5".to_string()].into_iter().collect();
+        assert_eq!(
+            tool_activity_ranges(&items, &approvals),
+            vec![(1, 4), (6, 7), (8, 9), (10, 11), (12, 13)]
+        );
+        // Answer after the last tool is outside the group.
+        assert!(matches!(items[4], Item::Assistant { .. }));
+        // While a turn streams, trailing text stays outside until another
+        // tool call follows it.
+        let mut streaming = vec![
+            tg_user(),
+            tg_bash("c1", Some(true)),
+            tg_asst("msg/mid", "working"),
+        ];
+        assert_eq!(tool_activity_ranges(&streaming, &approvals), vec![(1, 2)]);
+        streaming.push(tg_bash("c2", Some(true)));
+        assert_eq!(tool_activity_ranges(&streaming, &approvals), vec![(1, 4)]);
+        streaming.push(tg_asst("msg/answer", "answer"));
+        assert_eq!(tool_activity_ranges(&streaming, &approvals), vec![(1, 4)]);
+        // Hard breaks (user, relay, notice, date, approval-pending tool)
+        // each break the group and stay outside it.
+        for break_item in [
+            Item::User {
+                key: "msg/u2".into(),
+                turn: "u2".into(),
+                text: "next".into(),
+                reactions: Vec::new(),
+            },
+            Item::Relay {
+                key: "msg/r2".into(),
+                sender: "data-bot".into(),
+                text: "note".into(),
+                ts_ms: 0,
+            },
+            Item::Notice {
+                key: "notice/err".into(),
+                kind: "error".into(),
+                title: "Turn failed".into(),
+                detail: "boom".into(),
+            },
+            Item::Date("Later".into()),
+        ] {
+            let got = vec![
+                tg_user(),
+                tg_bash("a", Some(true)),
+                break_item,
+                tg_bash("b", Some(true)),
+            ];
+            assert_eq!(
+                tool_activity_ranges(&got, &approvals),
+                vec![(1, 2), (3, 4)],
+                "break stays outside the groups"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_group_window_crossing_keeps_group_key_and_open_state() {
+        use tool_group::tool_meta;
+        let items = vec![
+            tg_user(),
+            tg_bash("a", Some(true)),
+            tg_asst("msg/mid", "between"),
+            tg_bash("b", Some(true)),
+            tg_bash("c", Some(true)),
+            tg_bash("d", Some(true)),
+        ];
+        let mut ses = Session::default();
+        ses.id = "s".into();
+        ses.items = items;
+        let none: HashSet<String> = HashSet::new();
+        let mut meta = HashMap::new();
+        for it in &ses.items {
+            if let Item::Tool { call, label, .. } = it {
+                meta.insert(call.clone(), tool_meta(label));
+            }
+        }
+        ses.visible_from = 2;
+        let groups = tool_group::window_groups(&ses, &none, &meta);
+        let info = groups.get(&2).expect("window starts inside group");
+        assert_eq!(info.full_start, 1);
+        assert_eq!(info.render_start, 2);
+        assert_eq!(info.end, 6);
+        assert_eq!(info.first_key, "tool/a");
+        assert_eq!(info.summary.text, "Ran 3 commands");
+        ses.visible_from = 4;
+        let groups = tool_group::window_groups(&ses, &none, &meta);
+        let info = groups.get(&4).expect("later start on a tool");
+        assert_eq!(info.first_key, "tool/a");
+        assert_eq!(info.render_start, 4);
+        assert_eq!(info.summary.text, "Ran 2 commands");
+
+        // Runtime: expanding then loading earlier keeps the same group key
+        // and its open state, revealing the earlier text and steps.
+        let mut r = tg_runtime(
+            vec![
+                tg_user(),
+                tg_bash("a", Some(true)),
+                tg_asst("msg/mid", "between"),
+                tg_bash("b", Some(true)),
+                tg_bash("c", Some(true)),
+                tg_bash("d", Some(true)),
+            ],
+            "idle",
+        );
+        r.update(|s, _| {
+            s.session_mut("demo-launch").unwrap().visible_from = 4;
+        });
+        r.frame(1.0 / 60.0);
+        assert!(r.find("tool-group-row/tool/a").is_some());
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/a").as_deref(),
+            Some("Ran 2 commands")
+        );
+        let (x, y) = r.find("tool-group-summary/tool/a").expect("summary");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.expanded.contains("tool-group/tool/a"));
+        r.update(expand_earlier);
+        for _ in 0..6 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.session("demo-launch").unwrap().visible_from, 0);
+        assert!(
+            r.state.expanded.contains("tool-group/tool/a"),
+            "open group stays open across load earlier"
+        );
+        assert!(r.find("tool-group-row/tool/a").is_some());
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/a").as_deref(),
+            Some("Ran 4 commands")
+        );
+        for call in ["a", "b", "c", "d"] {
+            assert!(
+                r.find(&format!("tool-step/{call}")).is_some(),
+                "step {call} visible"
+            );
+        }
+        assert!(
+            r.find("tool-group-text/tool/a/2").is_some(),
+            "between text now rendered inside"
+        );
+        assert!(
+            !r.elements().iter().any(|e| {
+                e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("tool-group-line/") && (k.contains("/out-") || k.contains("/in-"))
+                })
+            }),
+            "loading earlier never animates the count"
+        );
+    }
+
+    #[test]
+    fn tool_group_streaming_key_stable_expanded_and_answer_outside() {
+        let mut r = tg_runtime(
+            vec![
+                tg_user(),
+                tg_bash("c1", Some(true)),
+                tg_asst("msg/mid", "checking that now"),
+                tg_bash("c2", Some(true)),
+                tg_asst("msg/answer", "first answer"),
+            ],
+            "running",
+        );
+        assert!(r.find("tool-group-row/tool/c1").is_some());
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 2 commands")
+        );
+        // The answer after the last tool is a normal row outside the group.
+        assert!(r.find("arow/msg/answer").is_some());
+        let (x, y) = r.find("tool-group-summary/tool/c1").expect("summary");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.expanded.contains("tool-group/tool/c1"));
+        // Stream text after the last tool: it stays outside until a new
+        // tool call follows it.
+        tg_push_delta(
+            &r,
+            5001,
+            serde_json::json!({"type": "assistant_text_delta", "turn": "live", "text": "streamed answer"}),
+        );
+        for _ in 0..180 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("tool-group-text/tool/c1/5").is_none(),
+            "streaming trailing text is not inside the group"
+        );
+        assert!(
+            r.elements()
+                .iter()
+                .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains("streamed"))),
+            "streaming text stays visible outside"
+        );
+        // Now the streamed text becomes an in-between step when a new tool
+        // follows: same group key, expansion remembered, steps added.
+        tg_push_delta(
+            &r,
+            5002,
+            serde_json::json!({"type": "tool_call_started", "turn": "live", "call": "c3", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.expanded.contains("tool-group/tool/c1"));
+        assert!(r.find("tool-step/c1").is_some());
+        assert!(r.find("tool-step/c2").is_some());
+        assert!(r.find("tool-step/c3").is_some());
+        assert!(
+            r.find("tool-group-text/tool/c1/5").is_some(),
+            "between text joins the group"
+        );
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 3 commands")
+        );
+    }
+
+    #[test]
+    fn tool_group_approvals_and_notices_never_hidden() {
+        let mut st = demo_state();
+        {
+            let ses = st.session_mut("demo-launch").expect("demo session");
+            ses.approvals.clear();
+            ses.secrets.clear();
+            ses.queue.clear();
+            ses.status = "awaiting_approval".into();
+            ses.streaming_turn = None;
+            ses.visible_from = 0;
+            ses.live_count_group = None;
+            ses.live_count_seq = 0;
+            ses.items = vec![
+                tg_user(),
+                tg_bash("c1", Some(true)),
+                tg_bash("c2", None),
+                Item::Notice {
+                    key: "notice/n1".into(),
+                    kind: "compacted".into(),
+                    title: "Context compacted".into(),
+                    detail: String::new(),
+                },
+                tg_bash("c3", Some(true)),
+            ];
+            ses.approvals = vec![Approval {
+                id: "ap1".into(),
+                call: "c2".into(),
+                tool: "bash".into(),
+                summary: "Run the command".into(),
+                session_approvable: true,
+                session_pattern: None,
+                primary: None,
+                secondary: None,
+            }];
+            ses.rebuild_item_index();
+        }
+        let mut r = Runtime::new(
+            st,
+            view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(poll);
+        r.frame(0.0);
+        assert!(r.find("approval/ap1").is_some(), "approval card visible");
+        assert!(r.find("nrow/notice/n1").is_some(), "notice visible");
+        // c1 and c3 are single-tool groups separated by the pending tool
+        // and the notice; neither has a summary row.
+        assert!(r.find("tool-step/c1").is_some());
+        assert!(r.find("tool-step/c3").is_some());
+        assert!(
+            r.find("tool-step/c2").is_none(),
+            "pending tool is not a step row"
+        );
+        assert!(r.find("tool-group-summary/tool/c1").is_none());
+        assert!(r.find("tool-group-summary/tool/c3").is_none());
+    }
+
+    #[test]
+    fn tool_group_memo_version_tracks_every_input() {
+        let mut s = demo_state();
+        {
+            let ses = s.session_mut("demo-launch").unwrap();
+            ses.approvals.clear();
+            ses.status = "idle".into();
+            ses.items = vec![
+                tg_user(),
+                tg_bash("c1", Some(true)),
+                tg_asst("msg/mid", "between"),
+                tg_tool(
+                    "c2",
+                    format!("read {}", serde_json::json!({"path": "/r/a.rs"})),
+                    Some(true),
+                ),
+            ];
+            ses.rebuild_item_index();
+        }
+        ensure_transcript_tool_cache(&mut s);
+        let info = s
+            .session("demo-launch")
+            .unwrap()
+            .tool_cache
+            .as_ref()
+            .unwrap()
+            .groups
+            .get(&1)
+            .cloned()
+            .expect("group at 1");
+        let version = |s: &State, info: &tool_group::GroupInfo| {
+            tool_group::tool_group_memo_version(
+                s,
+                s.session("demo-launch").unwrap(),
+                info,
+                "accent",
+                true,
+            )
+        };
+        let v0 = version(&s, &info);
+        assert_eq!(version(&s, &info), v0, "steady state is stable");
+        // Group expansion.
+        s.expanded.insert("tool-group/tool/c1".into());
+        let v1 = version(&s, &info);
+        assert_ne!(v1, v0);
+        // Step detail expansion and show-all.
+        s.expanded.insert("tool/c1".into());
+        let v2 = version(&s, &info);
+        assert_ne!(v2, v1);
+        s.expanded.insert("tool/c1-all".into());
+        let v3 = version(&s, &info);
+        assert_ne!(v3, v2);
+        // Tool item mutations (output length / ok / guardian / diff).
+        {
+            let ses = s.session_mut("demo-launch").unwrap();
+            if let Item::Tool { output, .. } = &mut ses.items[1] {
+                output.push_str("more");
+            }
+        }
+        let v4 = version(&s, &info);
+        assert_ne!(v4, v3);
+        {
+            let ses = s.session_mut("demo-launch").unwrap();
+            if let Item::Tool { ok, .. } = &mut ses.items[1] {
+                *ok = Some(false);
+            }
+            ses.bump_rev(1);
+        }
+        let v5 = version(&s, &info);
+        assert_ne!(v5, v4);
+        // Between-text change.
+        {
+            let ses = s.session_mut("demo-launch").unwrap();
+            if let Item::Assistant { text, .. } = &mut ses.items[2] {
+                text.push_str(" changed");
+            }
+            ses.bump_rev(2);
+        }
+        let v6 = version(&s, &info);
+        assert_ne!(v6, v5);
+        // Status, animate flag, accent, width, roster, items generation.
+        s.session_mut("demo-launch").unwrap().status = "running".into();
+        let v7 = version(&s, &info);
+        assert_ne!(v7, v6);
+        let v8 = tool_group::tool_group_memo_version(
+            &s,
+            s.session("demo-launch").unwrap(),
+            &info,
+            "accent",
+            false,
+        );
+        assert_ne!(v8, v7);
+        let v9 = tool_group::tool_group_memo_version(
+            &s,
+            s.session("demo-launch").unwrap(),
+            &info,
+            "other-accent",
+            false,
+        );
+        assert_ne!(v9, v8);
+        {
+            let ses = s.session_mut("demo-launch").unwrap();
+            ses.live_count_group = Some("tool/c1".into());
+            ses.live_count_seq = 1;
+        }
+        let v10 = version(&s, &info);
+        assert_ne!(v10, v9);
+        s.session_mut("demo-launch").unwrap().live_count_seq = 2;
+        let v10b = version(&s, &info);
+        assert_ne!(v10b, v10);
+        s.roster_gen = s.roster_gen.wrapping_add(1);
+        let v11 = version(&s, &info);
+        assert_ne!(v11, v10b);
+        s.session_mut("demo-launch").unwrap().items_gen += 1;
+        let v12 = version(&s, &info);
+        assert_ne!(v12, v11);
+        // Summary text/part changes are covered too.
+        let mut info2 = info.clone();
+        info2.summary.text.push('!');
+        assert_ne!(version(&s, &info2), v12);
+        let mut info3 = info.clone();
+        if let Some(p) = info3.summary.parts.first_mut() {
+            p.count += 1;
+        }
+        assert_ne!(version(&s, &info3), v12);
+        // Info range change.
+        let mut info4 = info.clone();
+        info4.end = info4.end.saturating_sub(1);
+        assert_ne!(version(&s, &info4), v12);
+    }
+
+    #[test]
+    fn tool_group_failure_count_and_mark() {
+        let mut r = tg_runtime(
+            vec![
+                tg_user(),
+                tg_tool(
+                    "f1",
+                    format!("bash {}", serde_json::json!({"command": "false"})),
+                    Some(false),
+                ),
+                tg_tool(
+                    "f2",
+                    format!("read {}", serde_json::json!({"path": "a.rs"})),
+                    Some(true),
+                ),
+                tg_tool(
+                    "f3",
+                    format!("memory {}", serde_json::json!({"action": "recall"})),
+                    Some(true),
+                ),
+            ],
+            "idle",
+        );
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/f1").as_deref(),
+            Some("Ran 1 command, read 1 file, and used memory · 1 failed")
+        );
+        let failed = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-failed/tool/f1"))
+            .and_then(|e| e.text);
+        assert_eq!(failed.as_deref(), Some("· 1 failed"));
+        assert!(
+            r.find("tool-fail/f1").is_none(),
+            "step rows hidden collapsed"
+        );
+        let (x, y) = r
+            .find("tool-group-summary/tool/f1")
+            .expect("summary pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.find("tool-fail/f1").is_some(),
+            "failed step has a red mark"
+        );
+        assert!(r.find("tool-fail/f2").is_none());
+        assert!(r.find("tool-fail/f3").is_none());
+        let mark = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-fail-icon/f1"))
+            .expect("failed mark icon");
+        assert_eq!(mark.text_color, Some(c(RED)));
+    }
+
+    /// Helper: a session with `n` completed commands and one user turn.
+    fn tg_commands_runtime(n: usize) -> Runtime<State> {
+        let mut items = vec![tg_user()];
+        for i in 1..=n {
+            items.push(tg_bash(&format!("c{i}"), Some(true)));
+        }
+        tg_runtime(items, "idle")
+    }
+
+    fn tg_digit(r: &Runtime<State>, key: &str) -> Option<rune::ElementInfo> {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+    }
+
+    #[test]
+    fn tool_group_count_animation_only_changed_digits_move() {
+        let mut r = tg_commands_runtime(66);
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 66 commands")
+        );
+        assert!(
+            !r.elements()
+                .iter()
+                .any(|e| e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("tool-group-line/tool/c1/p-commands/n/")
+                        && (k.contains("/out-") || k.contains("/in-"))
+                })),
+            "first render mounts static digits"
+        );
+        tg_push_delta(
+            &r,
+            6001,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c67", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 120.0);
+        // Accessible label is already the full final sentence.
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 67 commands")
+        );
+        let ones = "tool-group-line/tool/c1/p-commands/n/d0";
+        let tens = "tool-group-line/tool/c1/p-commands/n/d1";
+        assert!(
+            tg_digit(&r, &format!("{ones}/in-1-7")).is_some(),
+            "new ones digit rises from below"
+        );
+        let out = tg_digit(&r, &format!("{ones}/out-1-6"));
+        assert!(out.is_some(), "old ones digit slides up and out");
+        assert!(
+            tg_digit(&r, &format!("{tens}/v-6")).is_some(),
+            "unchanged tens digit stays put"
+        );
+        assert!(
+            !r.elements()
+                .iter()
+                .any(|e| e.key.as_deref().is_some_and(|k| {
+                    k.starts_with(&format!("{tens}/"))
+                        && (k.contains("/out-") || k.contains("/in-"))
+                })),
+            "unchanged digit gets no roll"
+        );
+        // Settle: outgoing digit ends above its line, everything at rest.
+        for _ in 0..120 {
+            r.frame(1.0 / 120.0);
+        }
+        let in_el = tg_digit(&r, &format!("{ones}/in-1-7")).expect("new digit settled");
+        let slot = tg_digit(&r, ones).expect("ones slot");
+        assert!(
+            (in_el.rect[1] - slot.rect[1]).abs() < 1.5,
+            "new digit landed on the line"
+        );
+        let out_el = tg_digit(&r, &format!("{ones}/out-1-6")).expect("old digit mounted");
+        assert!(
+            out_el.rect[1] < slot.rect[1] - 4.0,
+            "old digit left upward: {:?} vs slot {:?}",
+            out_el.rect,
+            slot.rect
+        );
+        assert!(!out_el.moving, "old digit finished its one-shot slide");
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 67 commands")
+        );
+    }
+
+    #[test]
+    fn tool_group_count_animation_nine_to_ten_glides_following_text() {
+        let mut r = tg_commands_runtime(9);
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 9 commands")
+        );
+        let unit_before = r
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("tool-group-line/tool/c1/p-commands/unit-"))
+            })
+            .expect("unit word");
+        let x0 = unit_before.rect[0];
+        tg_push_delta(
+            &r,
+            6101,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c10", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 120.0);
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 10 commands")
+        );
+        let ones = "tool-group-line/tool/c1/p-commands/n/d0";
+        let tens = "tool-group-line/tool/c1/p-commands/n/d1";
+        assert!(
+            tg_digit(&r, &format!("{tens}/in-1-1")).is_some(),
+            "new tens digit rises in from below"
+        );
+        assert!(
+            !r.elements().iter().any(|e| e
+                .key
+                .as_deref()
+                .is_some_and(|k| k.starts_with(&format!("{tens}/out-")))),
+            "a brand-new digit place has no outgoing digit"
+        );
+        assert!(
+            tg_digit(&r, &format!("{ones}/out-1-9")).is_some(),
+            "old ones digit exits up"
+        );
+        assert!(
+            tg_digit(&r, &format!("{ones}/in-1-0")).is_some(),
+            "new ones digit enters from below"
+        );
+        // Following text glides instead of jumping: sample the unit word x
+        // while the layout spring settles.
+        let mut xs = vec![x0];
+        for _ in 0..90 {
+            r.frame(1.0 / 120.0);
+            if let Some(el) = r.elements().into_iter().find(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("tool-group-line/tool/c1/p-commands/unit-"))
+            }) {
+                xs.push(el.rect[0]);
+            }
+        }
+        let final_x = *xs.last().unwrap();
+        assert!(
+            final_x > x0 + 2.0,
+            "text made room for the new digit: {x0} -> {final_x}"
+        );
+        let min_x = xs.iter().cloned().fold(f32::INFINITY, f32::min);
+        let max_x = xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_x - min_x > 0.5, "x moved: {xs:?}");
+        assert!(
+            xs.iter()
+                .skip(1)
+                .any(|&x| x > min_x + 0.05 && x < final_x - 0.05),
+            "following text passes through intermediate positions: {xs:?}"
+        );
+        assert!(
+            xs.windows(2).all(|w| w[1] >= w[0] - 0.6),
+            "following text glides monotonically: {xs:?}"
+        );
+        // Settled: only the final digits remain.
+        for _ in 0..60 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(tg_digit(&r, &format!("{tens}/in-1-1")).is_some_and(|e| !e.moving));
+        assert!(tg_digit(&r, &format!("{ones}/in-1-0")).is_some_and(|e| !e.moving));
+    }
+
+    #[test]
+    fn tool_group_count_animation_fast_updates_end_at_newest_and_new_part_fades() {
+        // Fast consecutive updates: newest number is shown immediately and
+        // the reel ends on the final value, never a queued older one.
+        let mut r = tg_commands_runtime(2);
+        for (i, call) in ["c3", "c4", "c5"].iter().enumerate() {
+            tg_push_delta(
+                &r,
+                6200 + i as u64,
+                serde_json::json!({"type": "tool_call_started", "turn": "t", "call": call, "tool": "bash", "args": {"command": "ls"}}),
+            );
+            r.frame(1.0 / 120.0);
+            assert_eq!(
+                tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+                Some(&format!("Ran {} commands", i + 3)[..])
+            );
+        }
+        let newest = tg_digit(&r, "tool-group-line/tool/c1/p-commands/n/d0/in-3-5");
+        assert!(
+            newest.is_some(),
+            "newest digit mounted immediately on the last update"
+        );
+        for _ in 0..120 {
+            r.frame(1.0 / 120.0);
+        }
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 5 commands")
+        );
+        assert!(
+            !r.elements().iter().any(|e| {
+                e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("tool-group-line/tool/c1/p-commands/n/d0/out-")
+                        && k != "tool-group-line/tool/c1/p-commands/n/d0/out-3-4"
+                })
+            }),
+            "no backlog of older outgoing digits"
+        );
+        assert!(
+            tg_digit(&r, "tool-group-line/tool/c1/p-commands/n/d0/out-3-4")
+                .is_some_and(|e| !e.moving),
+            "outgoing digit settled"
+        );
+        // New part fades in and plural word crossfades live.
+        let mut r = tg_runtime(
+            vec![
+                tg_user(),
+                tg_bash("c1", Some(true)),
+                tg_tool(
+                    "c2",
+                    format!("read {}", serde_json::json!({"path": "a.rs"})),
+                    Some(true),
+                ),
+            ],
+            "idle",
+        );
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 1 command and read 1 file")
+        );
+        // 1 command -> 2 commands: plural word swaps, following part moves.
+        let read_before = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-line/tool/c1/p-read"))
+            .expect("read part")
+            .rect[0];
+        tg_push_delta(
+            &r,
+            6301,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c3", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 120.0);
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 2 commands and read 1 file")
+        );
+        let plural_word = r.elements().into_iter().find(|e| {
+            !e.exiting
+                && e.text.as_deref() == Some(" commands")
+                && e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("tool-group-line/tool/c1/p-commands/unit-"))
+        });
+        assert!(plural_word.is_some(), "plural word replaces singular");
+        let mut read_xs = vec![read_before];
+        for _ in 0..60 {
+            r.frame(1.0 / 120.0);
+            if let Some(e) = r
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-line/tool/c1/p-read"))
+            {
+                read_xs.push(e.rect[0]);
+            }
+        }
+        assert!(
+            read_xs.last().copied().unwrap() > read_before + 1.0,
+            "following part moved over: {read_xs:?}"
+        );
+        assert!(
+            read_xs
+                .windows(2)
+                .any(|w| w[1] > w[0] + 0.01 || w[1] < w[0] - 0.01),
+            "following part glided rather than jumped: {read_xs:?}"
+        );
+        // New category part mounts with a fade-in.
+        tg_push_delta(
+            &r,
+            6302,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c4", "tool": "write", "args": {"path": "NOTES.md"}}),
+        );
+        r.frame(1.0 / 120.0);
+        let created = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("tool-group-line/tool/c1/p-created"))
+            .expect("new part mounted");
+        assert!(
+            created.opacity < 0.99,
+            "new part fades in from partial opacity: {}",
+            created.opacity
+        );
+        for _ in 0..60 {
+            r.frame(1.0 / 120.0);
+        }
+        let created = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-line/tool/c1/p-created"))
+            .expect("new part settled");
+        assert!(created.opacity > 0.99, "new part fades in to full opacity");
+    }
+
+    #[test]
+    fn tool_group_count_animation_expanded_works_with_sweep() {
+        let mut r = tg_commands_runtime(2);
+        let summary = "tool-group-summary/tool/c1";
+        let (x, y) = r.find(summary).expect("summary pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.expanded.contains("tool-group/tool/c1"));
+        assert!(
+            !r.elements()
+                .iter()
+                .any(|e| e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("tool-group-line/") && (k.contains("/out-") || k.contains("/in-"))
+                })),
+            "expanding a group does not animate the count"
+        );
+        tg_push_delta(
+            &r,
+            6501,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c3", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 120.0);
+        assert!(r.state.expanded.contains("tool-group/tool/c1"));
+        assert!(r.find("tool-step/c3").is_some(), "step list stays open");
+        assert_eq!(
+            tg_summary_label(&r, summary).as_deref(),
+            Some("Ran 3 commands")
+        );
+        let sheen = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-sheen/tool/c1"))
+            .expect("expanded running summary keeps the sweep sheen");
+        assert!(sheen.loop_phase.is_some());
+        assert!(
+            tg_digit(&r, "tool-group-line/tool/c1/p-commands/n/d0/in-1-3").is_some(),
+            "expanded summary rolls the new digit"
+        );
+        assert!(
+            tg_digit(&r, "tool-group-line/tool/c1/p-commands/n/d0/out-1-2").is_some(),
+            "expanded summary rolls the old digit"
+        );
+    }
+
+    #[test]
+    fn tool_group_count_animation_respects_reduce_motion_and_finishes() {
+        let mut items = vec![tg_user()];
+        for i in 1..=9 {
+            items.push(tg_bash(&format!("c{i}"), Some(true)));
+        }
+        let mut st = demo_state();
+        {
+            let ses = st.session_mut("demo-launch").unwrap();
+            ses.approvals.clear();
+            ses.status = "idle".into();
+            ses.items = items;
+            ses.rebuild_item_index();
+        }
+        let mut r = Runtime::new(
+            st,
+            view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(poll);
+        r.set_system_reduced_motion(true);
+        r.frame(0.0);
+        tg_push_delta(
+            &r,
+            6401,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c10", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 120.0);
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 10 commands")
+        );
+        let ones = "tool-group-line/tool/c1/p-commands/n/d0";
+        assert!(tg_digit(&r, &format!("{ones}/v-0")).is_some());
+        assert!(
+            !r.elements().iter().any(|e| {
+                e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("tool-group-line/tool/c1/p-commands/n/")
+                        && (k.contains("/out-") || k.contains("/in-"))
+                })
+            }),
+            "Reduce Motion swaps digits without a roll"
+        );
+        assert!(
+            r.find("tool-group-sheen/tool/c1").is_none(),
+            "Reduce Motion pauses the sweep"
+        );
+        // Unfocused / reduced motion also keeps the sweep off; a finished
+        // count animation settles without an ongoing loop.
+        let mut r = tg_runtime(
+            vec![
+                tg_user(),
+                tg_bash("c1", Some(true)),
+                tg_bash("c2", Some(true)),
+            ],
+            "idle",
+        );
+        tg_push_delta(
+            &r,
+            6402,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c3", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        tg_push_delta(
+            &r,
+            6403,
+            serde_json::json!({"type": "turn_completed", "turn": "t"}),
+        );
+        r.frame(1.0 / 120.0);
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 3 commands")
+        );
+        // No sweep while idle, and the digits animate to the new value.
+        let ones = "tool-group-line/tool/c1/p-commands/n/d0";
+        assert!(
+            tg_digit(&r, "tool-group-line/tool/c1/p-commands/n/d0/out-1-2").is_some()
+                && tg_digit(&r, "tool-group-line/tool/c1/p-commands/n/d0/in-1-3").is_some(),
+            "live increase rolled while idle"
+        );
+        for _ in 0..120 {
+            r.frame(1.0 / 120.0);
+        }
+        assert!(
+            !r.elements().iter().any(|e| {
+                e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("tool-group-line/tool/c1/p-commands/n/d0/")
+                        && (k.contains("/in-") || k.contains("/out-"))
+                }) && e.moving
+            }),
+            "count animation settled"
+        );
+        assert!(
+            !r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("tool-group-sheen/tool/c1")),
+            "no sweep loop after the run finished"
+        );
+        let _ = ones;
     }
 }
