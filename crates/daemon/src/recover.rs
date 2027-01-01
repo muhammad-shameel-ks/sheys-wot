@@ -2,7 +2,9 @@
 
 use wot_core::journal::Journal;
 use wot_core::store::StoreError;
-use wot_protocol::{SessionEvent, SessionStatus, TurnId};
+use wot_protocol::{KIND_WORK, SessionEvent, SessionId, SessionStatus, TurnId};
+
+use crate::work::runtime::{End, report};
 
 /// For every session left `Running` or `AwaitingApproval`: deny its pending approvals
 /// and record the turn as failed. Orphaned tool calls are closed when the history is
@@ -41,22 +43,76 @@ pub fn recover_interrupted(journal: &Journal) -> Result<usize, StoreError> {
                 None,
             )?;
         }
+        for question in snapshot.pending_questions {
+            journal.append(
+                &summary.id,
+                &SessionEvent::QuestionResolved {
+                    id: question.id,
+                    answers: None,
+                },
+                None,
+            )?;
+        }
         let turn = snapshot
             .messages
             .last()
             .map(|m| m.turn.clone())
             .unwrap_or_else(TurnId::new);
+        let mut message = "interrupted: the daemon restarted";
+        if summary.kind.as_deref() == Some(KIND_WORK) {
+            message = "interrupted: the daemon restarted. Send a message to continue.";
+            close_work_turn(journal, &summary.id, &turn, message)?;
+        }
         journal.append(
             &summary.id,
             &SessionEvent::TurnFailed {
                 turn,
-                message: "interrupted: the daemon restarted".into(),
+                message: message.into(),
             },
             None,
         )?;
         repaired += 1;
     }
     Ok(repaired)
+}
+
+/// A coding agent's log is never rebuilt for a model, so its open tool calls are closed here;
+/// and whoever started it is told.
+fn close_work_turn(
+    journal: &Journal,
+    session: &SessionId,
+    turn: &TurnId,
+    message: &str,
+) -> Result<(), StoreError> {
+    let mut open = Vec::new();
+    for (_, event) in journal.store().events_since(session, 0)? {
+        match event {
+            SessionEvent::ToolCallStarted { turn, call, .. } => open.push((turn, call)),
+            SessionEvent::ToolCallFinished { call, .. } => open.retain(|(_, c)| *c != call),
+            _ => {}
+        }
+    }
+    for (turn, call) in open {
+        journal.append(
+            session,
+            &SessionEvent::ToolCallFinished {
+                turn,
+                call,
+                ok: false,
+                output: "interrupted".into(),
+                diff: String::new(),
+            },
+            None,
+        )?;
+    }
+    let store = journal.store();
+    store.set_work_error(session, Some(message))?;
+    if let Some(row) = store.work_agent(session)?
+        && let Some(r) = report(store, &row, turn, &End::Failed(message.into()))
+    {
+        store.add_work_report(&r)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

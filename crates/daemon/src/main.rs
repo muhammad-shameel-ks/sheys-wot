@@ -95,6 +95,7 @@ async fn main() -> Result<()> {
             .with_context(|| format!("opening {}", memory_path.display()))?,
     );
     let daemon = Daemon::with_defaults(journal, memory);
+    daemon.set_socket_path(socket_path.clone());
     let listener = socket::bind(&socket_path)
         .await
         .with_context(|| format!("binding {}", socket_path.display()))?;
