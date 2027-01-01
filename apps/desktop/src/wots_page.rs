@@ -216,7 +216,7 @@ fn chip(key: &str, label: &str) -> El {
         .h(20.0)
         .px(8.0)
         .center()
-        .radius(10.0)
+        .radius(R_CHIP)
         .border(1.0, c(BORDER3))
         .child(
             text(label.to_string())
@@ -277,7 +277,7 @@ fn roster_row(s: &State, b: &Bot, idx: usize, selected: bool) -> El {
         .label(format!("Show {}", b.label()))
         .focus_ring(1.5, 2.0, c(TEXT))
         .w_full()
-        .radius(10.0)
+        .radius(R_CONTROL)
         .hover_fill(c(if selected { BUBBLE_BOT } else { SURFACE2 }))
         .press_scale(0.98)
         .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -289,7 +289,7 @@ fn roster_row(s: &State, b: &Bot, idx: usize, selected: bool) -> El {
         item = item.child(
             el().key("sel-pill")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(10.0)
+                .radius(R_CONTROL - 3.0)
                 .fill(c(BUBBLE_BOT))
                 .matched("wots-roster-selection")
                 .matched_in_place()
@@ -371,7 +371,7 @@ fn roster(s: &State, sel: Option<&str>) -> El {
     let mut card = col()
         .key("wots-roster-block")
         .w_full()
-        .radius(12.0)
+        .radius(R_CARD)
         .fill(c(SURFACE))
         .border(1.0, c(BORDER))
         .px(4.0)
@@ -469,7 +469,7 @@ fn save_button(b: &Bot, enabled: bool, busy: bool) -> El {
         .w(128.0)
         .h(34.0)
         .center()
-        .radius(17.0)
+        .radius(R_CONTROL)
         .fill(if enabled { fixed(light) } else { c(SURFACE2) })
         .border(1.0, if enabled { fixed(light) } else { c(BORDER2) })
         .motion(motion::SNAP);
@@ -511,7 +511,7 @@ fn persona_group(s: &State, b: &Bot) -> El {
         .h(280.0)
         .px(12.0)
         .py(10.0)
-        .radius(10.0)
+        .radius(R_CONTROL)
         .fill(c(SURFACE2))
         .border(bw, c(bc))
         .motion(motion::SNAP);

@@ -69,6 +69,25 @@ pub(crate) fn setup(s: &mut State, waker: Waker) {
     s.attach.images = Some(ImageCache::new(waker));
 }
 
+pub(crate) fn image_cache(s: &State) -> Option<&ImageCache> {
+    s.attach.images.as_ref()
+}
+
+/// A press on `a`: a picture opens in the app beside the others in `files`, anything else in the
+/// system's viewer.
+fn opener(files: &[Attachment], a: &Attachment) -> impl Fn(&mut State, &mut Tx) + 'static {
+    let images: Vec<PathBuf> = files
+        .iter()
+        .map(|f| f.path.clone())
+        .filter(|p| lightbox::viewable(p))
+        .collect();
+    let path = a.path.clone();
+    move |s: &mut State, tx: &mut Tx| match images.iter().position(|p| *p == path) {
+        Some(i) => lightbox::open(s, images.clone(), i),
+        None => open(s, tx, &path),
+    }
+}
+
 // ------------------------------------------------------------ adding files
 
 fn note(s: &mut State, text: String) {
@@ -613,7 +632,7 @@ fn runs_when_opened(path: &Path) -> bool {
 }
 
 /// `links::open` only takes web links, by design, so local files have their own way out.
-fn open(s: &mut State, tx: &mut Tx, path: &Path) {
+pub(crate) fn open(s: &mut State, tx: &mut Tx, path: &Path) {
     if !path.is_absolute() || !path.exists() {
         set_error_note(s, format!("{} is no longer there.", file_name(path)));
         return;
@@ -731,11 +750,11 @@ fn preview(s: &State, a: &Attachment, key: &str, side: f32, radius: f32) -> El {
     slot
 }
 
-/// Icon or picture, name, and type with size. Pressing it opens the file.
+/// Icon or picture, name, and type with size. Pressing it opens the file; `files` are its
+/// neighbours.
 ///
 /// `tools` names the wot that will have to open the file itself because its model can't view it.
-fn chip(s: &State, a: &Attachment, key: &str, tools: Option<&str>) -> El {
-    let path = a.path.clone();
+fn chip(s: &State, files: &[Attachment], a: &Attachment, key: &str, tools: Option<&str>) -> El {
     let mut label = format!("Open {}", a.name);
     let mut help = label.clone();
     let mut meta = meta_label(a);
@@ -759,14 +778,14 @@ fn chip(s: &State, a: &Attachment, key: &str, tools: Option<&str>) -> El {
         .py(4.0)
         .gap(8.0)
         .center_y()
-        .radius(12.0)
+        .radius(R_CARD)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .hover_fill(c(BUBBLE_BOT))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .preserve_focus_on_press(true)
-        .on_press(move |st: &mut State, tx: &mut Tx| open(st, tx, &path))
+        .on_press(opener(files, a))
         .child(preview(s, a, key, CHIP_THUMB, 8.0))
         .child(
             col()
@@ -804,7 +823,7 @@ fn remove_button(a: &Attachment, key: &str) -> El {
         .shrink_by(0.0)
         .mr(2.0)
         .center()
-        .radius(14.0)
+        .radius(R_CHIP)
         .hover_fill(c(BORDER3))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -858,7 +877,7 @@ pub(crate) fn strip(s: &State) -> Option<El> {
                 .then_some(wot.as_str());
             let key = format!("attach/{}", a.path.display());
             chips = chips.child(
-                chip(s, a, &key, tools)
+                chip(s, &s.attach.files, a, &key, tools)
                     .help_above()
                     .transition(enter_snap())
                     .enter_in_instant()
@@ -930,7 +949,6 @@ pub(crate) fn above_bubble(
     for (i, a) in files.iter().enumerate() {
         let id = format!("file/{key}/{i}");
         strip = strip.child(if kind(a) == Kind::Image && previews(a) {
-            let path = a.path.clone();
             preview(s, a, &id, TILE, 14.0)
                 .key(id)
                 .role("button")
@@ -938,9 +956,9 @@ pub(crate) fn above_bubble(
                 .help(format!("Open {}", a.name))
                 .press_scale(0.97)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
-                .on_press(move |st: &mut State, tx: &mut Tx| open(st, tx, &path))
+                .on_press(opener(files, a))
         } else {
-            chip(s, a, &id, None)
+            chip(s, files, a, &id, None)
         });
     }
     let out = col()
@@ -963,7 +981,8 @@ pub(crate) fn queued(s: &State, q: &QueuedMsg) -> Option<El> {
         .flex_wrap()
         .gap(6.0);
     for (i, a) in q.attachments.iter().enumerate() {
-        chips = chips.child(chip(s, a, &format!("queue-file/{}/{i}", q.id), None).help_above());
+        let key = format!("queue-file/{}/{i}", q.id);
+        chips = chips.child(chip(s, &q.attachments, a, &key, None).help_above());
     }
     Some(
         row()

@@ -6,6 +6,7 @@
 //! poll-precomputed `ToolCache` (meta/summary/groups) so no arguments are
 //! parsed and no transcript is rescanned per frame.
 
+use crate::{R_CONTROL, R_INNER};
 use std::collections::{HashMap, HashSet};
 
 use rune::tok::motion;
@@ -809,7 +810,7 @@ pub(crate) fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize) 
                     .px(8.0)
                     .py(3.0)
                     .center()
-                    .radius(6.0)
+                    .radius(R_INNER)
                     .fill(c(SURFACE2))
                     .shrink()
                     .child(
@@ -1503,7 +1504,7 @@ pub(crate) fn tool_group_view(
         .px(8.0)
         .gap(8.0)
         .center_y()
-        .radius(16.0)
+        .radius(R_CONTROL)
         .motion(motion::SNAP)
         .press_scale(0.98)
         .token_press_motion(motion::INSTANT, motion::SNAP)

@@ -47,6 +47,7 @@ mod icons;
 mod ipc;
 mod jobs_page;
 mod library;
+mod lightbox;
 mod links;
 mod live_md;
 mod markdown;
@@ -118,6 +119,21 @@ const GREEN_OK: &str = "#3ddc84";
 
 /// Switch ON track (Settings A promoted token, S26b): named here so every
 /// surface reads the same neutral step; hover partner below.
+// Corner radii by role (docs/design.md). Nested shapes are concentric: inner = outer − padding.
+// Faces, switches, status dots and colour swatches stay round and don't use these.
+/// Inside a control: small badges, keys, in-row fields.
+pub(crate) const R_INNER: f32 = 6.0;
+/// Chips and controls under 30 px, and rows inside a menu.
+pub(crate) const R_CHIP: f32 = 8.0;
+/// Buttons, inputs, dropdowns, list rows.
+pub(crate) const R_CONTROL: f32 = 10.0;
+/// Cards, tables, panels, tooltips, message bubbles.
+pub(crate) const R_CARD: f32 = 12.0;
+/// Menus and popovers.
+pub(crate) const R_MENU: f32 = 14.0;
+/// Modals and the composer.
+pub(crate) const R_MODAL: f32 = 16.0;
+
 pub const SWITCH_ON_TRACK: &str = "#5a5a5a";
 pub const SWITCH_ON_TRACK_HOVER: &str = "#616161";
 
@@ -126,7 +142,7 @@ pub const SWITCH_ON_TRACK_HOVER: &str = "#616161";
 /// variants (e.g. the routines rail's "+ New routine" footer).
 const PILL_BUTTON_HEIGHT: f32 = 36.0;
 const PILL_BUTTON_PADDING_X: f32 = 18.0;
-const PILL_BUTTON_RADIUS: f32 = 18.0;
+const PILL_BUTTON_RADIUS: f32 = R_CONTROL;
 
 /// Relay body measure (Messages A token): the one width both the relay
 /// body's `max_w` and the 3-line clamp budget read.
@@ -134,7 +150,7 @@ const RELAY_BODY_W: f32 = 600.0;
 
 /// User bubble (Claude-style): radius and max width (~70% of the 720
 /// column).
-const USER_BUBBLE_RADIUS: f32 = 18.0;
+const USER_BUBBLE_RADIUS: f32 = R_CARD;
 const USER_BUBBLE_MAX_W: f32 = 504.0;
 
 /// (light, base) per avatar accent.
@@ -1220,6 +1236,7 @@ struct State {
     secrets_admin: secrets_page::SecretsState,
     phones: phones_page::PhonesState,
     links: links::LinksState,
+    lightbox: Option<lightbox::Lightbox>,
     wot_admin: wot_admin::WotAdminState,
     face_editor: face_editor::FaceEditorState,
     attach: attachments::AttachState,
@@ -4098,6 +4115,7 @@ fn demo_state() -> State {
         secrets_admin: secrets_page::SecretsState::default(),
         phones: phones_page::PhonesState::default(),
         links: links::LinksState::default(),
+        lightbox: None,
         wot_admin: wot_admin::WotAdminState::default(),
         face_editor: face_editor::FaceEditorState::default(),
         attach: Default::default(),
@@ -6321,6 +6339,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if attachments::tick(s, t, tx) {
         changed = true;
     }
+    if lightbox::tick(s) {
+        changed = true;
+    }
     // Jump-to-latest button press (set by `on_press`, consumed on the
     // first poll after it): glide to the bottom. Landing at the max
     // re-attaches stick-bottom follow.
@@ -7176,7 +7197,7 @@ fn load_earlier_view(sid: &str) -> El {
                 .h(LOAD_EARLIER_ANCHOR_GAP)
                 .px(14.0)
                 .center()
-                .radius(16.0)
+                .radius(R_CONTROL)
                 .fill(c("#1a1a1a"))
                 .border(1.0, c(BORDER3))
                 .hover_fill(c(SURFACE2))
@@ -8048,7 +8069,7 @@ fn action_button(
         .help(label)
         .size(28.0, 28.0)
         .center()
-        .radius(8.0)
+        .radius(R_CHIP)
         .hover_fill(c(SURFACE))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -8791,7 +8812,7 @@ fn mention_chip(key: String, bots: &[Bot], mention: &str) -> El {
         .px(8.0)
         .gap(6.0)
         .center_y()
-        .radius(12.0)
+        .radius(R_CHIP)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER3))
         .shrink();
@@ -9018,7 +9039,7 @@ fn queue_icon_button(
         .help_above()
         .size(28.0, 28.0)
         .center()
-        .radius(14.0)
+        .radius(R_CHIP)
         .hover_fill(c(SURFACE2))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -9498,7 +9519,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             let bubble_fill = if editing { c("#2c2c2c") } else { c(BUBBLE_BOT) };
             let mut bubble = col()
                 .key(key.clone())
-                .radius(if editing { 16.0 } else { USER_BUBBLE_RADIUS })
+                .radius(USER_BUBBLE_RADIUS)
                 .fill(bubble_fill)
                 .px(14.0)
                 .py(10.0)
@@ -9583,7 +9604,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                             .h(20.0)
                             .px(6.0)
                             .center()
-                            .radius(10.0)
+                            .radius(R_INNER)
                             .fill(c(SURFACE2))
                             .border(1.0, c("#3a3a3a"))
                             .shadow(2.0, 8.0, c("#00000066"))
@@ -9662,10 +9683,12 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             } else {
                 markdown::render_markdown_parsed(&s.md_parsed(key, txt), Some(&s.bots), key)
             };
+            // A QR code is centred in the chat, so its reply takes the whole column.
+            let measure = if txt.contains("```qr") { 720.0 } else { 640.0 };
             let body_col = col()
                 .key(format!("abody/{key}"))
                 .w_full()
-                .max_w(640.0)
+                .max_w(measure)
                 .child(content);
             inner = inner.child(body_col);
             if let Some(worked) = worked_s {
@@ -9856,7 +9879,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                                 .h(28.0)
                                 .px(12.0)
                                 .center()
-                                .radius(14.0)
+                                .radius(R_CHIP)
                                 .fill(c(SURFACE2))
                                 .border(1.0, c(BORDER2))
                                 .hover_fill(c(BUBBLE_BOT))
@@ -10024,7 +10047,7 @@ fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
         .key(format!("approval/{}", a.id))
         .w_full()
         .max_w(560.0)
-        .radius(18.0)
+        .radius(R_CARD)
         .fill(c(SURFACE))
         .border(1.0, c("#2a2a2a"))
         .px(18.0)
@@ -10095,7 +10118,7 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
         .grow(1.0)
         .h(40.0)
         .px(12.0)
-        .radius(10.0)
+        .radius(R_CONTROL)
         .fill(c("#101010"))
         .border(1.0, c(BORDER3))
         .motion(motion::SNAP)
@@ -10128,7 +10151,7 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
         .key(format!("secret/{}", sec.id))
         .w_full()
         .max_w(560.0)
-        .radius(18.0)
+        .radius(R_CARD)
         .fill(c(SURFACE))
         .border(1.0, c(AMBER))
         .px(18.0)
@@ -10182,7 +10205,7 @@ fn mini_pill(key: &str, label: &str, accent: bool, on_press: impl Fn(&mut State)
         .h(30.0)
         .px(11.0)
         .center()
-        .radius(15.0)
+        .radius(R_CONTROL)
         .fill(if accent { c("#f5f5f5") } else { c("#1a1a1a") })
         .border(1.0, if accent { c("#f5f5f5") } else { c(BORDER3) })
         .hover_fill(if accent { c("#ffffff") } else { c("#2a2a2a") })
@@ -10302,7 +10325,7 @@ fn overflow_menu(persona_bot: &str) -> El {
         .w(220.0)
         .px(6.0)
         .py(6.0)
-        .radius(12.0)
+        .radius(R_MENU)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .transition(enter_snap())
@@ -10323,7 +10346,7 @@ fn overflow_menu(persona_bot: &str) -> El {
                 .w_full()
                 .h(32.0)
                 .px(8.0)
-                .radius(8.0)
+                .radius(R_CHIP)
                 .center_y()
                 .hover_fill(c(BUBBLE_BOT))
                 .press_scale(0.97)
@@ -10382,7 +10405,7 @@ fn chat_menu_view(s: &State) -> Option<El> {
         .w(196.0)
         .px(6.0)
         .py(6.0)
-        .radius(12.0)
+        .radius(R_MENU)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .transition(enter_snap())
@@ -10434,7 +10457,7 @@ fn chat_menu_view(s: &State) -> Option<El> {
             .h(32.0 * theme::text_scale())
             .px(8.0)
             .gap(8.0)
-            .radius(8.0)
+            .radius(R_CHIP)
             .center_y()
             .hover_fill(c(BUBBLE_BOT))
             .press_scale(0.97)
@@ -10633,7 +10656,7 @@ fn centre_chevron(key: &str, open: bool) -> El {
 fn attached_card(card: El) -> El {
     card.grow(1.0)
         .min_w(0.0)
-        .corners([16.0, 16.0, 0.0, 0.0])
+        .corners([R_MENU, R_MENU, 0.0, 0.0])
         .fill(c(SURFACE))
         .border_sides([1.0, 1.0, 0.0, 1.0], c(BORDER2))
 }
@@ -12537,6 +12560,7 @@ fn any_form_modal_open(s: &State) -> bool {
         || s.jobs.show_create
         || s.secrets_admin.show_form
         || s.links.qr.is_some()
+        || s.lightbox.is_some()
 }
 
 /// Settings, a form modal, wot-admin/face editor or onboarding is open.
@@ -12559,6 +12583,9 @@ fn update_popup_visible(s: &State) -> bool {
 /// on the root (so focused text fields cannot swallow Cmd+-) and `AppSpec::on_key` (so the
 /// keys work when nothing is focused).
 fn global_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if lightbox::key(s, ev) {
+        return true;
+    }
     if let Key::Command(ch) = ev.key {
         if !ev.mods.ctrl && !ev.mods.alt {
             return match ch {
@@ -12829,7 +12856,7 @@ fn mention_popup_row(s: &State, bi: usize, selected: bool) -> El {
         .px(8.0)
         .gap(8.0)
         .center_y()
-        .radius(8.0)
+        .radius(R_CHIP)
         .hover_fill(c(BUBBLE_BOT))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -12915,7 +12942,7 @@ fn composer_popup(s: &State) -> Option<El> {
                     .h(36.0)
                     .px(8.0)
                     .center_y()
-                    .radius(8.0)
+                    .radius(R_CHIP)
                     .hover_fill(c(BUBBLE_BOT))
                     .press_scale(0.97)
                     .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -12982,7 +13009,7 @@ fn composer_popup(s: &State) -> Option<El> {
                     .px(8.0)
                     .gap(8.0)
                     .center_y()
-                    .radius(8.0)
+                    .radius(R_CHIP)
                     .hover_fill(c(BUBBLE_BOT))
                     .press_scale(0.97)
                     .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -13070,7 +13097,7 @@ fn panel_close_btn(key: &str, icon_key: &str, label: &str) -> El {
         .label(label.to_string())
         .size(28.0, 28.0)
         .center()
-        .radius(14.0)
+        .radius(R_CHIP)
         .hover_fill(c(SURFACE2))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -13474,7 +13501,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
             .pr(4.0)
             .gap(8.0)
             .center_y()
-            .radius(7.0)
+            .radius(R_CHIP)
             .hover_fill(c(BUBBLE_BOT))
             .press_scale(0.98)
             .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -13521,7 +13548,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
             .help(star_label)
             .size(24.0, 24.0)
             .center()
-            .radius(6.0)
+            .radius(R_INNER)
             .hover_fill(c(BUBBLE_BOT))
             .press_scale(0.92)
             .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -13549,7 +13576,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
             .px(6.0)
             .gap(4.0)
             .center_y()
-            .radius(8.0);
+            .radius(R_CHIP);
         if kb_highlighted {
             outer_row = outer_row.fill(c(SURFACE2)).border(1.0, c(BORDER3));
         }
@@ -13561,7 +13588,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
                     .px(5.0)
                     .mr(6.0)
                     .center()
-                    .radius(5.0)
+                    .radius(R_INNER)
                     .fill(c(SURFACE2))
                     .border(1.0, c(BORDER2))
                     .shrink()
@@ -13586,7 +13613,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
                 .h(34.0)
                 .px(14.0)
                 .center_y()
-                .radius(8.0)
+                .radius(R_CHIP)
                 .hover_fill(c(SURFACE2))
                 .press_scale(0.98)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -13645,7 +13672,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
             .px(10.0)
             .gap(6.0)
             .center_y()
-            .radius(8.0)
+            .radius(R_CHIP)
             .hover_fill(c(BUBBLE_BOT))
             .press_scale(0.98)
             .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -14387,7 +14414,7 @@ fn centre_bot_pill(s: &State) -> Option<El> {
         .px(10.0)
         .gap(8.0)
         .center_y()
-        .radius(16.0)
+        .radius(R_CONTROL)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .shadow(2.0, 8.0, c("#00000055"))
@@ -14427,7 +14454,7 @@ fn centre_bot_pill(s: &State) -> Option<El> {
             .mt(6.0)
             .px(6.0)
             .py(6.0)
-            .radius(12.0)
+            .radius(R_MENU)
             .fill(c(SURFACE))
             .border(1.0, c(BORDER2))
             .shadow(2.0, 8.0, c("#00000055"))
@@ -14447,7 +14474,7 @@ fn centre_bot_pill(s: &State) -> Option<El> {
                 .h(36.0)
                 .px(10.0)
                 .mb(6.0)
-                .radius(8.0)
+                .radius(R_CHIP)
                 .fill(c(SURFACE2))
                 .border(search_bw, c(search_bc))
                 .motion(motion::SNAP)
@@ -14481,7 +14508,7 @@ fn centre_bot_pill(s: &State) -> Option<El> {
                 .w_full()
                 .h(40.0)
                 .px(8.0)
-                .radius(8.0)
+                .radius(R_CHIP)
                 .center_y()
                 .hover_fill(c(BUBBLE_BOT))
                 .press_scale(0.97)
@@ -14595,7 +14622,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
                 .help(rail_label)
                 .size(32.0, 32.0)
                 .center()
-                .radius(16.0)
+                .radius(R_CONTROL)
                 .fill(if rail_open { c(SURFACE2) } else { c(SURFACE) })
                 .border(1.0, if rail_open { c(BORDER3) } else { c(BORDER2) })
                 .hover_fill(c(SURFACE2))
@@ -14654,7 +14681,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
                 .help(overflow_help)
                 .size(32.0, 32.0)
                 .center()
-                .radius(16.0)
+                .radius(R_CONTROL)
                 .fill(if menu_open { c(SURFACE2) } else { c(SURFACE) })
                 .border(1.0, if menu_open { c(BORDER3) } else { c(BORDER2) })
                 .hover_fill(c(SURFACE2))
@@ -14827,8 +14854,8 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
             }
             let _ = i;
         }
-        if let Some((id, _)) = &x.pairing {
-            stream_inner = stream_inner.child(phones_page::pairing_card(s, id));
+        if let Some((id, expires)) = &x.pairing {
+            stream_inner = stream_inner.child(phones_page::pairing_card(s, id, *expires));
         }
         if x.status == "running" {
             let running_tool = running_tool_label(x);
@@ -14865,7 +14892,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
                 row().key("paused-banner").w_full().justify_start().child(
                     row()
                         .key("paused-card")
-                        .radius(14.0)
+                        .radius(R_CARD)
                         .fill(c("#241a08"))
                         .border(1.0, c(AMBER))
                         .px(12.0)
@@ -15006,7 +15033,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
             .help_above()
             .size(36.0, 36.0)
             .center()
-            .radius(18.0)
+            .radius(R_CONTROL)
             .fill(c(SURFACE2))
             .border(1.0, c(BORDER2))
             .shadow(2.0, 8.0, c("#00000055"))
@@ -15090,7 +15117,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
                                     .px(8.0)
                                     .gap(8.0)
                                     .center_y()
-                                    .radius(12.0)
+                                    .radius(R_CARD)
                                     .fill(c(SURFACE))
                                     .border(1.0, c(BORDER2))
                                     .transition(enter_snap())
@@ -15291,6 +15318,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(overlay(key, card));
     } else if let Some(tip) = links::tip_view(s) {
         root = root.child(tip);
+    }
+    // The picture viewer covers everything, modals included.
+    if let Some(viewer) = lightbox::view(s, win_w, win_h) {
+        root = root.child(viewer);
     }
     root
 }
@@ -16222,6 +16253,8 @@ fn main() {
             ("attachments-activity", attachments::activity_scene),
             ("attachments-drop", |s: &mut State| s.attach.dragging = true),
             ("attachments-sent", attachments::sent_scene),
+            ("lightbox", |s: &mut State| lightbox::scene(s, false)),
+            ("lightbox-small", |s: &mut State| lightbox::scene(s, true)),
             ("activity", |s: &mut State| activity::scene(s, false, false)),
             ("activity-collapsed", |s: &mut State| {
                 activity::scene(s, true, false)
@@ -23232,7 +23265,7 @@ mod tests {
         // Count rows have no bar fill at all (blank bar column).
         assert!(!has_key(&r, "usage-row-tool-calls-bar-fill"));
         let panel = keyed_rect(&r, "usage-panel").expect("panel rect");
-        assert!((panel[2] - 680.0).abs() < 1.0, "panel w {}", panel[2]);
+        assert!((panel[2] - 688.0).abs() < 1.0, "panel w {}", panel[2]);
         // Centred over the composer (not right-flush).
         let align = keyed_rect(&r, "composer-bar").expect("composer bar");
         let panel_cx = panel[0] + panel[2] / 2.0;
@@ -28676,8 +28709,8 @@ mod tests {
             assert!(
                 (now.rect[2] - 28.0).abs() < 1.0
                     && (now.rect[3] - 28.0).abs() < 1.0
-                    && (now.radius - 14.0).abs() < 0.5,
-                "queue-now/{id} is a 28px round icon button: {:?} r{}",
+                    && (now.radius - R_CHIP).abs() < 0.5,
+                "queue-now/{id} is a 28px icon button: {:?} r{}",
                 now.rect,
                 now.radius
             );
@@ -28692,8 +28725,8 @@ mod tests {
             assert!(
                 (del.rect[2] - 28.0).abs() < 1.0
                     && (del.rect[3] - 28.0).abs() < 1.0
-                    && (del.radius - 14.0).abs() < 0.5,
-                "queue-del/{id} is a 28px round icon button: {:?} r{}",
+                    && (del.radius - R_CHIP).abs() < 0.5,
+                "queue-del/{id} is a 28px icon button: {:?} r{}",
                 del.rect,
                 del.radius
             );

@@ -326,28 +326,41 @@ fn code(s: &State, key: &str) -> El {
 const CODE_NOTE: &str = "Scan it with the wot app. It works once, for 10 minutes. Anyone who scans \
                          it can use your wots, so don't share it.";
 
-/// In the chat of the wot that started a pairing.
-pub(crate) fn pairing_card(s: &State, id: &str) -> El {
-    col()
+/// A short centred line under a code in the chat.
+fn caption(key: &str, words: String) -> El {
+    text(words)
+        .key(key.to_string())
+        .font(body(13.0, 400.0))
+        .color(c(TEXT3))
+        .max_w(480.0)
+        .wrap()
+}
+
+/// In the chat of the wot that started a pairing: the code itself, no card around it.
+pub(crate) fn pairing_card(s: &State, id: &str, expires_at_ms: i64) -> El {
+    let card = col()
         .key(format!("pairing/{id}"))
         .w_full()
-        .max_w(560.0)
-        .radius(18.0)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
-        .px(18.0)
-        .py(16.0)
+        .py(8.0)
         .gap(12.0)
-        .items_start()
+        .items_center()
         .transition(enter_card())
-        .enter_in_instant()
-        .child(
-            text("Connect your phone")
-                .font(body(16.0, 600.0))
-                .color(c(TEXT)),
-        )
-        .child(code(s, "pairing-code"))
-        .child(note("pairing-note", CODE_NOTE))
+        .enter_in_instant();
+    // The daemon's own "expired" notice follows; until then don't offer a dead code.
+    if expires_at_ms <= now_ms() {
+        return card.child(caption(
+            "pairing-note",
+            "This code has expired. Ask for a new one.".into(),
+        ));
+    }
+    let until = rune::LocalTime::at(expires_at_ms);
+    card.child(code(s, "pairing-code")).child(caption(
+        "pairing-note",
+        format!(
+            "Scan with the wot app. Works once, until {:02}:{:02}. Don\u{2019}t share it.",
+            until.hour, until.minute
+        ),
+    ))
 }
 
 fn field(
@@ -372,7 +385,7 @@ fn field(
                 .w_full()
                 .h(36.0)
                 .px(12.0)
-                .radius(10.0)
+                .radius(R_CONTROL)
                 .fill(c("#101010"))
                 .border(1.0, c(BORDER3))
                 .motion(motion::SNAP)
@@ -384,7 +397,7 @@ fn card(key: &str) -> El {
     col()
         .key(key.to_string())
         .w_full()
-        .radius(12.0)
+        .radius(R_CARD)
         .fill(c(SURFACE))
         .border(1.0, c(BORDER))
         .px(16.0)
