@@ -3464,12 +3464,15 @@ name = "wot-daemon"
 version = "0.1.0-beta.5"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "clap",
  "futures-util",
+ "getrandom 0.4.4",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",

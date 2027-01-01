@@ -6,6 +6,7 @@
 pub mod claude;
 pub mod git;
 pub mod opencode;
+pub mod store;
 pub mod tools;
 
 use std::path::PathBuf;

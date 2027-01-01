@@ -503,6 +503,8 @@ pub struct Daemon {
     pub(crate) run_finished: tokio::sync::Notify,
     /// Quick-chat metadata changes, for connections that opted into chat-meta pushes.
     meta_updates: tokio::sync::broadcast::Sender<MetaUpdate>,
+    /// Coding agents, projects and workspaces.
+    pub(crate) work: crate::work::runtime::Runtime,
 }
 
 /// `Op::GetGoUsage` payload (everything but the reply's `req_id`).
@@ -864,6 +866,7 @@ impl Daemon {
             snapshot_cache: Mutex::new(SnapshotCache::default()),
             run_finished: tokio::sync::Notify::new(),
             meta_updates: tokio::sync::broadcast::channel(64).0,
+            work: Default::default(),
         });
         daemon.sweep_empty_chats();
         daemon.resume_pending_titles();

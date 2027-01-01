@@ -293,6 +293,7 @@ impl Store {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(crate::work::store::SCHEMA)?;
         migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -303,7 +304,7 @@ impl Store {
         })
     }
 
-    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().expect("store mutex poisoned")
     }
 
@@ -362,6 +363,10 @@ impl Store {
             "DELETE FROM events WHERE session_id = ?1",
             params![session.0],
         )?;
+        tx.execute(
+            "DELETE FROM work_agents WHERE session = ?1",
+            params![session.0],
+        )?;
         let n = tx.execute("DELETE FROM sessions WHERE id = ?1", params![session.0])?;
         tx.commit()?;
         Ok(n > 0)
@@ -400,6 +405,9 @@ impl Store {
             tx.execute("DELETE FROM events", [])?;
             tx.execute("DELETE FROM runs", [])?;
             tx.execute("DELETE FROM sessions", [])?;
+            for table in crate::work::store::TABLES {
+                tx.execute(&format!("DELETE FROM {table}"), [])?;
+            }
             tx.commit()?;
         }
         // Best effort: reclaim space. Fails harmlessly for in-memory DBs.

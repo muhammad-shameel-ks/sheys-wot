@@ -1,5 +1,7 @@
 //! Projects, workspaces and coding agents.
 
+mod host;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,6 +10,12 @@ use wot_protocol::{Op, ReqId, ServerMessage, WorkTarget};
 use super::not_built;
 use crate::Daemon;
 use crate::daemon::OpError;
+
+/// Work's in-memory state, one per daemon.
+#[derive(Default)]
+pub struct Runtime {
+    pub(crate) tokens: host::Tokens,
+}
 
 pub async fn handle(
     _daemon: &Arc<Daemon>,
