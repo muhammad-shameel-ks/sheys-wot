@@ -73,6 +73,8 @@ fn init_repo(dir: &Path) {
     git_ok(dir, &["config", "user.name", "Test"]);
     git_ok(dir, &["config", "user.email", "test@example.com"]);
     git_ok(dir, &["config", "commit.gpgsign", "false"]);
+    // Git for Windows converts line endings by default; the tests compare contents.
+    git_ok(dir, &["config", "core.autocrlf", "false"]);
 }
 
 fn write(dir: &Path, rel: &str, content: &str) {
@@ -118,7 +120,14 @@ fn cloned_repo() -> (TempDir, PathBuf) {
     let repo = temp.path().join("repo");
     git_ok(
         temp.path(),
-        &["clone", "-q", bare.to_str().unwrap(), "repo"],
+        &[
+            "clone",
+            "-q",
+            "-c",
+            "core.autocrlf=false",
+            bare.to_str().unwrap(),
+            "repo",
+        ],
     );
     git_ok(&repo, &["config", "user.name", "Test"]);
     git_ok(&repo, &["config", "user.email", "test@example.com"]);

@@ -134,8 +134,8 @@ async fn preserve_root_form(path: &Path, canonical_root: &Path) -> PathBuf {
             }
         }
     }
-    let canonical_target = std::fs::canonicalize(&candidate).ok();
-    let canonical = std::fs::canonicalize(canonical_root);
+    let canonical_target = canonical_sync(&candidate).ok();
+    let canonical = canonical_sync(canonical_root);
     if let (Some(target), Ok(root)) = (canonical_target, &canonical)
         && target == *root
     {
@@ -280,7 +280,7 @@ pub async fn add_worktree(
         return Err(common_out.err());
     }
     let common_raw = PathBuf::from(String::from_utf8_lossy(&common_out.stdout).trim());
-    let common = tokio::fs::canonicalize(&common_raw).await.map_err(|e| {
+    let common = canonical(&common_raw).await.map_err(|e| {
         format!(
             "could not resolve git directory `{}`: {e}",
             common_raw.display()
@@ -426,7 +426,7 @@ async fn add_prepared(
     tokio::fs::create_dir_all(&root_norm)
         .await
         .map_err(|e| format!("could not create `{}`: {e}", root_norm.display()))?;
-    let root_canon = tokio::fs::canonicalize(&root_norm)
+    let root_canon = canonical(&root_norm)
         .await
         .map_err(|e| format!("could not resolve `{}`: {e}", root_norm.display()))?;
 
@@ -647,7 +647,7 @@ async fn add_prepared(
         }
         folder_path
     };
-    let worktree_canon = match tokio::fs::canonicalize(&dest).await {
+    let worktree_canon = match canonical(&dest).await {
         Ok(p) if p.starts_with(&root_canon) && p != root_canon => p,
         _ => {
             rollback_worktree(
@@ -1353,7 +1353,7 @@ pub async fn remove_worktree(path: &Path, root: &Path) -> Result<(), String> {
         Err(_) => {
             // The caller may spell the root or path through a symlink differently; compare the
             // resolved forms, then still enforce the no-symlink rules below.
-            let root_canon = tokio::fs::canonicalize(&root_given).await.map_err(|e| {
+            let root_canon = canonical(&root_given).await.map_err(|e| {
                 format!("worktrees root `{}` is not available: {e}", root.display())
             })?;
             let path_canon = canonical_best(&path_given);
@@ -1405,7 +1405,7 @@ pub async fn remove_worktree(path: &Path, root: &Path) -> Result<(), String> {
             root.display()
         ));
     }
-    let root_canon = tokio::fs::canonicalize(&root_norm)
+    let root_canon = canonical(&root_norm)
         .await
         .map_err(|e| format!("could not resolve `{}`: {e}", root_norm.display()))?;
     ensure_no_symlink_below(&root_norm, &wt_root_norm).await?;
@@ -1461,7 +1461,7 @@ pub async fn remove_worktree(path: &Path, root: &Path) -> Result<(), String> {
             path.display()
         ));
     };
-    let common = tokio::fs::canonicalize(&common)
+    let common = canonical(&common)
         .await
         .map_err(|e| format!("could not resolve repository `{}`: {e}", common.display()))?;
     let git_dir_arg = format!("--git-dir={}", common.display());
@@ -1568,7 +1568,7 @@ async fn probe_common(probe: &Path, expected_top: &Path) -> Option<PathBuf> {
         return None;
     }
     let p = PathBuf::from(String::from_utf8_lossy(&common_out.stdout).trim());
-    Some(tokio::fs::canonicalize(&p).await.unwrap_or(p))
+    Some(canonical(&p).await.unwrap_or(p))
 }
 
 async fn read_sidecar(path: &Path) -> Option<Sidecar> {
@@ -1672,7 +1672,7 @@ async fn ensure_existing_ancestor_under(root_canon: &Path, target: &Path) -> Res
     loop {
         match tokio::fs::symlink_metadata(&cur).await {
             Ok(_) => {
-                let canon = tokio::fs::canonicalize(&cur)
+                let canon = canonical(&cur)
                     .await
                     .map_err(|e| format!("could not resolve `{}`: {e}", cur.display()))?;
                 if !canon.starts_with(root_canon) {
@@ -2422,6 +2422,15 @@ impl GitOutput {
     }
 }
 
+/// Canonical paths in the form `git` accepts.
+async fn canonical(p: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    tokio::fs::canonicalize(p).await.map(crate::paths::plain)
+}
+
+fn canonical_sync(p: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(p).map(crate::paths::plain)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_git(cwd: &Path, args: &[&str], mode: Mode, limit: usize) -> Result<GitOutput, String> {
     let mut cmd = Command::new("git");
@@ -2601,7 +2610,7 @@ fn canonical_best(path: &Path) -> PathBuf {
     let mut tail: Vec<OsString> = Vec::new();
     let mut cur = abs.clone();
     loop {
-        if let Ok(canon) = std::fs::canonicalize(&cur) {
+        if let Ok(canon) = canonical_sync(&cur) {
             let mut out = canon;
             for part in tail.iter().rev() {
                 out.push(part);

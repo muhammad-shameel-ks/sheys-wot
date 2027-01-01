@@ -218,7 +218,7 @@ impl Daemon {
         let given = Path::new(path);
         let dir = given
             .is_absolute()
-            .then(|| given.canonicalize().ok())
+            .then(|| given.canonicalize().ok().map(wot_core::paths::plain))
             .flatten()
             .filter(|d| d.is_dir())
             .ok_or_else(|| bad(format!("not a folder: {path}")))?;

@@ -108,6 +108,15 @@ pub fn canonical_lenient(p: &std::path::Path) -> PathBuf {
     real
 }
 
+/// A canonical path without the `\\?\` prefix Windows' `canonicalize` puts before a drive
+/// letter, which `git` does not understand. Unchanged elsewhere.
+pub fn plain(p: PathBuf) -> PathBuf {
+    match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
 /// Daemon log file (stdout/stderr of an auto-started daemon).
 pub fn log_path() -> PathBuf {
     data_dir().join("wotd.log")
