@@ -9668,10 +9668,12 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             } else {
                 markdown::render_markdown_parsed(&s.md_parsed(key, txt), Some(&s.bots), key)
             };
+            // A QR code is centred in the chat, so its reply takes the whole column.
+            let measure = if txt.contains("```qr") { 720.0 } else { 640.0 };
             let body_col = col()
                 .key(format!("abody/{key}"))
                 .w_full()
-                .max_w(640.0)
+                .max_w(measure)
                 .child(content);
             inner = inner.child(body_col);
             if let Some(worked) = worked_s {
@@ -14837,8 +14839,8 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
             }
             let _ = i;
         }
-        if let Some((id, _)) = &x.pairing {
-            stream_inner = stream_inner.child(phones_page::pairing_card(s, id));
+        if let Some((id, expires)) = &x.pairing {
+            stream_inner = stream_inner.child(phones_page::pairing_card(s, id, *expires));
         }
         if x.status == "running" {
             let running_tool = running_tool_label(x);

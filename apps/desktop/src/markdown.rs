@@ -953,17 +953,22 @@ fn render_block(
                 match qr::view(&format!("{key_prefix}-qr{idx}"), content, 240.0) {
                     Some(code) => col()
                         .key(format!("md-qr{idx}"))
-                        .gap(6.0)
-                        .items_start()
+                        .w_full()
+                        .py(8.0)
+                        .gap(8.0)
+                        .items_center()
                         .child(code)
-                        .child(render_inline_spans(
-                            &parse_spans(content),
-                            c(TEXT3),
-                            body(13.0, 400.0),
-                            None,
-                            &format!("{key_prefix}-mention-{idx}"),
-                            false,
-                        )),
+                        .child(
+                            render_inline_spans(
+                                &parse_spans(content),
+                                c(TEXT3),
+                                body(13.0, 400.0),
+                                None,
+                                &format!("{key_prefix}-mention-{idx}"),
+                                false,
+                            )
+                            .justify_center(),
+                        ),
                     None => text("This is too long for a QR code.")
                         .key(format!("md-qr{idx}"))
                         .font(body(13.0, 400.0))
