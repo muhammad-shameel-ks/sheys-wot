@@ -1,6 +1,6 @@
 //! Automatic titles for quick chats.
 //!
-//! One small, cheap-model call (`ChatRequest` with low effort, a tiny output cap and a timeout)
+//! One small, cheap-model call (`ChatRequest` with low effort, an output cap and a timeout)
 //! names a chat from its opening message. It is a separate request: it never touches the chat's
 //! system prompt, event log or prompt cache. The reply is untrusted data and is cleaned in code;
 //! anything unusable becomes [`TitleOutcome::Failed`], leaving the caller's fallback title.
@@ -13,13 +13,14 @@ use crate::llm::{ChatMessage, ChatRequest, Effort, LlmBackend, LlmEvent};
 use crate::memory::looks_secret;
 
 /// How long one title attempt may take before it is abandoned.
-pub const TITLE_TIMEOUT: Duration = Duration::from_secs(8);
+pub const TITLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// The title prompt is truncated at this many characters.
 pub const MAX_TITLE_INPUT_CHARS: usize = 1_200;
 /// Stored titles are capped at this many characters (on a char boundary).
 pub const MAX_TITLE_CHARS: usize = 60;
-/// Small output cap: a title is a handful of words.
-pub const TITLE_MAX_TOKENS: u32 = 64;
+/// Output cap. A title is a handful of words, but reasoning models spend this budget on thinking
+/// first (hundreds of tokens even at low effort); a tighter cap makes them return nothing.
+pub const TITLE_MAX_TOKENS: u32 = 1_024;
 /// `x-opencode-session` value for the title request.
 pub const TITLE_SESSION_ID: &str = "title";
 
@@ -689,7 +690,10 @@ mod tests {
         let lower = raw.to_ascii_lowercase();
         assert!(lower.contains("x-opencode-session: title"), "{raw}");
         assert!(raw.contains("\"reasoning_effort\":\"low\""), "{raw}");
-        assert!(raw.contains("\"max_tokens\":64"), "{raw}");
+        assert!(
+            raw.contains(&format!("\"max_tokens\":{TITLE_MAX_TOKENS}")),
+            "{raw}"
+        );
         assert!(raw.contains("\"model\":\"cheap\""), "{raw}");
         assert!(!raw.contains("tools"));
     }
