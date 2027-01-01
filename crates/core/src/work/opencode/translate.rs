@@ -279,11 +279,12 @@ impl State {
             "session.execution.started" => {
                 if is_root {
                     self.root_running = true;
-                    if self.turn.is_none() {
-                        out.push(Act::Interrupt(session));
-                    }
                 } else if let Some(c) = self.children.get_mut(&session) {
                     c.running = self.turn.is_some();
+                }
+                // Nothing of ours runs now, so this one would run unseen.
+                if self.turn.is_none() {
+                    out.push(Act::Interrupt(session));
                 }
             }
             "session.execution.succeeded" => {

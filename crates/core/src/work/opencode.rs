@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -35,6 +35,9 @@ use crate::llm::opencode_server::serve;
 use crate::llm::sse::SseParser;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// A new directory loads its plugins, agents and models in the background; how long to wait.
+const READY_TIMEOUT: Duration = Duration::from_secs(20);
+const READY_POLL: Duration = Duration::from_millis(100);
 /// Largest file the server takes inline.
 const MAX_FILE: u64 = 20 * 1024 * 1024;
 const DENIED: &str = "The user declined this. Continue without it.";
@@ -396,15 +399,17 @@ impl Inner {
         let mut models = list["data"].as_array().into_iter().flatten();
         let found = models.find(|m| m["providerID"] == provider && m["id"] == id);
         let mut choice = json!({"providerID": provider, "id": id});
-        // A list that is still empty says nothing about the model.
-        if found.is_none() && list["data"].as_array().is_some_and(|l| !l.is_empty()) {
-            return Err(failed(format!("OpenCode has no model {name}")));
-        }
         let has = |v: &str| {
             let variants = found.and_then(|m| m["variants"].as_array());
             variants.is_some_and(|l| l.iter().any(|x| x["id"] == v))
         };
-        if let Some(variant) = effort.filter(|e| has(e)).or(own_variant) {
+        // The model list can lag plugin settlement, so a model missing from it may still work:
+        // keep the effort and let the server refuse an unknown model at the next turn.
+        let variant = match found {
+            Some(_) => effort.filter(|e| has(e)).or(own_variant),
+            None => effort.or(own_variant),
+        };
+        if let Some(variant) = variant {
             choice["variant"] = json!(variant);
         }
         let body = json!({"model": choice});
@@ -554,6 +559,9 @@ impl AgentSession for Session {
         delivery: Delivery,
     ) -> Result<(), WorkError> {
         let inner = &self.0;
+        if inner.closed.load(Ordering::SeqCst) {
+            return Err(failed("the session is closed"));
+        }
         {
             let mut state = lock(&inner.state);
             match delivery {
@@ -682,6 +690,36 @@ impl AgentSession for Session {
     }
 }
 
+/// OpenCode loads a directory's plugins, agents and models in the background. Until that
+/// settles `/agent` and `/model` are empty, the session has none of the user's agent rules and
+/// the first turn fails with "Model unavailable". Wait for both lists before setting up.
+async fn wait_ready(server: &Server, dir: &str) -> Result<(), WorkError> {
+    let agents = located("/agent", dir);
+    let models = located("/model", dir);
+    let deadline = Instant::now() + READY_TIMEOUT;
+    loop {
+        let (agents, models) = tokio::join!(
+            server.call(Method::GET, &agents, None),
+            server.call(Method::GET, &models, None)
+        );
+        let loaded = |list: Result<Value, CallError>| match list {
+            Ok(v) => Ok(v["data"].as_array().is_some_and(|l| !l.is_empty())),
+            Err(CallError::Failed(why)) => Err(why),
+            Err(CallError::Missing) => Ok(false),
+        };
+        match (loaded(agents), loaded(models)) {
+            (Ok(true), Ok(true)) => return Ok(()),
+            (Err(why), _) | (_, Err(why)) => return Err(WorkError::Failed(why)),
+            _ if Instant::now() >= deadline => {
+                return Err(failed(
+                    "OpenCode did not finish loading this workspace in time",
+                ));
+            }
+            _ => tokio::time::sleep(READY_POLL).await,
+        }
+    }
+}
+
 /// Permission rules of the agent new sessions use.
 async fn agent_rules(server: &Server, dir: &str) -> Result<Vec<Value>, WorkError> {
     let config = server
@@ -794,14 +832,17 @@ impl Adapter for OpenCode {
             closed: AtomicBool::new(false),
         };
         let ready = async {
+            wait_ready(&inner.server, &inner.dir).await?;
             if let (Some((_, own)), Some(command)) = (&inner.mcp, &spec.mcp) {
                 add_mcp(&inner.server, &inner.dir, own, command).await?;
             }
             inner.agent_rules = agent_rules(&inner.server, &inner.dir).await?;
             inner.apply_rules(spec.options.mode).await?;
             inner.apply_model(&spec.options).await?;
-            if !spec.instructions.is_empty() {
-                let path = format!("/experimental/session/{id}/instructions/entries/wot");
+            let path = format!("/experimental/session/{id}/instructions/entries/wot");
+            if spec.instructions.is_empty() {
+                let _ = inner.server.call(Method::DELETE, &path, None).await;
+            } else {
                 let body = json!({"value": spec.instructions});
                 inner.server.call(Method::PUT, &path, Some(body)).await?;
             }

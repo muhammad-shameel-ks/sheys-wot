@@ -2,6 +2,7 @@
 //! (trimmed, ids and paths replaced). The live test at the end uses the real one.
 
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::AtomicUsize;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -17,6 +18,9 @@ struct Script {
     events: Vec<String>,
     /// The stream ends after the events, as a crashing server's would.
     crash: bool,
+    /// First `/agent` and `/model` calls that answer empty, as a loading directory's do.
+    agent_delay: usize,
+    model_delay: usize,
 }
 
 struct Shared {
@@ -26,6 +30,8 @@ struct Shared {
     go: Semaphore,
     sse: Mutex<Option<mpsc::UnboundedSender<String>>>,
     replaying: AtomicBool,
+    agent_delay: AtomicUsize,
+    model_delay: AtomicUsize,
 }
 
 struct Fake {
@@ -38,6 +44,8 @@ impl Fake {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let shared = Arc::new(Shared {
+            agent_delay: AtomicUsize::new(script.agent_delay),
+            model_delay: AtomicUsize::new(script.model_delay),
             script,
             log: Mutex::default(),
             go: Semaphore::new(0),
@@ -90,6 +98,13 @@ impl Fake {
             .map(|r| (r.1.clone(), r.2.clone()))
             .collect()
     }
+}
+
+/// True while `counter` still has a delayed empty answer left to give.
+fn slow(counter: &AtomicUsize) -> bool {
+    counter
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
 }
 
 async fn replay(shared: Arc<Shared>) {
@@ -159,12 +174,37 @@ async fn serve_one(shared: Arc<Shared>, mut stream: TcpStream) {
         ("GET", "/info") if !head.1 => (401, Value::Null),
         ("POST", "/session") | ("GET", "/session/ses_root") => (200, session),
         ("GET", p) if p.starts_with("/session/") => (404, json!({"message": "not found"})),
-        ("GET", "/agent") => (
+        ("GET", "/config") => (
             200,
-            json!({"data": [{"id": "build", "permissions": [
-                {"action": "*", "resource": "*", "effect": "allow"},
-                {"action": "read", "resource": "*.env", "effect": "ask"},
-            ]}]}),
+            json!([{"type": "document", "info": {"default_agent": "build"}}]),
+        ),
+        ("GET", "/agent") => {
+            let data = if slow(&shared.agent_delay) {
+                json!([])
+            } else {
+                json!([{"id": "build", "permissions": [
+                    {"action": "*", "resource": "*", "effect": "allow"},
+                    {"action": "read", "resource": "*.env", "effect": "ask"},
+                ]}])
+            };
+            (200, json!({"data": data}))
+        }
+        ("GET", "/model") => {
+            let data = if slow(&shared.model_delay) {
+                json!([])
+            } else {
+                json!([
+                    {"providerID": "opencode-go", "id": "deepseek-v4.1-flash",
+                     "variants": [{"id": "low"}, {"id": "high"}]},
+                    {"providerID": "opencode-go", "id": "other-model",
+                     "variants": [{"id": "high"}]},
+                ])
+            };
+            (200, json!({"data": data}))
+        }
+        ("GET", "/model/default") => (
+            200,
+            json!({"data": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}}),
         ),
         ("GET", "/mcp") => {
             let log = lock(&shared.log);
@@ -214,7 +254,7 @@ fn script(name: &str) -> Script {
     };
     Script {
         events: all.lines().map(str::to_owned).collect(),
-        crash: false,
+        ..Script::default()
     }
 }
 
@@ -575,6 +615,212 @@ async fn a_lost_conversation_and_an_old_cli_are_named() {
         error.unwrap().to_string().contains("version 2"),
         "refuses v1"
     );
+}
+
+#[tokio::test]
+async fn open_waits_for_the_workspace_to_load() {
+    let slow_script = Script {
+        agent_delay: 3,
+        model_delay: 2,
+        ..Script::default()
+    };
+    let fake = Fake::new("v2.7.0", slow_script).await;
+    let mut spec = fake.spec(ApprovalMode::Ask);
+    spec.options.model = Some("opencode-go/deepseek-v4.1-flash".into());
+    spec.options.effort = Some(EffortChoice::Low);
+    spec.instructions.clear();
+    let (session, _events) = OpenCode {}.open(spec).await.unwrap();
+
+    assert!(fake.sent("GET", "/agent").len() >= 4, "waited for agents");
+    assert!(fake.sent("GET", "/model").len() >= 3, "waited for models");
+    let rules_sent = fake.sent("PATCH", "/ses_root")[0].1["permissions"].clone();
+    let rules_sent = rules_sent.as_array().unwrap();
+    assert!(rules_sent.contains(&json!({
+        "action": "read", "resource": "*.env", "effect": "ask"
+    })));
+    let model = fake.sent("POST", "/ses_root/model");
+    assert_eq!(model[0].1["model"]["variant"], "low");
+    assert_eq!(fake.sent("DELETE", "/instructions/entries/wot").len(), 1);
+    assert!(fake.sent("PUT", "/instructions/entries/wot").is_empty());
+    session.close().await;
+}
+
+#[tokio::test]
+async fn model_effort_and_mode_switch() {
+    let fake = Fake::new("v2.7.0", Script::default()).await;
+    let mut spec = fake.spec(ApprovalMode::Ask);
+    spec.options.model = Some("opencode-go/deepseek-v4.1-flash".into());
+    spec.options.effort = Some(EffortChoice::Low);
+    let (session, _events) = OpenCode {}.open(spec).await.unwrap();
+
+    let posts = fake.sent("POST", "/ses_root/model");
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0].1["model"],
+        json!({"providerID": "opencode-go", "id": "deepseek-v4.1-flash", "variant": "low"})
+    );
+    let ask = fake.sent("PATCH", "/ses_root");
+    assert_eq!(ask.len(), 1);
+    assert!(
+        !ask[0].1["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&rule("edit", "allow"))
+    );
+
+    let auto = AgentOptions {
+        model: Some("opencode-go/deepseek-v4.1-flash".into()),
+        effort: Some(EffortChoice::Max),
+        mode: ApprovalMode::Auto,
+    };
+    session.configure(&auto).await.unwrap();
+    let patches = fake.sent("PATCH", "/ses_root");
+    assert_eq!(patches.len(), 2);
+    assert!(
+        patches[1].1["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&rule("edit", "allow"))
+    );
+    let last = fake.sent("POST", "/ses_root/model").pop().unwrap();
+    assert!(
+        last.1["model"].get("variant").is_none(),
+        "unsupported effort is left out"
+    );
+
+    let other = AgentOptions {
+        model: Some("opencode-go/other-model".into()),
+        effort: Some(EffortChoice::High),
+        mode: ApprovalMode::Auto,
+    };
+    session.configure(&other).await.unwrap();
+    assert_eq!(
+        fake.sent("PATCH", "/ses_root").len(),
+        2,
+        "mode did not change"
+    );
+    let last = fake.sent("POST", "/ses_root/model").pop().unwrap();
+    assert_eq!(
+        last.1["model"],
+        json!({"providerID": "opencode-go", "id": "other-model", "variant": "high"})
+    );
+
+    let unknown = AgentOptions {
+        model: Some("opencode-go/not-listed".into()),
+        effort: Some(EffortChoice::Low),
+        mode: ApprovalMode::Ask,
+    };
+    session.configure(&unknown).await.unwrap();
+    assert!(
+        fake.sent("PATCH", "/ses_root")[2].1["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| *r != rule("edit", "allow"))
+    );
+    let last = fake.sent("POST", "/ses_root/model").pop().unwrap();
+    assert_eq!(
+        last.1["model"],
+        json!({"providerID": "opencode-go", "id": "not-listed", "variant": "low"}),
+        "a lagging list does not reject the model or drop the effort"
+    );
+
+    let default = AgentOptions {
+        model: None,
+        effort: Some(EffortChoice::Medium),
+        mode: ApprovalMode::Ask,
+    };
+    session.configure(&default).await.unwrap();
+    let last = fake.sent("POST", "/ses_root/model").pop().unwrap();
+    assert_eq!(
+        last.1["model"],
+        json!({"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}),
+        "effort alone switches the default model without an unsupported variant"
+    );
+    session
+        .configure(&AgentOptions {
+            model: None,
+            effort: None,
+            mode: ApprovalMode::Ask,
+        })
+        .await
+        .unwrap();
+    assert_eq!(fake.sent("POST", "/ses_root/model").len(), 5);
+    session.close().await;
+}
+
+#[test]
+fn todo_tool_calls_become_todos() {
+    use super::translate::{Act, State};
+    use wot_protocol::{TodoItem, TodoStatus};
+
+    let mut state = State::new("ses_root".into(), PathBuf::from("/work"), ApprovalMode::Ask);
+    assert!(state.begin());
+    let events = [
+        json!({"type": "session.inbox.enqueued", "data": {
+            "inboxID": "msg_1", "sessionID": "ses_root", "item": {"type": "user"}}}),
+        json!({"type": "session.tool.input.started", "data": {
+            "sessionID": "ses_root", "id": "call_1", "name": "todowrite"}}),
+        json!({"type": "session.tool.called", "data": {
+        "sessionID": "ses_root", "id": "call_1", "input": {"todos": [
+            {"content": "read", "status": "in_progress"},
+            {"content": "edit", "status": "completed"},
+            {"content": "test", "status": "pending"},
+            {"content": "drop", "status": "cancelled"},
+        ]}}}),
+    ];
+    let mut acts = Vec::new();
+    for event in &events {
+        acts = state.apply(event);
+    }
+    let expected = AgentEvent::Todos(vec![
+        TodoItem {
+            text: "read".into(),
+            status: TodoStatus::InProgress,
+        },
+        TodoItem {
+            text: "edit".into(),
+            status: TodoStatus::Done,
+        },
+        TodoItem {
+            text: "test".into(),
+            status: TodoStatus::Pending,
+        },
+    ]);
+    assert!(
+        acts.iter()
+            .any(|a| matches!(a, Act::Emit(event) if *event == expected)),
+        "{acts:?}"
+    );
+    assert!(acts.iter().any(|a| matches!(a,
+        Act::Emit(AgentEvent::ToolStarted { tool, .. }) if tool == "todowrite")));
+}
+
+#[test]
+fn form_answers_map_field_types() {
+    use super::translate::answer_of;
+
+    let fields = [
+        json!({"key": "q0", "type": "multiselect",
+            "options": [{"value": "c", "label": "Cat"}, {"value": "d", "label": "Dog"}]}),
+        json!({"key": "q1", "type": "boolean"}),
+        json!({"key": "q2", "type": "integer"}),
+        json!({"key": "q3", "type": "string"}),
+    ];
+    let answers = vec![
+        vec!["Cat".to_owned(), "Dog".to_owned()],
+        vec!["Yes".to_owned()],
+        vec!["7".to_owned()],
+        vec!["hello".to_owned()],
+    ];
+    assert_eq!(
+        answer_of(&fields, Some(&answers)),
+        json!({"q0": ["c", "d"], "q1": true, "q2": 7, "q3": "hello"})
+    );
+    let declined = answer_of(&fields, None);
+    assert_eq!(declined["q0"], json!(["The user declined to answer."]));
+    assert_eq!(declined["q1"], json!(false));
+    assert_eq!(declined["q3"], json!("The user declined to answer."));
 }
 
 #[test]
