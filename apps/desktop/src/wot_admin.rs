@@ -360,7 +360,6 @@ pub fn modal_view(s: &State) -> El {
                     el().key("wot-admin-close")
                         .role("button")
                         .label("Close".to_string())
-                        .help("Close")
                         .size(30.0, 30.0)
                         .center()
                         .radius(15.0)

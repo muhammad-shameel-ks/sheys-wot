@@ -4337,7 +4337,6 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
             el().key("settings-close")
                 .role("button")
                 .label("Close settings".to_string())
-                .help("Close settings")
                 .size(32.0, 32.0)
                 .center()
                 .radius(16.0)

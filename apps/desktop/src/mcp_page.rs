@@ -1131,7 +1131,6 @@ pub fn modal_view(s: &State) -> El {
                     el().key("mcp-form-close")
                         .role("button")
                         .label("Close server form".to_string())
-                        .help("Close server form")
                         .size(30.0, 30.0)
                         .center()
                         .radius(15.0)

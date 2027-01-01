@@ -12417,7 +12417,6 @@ fn panel_close_btn(key: &str, icon_key: &str, label: &str) -> El {
     el().key(key.to_string())
         .role("button")
         .label(label.to_string())
-        .help(label)
         .size(28.0, 28.0)
         .center()
         .radius(14.0)
@@ -29474,23 +29473,20 @@ mod tests {
             Some("Type a message or attach a file"),
             "disabled Send explains why"
         );
-        // Docked routines rail icon buttons and the settings close X.
+        // Docked routines rail gear, and the close Xs.
         jobs_click(&mut r, "jobs-rail-toggle");
-        for key in ["jobs-rail-close", "jobs-rail-gear"] {
-            let help = help_of(&r, key).unwrap_or_else(|| panic!("{key} has help text"));
-            assert_eq!(
-                Some(help),
-                label_of(&r, key),
-                "{key}: tooltip matches its label"
-            );
-        }
+        assert_eq!(
+            help_of(&r, "jobs-rail-gear"),
+            label_of(&r, "jobs-rail-gear")
+        );
+        // A plain close X explains itself: labelled, but no tooltip.
+        assert!(label_of(&r, "jobs-rail-close").is_some());
+        assert_eq!(help_of(&r, "jobs-rail-close"), None);
         jobs_click(&mut r, "jobs-rail-toggle");
         r.update(|s, _| settings_page::open_at(s, settings_page::RailDest::Basics));
         settle_frames(&mut r, 10);
-        assert_eq!(
-            help_of(&r, "settings-close").as_deref(),
-            Some("Close settings")
-        );
+        assert!(label_of(&r, "settings-close").is_some());
+        assert_eq!(help_of(&r, "settings-close"), None);
     }
 
     /// Toggle buttons name the action they will take now; a menu button has
