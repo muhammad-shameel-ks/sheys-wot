@@ -215,7 +215,10 @@ pub(crate) fn delivery_view(s: &State, key: &str, d: &Delivery<'_>) -> El {
     if open && !d.body.is_empty() {
         // An agent writes markdown; a command's output is shown as it came.
         let content = if d.kind == DeliveryKind::SubAgent {
-            markdown::render_markdown_parsed(&s.md_parsed(key, d.body), Some(&s.bots), key)
+            markdown::render_markdown_parsed(
+                &s.md_parsed(key, d.body),
+                &crate::chat_md(s, s.cur(), key),
+            )
         } else {
             wrap_text(
                 &format!("delivery-wrap/{key}"),

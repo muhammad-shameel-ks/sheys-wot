@@ -47,6 +47,10 @@ pub enum Op {
     /// Ask the daemon for the account's OpenCode Go rate-limit windows.
     /// Replies `GoUsage` (cached 300s daemon-side).
     GetGoUsage,
+    /// Ask for the user's name and personal lines for an empty new chat. Replies `Greetings` at
+    /// once with what there is; new lines are written in the background while passive learning
+    /// is on and a client asks for them.
+    GetGreetings,
     /// Verify an OpenCode Go API key without saving it to disk.
     /// Replies `ApiKeyCheck`.
     CheckApiKey {

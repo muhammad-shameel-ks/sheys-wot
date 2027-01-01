@@ -230,6 +230,7 @@ fn reply_req_id(msg: &ServerMessage) -> Option<&ReqId> {
         | ServerMessage::Models { req_id, .. }
         | ServerMessage::Providers { req_id, .. }
         | ServerMessage::GoUsage { req_id, .. }
+        | ServerMessage::Greetings { req_id, .. }
         | ServerMessage::ApiKeyCheck { req_id, .. }
         | ServerMessage::Remote { req_id, .. }
         | ServerMessage::RemoteCheck { req_id, .. }

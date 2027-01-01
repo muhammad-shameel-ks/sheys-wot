@@ -180,8 +180,9 @@ fn spawn_in(wotd: &Path, dir: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-        cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+        // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW. Not DETACHED_PROCESS: with no console at all,
+        // every command the daemon runs (bash, git, agent CLIs) would open a window of its own.
+        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
     }
     cmd.spawn().map(|_| ())
 }

@@ -16,11 +16,12 @@
 //! Panels cap at [`PANEL_MAX_LINES`] visual rows; a "Show all" row toggles
 //! `s.expanded` under `{item key}-all`. Pure parsers below are unit tested.
 
-use rune::{Color, El, col, row, text};
+use rune::{Color, El, col, el, row, text};
 use serde_json::Value;
 
 use crate::{
-    BORDER2, GREEN_OK, RED, SURFACE2, State, TEXT, TEXT2, TEXT3, body, c, toggle_expanded_key,
+    BORDER2, GREEN_OK, RED, SURFACE2, State, TEXT, TEXT2, TEXT3, body, c, chat_md, markdown,
+    toggle_expanded_key,
 };
 
 /// Visual rows a panel shows before "Show all".
@@ -250,7 +251,7 @@ fn panel(
     let all_key = format!("{item_key}-all");
     let show_all = s.expanded.contains(&all_key);
     let total_rows: usize = lines.iter().map(|l| chunks(&l.text).len()).sum();
-    let mut boxed = col()
+    let mut boxed = markdown::one_selection(col())
         .key(key.to_string())
         .w_full()
         .fill(c(PANEL_BG))
@@ -295,6 +296,11 @@ fn panel(
             }
             r = r.child(
                 text(part)
+                    .key(format!(
+                        "md-code0-chunk{li}.{ci}{}",
+                        if ci > 0 { "+" } else { "" }
+                    ))
+                    .selectable(true)
                     .font(body(12.0, 400.0).mono())
                     .color(c(l.fg))
                     .grow(1.0)
@@ -505,14 +511,18 @@ pub(crate) fn detail_blocks(s: &State, t: &ToolView) -> Vec<El> {
                     bg: None,
                 });
             }
-            out.push(panel(
-                s,
-                &format!("tool-cmd/{call}"),
-                t.key,
-                lines,
-                0,
-                false,
-            ));
+            let id = format!("tool-cmd/{call}");
+            let md = chat_md(s, s.cur(), &id);
+            out.push(
+                el().key(format!("{id}/box"))
+                    .w_full()
+                    .child(panel(s, &id, t.key, lines, 0, false).pr(76.0))
+                    .child(
+                        el().key(format!("{id}/copy"))
+                            .pin(None, Some(4.0), Some(4.0), None)
+                            .child(markdown::copy_button(&id, str_arg("command"), &md)),
+                    ),
+            );
             let mut meta = Vec::new();
             if args.get("background").and_then(Value::as_bool) == Some(true) {
                 meta.push("background".to_string());

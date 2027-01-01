@@ -6,6 +6,7 @@ pub mod agent;
 pub mod attachments;
 pub mod compact;
 pub mod credentials;
+pub mod greetings;
 pub mod guardian;
 pub mod history;
 pub mod instructions;

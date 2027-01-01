@@ -411,10 +411,22 @@ fn repo() -> Result<String, String> {
     Ok(repo)
 }
 
+/// A helper program that never flashes a console window (the app itself has none on Windows).
+fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 fn fetch(url: &str, dest: Option<&Path>) -> Result<Vec<u8>, String> {
     let mut errors: Vec<String> = Vec::new();
     // curl
-    let mut cmd = Command::new("curl");
+    let mut cmd = quiet("curl");
     cmd.args(["-fsSL", "--retry", "2", "--connect-timeout", "15"]);
     if let Some(d) = dest {
         cmd.arg("-o").arg(d).arg(url);
@@ -437,7 +449,7 @@ fn fetch(url: &str, dest: Option<&Path>) -> Result<Vec<u8>, String> {
         Err(e) => errors.push(format!("curl: {e}")),
     }
     // wget
-    let mut cmd = Command::new("wget");
+    let mut cmd = quiet("wget");
     if let Some(d) = dest {
         cmd.args(["-q", "-O"]).arg(d).arg(url);
     } else {
@@ -465,7 +477,7 @@ fn fetch(url: &str, dest: Option<&Path>) -> Result<Vec<u8>, String> {
         } else {
             "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); (Invoke-WebRequest -UseBasicParsing -Uri $env:WOT_URL).Content"
         };
-        let mut cmd = Command::new("powershell.exe");
+        let mut cmd = quiet("powershell.exe");
         cmd.args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -638,7 +650,7 @@ fn extract(archive: &Path, dest: &Path) -> Result<(), String> {
             .map_err(|e| format!("couldn't unpack {}: {e}", archive.display()))?
     };
     #[cfg(not(windows))]
-    let out = Command::new("tar")
+    let out = quiet("tar")
         .arg("-xzf")
         .arg(archive)
         .arg("-C")
@@ -699,7 +711,7 @@ fn stop_daemon(wot: &Path) -> Result<(), String> {
     if !wot.is_file() {
         return Ok(());
     }
-    let out = Command::new(wot)
+    let out = quiet(wot)
         .args(["daemon", "stop"])
         .stdin(Stdio::null())
         .output()
@@ -717,7 +729,7 @@ fn stop_daemon(wot: &Path) -> Result<(), String> {
 
 #[cfg(unix)]
 fn start_daemon(wot: &Path) -> Result<(), String> {
-    let out = Command::new(wot)
+    let out = quiet(wot)
         .args(["daemon", "start"])
         .stdin(Stdio::null())
         .output()
@@ -887,8 +899,8 @@ fn install_windows(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-    cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+    // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    cmd.creation_flags(0x0000_0200 | 0x0800_0000);
     cmd.spawn()
         .map_err(|e| format!("couldn't start the update helper: {e}"))?;
     Ok(())

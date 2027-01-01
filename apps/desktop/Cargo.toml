@@ -28,6 +28,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "5def4f51c184f010bc150
     "virtual-list",
     "x11",
 ] }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "5def4f51c184f010bc15037ec72091bea1b1b0df" }
 qrcodegen = "1.8.0"
 serde_json = "1"
 

@@ -763,7 +763,13 @@ fn sample_chat(s: &State) -> El {
                 .font(body(13.0, 600.0))
                 .color(c(TEXT2)),
         )
-        .child(markdown::render_markdown_parsed(&parsed, None, "sample-md"));
+        .child(markdown::render_markdown_parsed(
+            &parsed,
+            &markdown::MdCtx {
+                copied: s.code_copied.as_ref().map(|(id, _)| id.as_str()),
+                ..markdown::MdCtx::plain("sample-md")
+            },
+        ));
     let mut sample = col().key("appearance-sample").w_full().gap(12.0).py(8.0);
     sample = sample.child(
         row().key("sample-user-row").w_full().justify_end().child(

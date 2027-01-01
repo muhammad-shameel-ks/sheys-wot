@@ -413,6 +413,9 @@ fn clean_user_chat_title(raw: &str) -> Result<Option<String>, OpError> {
 const IDLE_BEFORE_DREAM_MS: i64 = 20 * 60 * 1000;
 const DREAM_EVERY_MS: i64 = 6 * 60 * 60 * 1000;
 const MIN_MESSAGES_TO_DREAM: u32 = 4;
+/// Greetings are only written while some client has asked for them this recently.
+const GREETINGS_WANTED_MS: i64 = 3 * DAY_MS;
+const GREETINGS_RETRY_MS: i64 = 6 * 60 * 60 * 1000;
 
 /// The last provider discovery and what it depended on (agent preferences, API key).
 struct ProvidersCache {
@@ -484,6 +487,10 @@ pub struct Daemon {
     /// Last OpenCode Go usage fetch, key mask, and when it landed (`Op::GetGoUsage`
     /// cache, 300s TTL; invalidated automatically if the resolved key changes).
     go_usage_cache: Mutex<Option<(Instant, Option<String>, GoUsageData)>>,
+    /// When a client last asked for greetings, and when writing new ones was last tried
+    /// (`write_greetings`).
+    greetings_asked: std::sync::atomic::AtomicI64,
+    greetings_tried: std::sync::atomic::AtomicI64,
     providers_cache: tokio::sync::Mutex<Option<ProvidersCache>>,
     pub(crate) shutdown: CancellationToken,
     /// Cancellation for spawned script-job runs (they hold no entry in
@@ -857,6 +864,8 @@ impl Daemon {
             queue_hops: Mutex::new(HashMap::new()),
             urgent: Mutex::new(HashMap::new()),
             go_usage_cache: Mutex::new(None),
+            greetings_asked: std::sync::atomic::AtomicI64::new(i64::MIN),
+            greetings_tried: std::sync::atomic::AtomicI64::new(i64::MIN),
             providers_cache: tokio::sync::Mutex::new(None),
             shutdown,
             script_cancel,
@@ -1436,6 +1445,7 @@ impl Daemon {
             | Op::ListModels
             | Op::ListProviders { .. }
             | Op::GetGoUsage
+            | Op::GetGreetings
             | Op::CheckApiKey { .. }
             | Op::GetRemote
             | Op::SetRemote { .. }
@@ -2542,6 +2552,94 @@ impl Daemon {
                 Err(e) => tracing::debug!(bot = %bot, error = %e.message, "idle dream skipped"),
             }
         }
+        if busy_bots.is_empty() {
+            self.write_greetings(now).await;
+        }
+    }
+
+    fn greetings_path(&self) -> PathBuf {
+        self.shared_dir.join("greetings.json")
+    }
+
+    /// `Op::GetGreetings`: the saved lines, and the name as the note about the user has it now.
+    pub(crate) fn greetings(&self) -> wot_core::greetings::Greetings {
+        self.greetings_asked
+            .store(memory::now_ms(), std::sync::atomic::Ordering::Relaxed);
+        let mut made = wot_core::greetings::Greetings::load(&self.greetings_path());
+        let note = self
+            .blocks(&BotId(self.default_bot()))
+            .read(memory::blocks::Block::User);
+        if let Some(name) = wot_core::greetings::name_in(&note) {
+            made.name = Some(name);
+        }
+        if !(self.settings)().passive_enabled() {
+            made.lines.clear();
+        }
+        made
+    }
+
+    /// Write new lines for the empty new chat when they are due, from shared memory and recent
+    /// chat titles. Only for someone who sees them: a client asked in the last days.
+    async fn write_greetings(&self, now: i64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let asked = self.greetings_asked.load(Relaxed);
+        let tried = self.greetings_tried.load(Relaxed);
+        if now.saturating_sub(asked) > GREETINGS_WANTED_MS
+            || now.saturating_sub(tried) < GREETINGS_RETRY_MS
+            || !wot_core::greetings::Greetings::load(&self.greetings_path()).due(now)
+        {
+            return;
+        }
+        let bot = BotId(self.default_bot());
+        let note = self.blocks(&bot).read(memory::blocks::Block::User);
+        let facts: Vec<String> = self
+            .memory
+            .list(&bot.0, false, 60)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.bot == memory::GLOBAL)
+            .map(|m| m.text)
+            .collect();
+        if note.trim().is_empty() && facts.is_empty() {
+            return;
+        }
+        let chats: Vec<String> = self
+            .journal
+            .store()
+            .list_sessions_for(&bot, Some("chat"), 12)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| s.title)
+            .collect();
+        self.greetings_tried.store(now, Relaxed);
+        let settings = (self.settings)();
+        let model = settings
+            .compaction_for(&settings.model_or_fallback())
+            .summary_model;
+        let Ok(backend) = self.llm.backend_for(Some(settings.provider_kind())) else {
+            return;
+        };
+        // A wipe cancels this: lines about the old memory must not be saved after it.
+        let wiped = self
+            .script_cancel
+            .lock()
+            .expect("script cancel poisoned")
+            .clone();
+        let made = tokio::select! {
+            biased;
+            () = wiped.cancelled() => return,
+            made = wot_core::greetings::generate(
+                backend.as_ref(), &model, &note, &facts, &chats, now,
+            ) => made,
+        };
+        match made {
+            Some(made) => {
+                if let Err(e) = made.save(&self.greetings_path()) {
+                    tracing::warn!(error = %e, "could not save greetings");
+                }
+            }
+            None => tracing::debug!("no usable greetings this time"),
+        }
     }
 
     /// Start the passive loop (checks every few minutes until shutdown).
@@ -3066,6 +3164,8 @@ impl Daemon {
         self.precompact.lock().expect("precompact poisoned").clear();
         self.allow.lock().expect("allow list poisoned").clear();
         *self.go_usage_cache.lock().expect("go usage cache poisoned") = None;
+        self.greetings_tried
+            .store(i64::MIN, std::sync::atomic::Ordering::Relaxed);
         *self
             .global_prompt_override
             .lock()
