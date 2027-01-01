@@ -520,6 +520,12 @@ fn rail_item(
     badge: bool,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
+    // Light themes paint the window margin in the raised colour, so a lit item needs the next step.
+    let lit = if theme::THEMES[theme::active_theme()].dark {
+        SURFACE2
+    } else {
+        BUBBLE_BOT
+    };
     let mut item = el()
         .key(key.to_string())
         .role("button")
@@ -530,7 +536,7 @@ fn rail_item(
         .center()
         .shrink_by(0.0)
         .radius(ROW_RADIUS)
-        .hover_fill(c(SURFACE2))
+        .hover_fill(c(lit))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
@@ -543,7 +549,7 @@ fn rail_item(
             c(if selected { TEXT } else { TEXT2 }),
         ));
     if selected {
-        item = item.fill(c(SURFACE2)).a11y_selected(true);
+        item = item.fill(c(lit)).a11y_selected(true);
     }
     if badge {
         item = item.child(
@@ -553,7 +559,7 @@ fn rail_item(
                 .radius(5.0)
                 .fill(c(AMBER))
                 // Cut out of the icon by a ring of what is behind it.
-                .border(1.5, c(if selected { SURFACE2 } else { WINDOW_BG })),
+                .border(1.5, c(if selected { lit } else { WINDOW_BG })),
         );
     }
     item

@@ -245,52 +245,47 @@ fn builtin_fonts(mono_slot: bool) -> Vec<(theme::FontChoice, &'static str, &'sta
             (
                 theme::FontChoice::Default,
                 "Default",
-                "System mono (current)",
+                "System mono",
                 Family::SystemMono,
             ),
             (
                 theme::FontChoice::JetBrainsMono,
                 "JetBrains Mono",
-                "Bundled · SIL OFL",
+                "Included",
                 Family::Named(theme::JETBRAINS_MONO_FAMILY),
             ),
             (
                 theme::FontChoice::CascadiaMono,
                 "Cascadia Mono",
-                "Bundled · SIL OFL",
+                "Included",
                 Family::Named(theme::CASCADIA_MONO_FAMILY),
             ),
             (
                 theme::FontChoice::OpenCodeMono,
                 "OpenCode Mono",
-                "OpenMono · bundled · SIL OFL",
+                "OpenMono · included",
                 Family::Named(theme::OPENMONO_FAMILY),
             ),
         ]
     } else {
         vec![
-            (
-                theme::FontChoice::Default,
-                "Default",
-                "Inter (current)",
-                Family::Sans,
-            ),
+            (theme::FontChoice::Default, "Default", "Inter", Family::Sans),
             (
                 theme::FontChoice::JetBrainsMono,
                 "JetBrains Mono",
-                "Bundled · SIL OFL",
+                "Included",
                 Family::Named(theme::JETBRAINS_MONO_FAMILY),
             ),
             (
                 theme::FontChoice::CascadiaMono,
                 "Cascadia Mono",
-                "Bundled · SIL OFL",
+                "Included",
                 Family::Named(theme::CASCADIA_MONO_FAMILY),
             ),
             (
                 theme::FontChoice::OpenCodeMono,
                 "OpenCode Mono",
-                "OpenMono · bundled · SIL OFL",
+                "OpenMono · included",
                 Family::Named(theme::OPENMONO_FAMILY),
             ),
         ]
@@ -395,6 +390,24 @@ fn font_search_input(
         .on_edit(choose_edit)
 }
 
+/// Installed families to list for a lower-cased query, without the included fonts. The chosen font
+/// leads the unfiltered list (even when it is no longer installed), so the row limit never hides it.
+fn font_matches<'a>(
+    all: impl Iterator<Item = &'a str>,
+    q: &str,
+    current: &'a theme::FontChoice,
+) -> Vec<&'a str> {
+    let mut matches: Vec<&str> = all
+        .filter(|name| !theme::bundled_family(name))
+        .filter(|name| q.is_empty() || name.to_lowercase().contains(q))
+        .collect();
+    if let (theme::FontChoice::Installed(cur), true) = (current, q.is_empty()) {
+        matches.retain(|m| !m.eq_ignore_ascii_case(cur));
+        matches.insert(0, cur);
+    }
+    matches
+}
+
 fn installed_font_rows(
     _s: &State,
     key_prefix: &str,
@@ -403,31 +416,17 @@ fn installed_font_rows(
     choose: fn(&mut State, &mut Tx, theme::FontChoice),
 ) -> Vec<El> {
     let q = query.trim().to_lowercase();
-    let all = theme::installed_families();
-    let bundled = [
-        theme::JETBRAINS_MONO_FAMILY,
-        theme::CASCADIA_MONO_FAMILY,
-        theme::OPENMONO_FAMILY,
-    ];
-    let mut matches: Vec<&str> = all
-        .iter()
-        .map(|f| f.name())
-        .filter(|name| !bundled.iter().any(|b| b.eq_ignore_ascii_case(name)))
-        .filter(|name| q.is_empty() || name.to_lowercase().contains(&q))
-        .collect();
-    if let Some(cur) = match current {
-        theme::FontChoice::Installed(name) => Some(name.as_str()),
-        _ => None,
-    } {
-        if !theme::family_available(cur) && !matches.iter().any(|m| m.eq_ignore_ascii_case(cur)) {
-            matches.insert(0, cur);
-        }
-    }
+    let matches = font_matches(
+        theme::installed_families().iter().map(|f| f.name()),
+        &q,
+        current,
+    );
     let total = matches.len();
     let limit = if q.is_empty() { 6 } else { 48 };
     let mut rows = Vec::new();
     for (i, name) in matches.into_iter().take(limit).enumerate() {
-        let selected = matches!(current, theme::FontChoice::Installed(n) if n == name);
+        let selected =
+            matches!(current, theme::FontChoice::Installed(n) if n.eq_ignore_ascii_case(name));
         let available = theme::family_available(name);
         let fam = if available {
             Family::intern(name)
@@ -725,7 +724,7 @@ fn size_group(s: &State, idx: usize) -> El {
             settings_page::row_control(
                 "settings-appearance-text-size",
                 "Text size",
-                "Scales message, composer and interface text; rows and previews follow.",
+                "Makes text larger or smaller without zooming the rest (90–120%).",
                 text_stepper,
             ),
         ],
@@ -784,10 +783,16 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
     } else {
         1
     };
-    let card_w = ((content_w - gap * (cols as f32 - 1.0)) / cols as f32).max(140.0);
+    // The group block pads its rows by 16pt a side.
+    let card_w = ((content_w - 32.0 - gap * (cols as f32 - 1.0)) / cols as f32).max(140.0);
     let active_idx = theme::theme_index(&s.appearance.theme);
 
-    let mut grid = col().key("appearance-theme-grid").w_full().gap(12.0);
+    let mut grid = col()
+        .key("appearance-theme-grid")
+        .w_full()
+        .gap(12.0)
+        .pt(12.0)
+        .pb(14.0);
     for (ri, chunk) in (0..theme::THEMES.len())
         .collect::<Vec<_>>()
         .chunks(cols)
@@ -810,7 +815,7 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
         vec![
             settings_page::wrap(
                 "appearance-theme-summary",
-                "A live preview of every theme. Themes change neutrals and semantic colours; wot faces keep their own colours.",
+                "Changes the whole app. Wot faces keep their own colours.",
             )
             .py(8.0),
             grid,
@@ -821,6 +826,8 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
         .key("settings-appearance-fonts")
         .w_full()
         .gap(14.0)
+        .pt(12.0)
+        .pb(12.0)
         .child(
             col()
                 .key("appearance-ui-font-label")
@@ -831,12 +838,10 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
                         .font(body(13.5, 600.0))
                         .color(c(TEXT)),
                 )
-                .child(
-                    settings_page::wrap(
-                        "appearance-ui-font-summary",
-                        "Used for chat, buttons and settings. Each choice previews in its own font; a missing font falls back to Default.",
-                    ),
-                ),
+                .child(settings_page::wrap(
+                    "appearance-ui-font-summary",
+                    "Used for chat, buttons and settings.",
+                )),
         )
         .child(font_picker(
             s,
@@ -860,7 +865,7 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
                 )
                 .child(settings_page::wrap(
                     "appearance-code-font-summary",
-                    "Used for code blocks, inline code and tool output; change it if code text has its own family.",
+                    "Used for code blocks, inline code and tool output.",
                 )),
         )
         .child(font_picker(
@@ -875,11 +880,11 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
     let fonts_group = settings_page::group(
         "settings-appearance-fonts",
         "Fonts",
-        1,
+        2,
         vec![
             settings_page::wrap(
                 "appearance-font-summary",
-                "Fonts are bundled under the SIL Open Font License (see assets/fonts). Installed families come from Rune's font list.",
+                "Pick one of the included fonts, or any font installed on this computer.",
             )
             .py(8.0),
             fonts,
@@ -937,8 +942,8 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
         .w_full()
         .gap(16.0)
         .child(themes_group)
+        .child(size_group(s, 1))
         .child(fonts_group)
-        .child(size_group(s, 2))
         .child(preview_group)
         .child(defaults_group)
 }
@@ -993,6 +998,24 @@ mod tests {
         apply_appearance(&mut s, &mut tx, next);
         assert_eq!(s.appearance_gen, 1);
         theme::activate(&theme::Appearance::default());
+    }
+
+    #[test]
+    fn chosen_installed_font_leads_the_list() {
+        let all = ["Arial", "JetBrains Mono", "Menlo", "Zapfino"];
+        let list = |q: &str, cur: &theme::FontChoice| {
+            font_matches(all.into_iter(), q, cur)
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let zap = theme::FontChoice::Installed("Zapfino".into());
+        assert_eq!(list("", &zap), ["Zapfino", "Arial", "Menlo"]);
+        assert_eq!(list("men", &zap), ["Menlo"]);
+        let gone = theme::FontChoice::Installed("Gone".into());
+        assert_eq!(list("", &gone), ["Gone", "Arial", "Menlo", "Zapfino"]);
+        let default = theme::FontChoice::Default;
+        assert_eq!(list("", &default), ["Arial", "Menlo", "Zapfino"]);
     }
 
     #[test]
