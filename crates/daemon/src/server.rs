@@ -16,8 +16,8 @@ use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use wot_core::journal::{Committed, Journal};
 use wot_protocol::{
-    CAP_CHAT_META, CAP_SESSION_TITLE, ClientMessage, ErrorCode, Op, PROTOCOL_VERSION, ReqId,
-    ServerMessage, SessionEvent, SessionId,
+    CAP_CHAT_META, CAP_SESSION_TITLE, CAP_WORK, ClientMessage, ErrorCode, Op, PROTOCOL_VERSION,
+    ReqId, ServerMessage, SessionEvent, SessionId,
 };
 
 use crate::daemon::{Daemon, Reply};
@@ -226,11 +226,15 @@ where
         greeted: false,
         access,
         title_push: None,
+        work_push: None,
         work: crate::work::Conn::default(),
     };
     conn.run(frames).await;
 
-    if let Some(handle) = conn.title_push.take() {
+    for handle in [conn.title_push.take(), conn.work_push.take()]
+        .into_iter()
+        .flatten()
+    {
         handle.abort();
     }
     for (_, handle) in conn.subs.drain() {
@@ -249,6 +253,8 @@ struct Conn {
     access: Access,
     /// Forwards opt-in title pushes into `out`; aborted when the connection ends.
     title_push: Option<JoinHandle<()>>,
+    /// The same for `WorkChanged`.
+    work_push: Option<JoinHandle<()>>,
     work: crate::work::Conn,
 }
 
@@ -377,6 +383,25 @@ impl Conn {
                                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                                         Err(broadcast::error::RecvError::Closed) => return,
                                     },
+                                }
+                            }
+                        }));
+                    }
+                    if capabilities.iter().any(|c| c == CAP_WORK) {
+                        let mut rx = self.daemon.subscribe_work();
+                        let out = self.out.clone();
+                        let shutdown = self.daemon.shutdown_token();
+                        self.work_push = Some(tokio::spawn(async move {
+                            loop {
+                                tokio::select! {
+                                    _ = shutdown.cancelled() => return,
+                                    changed = rx.recv() => {
+                                        if matches!(changed, Err(broadcast::error::RecvError::Closed))
+                                            || out.send(ServerMessage::WorkChanged).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
                                 }
                             }
                         }));

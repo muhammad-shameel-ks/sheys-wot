@@ -427,7 +427,7 @@ struct ProvidersCache {
 pub struct Daemon {
     pub(crate) journal: Arc<Journal>,
     pub(crate) llm: Arc<dyn LlmProvider>,
-    settings: SettingsFn,
+    pub(crate) settings: SettingsFn,
     /// Used when `settings_store` is unset (in-memory tests).
     global_prompt_override: Mutex<Option<Option<String>>>,
     pub(crate) bots: Bots,
@@ -474,7 +474,7 @@ pub struct Daemon {
     precompact: wot_core::compact::PreCache,
     pub(crate) running: Mutex<HashMap<SessionId, CancellationToken>>,
     /// Per-turn options of queued messages (in memory; a restart falls back to the defaults).
-    queue_options: Mutex<HashMap<(SessionId, String), TurnOptions>>,
+    pub(crate) queue_options: Mutex<HashMap<(SessionId, String), TurnOptions>>,
     /// Hop count of queued bot-to-bot messages, beside `queue_options`:
     /// restored as the session's hop when the message drains, so a queued
     /// hop still counts toward `MAX_HOPS`. Human messages have no entry.
@@ -907,6 +907,7 @@ impl Daemon {
 
     /// After [`Self::shutdown`], once the turns have stopped.
     pub async fn close_agents(&self) {
+        self.work_close_all().await;
         self.llm.close().await;
     }
 
@@ -1367,6 +1368,9 @@ impl Daemon {
                 Ok(Reply::Ack)
             }
             Op::Approve { approval, decision } => {
+                if self.work_approve(&approval, decision) {
+                    return Ok(Reply::Ack);
+                }
                 if self.approvals.resolve(&approval, decision) {
                     return Ok(Reply::Ack);
                 }
@@ -1399,6 +1403,10 @@ impl Daemon {
                 Ok(Reply::Ack)
             }
             Op::Cancel { session } => {
+                if self.not_ours(&session) {
+                    self.work_cancel(&session)?;
+                    return Ok(Reply::Ack);
+                }
                 match self
                     .running
                     .lock()
@@ -2127,7 +2135,8 @@ impl Daemon {
         // `events` is the log the snapshot was just folded from (threaded
         // through by the caller), so this no longer re-loads and re-parses
         // the whole session log on every subscribe.
-        if !events.is_empty() {
+        // A coding agent's prompt is its CLI's: estimating ours would also freeze notes for it.
+        if !events.is_empty() && !self.not_ours(session) {
             let system = self.system_prompt(&snap.bot, session);
             let est = wot_core::compact::context_tokens(&system, events);
             if est > 0 {
@@ -2417,7 +2426,7 @@ impl Daemon {
         backend: Arc<dyn LlmBackend>,
     ) {
         let settings = (self.settings)();
-        if !settings.passive_enabled() {
+        if !settings.passive_enabled() || self.not_ours(session) {
             return;
         }
         let Ok((bot, _)) = self.journal.store().session_info(session) else {
@@ -2571,6 +2580,8 @@ impl Daemon {
 
     /// Start the passive loop (checks every few minutes until shutdown).
     pub fn start_background(self: &Arc<Self>) {
+        // Reports of agents that a restart cut off.
+        self.work_deliver_reports();
         let me = self.clone();
         let stop = self.shutdown.clone();
         tokio::spawn(async move {
@@ -2602,6 +2613,9 @@ impl Daemon {
     /// history after every turn was pure waste. A turn's messages all land
     /// after its start seq, so the indexed set is unchanged.
     pub(crate) fn index_session(&self, session: &SessionId, since_seq: u64) {
+        if self.not_ours(session) {
+            return;
+        }
         let Ok((bot, _)) = self.journal.store().session_info(session) else {
             return;
         };
@@ -2710,8 +2724,62 @@ impl Daemon {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A coding agent's session: a CLI drives it, and wot's own loop, compaction, memory,
+    /// skill learning, rewinding and titles must leave it alone. Every path that would run,
+    /// rewrite or learn from a session asks this first.
+    pub(crate) fn not_ours(&self, session: &SessionId) -> bool {
+        self.journal
+            .store()
+            .session_kind(session)
+            .is_ok_and(|k| k.as_deref() == Some(wot_protocol::KIND_WORK))
+    }
+
+    fn ensure_ours(&self, session: &SessionId) -> Result<(), OpError> {
+        if self.not_ours(session) {
+            return Err(OpError::new(
+                ErrorCode::BadRequest,
+                "a coding agent keeps its own history; this works on wot chats only",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A directory of Work's beside the chats (`<data>/<name>`).
+    pub(crate) fn data_sibling(&self, name: &str) -> PathBuf {
+        self.chats_dir.with_file_name(name)
+    }
+
+    pub(crate) fn in_vault(&self, dir: &std::path::Path) -> bool {
+        dir.starts_with(wot_core::paths::canonical_lenient(self.vault.dir()))
+    }
+
+    /// Whether a (canonical) folder is wot's own data, which is never a project.
+    pub(crate) fn holds_wot_data(&self, dir: &std::path::Path) -> bool {
+        let canonical = wot_core::paths::canonical_lenient;
+        let data = self.data_sibling("");
+        canonical(&data) == dir
+            || [
+                self.vault.dir().to_path_buf(),
+                self.bots.root().to_path_buf(),
+                self.chats_dir.clone(),
+                self.shared_dir.clone(),
+                self.tasks_dir.clone(),
+                self.data_sibling("worktrees"),
+                self.data_sibling("work-attachments"),
+            ]
+            .iter()
+            .any(|own| dir.starts_with(canonical(own)))
+    }
+
     /// The directory a session's files live in (what its tools are confined to).
-    fn session_dir(&self, session: &SessionId) -> Result<PathBuf, OpError> {
+    pub(crate) fn session_dir(&self, session: &SessionId) -> Result<PathBuf, OpError> {
+        if self.not_ours(session) {
+            // Only attachments are written for a coding agent, and not into the project.
+            let dir = self.work_attachments_dir(session);
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
+            return Ok(dir);
+        }
         let (bot, workspace) = self.journal.store().session_info(session)?;
         Ok(workspace
             .map(PathBuf::from)
@@ -2719,7 +2787,7 @@ impl Daemon {
     }
 
     /// Validate and copy attached files into `dir/attachments/`, off the executor threads.
-    async fn ingest_attachments(
+    pub(crate) async fn ingest_attachments(
         &self,
         inputs: Vec<wot_protocol::AttachmentInput>,
         dir: PathBuf,
@@ -2735,7 +2803,11 @@ impl Daemon {
 
     /// Delete the copies of attachments that will never be used (a refused or removed message),
     /// off the executor threads. Only plain files inside the session's `attachments/`.
-    fn discard_copies(&self, session: &SessionId, attachments: Vec<wot_protocol::Attachment>) {
+    pub(crate) fn discard_copies(
+        &self,
+        session: &SessionId,
+        attachments: Vec<wot_protocol::Attachment>,
+    ) {
         if attachments.is_empty() {
             return;
         }
@@ -2852,6 +2924,8 @@ impl Daemon {
             ));
         }
         let store = self.journal.store();
+        // Coding agents belong to whichever wot is the default now.
+        store.move_work_sessions(&id, &BotId(self.default_bot()))?;
         let busy = {
             let running = self.running.lock().expect("running map poisoned");
             store.list_sessions_for(&id, None, 500)?.iter().any(|s| {
@@ -3044,7 +3118,7 @@ impl Daemon {
     /// are cancelled first; their unwind appends then fail harmlessly
     /// against the emptied tables. File failures are collected and
     /// reported, never wedging the daemon: a retry finishes the job.
-    fn wipe_all_data(&self) -> Result<Reply, OpError> {
+    fn wipe_all_data(self: &Arc<Self>) -> Result<Reply, OpError> {
         let _guard = self.wipe_lock.lock().expect("wipe lock poisoned");
         let mut errors: Vec<String> = Vec::new();
         let collect = |r: Result<(), String>, errors: &mut Vec<String>| {
@@ -3075,6 +3149,7 @@ impl Daemon {
             }
         }
         self.mcp.wipe();
+        let work_dirs = self.work_wipe();
 
         // Forget per-session/per-wot in-memory state.
         self.frozen_notes.lock().expect("frozen poisoned").clear();
@@ -3125,7 +3200,10 @@ impl Daemon {
             self.mcp.layout().wot_dir.clone(),
             self.bots.appearance_dir(),
             self.bots.names_dir(),
-        ] {
+        ]
+        .into_iter()
+        .chain(work_dirs)
+        {
             collect(delete_contents_under(&dir), &mut errors);
         }
 
@@ -3230,6 +3308,7 @@ impl Daemon {
         session: &SessionId,
         options: &TurnOptions,
     ) -> Result<AgentConfig, OpError> {
+        self.ensure_ours(session)?;
         let settings = (self.settings)();
         let (bot, workspace) = self.journal.store().session_info(session)?;
         let workspace = workspace
@@ -3421,6 +3500,9 @@ impl Daemon {
                 "idempotency_key is required",
             ));
         }
+        if self.not_ours(session) {
+            self.work_talkable(session)?;
+        }
         Ok(())
     }
 
@@ -3448,6 +3530,9 @@ impl Daemon {
     ) -> Result<Reply, OpError> {
         self.check_sendable(&session, &text, &key, attachments.len())?;
         self.mark_chat_read(&session);
+        if self.not_ours(&session) {
+            return self.work_message(&session, text, key, options, attachments, own_copies, false);
+        }
         let provider_override = options
             .provider
             .as_deref()
@@ -3529,6 +3614,7 @@ impl Daemon {
         // Existence first (the old snapshot fold errored NotFound for an
         // unknown session), then only the pending-secret rows are read.
         let (bot, _) = self.journal.store().session_info(session)?;
+        self.ensure_ours(session)?;
         let Some(req) = self
             .journal
             .store()
@@ -3604,6 +3690,12 @@ impl Daemon {
         if !self.queued(session)?.iter().any(|q| q.id == id) {
             return Err(OpError::new(ErrorCode::NotFound, "no such queued message"));
         }
+        // A coding agent is not stopped for it: the message goes into the running turn.
+        if self.not_ours(session) {
+            self.work_talkable(session)?;
+            self.work_steer(session, id.to_owned());
+            return Ok(Reply::Ack);
+        }
         self.urgent
             .lock()
             .expect("urgent poisoned")
@@ -3627,6 +3719,9 @@ impl Daemon {
     fn drain_queue(self: &Arc<Self>, session: &SessionId, only_urgent: bool) {
         if self.shutdown.is_cancelled() {
             return;
+        }
+        if self.not_ours(session) {
+            return self.work_drain(session, None);
         }
         // Defence in depth: never spawn a turn from a stranded queue in a
         // run-kind session (queues written before run sessions stopped
@@ -4143,6 +4238,7 @@ impl Daemon {
         focus: Option<String>,
     ) -> Result<(), OpError> {
         self.journal.store().session_info(&session)?;
+        self.ensure_ours(&session)?;
         let backend = self
             .llm
             .backend()
@@ -4181,6 +4277,7 @@ impl Daemon {
         // a seq lookup over user-message/rewound rows instead of two
         // full-log parses (snapshot discard + reload).
         let status = self.journal.store().session_status(session)?;
+        self.ensure_ours(session)?;
         let busy = self
             .running
             .lock()
@@ -4269,6 +4366,7 @@ impl Daemon {
     }
 
     fn resume(self: &Arc<Self>, session: SessionId) -> Result<Reply, OpError> {
+        self.ensure_ours(&session)?;
         if self.journal.store().session_status(&session)? != SessionStatus::Paused {
             return Err(OpError::new(
                 ErrorCode::BadRequest,
@@ -4291,6 +4389,7 @@ impl Daemon {
         backend: Arc<dyn LlmBackend>,
         cfg: AgentConfig,
     ) -> Result<(), OpError> {
+        self.ensure_ours(&session)?;
         // Claim the session's single turn slot atomically.
         let token = {
             let mut running = self.running.lock().expect("running map poisoned");
