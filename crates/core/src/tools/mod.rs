@@ -18,6 +18,7 @@ pub mod sessions;
 pub mod skill;
 pub mod todo;
 pub mod websearch;
+pub mod work;
 pub mod wots;
 
 use std::path::{Component, Path, PathBuf};
