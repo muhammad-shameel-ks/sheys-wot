@@ -230,9 +230,9 @@ fn chip(key: &str, label: &str) -> El {
 fn state_chip(key: &str, b: &Bot, status: &str) -> El {
     let (word, semantic) = state_word(status);
     let dot = match (status, semantic) {
-        ("running", _) => b.look.light.as_str(),
-        (_, Some(col)) => col,
-        _ => MUTED,
+        ("running", _) => fixed(b.look.light.as_str()),
+        (_, Some(col)) => c(col),
+        _ => c(MUTED),
     };
     row()
         .key(key.to_string())
@@ -242,7 +242,7 @@ fn state_chip(key: &str, b: &Bot, status: &str) -> El {
             el().key(format!("{key}/dot"))
                 .size(7.0, 7.0)
                 .radius(3.5)
-                .fill(c(dot))
+                .fill(dot)
                 .motion(motion::SNAP),
         )
         .child(
@@ -470,8 +470,8 @@ fn save_button(b: &Bot, enabled: bool, busy: bool) -> El {
         .h(34.0)
         .center()
         .radius(17.0)
-        .fill(c(if enabled { light } else { SURFACE2 }))
-        .border(1.0, c(if enabled { light } else { BORDER2 }))
+        .fill(if enabled { fixed(light) } else { c(SURFACE2) })
+        .border(1.0, if enabled { fixed(light) } else { c(BORDER2) })
         .motion(motion::SNAP);
     if enabled {
         btn = btn
@@ -485,7 +485,11 @@ fn save_button(b: &Bot, enabled: bool, busy: bool) -> El {
     btn.child(
         text(label.to_string())
             .font(body(13.5, 600.0))
-            .color(c(if enabled { APP_BG } else { TEXT3 })),
+            .color(if enabled {
+                tc(Role::OnAccent)
+            } else {
+                c(TEXT3)
+            }),
     )
 }
 

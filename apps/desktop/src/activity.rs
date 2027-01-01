@@ -420,8 +420,8 @@ fn status_word(status: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn spinner(key: &str, colour: &str) -> El {
-    let el = icons::icon(key, icons::Icon::LoaderCircle, 14.0, c(colour));
+fn spinner(key: &str, colour: Color) -> El {
+    let el = icons::icon(key, icons::Icon::LoaderCircle, 14.0, colour);
     if ambient_animations() {
         el.looping(LoopSpec::rotation(1.0).fps(30.0))
     } else {
@@ -437,7 +437,7 @@ fn glyph_slot(key: &str, icon: El) -> El {
         .child(icon)
 }
 
-fn run_glyph(key: &str, status: &str, accent: &str) -> El {
+fn run_glyph(key: &str, status: &str, accent: Color) -> El {
     let inner = format!("{key}-icon");
     let icon = match status {
         "running" => spinner(&inner, accent),
@@ -469,7 +469,7 @@ fn badge(key: String, label: String) -> El {
         )
 }
 
-fn todo_row(i: usize, t: &Todo, live: bool, accent: &str) -> El {
+fn todo_row(i: usize, t: &Todo, live: bool, accent: Color) -> El {
     let icon_key = format!("activity-todo-icon/{i}");
     let (icon, fg, weight) = match t.state {
         TodoState::Done => (
@@ -479,7 +479,7 @@ fn todo_row(i: usize, t: &Todo, live: bool, accent: &str) -> El {
         ),
         TodoState::InProgress if live => (spinner(&icon_key, accent), TEXT, 500.0),
         TodoState::InProgress => (
-            icons::icon(&icon_key, icons::Icon::Circle, 14.0, c(accent)),
+            icons::icon(&icon_key, icons::Icon::Circle, 14.0, accent),
             TEXT,
             500.0,
         ),
@@ -510,7 +510,7 @@ fn todo_row(i: usize, t: &Todo, live: bool, accent: &str) -> El {
         )
 }
 
-fn agent_row(run: &RunRow, open: bool, accent: &str) -> El {
+fn agent_row(run: &RunRow, open: bool, accent: Color) -> El {
     let id = &run.id;
     let title = run_title(run);
     let pressed = run.clone();
@@ -588,7 +588,7 @@ fn collapse_key(session_id: &str) -> String {
 
 /// Share of the todo list that is done, as a small ring. Neither state is an animation: it moves
 /// when an item is ticked off.
-fn progress_ring(done: usize, total: usize, accent: &str) -> El {
+fn progress_ring(done: usize, total: usize, accent: Color) -> El {
     let share = done as f32 / total.max(1) as f32;
     let ring = el()
         .key("activity-ring")
@@ -599,14 +599,14 @@ fn progress_ring(done: usize, total: usize, accent: &str) -> El {
     let ring = if done == 0 {
         ring.fill(c(BORDER3))
     } else if done == total {
-        ring.fill(c(accent))
+        ring.fill(accent)
     } else {
         ring.conic_gradient(
             [0.5, 0.5],
             0.0,
             [
-                (0.0, c(accent)),
-                (share, c(accent)),
+                (0.0, accent),
+                (share, accent),
                 (share, c(BORDER3)),
                 (1.0, c(BORDER3)),
             ],
@@ -634,7 +634,7 @@ fn agents_label(runs: &[&RunRow]) -> String {
 
 /// Header contents: ring + count (+ the step in progress while the list is hidden), a separator,
 /// then the sub-agent count.
-fn header(todos: &[Todo], runs: &[&RunRow], collapsed: bool, accent: &str) -> El {
+fn header(todos: &[Todo], runs: &[&RunRow], collapsed: bool, accent: Color) -> El {
     let mut line = row()
         .key("activity-summary")
         .grow(1.0)
@@ -722,7 +722,7 @@ pub(crate) fn panel(s: &State, win_h: f32) -> Option<El> {
     if todos.is_empty() && runs.is_empty() {
         return None;
     }
-    let accent = session_accent_hex(s, ses);
+    let accent = session_accent_color(s, ses);
     let key = collapse_key(&ses.id);
     let collapsed = s.expanded.contains(&key);
     let mut card = attached_card(col())
@@ -959,10 +959,8 @@ fn window_rows(s: &State, ses: &Session, accent: &str) -> El {
 pub(crate) fn window(s: &State, win_w: f32, win_h: f32) -> Option<El> {
     let run = s.agent_window.run.as_ref()?;
     let ses = run.session.as_deref().and_then(|id| s.session(id));
-    let accent = s
-        .bot(&run.bot)
-        .map(|b| b.look.light.as_str())
-        .unwrap_or(TEXT3);
+    let accent_hex = s.bot(&run.bot).map(|b| b.look.light.as_str()).unwrap_or("");
+    let accent = accent_color(accent_hex);
     let w = WINDOW_W.min(win_w - 2.0 * WINDOW_MARGIN);
     let h = WINDOW_H.min(win_h - 2.0 * WINDOW_MARGIN);
     let max_x = (win_w - w - WINDOW_MARGIN).max(WINDOW_MARGIN);
@@ -1100,7 +1098,7 @@ pub(crate) fn window(s: &State, win_w: f32, win_h: f32) -> Option<El> {
     }
     let has_rows = ses.is_some_and(|x| x.items.len() > 1);
     if let Some(ses) = ses {
-        content = content.child(window_rows(s, ses, accent));
+        content = content.child(window_rows(s, ses, accent_hex));
     }
     if !has_rows && !running && !run.report.trim().is_empty() {
         // No transcript to show (e.g. it failed before its first step): the report says why.

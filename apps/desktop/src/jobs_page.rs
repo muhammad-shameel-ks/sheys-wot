@@ -2201,19 +2201,25 @@ fn table_status_cell(s: &State, job: &JobRow, width: f32) -> El {
 /// `pane_w - 80`: at 900x600 the modal pane is ~390 (Name + Actions, hidden
 /// sides stay readable) and at 1280x800 ~770 (all columns, tight).
 fn jobs_columns(_s: &State, pane_w: f32) -> (f32, f32, f32, f32, f32) {
-    if pane_w < 520.0 {
+    // Text size and wider mono fonts need proportionally wider action pills and columns, so the
+    // action labels never get squeezed into ellipses; layout breakpoints stay in view points.
+    let k = theme::layout_factor();
+    // Compare the effective (pre-width-cushion) width so wider mono text/larger text drops
+    // columns first instead of squeezing the Name column to two characters.
+    let effective = pane_w / k;
+    if effective < 520.0 {
         // Minimal: Name + Actions only (e.g. 900px window modal pane ~390,
         // or 1280px with the docked rail narrowing the modal).
-        (8.0, 0.0, 0.0, 0.0, 200.0)
-    } else if pane_w < 640.0 {
+        (8.0, 0.0, 0.0, 0.0, 200.0 * k)
+    } else if effective < 640.0 {
         // Compact: Status + Name + Actions.
-        (8.0, 68.0, 0.0, 0.0, 200.0)
-    } else if pane_w < 860.0 {
+        (8.0, 68.0 * k, 0.0, 0.0, 200.0 * k)
+    } else if effective < 860.0 {
         // Medium (~770 at 1280x800): all columns with tight budgets.
-        (8.0, 76.0, 60.0, 112.0, 200.0)
+        (8.0, 76.0 * k, 60.0 * k, 112.0 * k, 200.0 * k)
     } else {
         // Wide (large windows): all columns with room to breathe.
-        (12.0, 88.0, 76.0, 160.0, 220.0)
+        (12.0, 88.0 * k, 76.0 * k, 160.0 * k, 220.0 * k)
     }
 }
 
@@ -2396,14 +2402,16 @@ fn jobs_table(s: &State, pane_w: f32) -> El {
             s.jobs.filtered_gen,
             s.jobs.rail_open as u64,
             pane_w.to_bits() as u64,
+            s.appearance_gen,
         );
+        let row_h = 70.0 * theme::text_scale();
         let rows = col()
             .key("jobs-table-rows")
             .w_full()
             .growth(GrowthSpec::default())
             .virtual_rows(
                 filtered_len,
-                70.0,
+                row_h,
                 |s: &State, i| {
                     s.jobs
                         .filtered_idx
@@ -2425,7 +2433,7 @@ fn jobs_table(s: &State, pane_w: f32) -> El {
                         }
                         wrap.child(job_table_row(s, job, i, pane_w))
                     }
-                    None => el().key(format!("jobs-row-missing/{i}")).h(70.0),
+                    None => el().key(format!("jobs-row-missing/{i}")).h(row_h),
                 },
             )
             .virtual_rows_version(version);

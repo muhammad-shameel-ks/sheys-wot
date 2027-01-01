@@ -1,5 +1,5 @@
 //! QR codes, always dark on white so any phone camera reads them.
-use crate::c;
+use crate::fixed;
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::shape::Shape;
 use rune::{El, canvas, el};
@@ -28,7 +28,7 @@ pub(crate) fn view(key: &str, content: &str, size: f32) -> Option<El> {
             .label("QR code")
             .size(side, side)
             .radius(10.0)
-            .fill(c("#ffffff"))
+            .fill(fixed("#ffffff"))
             .child(canvas(shape(&code, module)).size(side, side)),
     )
 }
@@ -46,7 +46,7 @@ fn shape(code: &QrCode, module: f32) -> Shape {
             if x > start {
                 let at = |m: i32| (m + QUIET) as f32 * module;
                 let run = (x - start) as f32 * module;
-                out = out.rect([at(start), at(y), run, module], c("#000000"));
+                out = out.rect([at(start), at(y), run, module], fixed("#000000"));
             }
             x += 1;
         }

@@ -3021,7 +3021,9 @@ pub fn memory_view(s: &State) -> El {
                 m.filtered_gen,
                 resolved_id.unwrap_or(i64::MIN),
                 m.selected_fact.unwrap_or(i64::MIN),
+                s.appearance_gen,
             );
+            let row_h = 112.0 * theme::text_scale();
             col()
                 .key("memory-facts")
                 .w_full()
@@ -3031,7 +3033,7 @@ pub fn memory_view(s: &State) -> El {
                 .growth(GrowthSpec::default())
                 .virtual_rows(
                     count,
-                    112.0,
+                    row_h,
                     |s: &State, i| {
                         s.library
                             .memory
@@ -3049,7 +3051,7 @@ pub fn memory_view(s: &State) -> El {
                         .and_then(|&fi| s.library.memory.facts.get(fi))
                     {
                         Some(f) => mem_row(s, f, i, Some(f.id) == resolved_id),
-                        None => el().key(format!("memrow-missing/{i}")).h(112.0),
+                        None => el().key(format!("memrow-missing/{i}")).h(row_h),
                     },
                 )
                 .virtual_rows_version(version)
@@ -4354,14 +4356,15 @@ pub fn skills_view(s: &State) -> El {
         // by skill name, built from the cached visible indices. The
         // header stays a sibling above the virtual list; expanded
         // detail height is measured per key by Rune.
-        let version = (k.visible_gen, k.expanded_fp);
+        let version = (k.visible_gen, k.expanded_fp, s.appearance_gen);
+        let row_h = 53.0 * theme::text_scale();
         let rows = col()
             .key("skills-table-rows")
             .w_full()
             .growth(GrowthSpec::default())
             .virtual_rows(
                 visible_len,
-                53.0,
+                row_h,
                 |s: &State, i| {
                     s.library
                         .skills
@@ -4371,7 +4374,7 @@ pub fn skills_view(s: &State) -> El {
                         .map(|sk| std::borrow::Cow::Owned(format!("skill/{}", sk.name)))
                         .unwrap_or_else(|| std::borrow::Cow::Borrowed("skill-missing"))
                 },
-                |s: &State, i| match s
+                move |s: &State, i| match s
                     .library
                     .skills
                     .visible_idx
@@ -4379,7 +4382,7 @@ pub fn skills_view(s: &State) -> El {
                     .and_then(|&si| s.library.skills.skills.get(si))
                 {
                     Some(sk) => skill_row(s, sk, i),
-                    None => el().key(format!("skill-missing/{i}")).h(53.0),
+                    None => el().key(format!("skill-missing/{i}")).h(row_h),
                 },
             )
             .virtual_rows_version(version);
@@ -4417,7 +4420,13 @@ pub fn skills_view(s: &State) -> El {
         // expanded height is measured per key by Rune. The version
         // carries the fold generation, the expanded-keys sum, and
         // the length (direct assignments in tests/demo fixtures).
-        let version = (k.changes_gen, k.changes_expanded_fp, k.changes.len() as u64);
+        let version = (
+            k.changes_gen,
+            k.changes_expanded_fp,
+            k.changes.len() as u64,
+            s.appearance_gen,
+        );
+        let row_h = 68.0 * theme::text_scale();
         let cards = col()
             .key("skills-changes")
             .w_full()
@@ -4425,7 +4434,7 @@ pub fn skills_view(s: &State) -> El {
             .growth(GrowthSpec::default())
             .virtual_rows(
                 k.changes.len(),
-                68.0,
+                row_h,
                 |s: &State, i| {
                     s.library
                         .skills
@@ -4434,9 +4443,9 @@ pub fn skills_view(s: &State) -> El {
                         .map(|ch| std::borrow::Cow::Owned(format!("change/{}", ch.id)))
                         .unwrap_or_else(|| std::borrow::Cow::Borrowed("change-missing"))
                 },
-                |s: &State, i| match s.library.skills.changes.get(i) {
+                move |s: &State, i| match s.library.skills.changes.get(i) {
                     Some(ch) => change_card(s, ch, i),
-                    None => el().key(format!("change-missing/{i}")).h(68.0),
+                    None => el().key(format!("change-missing/{i}")).h(row_h),
                 },
             )
             .virtual_rows_version(version);

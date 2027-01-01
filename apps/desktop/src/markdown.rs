@@ -840,6 +840,7 @@ pub(crate) fn render_live(
     live: &LiveReply,
     bots: &[Bot],
     roster_gen: u64,
+    appearance_gen: u64,
     key_prefix: &str,
     caret: El,
 ) -> El {
@@ -851,17 +852,21 @@ pub(crate) fn render_live(
     let mut caret = Some(caret);
     for (idx, (parsed, block)) in blocks.enumerate() {
         out = out.child(if idx < settled && idx + 2 < total {
-            memo(format!("{key_prefix}/md{idx}"), roster_gen, || {
-                // Wrapped: a memo replaces its root's key.
-                col().w_full().child(render_block(
-                    parsed,
-                    idx,
-                    block,
-                    Some(bots),
-                    key_prefix,
-                    None,
-                ))
-            })
+            memo(
+                format!("{key_prefix}/md{idx}"),
+                (roster_gen, appearance_gen),
+                || {
+                    // Wrapped: a memo replaces its root's key.
+                    col().w_full().child(render_block(
+                        parsed,
+                        idx,
+                        block,
+                        Some(bots),
+                        key_prefix,
+                        None,
+                    ))
+                },
+            )
         } else {
             let caret = if idx + 1 == total { caret.take() } else { None };
             let growing = Some(Growing { caret });

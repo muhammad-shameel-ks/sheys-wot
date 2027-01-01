@@ -142,6 +142,13 @@ page title; a bot/chat click returns to Chat):
 - **Settings** (`settings_page.rs`): edits the shared `settings.json` directly
   (same file as the CLI): default model/effort/approval mode, default wot,
   passive learning, guard, compaction, embeddings; unknown keys preserved.
+- **Appearance** (`theme.rs`, `appearance_page.rs`): Settings > Appearance — live
+  theme cards, interface/code font pickers (bundled OFL JetBrains Mono, Cascadia
+  Mono and OpenMono plus installed families in a searchable list; fonts in
+  `assets/fonts/`), scale 80–150 % and text size steppers (⌘−/⌘+/⌘0), saved
+  per device in `desktop.json` and applied from the first frame. Headless
+  snapshots take `--wot-theme ID --wot-font ID --wot-code-font ID --wot-scale N
+  --wot-text-size N` alongside `--scene`.
 - **Wot admin modal** (`wot_admin.rs`): New wot, Persona edit, Global prompt
   (sidebar “Wots +”, chat-header Persona button, Settings page).
 - **Markdown** (`markdown.rs`): hand-rolled renderer for assistant bubbles and

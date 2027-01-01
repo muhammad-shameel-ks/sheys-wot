@@ -35,10 +35,11 @@ use rune::tok::motion;
 use rune::{
     Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, GrowthSpec, Key, KeyEvent, LoopSpec, Mark,
     MarkRange, PillStyle, Pixels, PointerEvent, ScrollFade, ScrollSpec, Sequence, Span, TextEdit,
-    TextStyle, Transition, Tx, Waker, auto_grow, col, color, el, memo, row, text, text_input,
+    TextStyle, Transition, Tx, Waker, auto_grow, col, el, memo, row, text, text_input,
 };
 
 mod activity;
+mod appearance_page;
 mod attachments;
 mod composer;
 mod face_editor;
@@ -56,11 +57,14 @@ mod qr;
 mod secrets_page;
 mod settings_page;
 mod shell;
+mod theme;
 mod tool_detail;
 mod updates;
 mod updates_page;
 mod wot_admin;
 mod wots_page;
+
+pub(crate) use theme::{Role, c, fixed, tc};
 
 // Decorative loops (avatar breathing/blink, thinking dots, shimmer, carets,
 // empty-state float) pause while the window is unfocused. Rune only releases
@@ -81,24 +85,10 @@ fn set_ambient_animation(on: bool) {
 }
 
 // ---------------------------------------------------------------- tokens
-
-fn c(hex: &str) -> Color {
-    // Perf-UI1: `color::hex` re-parses (and sRGB-decodes) the same palette
-    // strings for every element on every rebuild. Cache by hex string;
-    // the parse happens once per distinct colour for the process life.
-    static CACHE: OnceLock<Mutex<HashMap<String, Color>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(col) = guard.get(hex) {
-            return *col;
-        }
-    }
-    let col = color::hex(hex).unwrap_or(Color::WHITE);
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(hex.to_string(), col);
-    }
-    col
-}
+//
+// `c(hex)` and `body()` are the theme/text-size seams (see `theme.rs`): default token hexes
+// resolve through the active palette with no lock or allocation, and text sizes multiply by the
+// saved text-size factor. Wot faces, avatar accents, QR modules and provider marks call `fixed()`.
 
 const APP_BG: &str = "#0a0a0a";
 const SIDEBAR_BG: &str = "#0d0d0d";
@@ -157,7 +147,15 @@ const ACCENTS: [(&str, &str); 6] = [
 ];
 
 fn body(size: f32, weight: f32) -> TextStyle {
+    let size = size * theme::text_scale();
     TextStyle::new(size, weight).lh(size * 1.5)
+}
+
+/// Body text with a custom line-height multiplier (used where a compact two-line block needs its
+/// own ratio); both size and line height follow the text-size setting.
+fn body_lh(size: f32, weight: f32, lh: f32) -> TextStyle {
+    let k = theme::text_scale();
+    TextStyle::new(size * k, weight).lh(lh * k)
 }
 
 /// Enter: rise 8pt + fade + slight scale, on SETTLE.
@@ -1106,6 +1104,14 @@ struct State {
     settings_open: bool,
     last_settings_open: bool,
     settings: settings_page::SettingsState,
+    /// Per-device appearance (theme, fonts, scale, text size), saved in `desktop.json`.
+    appearance: theme::Appearance,
+    /// Bumped on every appearance change; mixed into memo row versions and virtual-list
+    /// versions so coloured/measured cached rows rebuild (markdown, tools, avatars, lists).
+    appearance_gen: u64,
+    appearance_page: appearance_page::PageState,
+    /// Last zoom scale pushed to the window size limits (min window size follows scale).
+    window_limits_scale: f32,
     library: library::LibraryState,
     mcp: mcp_page::McpState,
     jobs: jobs_page::JobsState,
@@ -1711,7 +1717,7 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
     } else {
         blink_anim(blink_delay)
     };
-    let grad = |e: El| e.gradient(c(light), c(base));
+    let grad = |e: El| e.gradient(fixed(light), fixed(base));
     // The body draws at `fs` inside the `size` box, centred (offset `o`).
     let fs = size * look.scale;
     let o = (size - fs) / 2.0;
@@ -1750,7 +1756,7 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
                     )
                     .size(small, small)
                     .radius(fs * 0.14)
-                    .fill(c(base)),
+                    .fill(fixed(base)),
             )
         }
         4 => {
@@ -1786,7 +1792,10 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
                         .size(p.w * fs, p.h * fs)
                         .corners(p.r.map(|r| r * fs))
                         .rotate(p.rot)
-                        .gradient(c(&lerp_hex(light, base, y0)), c(&lerp_hex(light, base, y1))),
+                        .gradient(
+                            fixed(&lerp_hex(light, base, y0)),
+                            fixed(&lerp_hex(light, base, y1)),
+                        ),
                 );
             }
             group
@@ -1818,7 +1827,7 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
             .absolute(ex - eye_w / 2.0, cy - eye_h / 2.0)
             .size(eye_w, eye_h)
             .radius(eye_r)
-            .fill(c(FACE_INK))
+            .fill(fixed(FACE_INK))
             .scale_xy(sx, sy)
             .offset(ox, oy)
             .motion(motion::SNAP);
@@ -1906,7 +1915,7 @@ fn mood_features(
     (eye_w, eye_h, spread): (f32, f32, f32),
 ) -> Vec<El> {
     let u = fs / 28.0;
-    let ink = c(FACE_INK);
+    let ink = fixed(FACE_INK);
     let mood = MOODS.get(mood as usize).copied().unwrap_or("neutral");
     let mouth_y = cy + eye_h / 2.0 + 2.6 * u;
     let key = |part: &str| format!("mood/{id}/{}/{part}", size as i32);
@@ -1947,7 +1956,7 @@ fn mood_features(
                     .absolute(cx + sx * (spread + 3.4 * u) - bw / 2.0, cy + eye_h * 0.35)
                     .size(bw, bh)
                     .radius(bh / 2.0)
-                    .fill(c("#ff7aa880")),
+                    .fill(fixed("#ff7aa880")),
             );
         }
     };
@@ -1985,7 +1994,7 @@ fn mood_features(
                     .key(key("z"))
                     .absolute(cx + spread + 4.0 * u, cy - eye_h - 6.0 * u)
                     .font(body(7.0 * u, 800.0))
-                    .color(c(TEXT2)),
+                    .color(fixed(TEXT2)),
             );
         }
         "wink" => {
@@ -2019,7 +2028,7 @@ fn face_accessories(
     let o = (size - fs) / 2.0;
     let u = fs / 28.0;
     let key = |part: &str| format!("acc/{}/{}/{part}", bot.id, size as i32);
-    let gold = |e: El| e.gradient(c(GOLD_LIGHT), c(GOLD_BASE));
+    let gold = |e: El| e.gradient(fixed(GOLD_LIGHT), fixed(GOLD_BASE));
     let mut out = Vec::new();
     let mut kind = look.accessory;
     if bot.is_default {
@@ -2059,7 +2068,7 @@ fn accessory_parts(
     (o, fs, u, cx, cy): (f32, f32, f32, f32, f32),
     (eye_w, eye_h, spread): (f32, f32, f32),
 ) -> Vec<El> {
-    let ink = c(FACE_INK);
+    let ink = fixed(FACE_INK);
     let mut out = Vec::new();
     match ACCESSORIES.get(kind as usize).copied().unwrap_or("none") {
         "crown" => {
@@ -2096,7 +2105,7 @@ fn accessory_parts(
                     .absolute(cx - j / 2.0, band_top + (band_h - j) / 2.0)
                     .size(j, j)
                     .radius(j / 2.0)
-                    .fill(c("#e5484d")),
+                    .fill(fixed("#e5484d")),
             );
         }
         "halo" => {
@@ -2106,7 +2115,7 @@ fn accessory_parts(
                     .absolute(cx - w / 2.0, o - h * 0.9)
                     .size(w, h)
                     .radius(h / 2.0)
-                    .border((1.6 * u).max(1.0), c(GOLD_LIGHT)),
+                    .border((1.6 * u).max(1.0), fixed(GOLD_LIGHT)),
             );
         }
         "glasses" => {
@@ -2118,7 +2127,7 @@ fn accessory_parts(
                         .absolute(cx + sx * spread - d / 2.0, cy - d / 2.0)
                         .size(d, d)
                         .radius(d / 2.0)
-                        .fill(c("#ffffff22"))
+                        .fill(fixed("#ffffff22"))
                         .border(bw, ink),
                 );
             }
@@ -2142,7 +2151,7 @@ fn accessory_parts(
                         .size(w, w * 0.8)
                         .radius(w * 0.3)
                         .rotate(rot)
-                        .gradient(c("#ff9ec4"), c("#e2457a")),
+                        .gradient(fixed("#ff9ec4"), fixed("#e2457a")),
                 );
             }
             let k = w * 0.45;
@@ -2151,7 +2160,7 @@ fn accessory_parts(
                     .absolute(bx - k / 2.0, by - k / 2.0)
                     .size(k, k)
                     .radius(k / 2.0)
-                    .fill(c("#c2185b")),
+                    .fill(fixed("#c2185b")),
             );
         }
         "party_hat" => {
@@ -2163,12 +2172,12 @@ fn accessory_parts(
                     .size(w, h)
                     .corners([w * 0.5, w * 0.5, w * 0.12, w * 0.12])
                     .rotate(0.3)
-                    .gradient(c("#ff9ec4"), c("#8b5cf6"))
+                    .gradient(fixed("#ff9ec4"), fixed("#8b5cf6"))
                     .child(
                         el().key(key("hat-stripe"))
                             .absolute(0.0, h * 0.5)
                             .size(w, (h * 0.12).max(1.0))
-                            .fill(c("#ffffffaa")),
+                            .fill(fixed("#ffffffaa")),
                     ),
             );
             let p = fs * 0.11;
@@ -2177,7 +2186,7 @@ fn accessory_parts(
                     .absolute(hx - p / 2.0 + h * 0.15, top - p * 0.6)
                     .size(p, p)
                     .radius(p / 2.0)
-                    .fill(c("#fff4d6")),
+                    .fill(fixed("#fff4d6")),
             );
         }
         "antenna" => {
@@ -2194,7 +2203,7 @@ fn accessory_parts(
                     .absolute(cx - b / 2.0, o - h + fs * 0.05 - b * 0.8)
                     .size(b, b)
                     .radius(b / 2.0)
-                    .gradient(c(&look.light), c(&look.base))
+                    .gradient(fixed(&look.light), fixed(&look.base))
                     .border((0.8 * u).max(0.75), ink),
             );
         }
@@ -2209,7 +2218,7 @@ fn accessory_parts(
                         .absolute(fx + a.cos() * r - p / 2.0, fy + a.sin() * r - p / 2.0)
                         .size(p, p)
                         .radius(p / 2.0)
-                        .fill(c("#fff1f7")),
+                        .fill(fixed("#fff1f7")),
                 );
             }
             let m = fs * 0.09;
@@ -2218,7 +2227,7 @@ fn accessory_parts(
                     .absolute(fx - m / 2.0, fy - m / 2.0)
                     .size(m, m)
                     .radius(m / 2.0)
-                    .fill(c("#ffd166")),
+                    .fill(fixed("#ffd166")),
             );
         }
         _ => {}
@@ -3159,7 +3168,7 @@ fn face_ring(key: String, size: f32, light: &str) -> El {
         .absolute(-pad, -pad)
         .size(d, d)
         .radius(d / 2.0)
-        .border(1.5, c(light))
+        .border(1.5, fixed(light))
 }
 
 /// Memory work: a halo ring pulses outward behind the face (paint-safe
@@ -3202,9 +3211,9 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
             .size(w * u, h * u)
     };
     let group = |name: &str| part(name, 0.0, 0.0, 16.0, 16.0);
-    let accent = c(light);
-    let paper = c(TEXT);
-    let ink = c(FACE_INK);
+    let accent = fixed(light);
+    let paper = fixed(TEXT);
+    let ink = fixed(FACE_INK);
     let pen = |g: El| {
         // Shaft slanted toward the face, nib at its lower-left end.
         g.child(
@@ -3287,9 +3296,9 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                     .radius(1.5 * u)
                     .fill(paper)
                     .sequence(prop_loop(&PROP_HOP_BEATS))
-                    .child(part("page-l1", 1.5, 3.0, 6.0, 1.0).fill(c(MUTED)))
-                    .child(part("page-l2", 1.5, 5.5, 4.5, 1.0).fill(c(MUTED)))
-                    .child(part("page-l3", 1.5, 8.0, 5.5, 1.0).fill(c(MUTED))),
+                    .child(part("page-l1", 1.5, 3.0, 6.0, 1.0).fill(fixed(MUTED)))
+                    .child(part("page-l2", 1.5, 5.5, 4.5, 1.0).fill(fixed(MUTED)))
+                    .child(part("page-l3", 1.5, 8.0, 5.5, 1.0).fill(fixed(MUTED))),
             )
             .child(pen(group("pen").sequence(prop_loop(&PROP_SCRIBBLE_BEATS)))),
         Expr::Reading => group("book")
@@ -3316,7 +3325,7 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                 part("screen", 0.0, 2.0, 16.0, 12.0)
                     .radius(3.0 * u)
                     .fill(ink)
-                    .border(1.0, c(BORDER3)),
+                    .border(1.0, fixed(BORDER3)),
             )
             .child(
                 part("chev-a", 2.6, 5.4, 4.6, 1.5)
@@ -3587,7 +3596,7 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                 .absolute(1.0 * u, 1.0 * u)
                 .size(14.0 * u, 14.0 * u)
                 .radius(7.0 * u)
-                .fill(c(AMBER))
+                .fill(fixed(AMBER))
                 .center_y()
                 .justify_center()
                 .child(
@@ -3601,7 +3610,7 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
             .child(
                 part("badge", 2.0, 2.0, 12.0, 12.0)
                     .radius(6.0 * u)
-                    .fill(c(RED)),
+                    .fill(fixed(RED)),
             )
             .child(
                 part("x-a", 4.5, 7.1, 7.0, 1.8)
@@ -3686,11 +3695,14 @@ fn avatar_shape_contains(look: &Look, u: f32, v: f32) -> bool {
 /// and cached (the handle is an Arc, cloning it per frame is free).
 type AvatarPixelCache = HashMap<(String, u64), Pixels>;
 
-fn bot_avatar_pixels(bot: &Bot) -> Pixels {
-    use std::sync::OnceLock;
+fn avatar_pixel_cache() -> &'static Mutex<AvatarPixelCache> {
     static CACHE: OnceLock<Mutex<AvatarPixelCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bot_avatar_pixels(bot: &Bot) -> Pixels {
     let key = (bot.id.clone(), bot.look.hash());
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = avatar_pixel_cache();
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(p) = guard.get(&key) {
         return p.clone();
@@ -3698,6 +3710,14 @@ fn bot_avatar_pixels(bot: &Bot) -> Pixels {
     let p = raster_bot_avatar(bot);
     guard.insert(key, p.clone());
     p
+}
+
+/// Drop cached rasterized avatar pixels (appearance change invalidates raster caches; avatars
+/// keep their own fixed colours, so this is just a cheap safety clear).
+pub(crate) fn clear_avatar_pixel_cache() {
+    if let Ok(mut guard) = avatar_pixel_cache().lock() {
+        guard.clear();
+    }
 }
 
 fn raster_bot_avatar(bot: &Bot) -> Pixels {
@@ -3964,6 +3984,10 @@ fn demo_state() -> State {
         settings_open: false,
         last_settings_open: false,
         settings: settings_page::SettingsState::default(),
+        appearance: theme::Appearance::default(),
+        appearance_gen: 0,
+        appearance_page: appearance_page::PageState::default(),
+        window_limits_scale: 0.0,
         library: library::LibraryState::default(),
         mcp: mcp_page::McpState::default(),
         jobs: jobs_page::JobsState::default(),
@@ -3989,7 +4013,15 @@ fn demo_state() -> State {
 }
 
 fn init() -> State {
-    demo_state()
+    let mut s = demo_state();
+    if !cfg!(test) {
+        // Saved per-device appearance applies before the first frame: palette/scale/text size are
+        // read by `view`, and fonts are registered/chosen here before the window's TextSystem is
+        // created. Headless snapshots get defaults plus `--wot-*` overrides, never the real file.
+        s.appearance = theme::startup_appearance().clone();
+        theme::apply_startup(&s.appearance);
+    }
+    s
 }
 
 // ---------------------------------------------------------------- daemon bridge
@@ -5960,6 +5992,15 @@ fn step_live_replies(s: &mut State, t: f64, tx: &mut Tx) -> bool {
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     s.clock_t = t;
     let mut changed = false;
+    // Minimum window size follows the zoom scale so the 900x600 layout minimum always fits
+    // (Rune's zoom divides window points by scale for the view).
+    if (s.window_limits_scale - s.appearance.scale).abs() > 0.0005 {
+        s.window_limits_scale = s.appearance.scale;
+        tx.set_window_size_limits(
+            Some((900.0 * s.appearance.scale, 600.0 * s.appearance.scale)),
+            None,
+        );
+    }
     if !s.error_note.is_empty() && t - s.error_note_at >= ERROR_NOTE_TTL {
         s.error_note.clear();
         changed = true;
@@ -7419,7 +7460,7 @@ fn latest_avatar_view(
             .key("latest-face-fallback")
             .size(28.0, 28.0)
             .radius(14.0)
-            .fill(c(accent_hex)),
+            .fill(accent_color(accent_hex)),
     };
     let slot = el().key("latest-avatar-slot").size(36.0, 36.0).shrink();
     // F4: no wrapper scale loop — `avatar_with` already breathes this
@@ -7660,7 +7701,7 @@ fn bot_activity(bot_status: &str, sessions: &[&Session]) -> Option<(BotActivity,
 fn activity_dot_fill(kind: BotActivity, accent_hex: &str) -> Color {
     match kind {
         BotActivity::Thinking | BotActivity::Tool | BotActivity::Editing | BotActivity::Memory => {
-            c(accent_hex)
+            accent_color(accent_hex)
         }
         BotActivity::NeedsApproval => c(AMBER),
         BotActivity::Error => c(RED),
@@ -8151,7 +8192,7 @@ fn relay_clamp_budget(body_w: f32, char_w: f32) -> usize {
 /// and marked with an ellipsis. `body_w` is the relay body's measured
 /// width (M-D2; `RELAY_BODY_W` before the first layout report).
 fn relay_body_shown(text: &str, expanded: bool, body_w: f32) -> (String, bool) {
-    let budget = relay_clamp_budget(body_w, 8.8);
+    let budget = relay_clamp_budget(body_w, 8.8 * theme::text_scale());
     if text.chars().count() <= budget {
         return (text.to_string(), false);
     }
@@ -8450,14 +8491,14 @@ fn hairline_el(key: &str, colour: &str) -> El {
 }
 
 /// Three staggered dots after the thinking verb (in-chat "working").
-fn working_dots(hex: &str) -> El {
+fn working_dots(color: Color) -> El {
     let mut r = row().key("think-dots").gap(3.0).center_y().shrink();
     for i in 0..3 {
         let mut dot = el()
             .key(format!("think-dot/{i}"))
             .size(4.0, 4.0)
             .radius(2.0)
-            .fill(c(hex));
+            .fill(color);
         if ambient_animations() {
             dot = dot.looping(LoopSpec::opacity(1.2, i as f64 * 0.2, 0.45, 1.0).fps(30.0));
         }
@@ -8490,7 +8531,7 @@ fn thinking_row(verb: &str) -> El {
                 .color(c(TEXT3))
                 .transition(Transition::opacity().springs(motion::pair::SNAP)),
         )
-        .child(working_dots(TEXT3))
+        .child(working_dots(c(TEXT3)))
 }
 
 fn status_dot(status: &str) -> El {
@@ -8519,12 +8560,25 @@ fn status_dot(status: &str) -> El {
     }
 }
 
-/// Current bot's light accent end for a session's tool steps (falls
-/// back to neutral muted when the bot is unknown — never ACCENTS[0]).
-fn session_accent_hex<'a>(s: &'a State, ses: &Session) -> &'a str {
+/// Fixed colour for a wot accent hex, or the themed muted fallback when the hex is empty (no bot
+/// in context). Wot accents keep their own colours in every theme.
+pub(crate) fn accent_color(hex: &str) -> Color {
+    if hex.is_empty() { c(TEXT3) } else { fixed(hex) }
+}
+
+/// Current bot's light accent end for a session's tool steps (`""` when the bot is unknown, so
+/// `accent_color` uses the themed neutral muted fallback — never ACCENTS[0]).
+pub(crate) fn session_accent_hex<'a>(s: &'a State, ses: &Session) -> &'a str {
     s.bot(&ses.bot)
         .map(|bot| bot.look.light.as_str())
-        .unwrap_or(TEXT3)
+        .unwrap_or("")
+}
+
+/// Resolved accent colour for a session (wot accent fixed, unknown bot neutral muted).
+pub(crate) fn session_accent_color(s: &State, ses: &Session) -> Color {
+    s.bot(&ses.bot)
+        .map(|bot| fixed(&bot.look.light))
+        .unwrap_or_else(|| c(TEXT3))
 }
 
 /// Running-step glyph: Lucide `asterisk` in the chat wot's accent. The
@@ -8536,7 +8590,7 @@ fn tool_asterisk(key: &str, accent_hex: &str) -> El {
         &format!("{key}-spin"),
         icons::Icon::Asterisk,
         16.0,
-        c(accent_hex),
+        accent_color(accent_hex),
     ));
     slot
 }
@@ -8901,6 +8955,7 @@ fn transcript_row_version(s: &State, ses: &Session, idx: usize, rel: usize) -> u
     h = fnv_mix(h, rel as u64);
     h = fnv_mix(h, s.roster_gen);
     h = fnv_mix(h, s.bots.len() as u64);
+    h = fnv_mix(h, s.appearance_gen);
     match &ses.items[idx] {
         Item::Date(d) => {
             h = fnv_str(h, d);
@@ -9034,6 +9089,7 @@ fn tool_group_memo_version(
     h = fnv_mix(h, start as u64);
     h = fnv_mix(h, (end - start) as u64);
     h = fnv_mix(h, window_rel_idx(ses, start) as u64);
+    h = fnv_mix(h, s.appearance_gen);
     h = fnv_str(h, accent_hex);
     h = fnv_str(h, &ses.status);
     h = fnv_mix(
@@ -9095,6 +9151,7 @@ fn latest_avatar_memo_version(
     h = fnv_str(h, &ses.id);
     h = fnv_mix(h, s.roster_gen);
     h = fnv_mix(h, s.bots.len() as u64);
+    h = fnv_mix(h, s.appearance_gen);
     h = fnv_mix(h, working as u64);
     h = fnv_str(h, expr.slug());
     h = fnv_mix(h, settle as u64);
@@ -9447,7 +9504,14 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                     caret = caret.looping(LoopSpec::opacity(1.06, 0.0, 0.15, 1.0).fps(30.0));
                 }
                 match ses.live.as_ref().filter(|l| l.key == *key) {
-                    Some(live) => markdown::render_live(live, &s.bots, s.roster_gen, key, caret),
+                    Some(live) => markdown::render_live(
+                        live,
+                        &s.bots,
+                        s.roster_gen,
+                        s.appearance_gen,
+                        key,
+                        caret,
+                    ),
                     None => {
                         markdown::render_markdown_parsed(&s.md_parsed(key, txt), Some(&s.bots), key)
                             .child(caret)
@@ -12231,6 +12295,33 @@ fn update_popup_visible(s: &State) -> bool {
     s.updates.popup_open && !modal_overlay_open(s)
 }
 
+/// Window-wide keyboard shortcuts that do not depend on focus: Cmd/Ctrl `-`/`+`/`0` change
+/// the app scale from anywhere (settings, chat, popups). Registered both as `on_key_preview`
+/// on the root (so focused text fields cannot swallow Cmd+-) and `AppSpec::on_key` (so the
+/// keys work when nothing is focused).
+fn global_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Key::Command(ch) = ev.key {
+        if !ev.mods.ctrl && !ev.mods.alt {
+            return match ch {
+                '+' | '=' => {
+                    appearance_page::zoom_step(s, tx, 1);
+                    true
+                }
+                '-' => {
+                    appearance_page::zoom_step(s, tx, -1);
+                    true
+                }
+                '0' => {
+                    appearance_page::zoom_reset(s, tx);
+                    true
+                }
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
 /// App-root Esc fallback (kit `on_key_preview` on the root ancestor;
 /// previews run outermost-first, so this handler sees Esc before the
 /// innermost ones and must defer to them): while a more specific
@@ -12243,6 +12334,9 @@ fn update_popup_visible(s: &State) -> bool {
 /// own Escape preview (dropdown first, then modal dismissal). Returns
 /// true = consumed.
 fn root_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if global_key(s, ev, tx) {
+        return true;
+    }
     if !matches!(ev.key, Key::Escape) {
         return false;
     }
@@ -12866,7 +12960,7 @@ fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// the window minus the composer zone (~110pt: bar + gaps + padding) and
 /// the chat header (~56pt), with slack, inside the window frame.
 fn panel_max_h(win_h: f32) -> f32 {
-    (win_h - shell::STRIP_H - shell::INSET - 192.0).max(220.0)
+    (win_h - shell::STRIP_H - shell::INSET - 192.0 * theme::text_scale()).max(220.0)
 }
 
 fn models_panel(s: &State, win_h: f32) -> Option<El> {
@@ -14151,8 +14245,8 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
     let bot = s.bot(&bot_id);
     let accent_hex = bot
         .map(|b| b.look.light.as_str())
-        // No bot in context: neutral muted, never the global teal ACCENTS[0].
-        .unwrap_or(TEXT3);
+        // No bot in context: neutral themed muted, never the global teal ACCENTS[0].
+        .unwrap_or("");
     let ses = s.cur();
 
     // Chat header (Sidebar/Messages winners, centre-only identity):
@@ -14746,6 +14840,10 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // Appearance first: every c()/body() call in the tree reads the active palette and text scale,
+    // and Rune's zoom lays out in view points (window / scale) from the very first frame.
+    theme::activate(&s.appearance);
+    cx.zoom(s.appearance.scale);
     // Pause decorative loops while unfocused so Rune can enter its idle rest.
     // Headless runs (--snap/--script) and tests stay animated.
     set_ambient_animation(cfg!(test) || rune::is_headless() || cx.window_focused());
@@ -15013,6 +15111,7 @@ fn on_rest(s: &mut State, _tx: &mut Tx) -> bool {
 
 fn main() {
     rune::set_app_id("dev.sheys.wot.desktop");
+    let startup = theme::startup_appearance();
     rune::App::new(AppSpec::<State> {
         scenes: &[
             ("launch", |_s: &mut State| {}),
@@ -15278,6 +15377,16 @@ fn main() {
                 activity::scene(s, false, true)
             }),
             ("settings", |s: &mut State| s.settings_open = true),
+            ("settings-learning", |s: &mut State| {
+                s.settings_open = true;
+                s.last_settings_open = true;
+                settings_page::select_dest(s, settings_page::RailDest::Learning);
+            }),
+            ("appearance", |s: &mut State| {
+                s.settings_open = true;
+                s.last_settings_open = true;
+                settings_page::select_dest(s, settings_page::RailDest::Appearance);
+            }),
             // Providers block with every row state: default, on, off,
             // signed out and not usable.
             ("settings-providers", |s: &mut State| {
@@ -15708,9 +15817,11 @@ fn main() {
         ],
         setup: Some(setup),
         poll: Some(poll),
-        min_size: Some((900.0, 600.0)),
+        on_key: Some(global_key),
+        min_size: Some((900.0 * startup.scale, 600.0 * startup.scale)),
         ..AppSpec::new("wot", (1280.0, 800.0), init, view)
     })
+    .color_scheme(startup.color_scheme())
     .on_rest(on_rest)
     // Focused: only unsteered motion is paced (our loops already run at 30 fps).
     // Unfocused: any unsteered animation/stream commit is capped at 1 Hz;
@@ -27023,7 +27134,7 @@ mod tests {
                 agents_md: String::new(),
                 model_role_default: String::new(),
             };
-            col().child(working_dots(TEXT3)).child(avatar_with(
+            col().child(working_dots(c(TEXT3))).child(avatar_with(
                 &bot,
                 28.0,
                 0,
