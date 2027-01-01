@@ -54,7 +54,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         SlotKind::Stop => ("composer-slot-stop", "Stop", "stop"),
     };
     let slot_glyph_color = match slot_kind {
-        SlotKind::Send if has_text => c(APP_BG),
+        SlotKind::Send if has_text => tc(Role::OnAccent),
         SlotKind::Stop => c(TEXT),
         SlotKind::Send => c(TEXT3), // dimmed arrow on the disabled Send
     };
@@ -80,7 +80,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
     }
     // Send colour (M-B4): the display wot's light accent inside its own
     // chat/draft; neutral TEXT when no wot is in context.
-    let send_fill = bot.map(|b| c(b.look.light.as_str())).unwrap_or(c(TEXT));
+    let send_fill = bot.map(|b| fixed(b.look.light.as_str())).unwrap_or(c(TEXT));
     slot = match slot_kind {
         SlotKind::Send if has_text => slot
             .fill(send_fill)

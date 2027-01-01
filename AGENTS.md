@@ -162,6 +162,22 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
 - **Wot display names**: optional free-form `BotInfo.display_name` (`Op::SetBotName`, max 40 chars,
   `<data>/names/<id>`, removed with the wot / wipe). The id stays the directory, @mention and memory
   key. Onboarding names the default wot this way and creates none.
+- **Appearance (per-device desktop settings)** (`apps/desktop/src/theme.rs`, `appearance_page.rs`):
+  Settings > Appearance (near General) changes the whole app live, saves in `desktop.json`
+  (`appearance_theme`, `appearance_ui_font`, `appearance_code_font`, `appearance_scale`,
+  `appearance_text_size`; unknown keys kept), and applies from the first frame at next start with no
+  old-look flash (native `ColorScheme`, registered/chosen fonts, palette and zoom in `view`). Themes:
+  Default (pixel-identical), Tokyo Night, Everforest Dark/Light, Catppuccin Mocha/Latte, Gruvbox Dark,
+  Nord, Dracula, Rosé Pine, Kanagawa, One Dark, Solarized Dark — official-source palettes mapped onto
+  semantic roles (`Palette` table; contrast-tested, default tokens resolved by `c(hex)` with no lock;
+  wot faces/accents stay fixed via `fixed()`). No global accent: themes change neutrals/semantic
+  colours only. Fonts: interface + code pickers (Default Inter / system mono, bundled JetBrains Mono,
+  Cascadia Mono, OpenMono under SIL OFL in `apps/desktop/assets/fonts`, or installed families via
+  Rune's `installed_families`; missing falls back to default). Scale 80–150 % uses Rune `cx.zoom`
+  (⌘−/⌘+/⌘0; min window size scales; traffic-light strip pad follows zoom); text size 90–120 % scales
+  `body()`/row heights/virtual-list estimates. Every change bumps `appearance_gen` (memo row/list
+  versions) and clears markdown/relay/popup/avatar caches. Snapshot scenes accept
+  `--wot-theme ID --wot-font ID --wot-code-font ID --wot-scale N --wot-text-size N`.
 - **Wot faces** (`protocol BotAppearance`, `daemon/src/bots.rs`, `apps/desktop/src/face_editor.rs`): the avatar
   blob is per-wot data at `<data>/appearance/<wot>.json` (outside the workspace; removed with the wot / wipe).
   Every field optional — unset = the client's name-derived face — clamped by `BotAppearance::sanitized`:
@@ -285,6 +301,7 @@ wot web                            # open the UI (default 127.0.0.1:7777)
 cargo test --manifest-path apps/desktop/Cargo.toml
 cargo clippy --manifest-path apps/desktop/Cargo.toml --all-targets -- -D warnings
 cargo run --manifest-path apps/desktop/Cargo.toml -- --snap out.png --scene launch|editing|...
+cargo run --manifest-path apps/desktop/Cargo.toml -- --snap out.png --scene appearance --wot-theme catppuccin-latte --wot-font jetbrains-mono --wot-scale 1.25 --wot-text-size 1.1
 ```
 
 Before finishing: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,

@@ -517,7 +517,10 @@ const MCP_COL_ACTIONS: (f32, f32) = (0.22, 132.0);
 const MCP_TABLE_GAP: f32 = 8.0;
 
 fn mcp_cell(spec: (f32, f32)) -> El {
-    row().w_frac(spec.0).min_w(spec.1).center_y()
+    row()
+        .w_frac(spec.0)
+        .min_w(spec.1 * theme::layout_factor())
+        .center_y()
 }
 
 fn th_label(key: &str, label: &str) -> El {
@@ -627,7 +630,7 @@ fn server_row(s: &State, srv: &McpServer, idx: usize) -> El {
     let mut actions = row()
         .key(format!("mcp-actions/{}", srv.name))
         .w_frac(MCP_COL_ACTIONS.0)
-        .min_w(MCP_COL_ACTIONS.1)
+        .min_w(MCP_COL_ACTIONS.1 * theme::layout_factor())
         .flex_wrap()
         .justify_end()
         .gap(6.0)

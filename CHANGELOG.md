@@ -34,6 +34,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 - Desktop: click a sub-agent to watch it work in a floating window, with its steps, a stop button and a link to
   the full transcript.
 - Wots can have a free-form display name (spaces, unicode, emoji); the id used for @mentions is unchanged.
+- Desktop: Settings > Appearance with live themes (Tokyo Night, Everforest, Catppuccin, Gruvbox, Nord, Dracula, Rosé Pine, Kanagawa, One Dark, Solarized), interface/code fonts (bundled JetBrains Mono, Cascadia Mono and OpenCode's OpenMono, or installed families), app scale 80–150% and text size, saved per device and applied from the first frame.
 
 ### Changed
 

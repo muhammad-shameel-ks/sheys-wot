@@ -754,7 +754,7 @@ fn chip(s: &State, a: &Attachment, key: &str, tools: Option<&str>) -> El {
         .help(help)
         .w(if tools.is_some() { CHIP_W_HINT } else { CHIP_W })
         .max_w_full()
-        .h(CHIP_H)
+        .h(chip_h())
         .px(4.0)
         .py(4.0)
         .gap(8.0)
@@ -778,14 +778,14 @@ fn chip(s: &State, a: &Attachment, key: &str, tools: Option<&str>) -> El {
                 .child(
                     text(a.name.clone())
                         .key(format!("{key}/name"))
-                        .font(TextStyle::new(13.0, 500.0).lh(18.0))
+                        .font(body_lh(13.0, 500.0, 18.0))
                         .color(c(TEXT))
                         .truncate(),
                 )
                 .child(
                     text(meta)
                         .key(format!("{key}/meta"))
-                        .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                        .font(body_lh(13.0, 400.0, 18.0))
                         .color(c(TEXT3))
                         .truncate(),
                 ),
@@ -817,13 +817,27 @@ fn remove_button(a: &Attachment, key: &str) -> El {
 }
 
 /// What [`strip`] adds to the composer's height (two rows of chips, then it scrolls).
+fn chip_h() -> f32 {
+    CHIP_H * theme::text_scale()
+}
+
+fn chips_max_h() -> f32 {
+    CHIPS_MAX_H * theme::text_scale()
+}
+
 pub(crate) fn strip_height(s: &State) -> f32 {
+    let k = theme::text_scale();
     let chips = match s.attach.files.len() {
         0 => 0.0,
-        1..=2 => CHIP_H + 8.0,
-        _ => CHIPS_MAX_H + 8.0,
+        1..=2 => chip_h() + 8.0,
+        _ => chips_max_h() + 8.0,
     };
-    chips + if s.attach.note.is_some() { 28.0 } else { 0.0 }
+    chips
+        + if s.attach.note.is_some() {
+            28.0 * k
+        } else {
+            0.0
+        }
 }
 
 /// The files waiting in the composer, and why the last one is not among them.
@@ -852,7 +866,7 @@ pub(crate) fn strip(s: &State) -> Option<El> {
             col()
                 .key("attach-scroll")
                 .w_full()
-                .max_h(CHIPS_MAX_H)
+                .max_h(chips_max_h())
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })

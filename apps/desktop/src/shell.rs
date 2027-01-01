@@ -359,6 +359,16 @@ pub(crate) fn page_width(s: &State, win_w: f32) -> f32 {
     win_w - RAIL_W - INSET - docked
 }
 
+/// Sidebar chat/group row height follows the text-size setting so text never clips.
+fn chat_row_h() -> f32 {
+    CHAT_ROW_H * theme::text_scale()
+}
+
+/// Wot preview row height follows the text-size setting (two text lines + padding).
+fn wot_row_h() -> f32 {
+    48.0 * theme::text_scale()
+}
+
 fn divider(key: &str) -> El {
     el().key(key.to_string())
         .w(1.0)
@@ -376,7 +386,9 @@ fn strip(s: &State, win_w: f32) -> El {
         .center_y()
         // Clear of the native traffic lights on macOS; over the rail's icons elsewhere.
         .pl(if cfg!(target_os = "macos") {
-            86.0
+            // Traffic lights sit at fixed window points (18, 11), while the view is zoomed:
+            // keep 86 window points of clearance at every scale.
+            86.0 / s.appearance.scale.max(0.1)
         } else {
             14.0
         })
@@ -508,6 +520,12 @@ fn rail_item(
     badge: bool,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
+    // Light themes paint the window margin in the raised colour, so a lit item needs the next step.
+    let lit = if theme::THEMES[theme::active_theme()].dark {
+        SURFACE2
+    } else {
+        BUBBLE_BOT
+    };
     let mut item = el()
         .key(key.to_string())
         .role("button")
@@ -518,7 +536,7 @@ fn rail_item(
         .center()
         .shrink_by(0.0)
         .radius(ROW_RADIUS)
-        .hover_fill(c(SURFACE2))
+        .hover_fill(c(lit))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
@@ -531,7 +549,7 @@ fn rail_item(
             c(if selected { TEXT } else { TEXT2 }),
         ));
     if selected {
-        item = item.fill(c(SURFACE2)).a11y_selected(true);
+        item = item.fill(c(lit)).a11y_selected(true);
     }
     if badge {
         item = item.child(
@@ -541,7 +559,7 @@ fn rail_item(
                 .radius(5.0)
                 .fill(c(AMBER))
                 // Cut out of the icon by a ring of what is behind it.
-                .border(1.5, c(if selected { SURFACE2 } else { WINDOW_BG })),
+                .border(1.5, c(if selected { lit } else { WINDOW_BG })),
         );
     }
     item
@@ -930,7 +948,7 @@ fn chats_panel(s: &State) -> El {
             s.shell.chat_rows.len(),
             // Every row kind has this height; the list's 2pt gap is added
             // by the extent index on top of it for unmounted rows.
-            CHAT_ROW_H,
+            chat_row_h(),
             |s: &State, i| match s.shell.chat_rows.get(i) {
                 Some(ChatRow::Group(name)) => Cow::Owned(format!("chat-group/{name}")),
                 Some(ChatRow::Chat(n)) if *n < s.chat_order.len() => {
@@ -941,10 +959,10 @@ fn chats_panel(s: &State) -> El {
             |s: &State, i| match s.shell.chat_rows.get(i) {
                 Some(ChatRow::Group(name)) => chat_group_row(name),
                 Some(ChatRow::Chat(n)) => chat_sidebar_row(s, *n),
-                None => el().w_full().h(CHAT_ROW_H),
+                None => el().w_full().h(chat_row_h()),
             },
         )
-        .virtual_rows_version(s.chat_order_gen)
+        .virtual_rows_version((s.chat_order_gen, s.appearance_gen))
         .virtual_overscan(1.0, 0.5)
         .reveal_selected(true)
         .virtual_selected_row(selected_key.as_deref())
@@ -954,7 +972,7 @@ fn chat_group_row(name: &str) -> El {
     row()
         .key(format!("chat-group/{name}"))
         .w_full()
-        .h(CHAT_ROW_H)
+        .h(chat_row_h())
         .px(10.0)
         .pt(8.0)
         .center_y()
@@ -1139,10 +1157,10 @@ pub(crate) fn refresh_chat_order(s: &mut State) -> bool {
 /// in the row's place (same 34pt height).
 fn chat_sidebar_row(s: &State, i: usize) -> El {
     let Some(chat_id) = s.chat_order.get(i) else {
-        return el().w_full().h(CHAT_ROW_H);
+        return el().w_full().h(chat_row_h());
     };
     let Some(chat) = s.session(chat_id) else {
-        return el().key(format!("chat/{chat_id}")).w_full().h(CHAT_ROW_H);
+        return el().key(format!("chat/{chat_id}")).w_full().h(chat_row_h());
     };
     // Pending deferred delete (SB-C2): the row is hidden and an
     // Undo strip stands in its place until the poll tick flushes
@@ -1153,7 +1171,7 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
         return row()
             .key(format!("chat-undo/{}", chat.id))
             .w_full()
-            .h(CHAT_ROW_H)
+            .h(chat_row_h())
             .px(10.0)
             .radius(ROW_RADIUS)
             .center_y()
@@ -1230,7 +1248,7 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
         .role("button")
         .label(title.clone())
         .w_full()
-        .h(CHAT_ROW_H)
+        .h(chat_row_h())
         .px(10.0)
         .radius(ROW_RADIUS)
         .center_y()
@@ -1279,10 +1297,10 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
     // with pulsing dots; the tag returns when idle. Mounted only then, so
     // the loops (and frames) exist only while work does.
     if chat.status == "running" && !waiting {
-        let hex = s
+        let color = s
             .bot(&chat.bot)
-            .map(|b| b.look.light.as_str())
-            .unwrap_or(TEXT);
+            .map(|b| fixed(b.look.light.as_str()))
+            .unwrap_or_else(|| c(TEXT));
         r = r.child(
             row()
                 .key(format!("chat-activity/{}", chat.id))
@@ -1293,10 +1311,10 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
                 .child(
                     text("Working".to_string())
                         .font(body(13.0, 500.0))
-                        .color(c(hex))
+                        .color(color)
                         .shrink(),
                 )
-                .child(working_dots(hex)),
+                .child(working_dots(color)),
         );
     } else if waiting {
         r = r.child(
@@ -1347,7 +1365,7 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
             del.fill(c(RED)).child(
                 text("Sure?".to_string())
                     .font(body(13.0, 600.0))
-                    .color(c(APP_BG)),
+                    .color(tc(Role::OnDanger)),
             )
         } else {
             del.child(delete_icon(&format!("chat-del-icon/{}", chat.id), TEXT3))
@@ -1475,7 +1493,7 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         .role("button")
         .label(pretty.clone())
         .w_full()
-        .h(48.0)
+        .h(wot_row_h())
         .px(10.0)
         .radius(ROW_RADIUS)
         .center_y()
@@ -1493,7 +1511,7 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         row_el = row_el.fill(c(SURFACE2));
     }
     let dot_fill = match bot.status.as_str() {
-        "running" => c(bot.look.light.as_str()),
+        "running" => fixed(bot.look.light.as_str()),
         "awaiting_approval" => c(AMBER),
         "paused" => c(RED),
         _ => c(BORDER3),

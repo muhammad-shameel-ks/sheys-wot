@@ -1357,8 +1357,8 @@ fn provider_switch(key: &str, label: &str, on: bool, enabled: bool, id: &str) ->
             .absolute(if on { 23.0 } else { 3.0 }, 3.0)
             .size(20.0, 20.0)
             .radius(10.0)
-            .gradient(c(TEXT), c(TEXT2))
-            .border(1.0, c(BORDER2))
+            .gradient(tc(Role::SwitchThumbTop), tc(Role::SwitchThumbBottom))
+            .border(1.0, tc(Role::SwitchThumbBorder))
             .motion(motion::MORPH),
     )
 }
@@ -2035,6 +2035,7 @@ fn set_vision(s: &mut State, v: &str) {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RailDest {
     General,
+    Appearance,
     Wots,
     Basics,
     Learning,
@@ -2051,8 +2052,9 @@ pub(crate) enum RailDest {
 }
 
 impl RailDest {
-    const ALL: [RailDest; 14] = [
+    const ALL: [RailDest; 15] = [
         RailDest::General,
+        RailDest::Appearance,
         RailDest::Wots,
         RailDest::Basics,
         RailDest::Learning,
@@ -2071,6 +2073,7 @@ impl RailDest {
     pub(crate) fn label(self) -> &'static str {
         match self {
             RailDest::General => "General",
+            RailDest::Appearance => "Appearance",
             RailDest::Wots => "Wots",
             RailDest::Basics => "Basics",
             RailDest::Learning => "Learning",
@@ -2112,8 +2115,9 @@ impl RailDest {
     }
 }
 
-const RAIL_LABELS: [&str; 14] = [
+const RAIL_LABELS: [&str; 15] = [
     "General",
+    "Appearance",
     "Wots",
     "Basics",
     "Learning",
@@ -2130,8 +2134,9 @@ const RAIL_LABELS: [&str; 14] = [
 ];
 
 #[cfg(test)]
-const SETTINGS_RAIL_LABELS: [&str; 7] = [
+const SETTINGS_RAIL_LABELS: [&str; 8] = [
     "General",
+    "Appearance",
     "Wots",
     "Basics",
     "Learning",
@@ -2785,13 +2790,24 @@ fn switch(key: &str, label: &str, on: bool, setter: fn(&mut State, bool)) -> El 
         .w(46.0)
         .h(26.0)
         .radius(13.0)
-        .fill(c(if on { super::SWITCH_ON_TRACK } else { SURFACE2 }))
-        .border(1.0, c(if on { super::SWITCH_ON_TRACK } else { BORDER2 }))
-        .hover_fill(c(if on {
-            super::SWITCH_ON_TRACK_HOVER
+        .fill(if on {
+            tc(Role::SwitchOn)
         } else {
-            BUBBLE_BOT
-        }))
+            tc(Role::SwitchOffTrack)
+        })
+        .border(
+            1.0,
+            if on {
+                tc(Role::SwitchOn)
+            } else {
+                tc(Role::SwitchOffBorder)
+            },
+        )
+        .hover_fill(if on {
+            tc(Role::SwitchOnHover)
+        } else {
+            tc(Role::SwitchOffHover)
+        })
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::MORPH)
@@ -2815,6 +2831,7 @@ fn rail_icon(key: &str, kind: &str, colour: &str, _bg: &str) -> El {
         "book" => icons::Icon::BookOpen,
         "shield" => icons::Icon::Shield,
         "stack" => icons::Icon::Layers,
+        "palette" => icons::Icon::Palette,
         "user" => icons::Icon::UserRound,
         _ => icons::Icon::Grid2x2,
     };
@@ -2872,6 +2889,7 @@ fn back_to_settings(s: &mut State) {
 /// Unknown destinations fall back to General, like `rail_selected`.
 fn rail_groups(sel: &str) -> &'static [&'static str] {
     match sel {
+        "Appearance" => &["appearance"],
         "Wots" => &["wots"],
         "Basics" => &["basics"],
         "Learning" => &["learning"],
@@ -3931,13 +3949,13 @@ pub(crate) fn wipe_pill(
     btn.child(
         text(label.to_string())
             .font(body(13.5, 600.0))
-            .color(c(if enabled && filled {
-                APP_BG
+            .color(if enabled && filled {
+                tc(Role::OnDanger)
             } else if enabled {
-                RED
+                c(RED)
             } else {
-                TEXT3
-            })),
+                c(TEXT3)
+            }),
     )
 }
 
@@ -4204,8 +4222,9 @@ fn page_view(s: &State, dest: RailDest, pane_w: f32) -> El {
 pub(crate) fn view(s: &State, pane_w: f32) -> El {
     let in_shell = s.shell.page;
     let rail_sel = rail_selected_dest(s);
-    let rail_items: [(&str, &str, RailDest); 7] = [
+    let rail_items: [(&str, &str, RailDest); 8] = [
         ("settings-rail-general", "gear", RailDest::General),
+        ("settings-rail-appearance", "palette", RailDest::Appearance),
         ("settings-rail-wots", "user", RailDest::Wots),
         ("settings-rail-basics", "sliders", RailDest::Basics),
         ("settings-rail-learning", "book", RailDest::Learning),
@@ -4218,9 +4237,14 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
         .w(200.0)
         .h_full()
         .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .fill(c(SIDEBAR_BG))
         .px(12.0)
         .pt(20.0)
+        .pb(8.0)
         .gap(2.0);
     for (key, kind, dest) in rail_items.iter() {
         rail = rail.child(rail_item(key, kind, dest.label(), *dest, *dest == rail_sel));
@@ -4374,12 +4398,16 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
             .pb(16.0)
             .child(header)
             .child(
-                text(settings_path().display().to_string())
-                    .key("settings-path")
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT3))
-                    .truncate()
-                    .mt(4.0),
+                text(if rail_sel == RailDest::Appearance {
+                    crate::desktop_config_path().display().to_string()
+                } else {
+                    settings_path().display().to_string()
+                })
+                .key("settings-path")
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .truncate()
+                .mt(4.0),
             );
         // General shows its own content (shared model/wot controls +
         // read-only effort/approval values + Global prompt); Basics holds
@@ -4387,6 +4415,7 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
         // *group* renders under two destinations.
         for gid in rail_groups(rail_sel.label()).iter() {
             inner = match *gid {
+                "appearance" => inner.child(appearance_page::view(s, pane_w).mt(16.0)),
                 "learning" => inner.child(learning_group(s).mt(16.0)),
                 "guard" => inner.child(guard_group(s).mt(16.0)),
                 "compaction" => inner.child(compaction_group(s).mt(16.0)),
@@ -4424,7 +4453,10 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
         // The Wots page saves personas with its own bar; the settings.json
         // bar only stays there while it still has unsaved changes or an
         // action status (Make default / deleted feedback) to show.
-        if rail_sel == RailDest::Wots && !dirty && s.settings.status.is_empty() {
+        if matches!(rail_sel, RailDest::Wots | RailDest::Appearance)
+            && !dirty
+            && s.settings.status.is_empty()
+        {
             pane
         } else {
             pane.child(footer(s, dirty))
