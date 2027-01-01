@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use wot_core::work::store::{AgentRow, Report};
+use wot_core::work::tools::{self, Starter};
 use wot_core::work::{
     AgentEvent, AgentOptions, AgentSession, Delivery, McpCommand, OpenSpec, WorkError,
 };
@@ -585,6 +586,7 @@ impl Daemon {
         let command = drivers
             .command(&row.provider, &(self.settings)())
             .map_err(failed)?;
+        let instructions = self.work_instructions(&row);
         let mut resume = row.native_id;
         let (cli, events, epoch) = loop {
             let epoch = {
@@ -598,7 +600,7 @@ impl Daemon {
                 cwd: cwd.clone(),
                 options: options.clone(),
                 resume: resume.clone(),
-                instructions: INSTRUCTIONS.into(),
+                instructions: instructions.clone(),
                 mcp: self.work_mcp(&agent.session),
             };
             match adapter.open(spec).await {
@@ -620,6 +622,46 @@ impl Daemon {
             epoch,
         });
         Ok(())
+    }
+
+    /// What is added to the CLI's own system prompt. Stable for the agent's whole life.
+    fn work_instructions(&self, row: &AgentRow) -> String {
+        let store = self.journal.store();
+        let Some(workspace) = store.workspace(&row.workspace).ok().flatten() else {
+            return INSTRUCTIONS.into();
+        };
+        let Some(project) = store.project(&workspace.project).ok().flatten() else {
+            return INSTRUCTIONS.into();
+        };
+        let (mut depth, mut above) = (1u32, row.parent.clone());
+        while let Some(p) = above.filter(|_| depth < 16) {
+            let Ok(Some(a)) = store.work_agent(&p) else {
+                break;
+            };
+            depth += 1;
+            above = a.parent;
+        }
+        let parent_agent = row
+            .parent
+            .as_ref()
+            .and_then(|p| store.work_agent(p).ok().flatten());
+        let parent_bot = row.parent.as_ref().and_then(|p| {
+            if parent_agent.is_some() {
+                None
+            } else {
+                store.session_info(p).ok().map(|(b, _)| b)
+            }
+        });
+        let starter = if row.parent.is_none() {
+            Starter::User
+        } else if let Some(a) = &parent_agent {
+            Starter::Agent(&a.title)
+        } else if let Some(b) = &parent_bot {
+            Starter::Wot(&b.0)
+        } else {
+            Starter::User
+        };
+        tools::agent_instructions(&project, &workspace, starter, depth)
     }
 
     /// The MCP server that gives an agent its wot tools, with a token of its own.

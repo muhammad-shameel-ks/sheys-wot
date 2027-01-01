@@ -8,7 +8,7 @@ use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use wot_core::work::store::AgentRow;
 use wot_core::work::tools::{
-    Caller, MAX_CHILDREN, MAX_DEPTH, MAX_RUNNING, Overview, StartRequest, WorkHost,
+    Caller, MAX_CHILDREN, MAX_DEPTH, MAX_RUNNING, Overview, StartRequest, WorkDoor, WorkHost,
 };
 use wot_protocol::{BotId, SessionId, TurnId, TurnOptions, WorkAgentInfo, WorkspaceInfo};
 
@@ -82,6 +82,17 @@ impl Daemon {
 
     pub fn work_host(self: &Arc<Self>) -> Arc<dyn WorkHost> {
         Arc::new(Host(Arc::downgrade(self)))
+    }
+
+    /// The door wots and coding agents reach Work through.
+    pub fn work_door(self: &Arc<Self>) -> Arc<dyn WorkDoor> {
+        Arc::new(Host(Arc::downgrade(self)))
+    }
+}
+
+impl WorkDoor for Host {
+    fn caller_for_token(&self, token: &str) -> Option<Caller> {
+        self.daemon().ok()?.caller_for_token(token)
     }
 }
 
