@@ -10,7 +10,7 @@ pub(crate) const MAX_LINES: usize = 6;
 pub(crate) const LINE_H: f32 = 22.5;
 pub(crate) const RADIUS: f32 = 20.0;
 /// Height of everything in the toolbar.
-const CONTROL: f32 = 32.0;
+pub(crate) const CONTROL: f32 = 32.0;
 const PAD: f32 = 10.0;
 const PAD_TOP: f32 = 12.0;
 const ROW_GAP: f32 = 8.0;
@@ -44,17 +44,28 @@ pub(crate) fn on_toolbar(p: &PointerEvent, win_h: f32) -> bool {
 pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
     let ses = s.cur();
     let bot_id = s.display_bot();
-    let bot = s.bot(&bot_id);
+    let (in_work, composing) = (work::in_view(s), work::composing(s));
+    let bot = s.bot(&bot_id).filter(|_| !in_work);
     let has_text = !s.draft.text.trim().is_empty() || !s.attach.files.is_empty();
     let running_now = ses.is_some_and(|x| x.status == "running");
     let slot_kind = slot_state(has_text, running_now);
-    let slot_armed = running_now || has_text;
+    // A new workspace can be made without a message.
+    let can_send = if composing {
+        work::can_start(s, has_text)
+    } else {
+        has_text
+    };
+    let slot_armed = running_now || can_send;
     let (slot_key, slot_label, slot_glyph_kind) = match slot_kind {
+        SlotKind::Send if composing && !has_text => {
+            ("composer-slot-send", "Make just the workspace", "send")
+        }
         SlotKind::Send => ("composer-slot-send", "Send message", "send"),
         SlotKind::Stop => ("composer-slot-stop", "Stop this reply", "stop"),
     };
     let slot_glyph_color = match slot_kind {
-        SlotKind::Send if has_text => tc(Role::OnAccent),
+        SlotKind::Send if can_send && in_work => c(SURFACE),
+        SlotKind::Send if can_send => tc(Role::OnAccent),
         SlotKind::Stop => c(TEXT),
         SlotKind::Send => c(TEXT3), // dimmed arrow on the disabled Send
     };
@@ -89,7 +100,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
     // chat/draft; neutral TEXT when no wot is in context.
     let send_fill = bot.map(|b| fixed(b.look.light.as_str())).unwrap_or(c(TEXT));
     slot = match slot_kind {
-        SlotKind::Send if has_text => slot
+        SlotKind::Send if can_send => slot
             .fill(send_fill)
             .hover_fill(send_fill)
             .on_press(|st: &mut State, tx: &mut Tx| send_current(st, tx)),
@@ -115,7 +126,11 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         Some(ses) => ses.kind.as_deref() == Some("chat"),
         None => !s.draft_persistent,
     };
-    let placeholder = if quick {
+    let placeholder = if composing {
+        "Describe the task".to_string()
+    } else if in_work {
+        "Message this agent".to_string()
+    } else if quick {
         "Ask anything".to_string()
     } else {
         format!("Message {}", s.bot_label(&bot_id))
@@ -248,7 +263,11 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
     let active_prov = active_provider(s);
     let active_model = picker_chosen_model(s);
     let active_effort = active_effort_wire(s);
-    let short_name = short_model_label(&model_label(s, &active_prov, &active_model));
+    let short_name = if work::model_unknown(s) {
+        "Default model".to_string()
+    } else {
+        short_model_label(&model_label(s, &active_prov, &active_model))
+    };
     let all_models = all_model_entries(s);
     let (toggle_only, non_reasoning) =
         settings_page::model_reasoning_flags(Some(&active_prov), &active_model, &all_models);
@@ -349,6 +368,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
             .center_y()
             .child(attach)
             .child(el().key("composer-toolbar-space").grow(1.0))
+            .children(work_page::mode_pill(s))
             .child(model)
             .child(slot),
     );

@@ -12,6 +12,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Added
 
+- Desktop: Work section for coding agents — projects and workspaces in the panel (search, filter, row menus, archive warnings), a New workspace flow on the normal composer with project/worktree/base pickers, agent transcripts with approval cards, queue, steer, todos and question cards, and a lineage view of agents started by chats or other agents (breadcrumb, sibling steps, child strip, family tree, shortcuts, waiting marks on ancestors).
 - Desktop: tooltips on icon-only buttons and unlabelled status dots (short, theme-aware and following text size), such as new chat, filters, send, stop and run status.
 - Desktop: each chat row has a three-dot menu (Pin/Unpin, Mark as unread/read, inline Rename, Delete with Undo); pinned chats group at the top, unread chats show a dot until opened, and the state is shared live across clients.
 - Quick chats get short, meaningful automatic titles in the background (cheap model, one retry, cleaned in code),
