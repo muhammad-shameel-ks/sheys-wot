@@ -145,14 +145,22 @@ pub(crate) fn handle(s: &mut State, msg: &serde_json::Value) -> bool {
     }
     set_info(s, info);
     let req = get_str(msg, "req_id");
-    let asked = s.pending.get(&req).map(|(kind, _)| kind.clone());
-    if matches!(asked.as_deref(), Some("term_open" | "term_new"))
-        && let Some((_, old)) = s.pending.remove(&req)
+    let asked = s.pending.get(&req).cloned();
+    if let Some((kind, old)) = asked
+        && matches!(kind.as_str(), "term_open" | "term_new" | "term_tab")
     {
+        s.pending.remove(&req);
         let id = get_str(info, "id");
-        s.terminals.focus_next = Some(id.clone());
-        if !old.is_empty() {
-            s.terminals.replaced.insert(old, id);
+        match kind.as_str() {
+            "term_tab" => {
+                panes::assign_terminal(s, &old, &id);
+            }
+            _ => {
+                s.terminals.focus_next = Some(id.clone());
+                if !old.is_empty() {
+                    s.terminals.replaced.insert(old, id);
+                }
+            }
         }
     }
     true
@@ -186,6 +194,15 @@ pub(crate) fn open_target(s: &mut State, target: serde_json::Value) {
     let op = json!({"type": "open_terminal", "target": target, "cols": 80, "rows": 24});
     if send_op_with_id(s, req.clone(), op) {
         s.pending.insert(req, ("term_new".into(), String::new()));
+    }
+}
+
+/// Start a shell for a pane tab `tab`; its reply gives that tab its terminal id.
+pub(crate) fn request_open_tab(s: &mut State, target: serde_json::Value, tab: &str) {
+    let req = s.next_req();
+    let op = json!({"type": "open_terminal", "target": target, "cols": 80, "rows": 24});
+    if send_op_with_id(s, req.clone(), op) {
+        s.pending.insert(req, ("term_tab".into(), tab.to_string()));
     }
 }
 

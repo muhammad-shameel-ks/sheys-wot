@@ -300,6 +300,11 @@ pub(crate) fn set_section(s: &mut State, section: Section) {
 
 /// A conversation was opened: leave any page and show the section that lists it.
 pub(crate) fn follow_selection(s: &mut State) {
+    // A chat tab's content has no list to follow; a coding agent belongs to Work wherever it opens.
+    let work_agent = s.cur().is_some_and(|x| x.kind.as_deref() == Some("work"));
+    if s.id != pane::MAIN && !work_agent {
+        return;
+    }
     if s.shell.page {
         settings_page::close(s);
     }

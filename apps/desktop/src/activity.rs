@@ -194,9 +194,9 @@ pub(crate) fn delivery_view(s: &State, key: &str, d: &Delivery<'_>) -> El {
                 .preserve_focus_on_press(true)
                 .motion(motion::SNAP)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
-                .on_press(move |st: &mut State| {
+                .on_press(pane::press(move |st: &mut State| {
                     toggle_expanded_key(st, &toggle);
-                })
+                }))
                 .child(
                     text(word.to_string())
                         .font(body(12.5, 600.0))
@@ -528,7 +528,7 @@ fn agent_row(run: &RunRow, open: bool, accent: Color) -> El {
         .hover_fill(c(SURFACE2))
         .motion(motion::SNAP)
         .preserve_focus_on_press(true)
-        .on_press(move |st: &mut State| {
+        .on_press(pane::press(move |st: &mut State| {
             if st
                 .agent_window
                 .run
@@ -539,7 +539,7 @@ fn agent_row(run: &RunRow, open: bool, accent: Color) -> El {
             } else {
                 open_window(st, pressed.clone());
             }
-        })
+        }))
         .child(run_glyph(
             &format!("activity-agent-glyph/{id}"),
             &run.status,
@@ -747,9 +747,9 @@ pub(crate) fn panel(s: &State, win_h: f32) -> Option<El> {
                 .gap(8.0)
                 .center_y()
                 .preserve_focus_on_press(true)
-                .on_press(move |st: &mut State| {
+                .on_press(pane::press(move |st: &mut State| {
                     toggle_expanded_key(st, &key);
-                })
+                }))
                 .child(header(todos, &runs, collapsed, accent))
                 .child(centre_chevron("activity-chevron", !collapsed))
                 .child(close_button("activity-close", "Close panel", Close::All)),
@@ -913,7 +913,7 @@ fn window_button(key: &str, label: &str, icon: El, on_press: impl Fn(&mut State)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .preserve_focus_on_press(true)
-        .on_press(on_press)
+        .on_press(pane::press(on_press))
         .shrink_by(0.0)
         .child(icon)
 }

@@ -20,7 +20,7 @@
 
 use crate::R_CARD;
 use crate::live_md::LiveReply;
-use crate::{BORDER, BORDER2, Bot, MENTION, State, TEXT, TEXT2, TEXT3, body, c, links, qr};
+use crate::{BORDER, BORDER2, Bot, MENTION, State, TEXT, TEXT2, TEXT3, body, c, links, pane, qr};
 use rune::{Color, Curve, Easing, El, TextStyle, Transition, Tx, col, el, memo, row, text};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -447,11 +447,13 @@ pub(crate) fn link_piece(
         .key(key)
         .role("link")
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |st: &mut State, tx: &mut Tx| links::open(st, tx, &open))
+        .on_press(pane::press_tx(move |st: &mut State, tx: &mut Tx| {
+            links::open(st, tx, &open)
+        }))
         .hover_delays(links::TIP_AFTER, links::TIP_LINGER)
-        .on_hover_change(move |st: &mut State, inside, _tx: &mut Tx| {
+        .on_hover_change(pane::told(move |st: &mut State, inside, _tx: &mut Tx| {
             links::hover(st, &tip, &at, inside);
-        })
+        }))
 }
 
 /// If `chars[start..]` is `[label](url)`, return the label, the URL and the index just
@@ -854,7 +856,7 @@ pub(crate) fn render_live(
     for (idx, (parsed, block)) in blocks.enumerate() {
         out = out.child(if idx < settled && idx + 2 < total {
             memo(
-                format!("{key_prefix}/md{idx}"),
+                pane::key(format!("{key_prefix}/md{idx}")),
                 (roster_gen, appearance_gen),
                 || {
                     // Wrapped: a memo replaces its root's key.

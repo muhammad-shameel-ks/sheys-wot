@@ -684,6 +684,7 @@ pub(crate) fn leave(s: &mut State) {
         return;
     }
     close_popups(s);
+    panes::hide(s);
     match s.work.back.take() {
         Some(Sel::Session(id)) if s.session(&id).is_some() => open_session_by_id(s, &id),
         _ => new_chat(s),
@@ -704,16 +705,19 @@ fn close_popups(s: &mut State) {
 
 /// `open_session_by_id` is about to show `id`. Only a coding agent needs anything.
 pub(crate) fn prepare_open(s: &mut State, id: &str) {
-    if agent(s, id).is_none() {
+    let Some(a) = agent(s, id).cloned() else {
         close_popups(s);
+        panes::hide(s);
         return;
-    }
+    };
     remember_back(s);
     close_popups(s);
     s.work.last = Some(id.to_string());
     s.work.mode_pick = None;
     s.work.problem = None;
     subscribe(s, id);
+    panes::show(s, &a.workspace);
+    panes::open_agent(s, &a.workspace, &a.session);
 }
 
 /// Follow an agent's transcript. From its first event, because snapshots carry no tool calls;
@@ -747,6 +751,7 @@ pub(crate) fn subscribe(s: &mut State, id: &str) {
 pub(crate) fn open_new(s: &mut State, project: Option<&str>) {
     remember_back(s);
     // `new_chat` resets everything a fresh composer needs, then the draft becomes Work's.
+    panes::hide(s);
     new_chat(s);
     shell::set_section(s, Section::Work);
     close_popups(s);
@@ -1124,6 +1129,7 @@ pub(crate) fn archive_workspace(s: &mut State, id: &str, force: bool) {
 fn forget_workspace(s: &mut State, id: &str) {
     let open = current(s).is_some_and(|a| a.workspace == id)
         || (composing(s) && s.work.form.place == Place::Workspace(id.to_string()));
+    panes::forget(s, id);
     s.work.workspaces.retain(|w| w.id != id);
     s.work.agents.retain(|a| a.workspace != id);
     if open {

@@ -17,7 +17,7 @@ use rune::{
 
 use crate::{
     BORDER2, Item, RED, SURFACE, SURFACE2, Session, State, TEXT, TEXT2, TEXT3, body, c,
-    cached_executing_tool_index, fnv_mix, fnv_str, host_of_url, icons, lower_words, markdown,
+    cached_executing_tool_index, fnv_mix, fnv_str, host_of_url, icons, lower_words, markdown, pane,
     prettify, tool_args_of, tool_detail, tool_name_of, window_rel_idx,
 };
 
@@ -721,9 +721,9 @@ pub(crate) fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize) 
         .preserve_focus_on_press(true)
         .on_press({
             let toggle = key.clone();
-            move |st: &mut State| {
+            pane::press(move |st: &mut State| {
                 crate::toggle_expanded_key(st, &toggle);
-            }
+            })
         })
         .child(
             el().key(format!("tool-glyph/{call}"))
@@ -1512,9 +1512,9 @@ pub(crate) fn tool_group_view(
         .hover_fill(c(if expanded { crate::BUBBLE_BOT } else { SURFACE }))
         .on_press({
             let toggle = group_key.clone();
-            move |st: &mut State| {
+            pane::press(move |st: &mut State| {
                 crate::toggle_expanded_key(st, &toggle);
-            }
+            })
         });
     if expanded {
         summary_row = summary_row.fill(c(SURFACE2));
@@ -1683,8 +1683,8 @@ pub(crate) fn memo_tool_group(
     motion_allowed: bool,
 ) -> El {
     let version = tool_group_memo_version(s, ses, info, accent_hex, motion_allowed);
-    let id = format!("tool-group-row/{}", info.first_key);
-    memo(id, version, || {
-        tool_group_view(s, ses, info, accent_hex, motion_allowed)
+    let id = pane::key(format!("tool-group-row/{}", info.first_key));
+    memo(id.clone(), version, || {
+        tool_group_view(s, ses, info, accent_hex, motion_allowed).key(id)
     })
 }

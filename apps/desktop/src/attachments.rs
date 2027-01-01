@@ -56,7 +56,12 @@ pub(crate) struct AttachState {
     note: Option<(String, Option<f64>)>,
     /// Sends the daemon has not answered yet, by request id.
     unanswered: Vec<Unanswered>,
-    images: Option<ImageCache>,
+}
+
+impl AttachState {
+    pub fn awaits(&self, req: &str) -> bool {
+        self.unanswered.iter().any(|u| u.req == req)
+    }
 }
 
 struct Unanswered {
@@ -66,11 +71,11 @@ struct Unanswered {
 }
 
 pub(crate) fn setup(s: &mut State, waker: Waker) {
-    s.attach.images = Some(ImageCache::new(waker));
+    s.images = Some(ImageCache::new(waker));
 }
 
 pub(crate) fn image_cache(s: &State) -> Option<&ImageCache> {
-    s.attach.images.as_ref()
+    s.images.as_ref()
 }
 
 /// A press on `a`: a picture opens in the app beside the others in `files`, anything else in the
@@ -151,7 +156,7 @@ fn inspect(path: &Path, max_bytes: u64) -> Result<Attachment, String> {
 
 fn focus_composer(s: &mut State, tx: &mut Tx) {
     s.draft.focused = true;
-    tx.focus("composer", false);
+    pane::focus(s, tx, "composer");
 }
 
 pub(crate) fn pick(_s: &mut State, tx: &mut Tx) {
@@ -160,14 +165,17 @@ pub(crate) fn pick(_s: &mut State, tx: &mut Tx) {
         confirm_label: Some("Attach".into()),
         ..Default::default()
     };
-    tx.open_files(options, |s: &mut State, answer, tx| match answer {
-        Ok(Some(paths)) => {
-            add(s, &paths);
-            focus_composer(s, tx);
-        }
-        Ok(None) => {}
-        Err(e) => note(s, format!("The file picker did not open: {e}")),
-    });
+    let picked = pane::told(
+        |s: &mut State, answer: Result<Option<Vec<PathBuf>>, _>, tx| match answer {
+            Ok(Some(paths)) => {
+                add(s, &paths);
+                focus_composer(s, tx);
+            }
+            Ok(None) => {}
+            Err(e) => note(s, format!("The file picker did not open: {e}")),
+        },
+    );
+    tx.open_files(options, picked);
 }
 
 fn remove(s: &mut State, path: &Path) {
@@ -327,7 +335,8 @@ pub(crate) fn restore(s: &mut State, req: &str) {
             .map(|(r, id)| (r, id.to_string()))
             .collect();
         let text = serialize_draft_pills(&held.draft.text, &pills);
-        s.draft.set_caret(s.draft.text.len());
+        let end = s.draft.text.len();
+        s.draft.set_caret(end);
         s.draft.insert(&format!("\n{text}"));
     }
     for file in held.files {
@@ -733,7 +742,7 @@ pub(crate) fn preview(s: &State, a: &Attachment, key: &str, side: f32, radius: f
         .radius(radius)
         .fill(c(BUBBLE_BOT))
         .child(glyph(icon, &format!("{key}/icon"), 18.0, TEXT2));
-    if let Some(cache) = s.attach.images.as_ref().filter(|_| previews(a)) {
+    if let Some(cache) = s.images.as_ref().filter(|_| previews(a)) {
         // Decoded at this size on Rune's decoder threads; the element repaints when it is ready.
         let image = a
             .thumb
@@ -785,7 +794,7 @@ fn chip(s: &State, files: &[Attachment], a: &Attachment, key: &str, tools: Optio
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .preserve_focus_on_press(true)
-        .on_press(opener(files, a))
+        .on_press(pane::press_tx(opener(files, a)))
         .child(preview(s, a, key, CHIP_THUMB, 8.0))
         .child(
             col()
@@ -828,7 +837,7 @@ fn remove_button(a: &Attachment, key: &str) -> El {
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .preserve_focus_on_press(true)
-        .on_press(move |st: &mut State| remove(st, &path))
+        .on_press(pane::press(move |st: &mut State| remove(st, &path)))
         .child(icons::icon(
             &format!("{key}/remove-icon"),
             icons::Icon::X,
@@ -956,7 +965,7 @@ pub(crate) fn above_bubble(
                 .help(format!("Open {}", a.name))
                 .press_scale(0.97)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
-                .on_press(opener(files, a))
+        .on_press(pane::press_tx(opener(files, a)))
         } else {
             chip(s, files, a, &id, None)
         });
@@ -996,12 +1005,16 @@ pub(crate) fn queued(s: &State, q: &QueuedMsg) -> Option<El> {
 /// Makes the chat column take dropped files, with an overlay while they are over it.
 pub(crate) fn drop_target(s: &State, main: El) -> El {
     let main = main
-        .on_drop_files(|st: &mut State, files: &[PathBuf], tx: &mut Tx| {
-            st.attach.dragging = false;
-            add(st, files);
-            focus_composer(st, tx);
-        })
-        .on_drop_hover(|st: &mut State, over, _tx: &mut Tx| st.attach.dragging = over);
+        .on_drop_files(pane::given(
+            |st: &mut State, files: &[PathBuf], tx: &mut Tx| {
+                st.attach.dragging = false;
+                add(st, files);
+                focus_composer(st, tx);
+            },
+        ))
+        .on_drop_hover(pane::told(|st: &mut State, over, _tx: &mut Tx| {
+            st.attach.dragging = over;
+        }));
     if !s.attach.dragging {
         return main;
     }
