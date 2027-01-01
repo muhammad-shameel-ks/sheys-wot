@@ -404,7 +404,7 @@ pub(crate) fn summary(files: &[Attachment]) -> String {
 // ------------------------------------------------------------ kinds
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Image,
     Video,
     Audio,
@@ -420,7 +420,7 @@ fn extension(name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn kind(a: &Attachment) -> Kind {
+pub(crate) fn kind(a: &Attachment) -> Kind {
     match a.mime.split('/').next().unwrap_or("") {
         "image" => return Kind::Image,
         "video" => return Kind::Video,
@@ -460,7 +460,7 @@ fn size_label(bytes: u64) -> String {
 }
 
 /// `PNG · 1.2 MB`, leaving out what is not known.
-fn meta_label(a: &Attachment) -> String {
+pub(crate) fn meta_label(a: &Attachment) -> String {
     let ext = extension(&a.name).to_ascii_uppercase();
     let size = (a.size > 0 || a.mime.is_empty()).then(|| size_label(a.size));
     match (ext.is_empty() || ext.len() > 5, size) {
@@ -613,7 +613,7 @@ fn runs_when_opened(path: &Path) -> bool {
 }
 
 /// `links::open` only takes web links, by design, so local files have their own way out.
-fn open(s: &mut State, tx: &mut Tx, path: &Path) {
+pub(crate) fn open(s: &mut State, tx: &mut Tx, path: &Path) {
     if !path.is_absolute() || !path.exists() {
         set_error_note(s, format!("{} is no longer there.", file_name(path)));
         return;
@@ -697,7 +697,7 @@ fn previews(a: &Attachment) -> bool {
 }
 
 /// A square showing the picture, or the file-type icon while it decodes and when it can't.
-fn preview(s: &State, a: &Attachment, key: &str, side: f32, radius: f32) -> El {
+pub(crate) fn preview(s: &State, a: &Attachment, key: &str, side: f32, radius: f32) -> El {
     let icon = match kind(a) {
         Kind::Image => &IMAGE,
         Kind::Video => &FILM,
@@ -1017,7 +1017,7 @@ pub(crate) fn drop_target(s: &State, main: El) -> El {
 
 // ------------------------------------------------------------ `--snap` scenes
 
-fn sample(name: &str, size: u64) -> Attachment {
+pub(crate) fn sample(name: &str, size: u64) -> Attachment {
     Attachment {
         name: name.into(),
         size,
@@ -1027,7 +1027,7 @@ fn sample(name: &str, size: u64) -> Attachment {
 }
 
 /// A picture from `demo/`, from the repository root or the app's folder.
-fn sample_picture() -> Attachment {
+pub(crate) fn sample_picture() -> Attachment {
     let here = std::env::current_dir().unwrap_or_default();
     let path = ["apps/desktop/demo/launch.png", "demo/launch.png"]
         .iter()

@@ -21,12 +21,15 @@ pub(crate) enum Icon {
     Clock,
     CloudDownload,
     Copy,
+    Diff,
     DiamondFilled,
     Ellipsis,
     FilePlus,
     FileText,
+    Folder,
     Globe,
     Grid2x2,
+    Image,
     KeyRound,
     Layers,
     ListFilter,
@@ -35,9 +38,10 @@ pub(crate) enum Icon {
     MessageCircle,
     Mail,
     MailOpen,
-    Monitor,
     Palette,
     PanelLeft,
+    PanelRight,
+    PanelRightFilled,
     Pencil,
     Pin,
     PinOff,
@@ -86,6 +90,11 @@ impl Icon {
             Self::Clock => &CLOCK,
             Self::CloudDownload => &CLOUD_DOWNLOAD,
             Self::Copy => &COPY,
+            Self::Diff => &DIFF,
+            Self::Folder => &FOLDER,
+            Self::Image => &IMAGE,
+            Self::PanelRight => &PANEL_RIGHT,
+            Self::PanelRightFilled => &PANEL_RIGHT_FILLED,
             Self::DiamondFilled => &DIAMOND_FILLED,
             Self::Ellipsis => &ELLIPSIS,
             Self::FilePlus => &FILE_PLUS,
@@ -98,7 +107,6 @@ impl Icon {
             Self::Maximize2 => &MAXIMIZE_2,
             Self::Mail => &MAIL,
             Self::MailOpen => &MAIL_OPEN,
-            Self::Monitor => &MONITOR,
             Self::Pencil => &PENCIL,
             Self::Pin => &PIN,
             Self::PinOff => &PIN_OFF,
@@ -355,14 +363,6 @@ static LAYERS: rune::Icon = rune::Icon {
   <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" />"##,
 };
 
-static MONITOR: rune::Icon = rune::Icon {
-    name: "lucide-monitor",
-    view: 24.0,
-    body: r##"<rect fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="20" height="14" x="2" y="3" rx="2" />
-  <line fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x1="8" x2="16" y1="21" y2="21" />
-  <line fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x1="12" x2="12" y1="17" y2="21" />"##,
-};
-
 static PLUG: rune::Icon = rune::Icon {
     name: "lucide-plug",
     view: 24.0,
@@ -517,6 +517,37 @@ static X: rune::Icon = rune::Icon {
     view: 24.0,
     body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M18 6 6 18" />
   <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m6 6 12 12" />"##,
+};
+
+static DIFF: rune::Icon = rune::Icon {
+    name: "lucide-diff",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v14" /><path d="M5 10h14" /><path d="M5 21h14" /></g>"##,
+};
+
+static FOLDER: rune::Icon = rune::Icon {
+    name: "lucide-folder",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></g>"##,
+};
+
+static IMAGE: rune::Icon = rune::Icon {
+    name: "lucide-image",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2" /><circle cx="9" cy="9" r="2" /><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" /></g>"##,
+};
+
+static PANEL_RIGHT: rune::Icon = rune::Icon {
+    name: "lucide-panel-right",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M15 3v18" /></g>"##,
+};
+
+// The same panel with its side filled: shown while it is open.
+static PANEL_RIGHT_FILLED: rune::Icon = rune::Icon {
+    name: "wot-panel-right-filled",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4z" fill="currentColor" /></g>"##,
 };
 
 /// One tinted icon in a square slot. The element keeps `key`, so callers can

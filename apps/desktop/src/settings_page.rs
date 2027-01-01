@@ -4488,8 +4488,6 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
 /// The Settings card centres right of the icon rail, so the rail (and its
 /// gear) stays uncovered while the scrim still covers it.
 pub(crate) const MODAL_LEFT_OFFSET: f32 = crate::shell::RAIL_W;
-/// Docked routines rail + its divider and the surface's margin, when open.
-pub(crate) const DOCKED_RAIL_SPACE: f32 = 301.0 + crate::shell::INSET;
 /// Below this window width the modal leaves the rail uncovered only at
 /// the cost of a crushed pane, so it uses the full window instead.
 const MODAL_SIDEBAR_MIN_W: f32 = 1200.0;
@@ -4508,12 +4506,7 @@ pub(crate) fn modal_left_offset(win_w: f32) -> f32 {
 /// Settings as a floating modal card centred right of the icon rail; same rail, pane and pinned save bar as before.
 pub(crate) fn modal_view(s: &State, win_w: f32, win_h: f32) -> El {
     let left_offset = modal_left_offset(win_w);
-    let right_reserve = if left_offset > 0.0 && s.jobs.rail_open {
-        DOCKED_RAIL_SPACE
-    } else {
-        0.0
-    };
-    let avail_w = (win_w - left_offset - right_reserve).max(320.0);
+    let avail_w = (win_w - left_offset).max(320.0);
     let card_w = (avail_w - 48.0).clamp(320.0, 1120.0);
     let card_h = (win_h - 64.0).max(320.0);
     col()

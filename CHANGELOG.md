@@ -12,6 +12,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Added
 
+- Desktop: a resizable right side panel toggled from the chat header beside the context ring, with tabs for Review (diffs), Browser (local servers opened in your system browser), Terminal, Open file, Media, Context usage and Routines; its tabs have shortcuts (⌃⌘R/B/T/P/M/K on macOS, Ctrl+Shift+R/B/T/P/M/K elsewhere).
 - Desktop: tooltips on icon-only buttons and unlabelled status dots (short, theme-aware and following text size), such as new chat, filters, send, stop and run status.
 - Desktop: each chat row has a three-dot menu (Pin/Unpin, Mark as unread/read, inline Rename, Delete with Undo); pinned chats group at the top, unread chats show a dot until opened, and the state is shared live across clients.
 - Quick chats get short, meaningful automatic titles in the background (cheap model, one retry, cleaned in code),
