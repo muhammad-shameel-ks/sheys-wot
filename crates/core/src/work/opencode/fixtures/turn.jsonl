@@ -1,0 +1,18 @@
+{"type": "session.inbox.enqueued", "data": {"inboxID": "msg_1", "sessionID": "ses_root", "item": {"type": "user", "payload": {"text": "Call the ping tool from the wot MCP server, then run the shell command `echo token=[$WOT_TOKEN]`. Report both outputs."}, "delivery": "steer"}}}
+{"type": "session.execution.started", "data": {"sessionID": "ses_root"}}
+{"type": "session.inbox.delivered", "data": {"sessionID": "ses_root", "inboxID": "msg_1"}}
+{"type": "session.tool.input.started", "data": {"sessionID": "ses_root", "id": "call_1", "name": "wot_ping"}}
+{"type": "session.tool.input.started", "data": {"sessionID": "ses_root", "id": "call_2", "name": "shell"}}
+{"type": "session.tool.called", "data": {"sessionID": "ses_root", "id": "call_1", "input": {}}}
+{"type": "permission.asked", "data": {"id": "per_1", "sessionID": "ses_root", "action": "wot_ping", "resources": ["*"], "save": ["*"], "metadata": {"input": {}}, "source": {"type": "tool", "messageID": "msg_2", "id": "call_1"}}}
+{"type": "session.tool.called", "data": {"sessionID": "ses_root", "id": "call_2", "input": {"command": "echo token=[$WOT_TOKEN]"}}}
+{"type": "permission.asked", "data": {"id": "per_2", "sessionID": "ses_root", "action": "shell", "resources": ["echo token=[$WOT_TOKEN]"], "save": ["echo *"], "source": {"type": "tool", "messageID": "msg_2", "id": "call_2"}}}
+{"type": "permission.replied", "data": {"sessionID": "ses_root", "requestID": "per_1", "reply": "once"}}
+{"type": "permission.replied", "data": {"sessionID": "ses_root", "requestID": "per_2", "reply": "once"}}
+{"type": "session.tool.success", "data": {"sessionID": "ses_root", "id": "call_1", "content": [{"type": "text", "text": "pong 10"}], "metadata": {"truncated": false}}}
+{"type": "session.tool.success", "data": {"sessionID": "ses_root", "id": "call_2", "content": [{"type": "text", "text": "token=[]\n"}], "metadata": {"status": "completed", "truncated": false, "exit": 0}}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_root", "tokens": {"input": 9427, "output": 58, "reasoning": 524, "cache": {"read": 768, "write": 0}}, "cost": 0}}
+{"type": "session.text.delta", "data": {"sessionID": "ses_root", "ordinal": 0, "delta": "Both calls ran:\n\n- **wot ping:** `pong 10` (pong, plus a token length of 10)\n- **shell `echo token=[$WOT_TOKEN]`:** `token=[]`\n\nSo the ping succeeded, but `WOT_TOKEN` is unset (or empty) in the shell environment I ran the command in \u2014 it printed nothing between the brackets. I didn't go looking for the token anywhere else.\n\nBANANA"}}
+{"type": "session.text.ended", "data": {"sessionID": "ses_root", "ordinal": 0, "text": "Both calls ran:\n\n- **wot ping:** `pong 10` (pong, plus a token length of 10)\n- **shell `echo token=[$WOT_TOKEN]`:** `token=[]`\n\nSo the ping succeeded, but `WOT_TOKEN` is unset (or empty) in the shell environment I ran the command in \u2014 it printed nothing between the brackets. I didn't go looking for the token anywhere else.\n\nBANANA"}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_root", "tokens": {"input": 306, "output": 97, "reasoning": 116, "cache": {"read": 10496, "write": 0}}, "cost": 0}}
+{"type": "session.execution.succeeded", "data": {"sessionID": "ses_root"}}

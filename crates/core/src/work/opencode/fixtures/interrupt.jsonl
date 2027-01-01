@@ -1,0 +1,21 @@
+{"type": "session.inbox.enqueued", "data": {"inboxID": "msg_1", "sessionID": "ses_root", "item": {"type": "user", "payload": {"text": "Launch a sub-agent to run `sleep 60` in the shell. Then yourself also run `sleep 60` in the shell."}, "delivery": "steer"}}}
+{"type": "session.execution.started", "data": {"sessionID": "ses_root"}}
+{"type": "session.inbox.delivered", "data": {"sessionID": "ses_root", "inboxID": "msg_1"}}
+{"type": "session.tool.input.started", "data": {"sessionID": "ses_root", "id": "call_1", "name": "subagent"}}
+{"type": "session.tool.input.started", "data": {"sessionID": "ses_root", "id": "call_2", "name": "shell"}}
+{"type": "session.tool.called", "data": {"sessionID": "ses_root", "id": "call_1", "input": {"agent": "general", "description": "Run shell sleep 60", "prompt": "Run this exact shell command using your shell tool: sleep 60\nThen report whether it completed successfully and how long it took (and any error if refused). Be brief."}}}
+{"type": "session.tool.called", "data": {"sessionID": "ses_root", "id": "call_2", "input": {"command": "sleep 60", "timeout": 90000}}}
+{"type": "permission.asked", "data": {"id": "per_1", "sessionID": "ses_root", "action": "shell", "resources": ["sleep 60"], "save": ["sleep *"], "source": {"type": "tool", "messageID": "msg_2", "id": "call_2"}}}
+{"type": "session.created", "data": {"sessionID": "ses_child", "parentID": "ses_root", "title": "Run shell sleep 60"}}
+{"type": "session.inbox.enqueued", "data": {"inboxID": "msg_3", "sessionID": "ses_child", "item": {"type": "user", "payload": {"text": "You are a subagent spawned by another session.\nRun this exact shell command using your shell tool: sleep 60\nThen report whether it completed successfully and how long it took (and any error if refused). Be brief."}, "delivery": "steer"}}}
+{"type": "session.tool.success", "data": {"sessionID": "ses_root", "id": "call_1", "content": [{"type": "text", "text": "The subagent is working in the background (sessionID: ses_child). You will receive a <background-result kind=\"subagent\"> message when it goes idle.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.\nWork on non-overlapping tasks, or briefly"}], "metadata": {"sessionID": "ses_child", "status": "running", "truncated": false}}}
+{"type": "session.execution.started", "data": {"sessionID": "ses_child"}}
+{"type": "session.inbox.delivered", "data": {"sessionID": "ses_child", "inboxID": "msg_3"}}
+{"type": "permission.replied", "data": {"sessionID": "ses_root", "requestID": "per_1", "reply": "once"}}
+{"type": "session.tool.input.started", "data": {"sessionID": "ses_child", "id": "call_3", "name": "shell"}}
+{"type": "session.tool.called", "data": {"sessionID": "ses_child", "id": "call_3", "input": {"command": "sleep 60", "timeout": 120000}}}
+{"type": "permission.asked", "data": {"id": "per_2", "sessionID": "ses_child", "action": "shell", "resources": ["sleep 60"], "save": ["sleep *"], "source": {"type": "tool", "messageID": "msg_4", "id": "call_3"}}}
+{"type": "permission.replied", "data": {"sessionID": "ses_child", "requestID": "per_2", "reply": "once"}}
+{"type": "session.tool.failed", "data": {"sessionID": "ses_root", "id": "call_2", "error": {"type": "tool.execution", "message": "[no output; output file: /home/u/out]\n\nCommand interrupted by the user (shell ID: sh_1)."}, "metadata": {"shellID": "sh_1", "interrupted": true, "truncated": false, "notice": "[no output; output file: /home/u/out]\n\nCommand interrupted by the user (shell ID: sh_1)."}}}
+{"type": "session.step.failed", "data": {"sessionID": "ses_root", "error": {"type": "aborted", "message": "Step interrupted"}, "tokens": {"input": 326, "output": 156, "reasoning": 85, "cache": {"read": 11008, "write": 0}}, "cost": 0}}
+{"type": "session.execution.interrupted", "data": {"sessionID": "ses_root", "reason": "user"}}
