@@ -47,6 +47,7 @@ mod icons;
 mod ipc;
 mod jobs_page;
 mod library;
+mod lightbox;
 mod links;
 mod live_md;
 mod markdown;
@@ -1220,6 +1221,7 @@ struct State {
     secrets_admin: secrets_page::SecretsState,
     phones: phones_page::PhonesState,
     links: links::LinksState,
+    lightbox: Option<lightbox::Lightbox>,
     wot_admin: wot_admin::WotAdminState,
     face_editor: face_editor::FaceEditorState,
     attach: attachments::AttachState,
@@ -4098,6 +4100,7 @@ fn demo_state() -> State {
         secrets_admin: secrets_page::SecretsState::default(),
         phones: phones_page::PhonesState::default(),
         links: links::LinksState::default(),
+        lightbox: None,
         wot_admin: wot_admin::WotAdminState::default(),
         face_editor: face_editor::FaceEditorState::default(),
         attach: Default::default(),
@@ -6319,6 +6322,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if attachments::tick(s, t, tx) {
+        changed = true;
+    }
+    if lightbox::tick(s) {
         changed = true;
     }
     // Jump-to-latest button press (set by `on_press`, consumed on the
@@ -12537,6 +12543,7 @@ fn any_form_modal_open(s: &State) -> bool {
         || s.jobs.show_create
         || s.secrets_admin.show_form
         || s.links.qr.is_some()
+        || s.lightbox.is_some()
 }
 
 /// Settings, a form modal, wot-admin/face editor or onboarding is open.
@@ -12559,6 +12566,9 @@ fn update_popup_visible(s: &State) -> bool {
 /// on the root (so focused text fields cannot swallow Cmd+-) and `AppSpec::on_key` (so the
 /// keys work when nothing is focused).
 fn global_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if lightbox::key(s, ev) {
+        return true;
+    }
     if let Key::Command(ch) = ev.key {
         if !ev.mods.ctrl && !ev.mods.alt {
             return match ch {
@@ -15292,6 +15302,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if let Some(tip) = links::tip_view(s) {
         root = root.child(tip);
     }
+    // The picture viewer covers everything, modals included.
+    if let Some(viewer) = lightbox::view(s, win_w, win_h) {
+        root = root.child(viewer);
+    }
     root
 }
 
@@ -16222,6 +16236,8 @@ fn main() {
             ("attachments-activity", attachments::activity_scene),
             ("attachments-drop", |s: &mut State| s.attach.dragging = true),
             ("attachments-sent", attachments::sent_scene),
+            ("lightbox", |s: &mut State| lightbox::scene(s, false)),
+            ("lightbox-small", |s: &mut State| lightbox::scene(s, true)),
             ("activity", |s: &mut State| activity::scene(s, false, false)),
             ("activity-collapsed", |s: &mut State| {
                 activity::scene(s, true, false)
