@@ -535,6 +535,8 @@ pub struct Daemon {
     meta_updates: tokio::sync::broadcast::Sender<MetaUpdate>,
     /// Coding agents, projects and workspaces.
     pub(crate) work: crate::work::runtime::Runtime,
+    /// Work terminals: PTYs and their parsed screens.
+    pub(crate) terminals: crate::work::terminals::Terminals,
 }
 
 /// `Op::GetGoUsage` payload (everything but the reply's `req_id`).
@@ -898,6 +900,7 @@ impl Daemon {
             run_finished: tokio::sync::Notify::new(),
             meta_updates: tokio::sync::broadcast::channel(64).0,
             work: Default::default(),
+            terminals: crate::work::terminals::Terminals::default(),
         });
         daemon.sweep_empty_chats();
         daemon.resume_pending_titles();
