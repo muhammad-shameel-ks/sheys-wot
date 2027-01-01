@@ -12,6 +12,8 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Added
 
+- Desktop: attach files to a message with the new + button, by dropping them on the chat or by pasting, in a roomier
+  two-row message box.
 - Remote access for phones through your own tunnel (`wot remote on wss://wot.example.com`), end-to-end encrypted so
   the tunnel provider cannot read it. `wot pair` shows a one-time QR code; `wot devices list|revoke` manages paired
   phones. Off by default. The mobile app itself does not exist yet.

@@ -38,6 +38,8 @@ use rune::{
 };
 
 mod activity;
+mod attachments;
+mod composer;
 mod face_editor;
 mod icons;
 mod ipc;
@@ -133,20 +135,6 @@ const PILL_BUTTON_RADIUS: f32 = 18.0;
 /// body's `max_w` and the 3-line clamp budget read.
 const RELAY_BODY_W: f32 = 600.0;
 
-/// Composer growth cap: the field auto-grows line by line (`auto_grow`)
-/// up to this many wrapped lines, then scrolls inside the bar with the
-/// caret kept in view. Six lines at the composer's 15px/1.5 type
-/// (22.5px line) is a 135px field / 147px bar — tall enough for a pasted
-/// paragraph, short enough (~18% of an 800px viewport) that the
-/// transcript stays readable; the kit's plain-composer example grows to
-/// 8 lines and its trailing-button one only 4.
-const COMPOSER_MAX_LINES: usize = 6;
-const COMPOSER_LINE_H: f32 = 22.5;
-/// Single-line bar height (unchanged rest size) and the grown cap:
-/// max lines of field plus the bar's 6px top/bottom padding.
-const COMPOSER_BAR_MIN_H: f32 = 56.0;
-const COMPOSER_BAR_MAX_H: f32 = COMPOSER_MAX_LINES as f32 * COMPOSER_LINE_H + 12.0;
-
 /// User bubble (Claude-style): radius and max width (~70% of the 720
 /// column).
 const USER_BUBBLE_RADIUS: f32 = 18.0;
@@ -207,6 +195,8 @@ struct ModelEntry {
     has_metadata: bool,
     /// Backend provider serving this model (`"api"`, `"claude-code"`, ...).
     provider: Option<String>,
+    /// MIME types the model takes as they are; `None` when the daemon does not say.
+    input_types: Option<Vec<String>>,
 }
 
 /// One row from a `providers` reply: API flow or installed agent CLI, with
@@ -273,6 +263,11 @@ fn parse_model_entry(v: &serde_json::Value) -> Option<ModelEntry> {
             || v.get("efforts").is_some()
             || v.get("context").is_some(),
         provider: (!provider.is_empty()).then_some(provider),
+        input_types: get(v, "input_types").as_array().map(|a| {
+            a.iter()
+                .filter_map(|t| t.as_str().map(str::to_string))
+                .collect()
+        }),
     })
 }
 
@@ -546,6 +541,7 @@ struct SecretReq {
 struct QueuedMsg {
     id: String,
     text: String,
+    attachments: Vec<attachments::Attachment>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -639,6 +635,8 @@ struct Session {
     /// `turn_completed` arrival. Drives the action-row relative time;
     /// absent keys omit the time word.
     msg_ts: HashMap<String, i64>,
+    /// User item key → the files sent with it; absent for most messages.
+    attachments: HashMap<String, Vec<attachments::Attachment>>,
     /// Cumulative provider spend: snapshot `spend` at subscribe, then
     /// every live `usage` delta added on.
     spend_in: u64,
@@ -1105,6 +1103,7 @@ struct State {
     links: links::LinksState,
     wot_admin: wot_admin::WotAdminState,
     face_editor: face_editor::FaceEditorState,
+    attach: attachments::AttachState,
     onboarding: onboarding::OnboardState,
     updates: updates_page::UpdatesState,
 }
@@ -2894,6 +2893,7 @@ fn enforce_retained_item_caps(s: &mut State) {
         ses.items_gen = ses.items_gen.wrapping_add(1);
         ses.tool_cache = None;
         ses.msg_ts.clear();
+        ses.attachments.clear();
         // F9: no items remain — window at 0, fold indexes empty.
         ses.visible_from = 0;
         ses.rebuild_item_index();
@@ -4060,6 +4060,7 @@ fn demo_state() -> State {
         links: links::LinksState::default(),
         wot_admin: wot_admin::WotAdminState::default(),
         face_editor: face_editor::FaceEditorState::default(),
+        attach: Default::default(),
         onboarding: onboarding::OnboardState::default(),
         updates: updates_page::UpdatesState::default(),
     };
@@ -4427,6 +4428,7 @@ fn request_reconnect(s: &mut State) {
 }
 
 fn setup(s: &mut State, waker: Waker) {
+    attachments::setup(s, waker.clone());
     if rune::is_headless() || std::env::var_os("WOT_DESKTOP_NO_DAEMON").is_some() {
         return;
     }
@@ -4790,6 +4792,7 @@ fn apply_snapshot_inner(
                     }
                 }
             }
+            attachments::record(&mut ses, &key, m);
             ses.items.push(user_item(
                 &ses.bot.clone(),
                 key,
@@ -4874,6 +4877,7 @@ fn apply_snapshot_inner(
                 .map(|x| QueuedMsg {
                     id: get_str(x, "id"),
                     text: get_str(x, "text"),
+                    attachments: attachments::parse(x),
                 })
                 .collect()
         })
@@ -4978,6 +4982,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             let turn = id_str(get(ev, "turn"));
             let text = get_str(ev, "text");
             activity::on_user_message(ses, &text, at_ms, agents_running);
+            attachments::record(ses, &format!("msg/{turn}"), ev);
             if let Some(u) = ses.usage.as_mut() {
                 u.run_tokens = 0; // a new run starts (stuck::run_tokens boundary)
             }
@@ -5283,6 +5288,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             ses.queue.push(QueuedMsg {
                 id: get_str(ev, "id"),
                 text: get_str(ev, "text"),
+                attachments: attachments::parse(ev),
             });
             changed = true;
         }
@@ -5569,6 +5575,7 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.sessions_reply_seen = false;
     s.pending.clear();
     s.pending_persistent_send = None;
+    attachments::reset(s);
     s.draft_persistent = false;
     s.pending_delete_chats.clear();
     s.confirm_delete = None;
@@ -5661,6 +5668,8 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     s.connected = false;
                     s.daemon_version.clear();
                     s.subscribed.clear();
+                    attachments::restore_all(s);
+                    s.pending_persistent_send = None;
                     if s.demo {
                         s.conn_label = "Demo · wotd not reachable yet".into();
                     } else {
@@ -5752,6 +5761,9 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // not a SessionSummary — the summary arrives via the next list_sessions.
             let req = get_str(msg, "req_id");
             let (kind, botarg) = s.pending.remove(&req).unwrap_or_default();
+            if kind != "create_persistent" {
+                attachments::answered(s, &req);
+            }
             let sv = get(msg, "session");
             let sid = if sv.is_string() {
                 get_str(msg, "session")
@@ -5801,13 +5813,19 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                 if kind == "create_persistent" {
                     s.draft_persistent = false;
                     if let Some((text, options)) = s.pending_persistent_send.take() {
-                        let _ = send_op(
+                        let next = s.next_req();
+                        let op = attachments::hand_over(
                             s,
+                            &req,
+                            &next,
                             serde_json::json!({
                                 "type": "send_message", "session": sid, "text": text,
                                 "idempotency_key": uid(), "options": options,
                             }),
                         );
+                        if !send_op_with_id(s, next.clone(), op) {
+                            attachments::restore(s, &next);
+                        }
                     }
                 }
             }
@@ -5844,6 +5862,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // A failed wipe must unbusy the danger zone and say so where
             // the user is looking (the Settings footer, not just chat).
             let req = get_str(msg, "req_id");
+            attachments::restore(s, &req);
             if let Some((kind, _)) = s.pending.remove(&req) {
                 if kind.starts_with("phones_") {
                     let why = std::mem::take(&mut s.error_note);
@@ -5892,6 +5911,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // Only a tracked wipe ack changes anything (reset local state);
             // every other ack stays a quiet no-op, as before.
             let req = get_str(msg, "req_id");
+            attachments::answered(s, &req);
             match s.pending.remove(&req) {
                 Some((kind, _)) if kind == "wipe_all" => {
                     reset_after_wipe(s);
@@ -6072,6 +6092,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // Backfill drafts for any pending secret that has none (see
     // ensure_secret_drafts), before the view renders this frame.
     if ensure_secret_drafts(s) {
+        changed = true;
+    }
+    if attachments::tick(s, t, tx) {
         changed = true;
     }
     // Jump-to-latest button press (set by `on_press`, consumed on the
@@ -6470,7 +6493,7 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
     let text = serialize_draft_pills(&s.draft.text, &pills)
         .trim()
         .to_string();
-    if text.is_empty() {
+    if text.is_empty() && s.attach.files.is_empty() {
         return;
     }
     // Exact-text panel/recall commands, never chat messages: opening
@@ -6520,6 +6543,13 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
         }
         return;
     }
+    // Every command above returned without touching the attached files:
+    // they stay in the composer for the next message.
+    if !attachments::sendable(s) {
+        return;
+    }
+    let files = std::mem::take(&mut s.attach.files);
+    let mut unsent = None;
     match s.sel.clone() {
         Sel::Draft => {
             if s.demo {
@@ -6533,10 +6563,15 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
                 } else {
                     Some("chat".into())
                 };
-                ses.title = Some(text.clone());
+                ses.title = Some(if text.is_empty() {
+                    attachments::summary(&files)
+                } else {
+                    text.clone()
+                });
                 ses.status = "running".into();
                 ses.updated_at_ms = now_ms();
                 let turn = format!("demo-{}", s.demo_turn);
+                attachments::set(&mut ses, &format!("msg/{turn}"), files);
                 ses.items.push(Item::User {
                     key: format!("msg/{turn}"),
                     turn,
@@ -6561,24 +6596,28 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
                     ("create_persistent".into(), s.draft_bot.clone()),
                 );
                 s.pending_persistent_send = Some((text.clone(), turn_options_json(s)));
-                let _ = send_op_with_id(
-                    s,
-                    req,
-                    serde_json::json!({ "type": "create_session", "bot": s.draft_bot }),
-                );
+                attachments::hold(s, &req, &files);
+                let op = serde_json::json!({ "type": "create_session", "bot": s.draft_bot });
+                if !send_op_with_id(s, req.clone(), op) {
+                    s.pending_persistent_send = None;
+                    unsent = Some(req);
+                }
             } else {
                 let req = s.next_req();
                 s.pending_chat_models = Some((req.clone(), current_session_model_state(s)));
                 s.pending
                     .insert(req.clone(), ("start_chat".into(), s.draft_bot.clone()));
-                let _ = send_op_with_id(
-                    s,
-                    req,
+                attachments::hold(s, &req, &files);
+                let op = attachments::with_files(
                     serde_json::json!({
                         "type": "start_chat", "bot": s.draft_bot, "text": text,
                         "idempotency_key": uid(), "options": turn_options_json(s)
                     }),
+                    &files,
                 );
+                if !send_op_with_id(s, req.clone(), op) {
+                    unsent = Some(req);
+                }
             }
         }
         Sel::Session(sid) => {
@@ -6587,6 +6626,7 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
                 s.demo_turn += 1;
                 let turn = format!("demo-{}", s.demo_turn);
                 if let Some(ses) = s.session_mut(&sid) {
+                    attachments::set(ses, &format!("msg/{turn}"), files);
                     ses.items.push(Item::User {
                         key: format!("msg/{turn}"),
                         turn,
@@ -6603,13 +6643,18 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
                 if let Some(ses) = s.session_mut(&sid) {
                     bump_session_activity(ses, now_ms());
                 }
-                let _ = send_op(
-                    s,
+                let req = s.next_req();
+                attachments::hold(s, &req, &files);
+                let op = attachments::with_files(
                     serde_json::json!({
                         "type": "send_message", "session": sid, "text": text,
                         "idempotency_key": uid(), "options": turn_options_json(s)
                     }),
+                    &files,
                 );
+                if !send_op_with_id(s, req.clone(), op) {
+                    unsent = Some(req);
+                }
             }
         }
     }
@@ -6623,6 +6668,11 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
     s.draft.clear();
     // A sent message retires any stale error banner with it.
     s.error_note.clear();
+    if let Some(req) = unsent {
+        s.pending.remove(&req);
+        attachments::restore(s, &req);
+        set_error_note(s, "Not connected. Your message was not sent.");
+    }
 }
 
 /// Key of a session's transcript scroller. Per-session keying means
@@ -8942,6 +8992,7 @@ fn transcript_row_version(s: &State, ses: &Session, idx: usize, rel: usize) -> u
         } => {
             h = fnv_mix(h, 1);
             h = fnv_mix(h, text.len() as u64);
+            h = fnv_mix(h, ses.attachments.get(key).map_or(0, Vec::len) as u64);
             if activity::is_delivery(text) {
                 let open = s.expanded.contains(&activity::delivery_key(key));
                 h = fnv_mix(h, open as u64);
@@ -9433,6 +9484,8 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 }
                 wrap = wrap.child(badges);
             }
+            let has_bubble = editing || !txt.is_empty();
+            let wrap = attachments::above_bubble(s, ses, key, wrap, has_bubble);
             row()
                 .key(format!("urow/{key}"))
                 .w_full()
@@ -10493,14 +10546,14 @@ fn attached_card(card: El) -> El {
         .border_sides([1.0, 1.0, 0.0, 1.0], c(BORDER2))
 }
 
-/// Seats an [`attached_card`] on the composer: centred, inset from the bar's rounded ends.
+/// Seats an [`attached_card`] on the composer: centred, inset past the bar's corners.
 fn attached_row(key: &str, card: El) -> El {
     row().key(key.to_string()).w_full().center().child(
         row()
             .key(format!("{key}-inset"))
             .w_full()
             .max_w(720.0)
-            .px(40.0)
+            .px(composer::RADIUS)
             .child(card),
     )
 }
@@ -11722,6 +11775,7 @@ fn recall_last_user(s: &mut State, strip_trigger: bool) {
     s.recall_back = Some(0);
     s.popup_sel = None;
     s.popup_dismissed = None;
+    attachments::recall(s);
 }
 
 /// The daemon/core usage record for a session (protocol
@@ -12831,7 +12885,7 @@ fn composer_popup(s: &State) -> Option<El> {
     let dismissed = trigger_key(&open.query, open.kind);
     let card = dismiss_outside(
         card,
-        |p: PointerEvent| p.y > p.h && p.y <= p.h + 64.0 && p.x >= -200.0 && p.x <= p.w + 200.0,
+        |p: PointerEvent| composer::on_bar(&p),
         move |st: &mut State| {
             st.popup_dismissed = Some(dismissed.clone());
             st.popup_sel = None;
@@ -13036,16 +13090,19 @@ fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Height cap for the composer-anchored panels (`/models`, `/usage`):
-/// the window minus the composer zone (~88pt: bar + gaps + padding) and
-/// the chat header (~52pt), with slack.
+/// the window minus the composer zone (~110pt: bar + gaps + padding) and
+/// the chat header (~56pt), with slack.
 fn panel_max_h(win_h: f32) -> f32 {
-    (win_h - 164.0).max(220.0)
+    (win_h - 192.0).max(220.0)
 }
 
 fn models_panel(s: &State, win_h: f32) -> Option<El> {
     if !s.expanded.contains(MODELS_PANEL_KEY) {
         return None;
     }
+    // The card gives way to what attached files add to the composer.
+    let full_h = win_h;
+    let win_h = win_h - attachments::strip_height(s);
     const RAIL_BLUE: &str = "#3b82f6";
     let cur_prov = active_provider(s);
     let cur_model = picker_chosen_model(s);
@@ -13522,7 +13579,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
     // close-then-reopen.
     let card = dismiss_outside(
         card,
-        |p: PointerEvent| p.y > p.h && p.y <= p.h + 68.0 && p.x >= p.w * 0.35 && p.x <= p.w + 90.0,
+        move |p: PointerEvent| composer::on_toolbar(&p, full_h),
         close_panels,
     );
     Some(attached_row("models-panel-row", card))
@@ -13790,6 +13847,9 @@ fn usage_panel(s: &State, win_h: f32) -> Option<El> {
     if !s.expanded.contains(USAGE_PANEL_KEY) {
         return None;
     }
+    // The card gives way to what attached files add to the composer.
+    let full_h = win_h;
+    let win_h = win_h - attachments::strip_height(s);
     let stats = s.cur().map(usage_stats_for).unwrap_or_default();
     let dash = "\u{2014}";
     let window = stats
@@ -14070,9 +14130,7 @@ fn usage_panel(s: &State, win_h: f32) -> Option<El> {
     // via its toggle, which closes this panel in `open_panel`.
     let card = dismiss_outside(
         card,
-        |p: PointerEvent| {
-            p.y > p.h && p.y <= p.h + 56.0 && p.x >= p.w / 2.0 + 60.0 && p.x <= p.w / 2.0 + 360.0
-        },
+        move |p: PointerEvent| composer::on_toolbar(&p, full_h),
         close_panels,
     );
     Some(attached_row("usage-panel-row", card))
@@ -14861,7 +14919,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // ---- main
     let bot_id = s.display_bot();
     let bot = s.bot(&bot_id);
-    let bot_name = s.bot_label(&bot_id);
     let accent_hex = bot
         .map(|b| b.look.light.as_str())
         // No bot in context: neutral muted, never the global teal ACCENTS[0].
@@ -15363,6 +15420,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 for (i, q) in x.queue.iter().enumerate() {
                     let (qid, sid) = (q.id.clone(), x.id.clone());
                     let (qid2, sid2) = (q.id.clone(), x.id.clone());
+                    if let Some(files) = attachments::queued(s, q) {
+                        qcol = qcol.child(files);
+                    }
                     qcol = qcol.child(
                         row()
                             .key(format!("queue-centre/{}", q.id))
@@ -15377,7 +15437,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     .px(8.0)
                                     .gap(8.0)
                                     .center_y()
-                                    .radius(18.0)
+                                    .radius(12.0)
                                     .fill(c(SURFACE))
                                     .border(1.0, c(BORDER2))
                                     .transition(enter_snap())
@@ -15392,6 +15452,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                         text(match activity::parse_delivery(&q.text) {
                                             Some(d) if d.name.is_empty() => d.title().to_string(),
                                             Some(d) => format!("{} \u{b7} {}", d.title(), d.name),
+                                            None if q.text.is_empty() => {
+                                                attachments::summary(&q.attachments)
+                                            }
                                             None => q.text.clone(),
                                         })
                                             .key(format!("queue-text/{}", q.id))
@@ -15453,310 +15516,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
 
-    // ---- composer: one pill, one trailing slot. The slot state is
-    // derived from the real draft/running state (M13): Stop while
-    // running, else Send — armed (the chat wot's light colour with a
-    // near-black glyph) only when the draft is non-empty. An empty
-    // draft shows the same arrow dimmed and truly disabled: no role,
-    // no press scale/motion, no hover, no handler (M-C1 — the old Mic
-    // no-op button is gone; there is no voice path to wire). Focus
-    // (M-B4/M-C2): the bar rests at 0.98 paint scale unfocused and
-    // expands to 1.0 on field focus while a pinned neutral TEXT ring
-    // fades in on SNAP (below; replaces the instant `focus_within_ring`
-    // outline) — and the same `focus_ring` on the 36px slot itself
-    // when it is armed.
-    let has_text = !s.draft.text.trim().is_empty();
-    let running_now = ses.is_some_and(|x| x.status == "running");
-    let slot_kind = slot_state(has_text, running_now);
-    let slot_armed = running_now || has_text;
-    let (slot_key, slot_label, slot_glyph_kind) = match slot_kind {
-        SlotKind::Send => ("composer-slot-send", "Send", "send"),
-        SlotKind::Stop => ("composer-slot-stop", "Stop", "stop"),
-    };
-    let slot_glyph_color = match slot_kind {
-        SlotKind::Send if has_text => c(APP_BG),
-        SlotKind::Stop => c(TEXT),
-        SlotKind::Send => c(TEXT3), // dimmed arrow on the disabled Send
-    };
-    let mut slot = el()
-        .key(slot_key.to_string())
-        .size(36.0, 36.0)
-        .center()
-        .radius(18.0)
-        .shrink()
-        .motion(motion::MORPH)
-        .transition(
-            Transition::scale(0.92)
-                .combined(Transition::opacity())
-                .springs(motion::pair::MORPH),
-        );
-    if slot_armed {
-        slot = slot
-            .role("button")
-            .label(slot_label.to_string())
-            .press_scale(0.97)
-            .focus_ring(1.5, 2.0, c(TEXT))
-            .token_press_motion(motion::INSTANT, motion::MORPH);
-    }
-    // Send colour (M-B4): the display wot's light accent inside its own
-    // chat/draft; neutral TEXT when no wot is in context.
-    let send_fill = bot.map(|b| c(b.look.light.as_str())).unwrap_or(c(TEXT));
-    slot = match slot_kind {
-        SlotKind::Send if has_text => slot
-            .fill(send_fill)
-            .hover_fill(send_fill)
-            .on_press(|st: &mut State, tx: &mut Tx| send_current(st, tx)),
-        SlotKind::Stop => {
-            let sid = ses.map(|x| x.id.clone()).unwrap_or_default();
-            slot.fill(c(SURFACE2))
-                .border(1.0, c(BORDER2))
-                .hover_fill(c(BUBBLE_BOT))
-                .on_press(move |st: &mut State| stop_turn(st, &sid))
-        }
-        // Disabled Send (empty draft, M-C1): raised fill + hairline with
-        // the dimmed arrow from `slot_glyph_color` — visibly present,
-        // responding to nothing.
-        SlotKind::Send => slot.fill(c(SURFACE2)).border(1.0, c(BORDER2)),
-    };
-    let slot = slot.child(slot_glyph(
-        &format!("{slot_key}-glyph"),
-        slot_glyph_kind,
-        slot_glyph_color,
-    ));
-    let placeholder = format!("Message {bot_name}");
-    // The placeholder is drawn by the multi-line field, so an over-long
-    // one wraps onto several lines when the bar is squeezed (long model
-    // label slot at a narrow window). Cap the drawn hint to one line's
-    // worth of characters; the accessible name keeps the full text.
-    let placeholder_drawn = if placeholder.chars().count() > 28 {
-        let head: String = placeholder.chars().take(27).collect();
-        format!("{head}\u{2026}")
-    } else {
-        placeholder.clone()
-    };
-    // Mention pills in the draft: SURFACE2 capsule + BORDER3 ring +
-    // the bot's raster face + a bold prettified-name label (no `@`;
-    // weight via a per-frame span over each pill range; the marks
-    // themselves live in `draft`, so caret/editing stay kit-native).
-    // Same treatment as chat `mention_chip`, sized by kit pill metrics.
-    let pill_bold: Vec<Span> = s
-        .draft
-        .pills()
-        .map(|(r, _)| Span::new(r.start, r.end).weight(700.0))
-        .collect();
-    let pill_faces: HashMap<String, Pixels> = s
-        .bots
-        .iter()
-        .map(|b| (b.id.clone(), bot_avatar_pixels(b)))
-        .collect();
-    let field = text_input(&s.draft, body(15.0, 400.0))
-        .key("composer")
-        .label(placeholder.clone())
-        .placeholder(placeholder_drawn, c(MUTED))
-        .color(c(TEXT))
-        .align_y(Align::Center)
-        .w_full()
-        .shrink()
-        .min_w(0.0)
-        // `text_input` wraps only at spaces by default (its
-        // `wrap_anywhere` is set for secure fields only), so a long
-        // unbroken word's min-content is the whole word: the glyphs
-        // paint past the field, over the Send slot and out of the
-        // window. `El::wrap_anywhere` breaks inside a word only when
-        // the word alone would overflow the line and lowers the
-        // min-content width (rune `el/text/wrap.rs`); with the
-        // shrink/min_w(0) above the row can then keep the field
-        // inside the bar. Spaced text wraps exactly as before.
-        .wrap_anywhere()
-        .px(8.0)
-        .pill_style(|_id| {
-            PillStyle::new()
-                .bg(c(SURFACE2))
-                .fg(c(TEXT))
-                .ring(c(BORDER3), 1.0)
-                .radius(999.0)
-                .pad_x(8.0)
-                .margin_x(4.0)
-        })
-        .pill_image(move |id| pill_faces.get(id).cloned())
-        .decorations(pill_bold)
-        .on_edit(|st: &mut State| &mut st.draft)
-        // `on_input_key`, not `on_key`: generic `on_key` is skipped
-        // while a text field has focus (kit `element_key` bails when a
-        // field is focused), so the popup/typed-mention interception
-        // in `composer_on_key` must hang off the input itself. Popup
-        // arrow/Enter navigation also hangs off `on_key_preview`,
-        // the earliest element hook (it runs before the keymap, the
-        // default button and `on_input_key`), and only while the
-        // popup is open with a selection to move/accept.
-        .on_key_preview(composer_preview_key)
-        .on_input_key(composer_on_key)
-        .on_submit(send_current);
-    // Growth: the kit `auto_grow` viewport fits the field to its wrapped
-    // lines (1..`COMPOSER_MAX_LINES`), then scrolls inside with the caret
-    // kept in view, so the bar grows in height instead of the text
-    // overflowing horizontally or painting over the Send slot. The
-    // viewport takes the row's flexible width; the field keeps its key
-    // and handlers (attached above, per `auto_grow`'s contract).
-    let field = auto_grow(field, 1, COMPOSER_MAX_LINES)
-        .key("composer-scroll")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0);
-    // Focus expansion: unfocused the bar rests at 0.98 paint scale
-    // (layout box unchanged; kit scale pivots about the centre) and
-    // expands to 1.0 on field focus while a pinned TEXT ring fades
-    // in — paint-only, no reflow. Both ride mechanisms that play on
-    // a landing commit (the field-press commit lands, so authored
-    // scale/opacity property tracks snap — Runtime samples prove
-    // it): the scale is a finite sequence swapped by focus state (a
-    // changed spec restarts its track; the played-out pose holds),
-    // and the ring mounts/unmounts with a SNAP presence fade, like
-    // the composer popup. The ring is a plain border element (no
-    // handler, hit flag, role or focus), so it never takes presses
-    // meant for the field or bar buttons. Under Reduce Motion: no
-    // sequence (scale stays 1.0) and the ring mounts/unmounts with
-    // no transition. Focus source is the field itself
-    // (`draft.focused`): the model label preserves field focus on
-    // press, so pointer focus anywhere in the bar reads the same;
-    // Tabbing off the field to a bar button blurs it and bar + ring
-    // rest.
-    let composer_focused = s.draft.focused;
-    let reduced_motion = cx.is_reduced_motion();
-    let mut composer = row()
-        .key("composer-bar")
-        .w_full()
-        .max_w(720.0)
-        // Height follows the auto-grown field (plus this 6px vertical
-        // padding): 56px at one line, capped at `COMPOSER_BAR_MAX_H`
-        // once the field scrolls internally.
-        .min_h(COMPOSER_BAR_MIN_H)
-        .max_h(COMPOSER_BAR_MAX_H)
-        .py(6.0)
-        .px(8.0)
-        .gap(6.0)
-        .center_y()
-        .radius(28.0)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
-        .motion(motion::SNAP)
-        .child(field);
-    if !reduced_motion {
-        static COMPOSER_FOCUS_BEATS: [Beat; 2] =
-            [Beat::new(0.0).scale(0.98), Beat::new(0.25).scale(1.0)];
-        static COMPOSER_REST_BEATS: [Beat; 2] =
-            [Beat::new(0.0).scale(1.0), Beat::new(0.25).scale(0.98)];
-        composer = composer.sequence(Sequence::new(if composer_focused {
-            &COMPOSER_FOCUS_BEATS
-        } else {
-            &COMPOSER_REST_BEATS
-        }));
-    }
-    // Always render the active model + reasoning pill right before the
-    // Send/Stop slot; pressing toggles the 3-pane `/model` popover above.
-    let active_prov = active_provider(s);
-    let active_model = picker_chosen_model(s);
-    let active_effort = active_effort_wire(s);
-    let short_name = short_model_label(&model_label(s, &active_prov, &active_model));
-    let all_models = all_model_entries(s);
-    let (toggle_only, non_reasoning) =
-        settings_page::model_reasoning_flags(Some(&active_prov), &active_model, &all_models);
-    let effort_label = if let Some(w) = &active_effort {
-        Some(reasoning_wire_label(w))
-    } else if toggle_only || non_reasoning {
-        None
-    } else {
-        Some("Auto".to_string())
-    };
-    let label_text = match &effort_label {
-        Some(e) => format!("{short_name} {e}"),
-        None => short_name,
-    };
-    let pill_open = s.expanded.contains(MODELS_PANEL_KEY);
-    composer = composer.child(
-        row()
-            .key("composer-model-label")
-            .role("button")
-            .label(label_text.clone())
-            .h(28.0)
-            .px(10.0)
-            .center_y()
-            .gap(6.0)
-            .radius(14.0)
-            .fill(c(if pill_open { BUBBLE_BOT } else { SURFACE2 }))
-            .border(1.0, c(if pill_open { BORDER3 } else { BORDER }))
-            .hover_fill(c(BUBBLE_BOT))
-            .press_scale(0.97)
-            .token_press_motion(motion::INSTANT, motion::SNAP)
-            .motion(motion::SNAP)
-            .preserve_focus_on_press(true)
-            .min_w(0.0)
-            .max_w(210.0)
-            // Toggle (not open-only): the panel's outside-press
-            // observer exempts this label band so clicking it while open
-            // closes cleanly instead of close-then-reopen.
-            .on_press(|st: &mut State| {
-                if st.expanded.contains(MODELS_PANEL_KEY) {
-                    close_panels(st);
-                } else {
-                    open_panel(st, MODELS_PANEL_KEY);
-                }
-            })
-            .shrink()
-            .child(settings_page::provider_icon(
-                Some(model_icon_provider(&active_prov, &active_model)),
-                "composer-model-icon",
-                true,
-            ))
-            .child(
-                text(label_text)
-                    .key("composer-model-text")
-                    .font(body(13.0, 500.0))
-                    .color(c(TEXT2))
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            ),
-    );
-    let mut composer = composer.child(slot);
-    if composer_focused {
-        let mut ring = el()
-            .key("composer-ring")
-            .pin(Some(-2.0), Some(-2.0), Some(-2.0), Some(-2.0))
-            .radius(30.0)
-            .border(1.5, c(TEXT));
-        if !reduced_motion {
-            ring = ring
-                .transition(Transition::opacity().springs(motion::pair::SNAP))
-                .enter_in_instant();
-        }
-        composer = composer.child(ring);
-    }
-    {
-        let mut zone = col()
-            .key("composer-zone")
-            .w_full()
-            .px(24.0)
-            .pb(16.0)
-            .pt(8.0);
-        if let Some(panel) = models_panel(s, win_h).or_else(|| usage_panel(s, win_h)) {
-            zone = zone.child(panel);
-        } else if let Some(pop) = composer_popup(s) {
-            zone = zone.child(pop);
-        } else if let Some(panel) = activity::panel(s, win_h) {
-            // Todos + sub-agents, attached to the composer's top edge. A
-            // popup takes its place while open: there is no room for both.
-            zone = zone.child(panel);
-        }
-        zone = zone.child(
-            row()
-                .key("composer-centre")
-                .w_full()
-                .center()
-                .child(composer),
-        );
-        main = main.child(zone);
-    }
+    // ---- composer (composer.rs); files dropped anywhere on the chat attach to it
+    main = main.child(composer::zone(s, win_h, cx.is_reduced_motion()));
+    main = attachments::drop_target(s, main);
 
     // Root: sidebar | divider | main | divider | docked rail (when open).
     // The rail is an in-flow third column (300px), never an overlay: Chat
@@ -16208,10 +15970,12 @@ fn main() {
                     x.status = "running".into();
                     x.queue = vec![
                         QueuedMsg {
+                            attachments: Vec::new(),
                             id: "q1".into(),
                             text: "thank you".into(),
                         },
                         QueuedMsg {
+                            attachments: Vec::new(),
                             id: "q2".into(),
                             text: "also ping @Social Bot when the replies slow down, \
                                    and add the exact counts from the thread to the \
@@ -16222,6 +15986,26 @@ fn main() {
                     ];
                 }
             }),
+            ("composer-focused", |s: &mut State| s.draft.focused = true),
+            ("composer-multiline", |s: &mut State| {
+                s.draft.replace_text(
+                    "Two things before the launch note goes out:\n\n\
+                     1. Check the numbers against the thread\n\
+                     2. Shorten the intro to one line\n\n\
+                     Then post it for review and tell me who still has to answer.\n\
+                     The old draft is in the workspace.",
+                );
+                s.draft.focused = true;
+            }),
+            ("attachments", attachments::scene),
+            ("attachments-many", attachments::many_scene),
+            ("attachments-models", |s: &mut State| {
+                attachments::scene(s);
+                open_panel(s, MODELS_PANEL_KEY);
+            }),
+            ("attachments-activity", attachments::activity_scene),
+            ("attachments-drop", |s: &mut State| s.attach.dragging = true),
+            ("attachments-sent", attachments::sent_scene),
             ("activity", |s: &mut State| activity::scene(s, false, false)),
             ("activity-collapsed", |s: &mut State| {
                 activity::scene(s, true, false)
@@ -17087,6 +16871,7 @@ mod tests {
         }
         fn entry(id: &str, efforts: &[&str]) -> ModelEntry {
             ModelEntry {
+                input_types: None,
                 id: id.to_string(),
                 display_name: None,
                 efforts: efforts.iter().map(|s| s.to_string()).collect(),
@@ -17162,6 +16947,7 @@ mod tests {
         // new model doesn't offer; wot pill opens its menu.
         fn entry(id: &str, efforts: &[&str]) -> ModelEntry {
             ModelEntry {
+                input_types: None,
                 id: id.to_string(),
                 display_name: None,
                 efforts: efforts.iter().map(|s| s.to_string()).collect(),
@@ -20275,6 +20061,7 @@ mod tests {
         r.update(|s, _| {
             s.models = (0..14)
                 .map(|i| ModelEntry {
+                    input_types: None,
                     id: format!("model-{i}"),
                     display_name: None,
                     efforts: vec!["high".into()],
@@ -20313,6 +20100,7 @@ mod tests {
         r.frame(0.0);
         r.update(|s, _| {
             s.models = vec![ModelEntry {
+                input_types: None,
                 id: "kimi-k3".into(),
                 display_name: None,
                 efforts: vec![],
@@ -20365,6 +20153,31 @@ mod tests {
     }
 
     #[test]
+    fn placeholder_names_the_wot_only_in_its_own_chat() {
+        let hint = |sel: Sel, persistent: bool, kind: Option<&str>| {
+            let mut r = rt();
+            r.update(move |s, _| {
+                s.sel = sel;
+                s.draft_persistent = persistent;
+            });
+            if let Some(ses) = r.state.cur_mut() {
+                ses.kind = kind.map(str::to_string);
+            }
+            r.frame(0.0);
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("composer"))
+                .and_then(|e| e.label.clone())
+                .unwrap_or_default()
+        };
+        let launch = || Sel::Session("demo-launch".into());
+        assert_eq!(hint(Sel::Draft, false, None), "Ask anything");
+        assert_eq!(hint(launch(), false, Some("chat")), "Ask anything");
+        assert_eq!(hint(launch(), false, None), "Message Launch Bot");
+        assert!(hint(Sel::Draft, true, None).starts_with("Message "));
+    }
+
+    #[test]
     fn composer_placeholder_one_line_with_long_model_label_at_900() {
         // Item 9: with an over-long armed model label the placeholder
         // (and the bar) stay one line tall at 900pt; the label chip
@@ -20377,7 +20190,7 @@ mod tests {
         settle_frames(&mut r, 10);
         let bar = keyed_rect(&r, "composer-bar").expect("composer bar");
         assert!(
-            bar[3] < 75.0,
+            bar[3] <= composer::MIN_H + 1.0,
             "one-line bar at 900 (placeholder not wrapping): h={}",
             bar[3]
         );
@@ -23137,7 +22950,7 @@ mod tests {
                 let gap = bar[1] - (card[1] + card[3]);
                 assert!(gap.abs() <= 1.5, "{key} at {w}x{h}: gap {gap}");
                 assert!(
-                    (bar[2] - card[2] - 80.0).abs() < 16.0,
+                    (bar[2] - card[2] - 2.0 * composer::RADIUS).abs() < 16.0,
                     "{key} at {w}x{h}: {card:?} vs bar {bar:?}"
                 );
             }
@@ -23166,7 +22979,7 @@ mod tests {
         // Count rows have no bar fill at all (blank bar column).
         assert!(!has_key(&r, "usage-row-tool-calls-bar-fill"));
         let panel = keyed_rect(&r, "usage-panel").expect("panel rect");
-        assert!((panel[2] - 640.0).abs() < 1.0, "panel w {}", panel[2]);
+        assert!((panel[2] - 680.0).abs() < 1.0, "panel w {}", panel[2]);
         // Centred over the composer (not right-flush).
         let align = keyed_rect(&r, "composer-bar").expect("composer bar");
         let panel_cx = panel[0] + panel[2] / 2.0;
@@ -23674,6 +23487,7 @@ mod tests {
             })],
         );
         s.models = vec![ModelEntry {
+            input_types: None,
             id: "deepseek-v4.1-flash".to_string(),
             display_name: None,
             efforts: vec!["low".to_string(), "high".to_string(), "max".to_string()],
@@ -24811,8 +24625,8 @@ mod tests {
         assert!(
             field[0] >= bar[0] - 0.5
                 && field[0] + field[2] <= bar[0] + bar[2] + 0.5
-                && field[0] + field[2] <= slot[0] + 0.5,
-            "field {field:?} horizontally inside bar {bar:?}, disjoint from slot {slot:?}"
+                && viewport[1] + viewport[3] <= slot[1] + 0.5,
+            "field {field:?} horizontally inside bar {bar:?}, shown above slot {slot:?}"
         );
         let caret = caret.expect("focused composer caret");
         assert!(
@@ -24823,8 +24637,8 @@ mod tests {
             "caret {caret:?} inside bar {bar:?}"
         );
         assert!(
-            caret[0] < slot[0],
-            "caret {caret:?} left of send slot {slot:?}"
+            caret[1] + caret[3] <= slot[1] + 0.5,
+            "caret {caret:?} above send slot {slot:?}"
         );
     }
 
@@ -24850,7 +24664,7 @@ mod tests {
         // without exceeding the cap.
         let (bar, _) = composer_elem(&r, "composer-bar");
         assert!(
-            bar[3] > COMPOSER_BAR_MIN_H && bar[3] <= COMPOSER_BAR_MAX_H + 0.5,
+            bar[3] > composer::MIN_H && bar[3] <= composer::MAX_H + 0.5,
             "bar grew beyond single-line height, within cap: {bar:?}"
         );
         assert_composer_text_inside_bar(&r);
@@ -24867,7 +24681,7 @@ mod tests {
         assert_eq!(r.state.draft.text.len(), 400);
         let (bar, _) = composer_elem(&r, "composer-bar");
         assert!(
-            bar[3] > COMPOSER_BAR_MIN_H && bar[3] <= COMPOSER_BAR_MAX_H + 0.5,
+            bar[3] > composer::MIN_H && bar[3] <= composer::MAX_H + 0.5,
             "spaced text grows the bar line by line, within cap: {bar:?}"
         );
         assert_composer_text_inside_bar(&r);
@@ -24888,13 +24702,15 @@ mod tests {
         // Height stops exactly at the cap: max lines of field + padding.
         let (bar, _) = composer_elem(&r, "composer-bar");
         assert!(
-            (bar[3] - COMPOSER_BAR_MAX_H).abs() < 1.5,
-            "bar height at the exact cap {COMPOSER_BAR_MAX_H}: {bar:?}"
+            (bar[3] - composer::MAX_H).abs() < 1.5,
+            "bar height at the exact cap {}: {bar:?}",
+            composer::MAX_H
         );
         let (viewport, _) = composer_elem(&r, "composer-scroll");
         assert!(
-            (viewport[3] - COMPOSER_MAX_LINES as f32 * COMPOSER_LINE_H).abs() < 1.5,
-            "field viewport capped at {COMPOSER_MAX_LINES} lines: {viewport:?}"
+            (viewport[3] - composer::MAX_LINES as f32 * composer::LINE_H).abs() < 1.5,
+            "field viewport capped at {} lines: {viewport:?}",
+            composer::MAX_LINES
         );
         // The text scrolls inside the capped field, pinned near the
         // bottom so the end caret stays visible.
@@ -24903,7 +24719,7 @@ mod tests {
             max > 0.0
                 && off > 0.0
                 && off <= max + 0.5
-                && (max - off) < f64::from(COMPOSER_LINE_H) + 1.0,
+                && (max - off) < f64::from(composer::LINE_H) + 1.0,
             "field scrolled to the caret at the end: off={off} max={max}"
         );
         let (_, caret) = composer_elem(&r, "composer");
@@ -24935,7 +24751,7 @@ mod tests {
             "bar shrinks with the pane: {bar:?}"
         );
         assert!(
-            (bar[3] - COMPOSER_BAR_MAX_H).abs() < 1.5,
+            (bar[3] - composer::MAX_H).abs() < 1.5,
             "narrow pane caps the bar at the exact max height: {bar:?}"
         );
         assert_composer_text_inside_bar(&r);
@@ -27489,6 +27305,7 @@ mod tests {
             })
             .collect();
         old.queue = vec![QueuedMsg {
+            attachments: Vec::new(),
             id: "q1".into(),
             text: "later".into(),
         }];
@@ -28402,10 +28219,12 @@ mod tests {
                 x.status = "running".into();
                 x.queue = vec![
                     QueuedMsg {
+                        attachments: Vec::new(),
                         id: "q1".into(),
                         text: "thank you".into(),
                     },
                     QueuedMsg {
+                        attachments: Vec::new(),
                         id: "q2".into(),
                         text: "also ping @Social Bot when the replies slow down, \
                                and add the exact counts from the thread to the launch \
