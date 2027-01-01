@@ -15,6 +15,19 @@ pub use std::net::TcpStream as Stream;
 #[cfg(unix)]
 pub use std::os::unix::net::UnixStream as Stream;
 
+/// Two connected ends, so tests can stand in for the daemon on every platform.
+#[cfg(test)]
+pub fn stream_pair() -> (Stream, Stream) {
+    #[cfg(unix)]
+    return Stream::pair().unwrap();
+    #[cfg(windows)]
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mine = Stream::connect(listener.local_addr().unwrap()).unwrap();
+        (mine, listener.accept().unwrap().0)
+    }
+}
+
 const INSTALL_BASE: &str = "https://raw.githubusercontent.com/muhammad-shameel-ks/sheys-wot/main";
 
 pub fn home_dir() -> PathBuf {

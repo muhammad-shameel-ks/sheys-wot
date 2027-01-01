@@ -1119,7 +1119,6 @@ mod tests {
     use rune::{Env, Runtime};
     use serde_json::json;
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixStream;
 
     /// A folder of its own for one test, removed when it ends.
     struct Dir(PathBuf);
@@ -1143,9 +1142,9 @@ mod tests {
     }
 
     /// State talking to a fake daemon; the reader sees every line it is sent.
-    fn online(sel: Sel) -> (State, BufReader<UnixStream>) {
+    fn online(sel: Sel) -> (State, BufReader<crate::ipc::Stream>) {
         let mut s = demo_state();
-        let (mine, peer) = UnixStream::pair().unwrap();
+        let (mine, peer) = crate::ipc::stream_pair();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         *s.writer.lock().unwrap() = Some(mine);
         s.demo = false;
@@ -1154,7 +1153,7 @@ mod tests {
         (s, BufReader::new(peer))
     }
 
-    fn sent(peer: &mut BufReader<UnixStream>) -> serde_json::Value {
+    fn sent(peer: &mut BufReader<crate::ipc::Stream>) -> serde_json::Value {
         let mut line = String::new();
         peer.read_line(&mut line).unwrap();
         serde_json::from_str(&line).unwrap()

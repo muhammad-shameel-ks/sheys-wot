@@ -30388,11 +30388,10 @@ mod tests {
 
     // ---------------------------------------------------------------- chat row three-dot menu
 
-    #[cfg(unix)]
-    fn wire_state() -> (State, std::os::unix::net::UnixStream) {
+    fn wire_state() -> (State, ipc::Stream) {
         let mut s = demo_state();
         s.demo = false;
-        let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (writer, reader) = ipc::stream_pair();
         *s.writer.lock().unwrap() = Some(writer);
         (s, reader)
     }
