@@ -289,7 +289,7 @@ fn io_llm(e: std::io::Error) -> LlmError {
     LlmError::Api(format!("preparing OpenCode request: {e}"))
 }
 
-pub(super) fn usage_of(tokens: &Value) -> Option<TokenUsage> {
+pub(crate) fn usage_of(tokens: &Value) -> Option<TokenUsage> {
     let n = |path: &str| tokens.pointer(path).and_then(Value::as_u64).unwrap_or(0);
     tokens.is_object().then(|| TokenUsage {
         input_tokens: n("/input") + n("/cache/read") + n("/cache/write"),
