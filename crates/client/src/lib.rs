@@ -112,6 +112,7 @@ impl Client {
                 client: client_name.to_owned(),
                 protocol_version: PROTOCOL_VERSION,
                 token,
+                capabilities: vec![wot_protocol::CAP_SESSION_TITLE.to_owned()],
             })
             .await?;
         Ok(client)
@@ -194,7 +195,8 @@ fn reply_req_id(msg: &ServerMessage) -> Option<&ReqId> {
     match msg {
         ServerMessage::Hello { .. }
         | ServerMessage::Snapshot { .. }
-        | ServerMessage::Delta { .. } => None,
+        | ServerMessage::Delta { .. }
+        | ServerMessage::SessionTitle { .. } => None,
         ServerMessage::Error { req_id, .. } => req_id.as_ref(),
         ServerMessage::Ack { req_id }
         | ServerMessage::SessionCreated { req_id, .. }

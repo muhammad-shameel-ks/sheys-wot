@@ -18,7 +18,12 @@ export type Op = { "type": "hello", client: string, protocol_version: number,
 /**
  * Per-device token (revocable). `None` on trusted local sockets.
  */
-token: string | null, } | { "type": "list_bots" } | { "type": "list_models" } | { "type": "list_providers", refresh: boolean, } | { "type": "get_go_usage" } | { "type": "check_api_key", key: string, } | { "type": "create_bot", name: string, agents_md: string, } | { "type": "update_bot", bot: BotId, agents_md: string, } | { "type": "set_bot_appearance", bot: BotId, appearance: BotAppearance | null, } | { "type": "set_bot_name", bot: BotId, name: string | null, } | { "type": "delete_bot", bot: BotId, } | { "type": "get_global_prompt" } | { "type": "set_global_prompt", prompt: string, } | { "type": "list_sessions" } | { "type": "set_default_bot", bot: BotId | null, } | { "type": "start_chat", bot: BotId | null, text: string, idempotency_key: string, options: TurnOptions, 
+token: string | null, 
+/**
+ * Additive client features such as `"session_title"` (see `CAP_SESSION_TITLE`). Old
+ * clients omit it; the daemon only pushes opt-in messages to clients that name them here.
+ */
+capabilities: Array<string>, } | { "type": "list_bots" } | { "type": "list_models" } | { "type": "list_providers", refresh: boolean, } | { "type": "get_go_usage" } | { "type": "check_api_key", key: string, } | { "type": "create_bot", name: string, agents_md: string, } | { "type": "update_bot", bot: BotId, agents_md: string, } | { "type": "set_bot_appearance", bot: BotId, appearance: BotAppearance | null, } | { "type": "set_bot_name", bot: BotId, name: string | null, } | { "type": "delete_bot", bot: BotId, } | { "type": "get_global_prompt" } | { "type": "set_global_prompt", prompt: string, } | { "type": "list_sessions" } | { "type": "set_default_bot", bot: BotId | null, } | { "type": "start_chat", bot: BotId | null, text: string, idempotency_key: string, options: TurnOptions, 
 /**
  * Local files to attach (absolute paths on the daemon's machine). `text` may be empty
  * when there are attachments. Refused from paired phones.

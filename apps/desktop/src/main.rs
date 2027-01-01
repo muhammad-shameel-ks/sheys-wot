@@ -4250,7 +4250,7 @@ fn io_loop_at(
         {
             let hello = serde_json::json!({
                 "req_id": "hello",
-                "op": { "type": "hello", "client": "desktop", "protocol_version": 1, "token": token }
+                "op": { "type": "hello", "client": "desktop", "protocol_version": 1, "token": token, "capabilities": ["session_title"] }
             })
             .to_string();
             let mut ok = false;
@@ -5625,6 +5625,22 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             Some(a) => apply_sessions(s, a),
             None => false,
         },
+        // Unsolicited title update (daemon push to clients with the capability):
+        // update the row/title/search without touching recency or status.
+        "session_title" => {
+            let sid = get_str(msg, "session");
+            let title = get(msg, "title")
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            match s.session_mut(&sid) {
+                Some(ses) if ses.title != title => {
+                    ses.title = title;
+                    true
+                }
+                _ => false,
+            }
+        }
         // Reply to `list_models`: entries are protocol `ModelInfo` objects
         // (`id`/`efforts`/`reasoning`/`context`); plain strings and
         // `name`-keyed objects are tolerated for older daemons. Entries
@@ -25394,6 +25410,61 @@ mod tests {
                      "event": { "type": "user_message", "turn": "t1", "text": "hi", "ts_ms": 900 } }),
         );
         assert_eq!(s.session("chat-a").unwrap().updated_at_ms, 500);
+    }
+
+    #[test]
+    fn session_title_push_updates_sidebar_search_and_grouping_in_place() {
+        use serde_json::json;
+        let mut s = demo_state();
+        s.demo = false;
+        apply_sessions(
+            &mut s,
+            json!([
+                { "id": "chat-a", "bot": "launch-bot", "status": "idle", "kind": "chat", "title": "Old title", "updated_at_ms": 100 },
+                { "id": "chat-b", "bot": "launch-bot", "status": "idle", "kind": "chat", "title": "Other chat", "updated_at_ms": 200 },
+            ])
+            .as_array()
+            .unwrap(),
+        );
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["chat-b", "chat-a"]);
+        let updated_before = s.session("chat-a").unwrap().updated_at_ms;
+        let status_before = s.session("chat-a").unwrap().status.clone();
+
+        // Live push arrives through the inbox fold (as from wotd).
+        s.inbox.lock().unwrap().push_back(json!({
+            "type": "session_title",
+            "session": "chat-a",
+            "title": "Rust Memory Notes",
+            "title_source": "auto"
+        }));
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, 2.0, &mut tx), "title push marks changed");
+        assert_eq!(
+            s.session("chat-a").unwrap().title.as_deref(),
+            Some("Rust Memory Notes")
+        );
+        assert_eq!(
+            s.session("chat-a").unwrap().updated_at_ms,
+            updated_before,
+            "title push never bumps recency"
+        );
+        assert_eq!(
+            s.session("chat-a").unwrap().status,
+            status_before,
+            "title push does not make the chat look busy"
+        );
+        // Grouping follows recency, so the order does not move.
+        refresh_chat_order(&mut s);
+        assert_eq!(s.chat_order, ["chat-b", "chat-a"]);
+
+        // Search uses the new title live.
+        s.search = TextEdit::new("rust memory");
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["chat-a"]);
+        s.search = TextEdit::new("old title");
+        refresh_chat_order(&mut s);
+        assert!(s.chat_order.is_empty(), "old title no longer matches");
     }
 
     #[test]

@@ -249,6 +249,14 @@ impl From<StoreError> for OpError {
     }
 }
 
+/// A quick-chat title change pushed live to clients that advertised `CAP_SESSION_TITLE`.
+#[derive(Debug, Clone)]
+pub(crate) struct TitleUpdate {
+    pub session: SessionId,
+    pub title: Option<String>,
+    pub title_source: Option<String>,
+}
+
 pub enum Reply {
     Ack,
     Tidied {
@@ -441,6 +449,8 @@ pub struct Daemon {
     /// Fired whenever a run reaches a terminal status, so a waiting
     /// `delegate` wakes at once instead of polling `get_run`.
     pub(crate) run_finished: tokio::sync::Notify,
+    /// Quick-chat title changes, for connections that opted into `CAP_SESSION_TITLE`.
+    title_updates: tokio::sync::broadcast::Sender<TitleUpdate>,
 }
 
 /// `Op::GetGoUsage` payload (everything but the reply's `req_id`).
@@ -801,8 +811,10 @@ impl Daemon {
             wipe_lock: Mutex::new(()),
             snapshot_cache: Mutex::new(SnapshotCache::default()),
             run_finished: tokio::sync::Notify::new(),
+            title_updates: tokio::sync::broadcast::channel(64).0,
         });
         daemon.sweep_empty_chats();
+        daemon.resume_pending_titles();
         daemon
     }
 
@@ -2171,6 +2183,147 @@ impl Daemon {
             },
         );
         text
+    }
+
+    pub(crate) fn subscribe_titles(&self) -> tokio::sync::broadcast::Receiver<TitleUpdate> {
+        self.title_updates.subscribe()
+    }
+
+    /// Push a title change to connected clients that opted into the capability.
+    pub(crate) fn publish_title(
+        &self,
+        session: &SessionId,
+        title: Option<String>,
+        title_source: Option<&str>,
+    ) {
+        let _ = self.title_updates.send(TitleUpdate {
+            session: session.clone(),
+            title,
+            title_source: title_source.map(str::to_owned),
+        });
+    }
+
+    /// Start automatic title generation for the opening message of a quick chat, if this is its
+    /// first message and the chat has never had a title generation scheduled. Runs in the
+    /// background; never touches the chat's prompt, log or busy state.
+    fn maybe_start_title(
+        self: &Arc<Self>,
+        session: &SessionId,
+        text: &str,
+        attachments: &[wot_protocol::Attachment],
+        key: &str,
+        cfg: &AgentConfig,
+        backend: Arc<dyn LlmBackend>,
+    ) {
+        let store = self.journal.store();
+        if store.session_kind(session).ok().flatten().as_deref() != Some("chat") {
+            return;
+        }
+        // A retried message already in the log must not schedule another title.
+        if store.has_idempotency_key(session, key).unwrap_or(true) {
+            return;
+        }
+        // Only the opening message of a chat is titled; older chats keep their fallback.
+        if store.opening_message(session).ok().flatten().is_some() {
+            return;
+        }
+        if !store.begin_title_generation(session).unwrap_or(false) {
+            return;
+        }
+        let model = cfg
+            .compaction
+            .as_ref()
+            .map(|c| c.summary_model.clone())
+            .or_else(|| cfg.models.first().cloned())
+            .unwrap_or_else(|| (self.settings)().model_or_fallback());
+        self.spawn_title_task(
+            session.clone(),
+            text.to_owned(),
+            attachments.to_vec(),
+            model,
+            backend,
+        );
+    }
+
+    fn spawn_title_task(
+        self: &Arc<Self>,
+        session: SessionId,
+        text: String,
+        attachments: Vec<wot_protocol::Attachment>,
+        model: String,
+        backend: Arc<dyn LlmBackend>,
+    ) {
+        let me = self.clone();
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            let outcome = tokio::select! {
+                biased;
+                // Leave the durable pending state for the next daemon start to resume.
+                _ = shutdown.cancelled() => return,
+                o = wot_core::title::generate(
+                    backend.as_ref(),
+                    &model,
+                    &text,
+                    &attachments,
+                ) => o,
+            };
+            match outcome {
+                wot_core::title::TitleOutcome::Generated(title) => {
+                    match me.journal.store().finish_title_auto(&session, &title) {
+                        Ok(true) => me.publish_title(&session, Some(title), Some("auto")),
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(%session, error = %e, "could not store chat title")
+                        }
+                    }
+                }
+                wot_core::title::TitleOutcome::Skipped | wot_core::title::TitleOutcome::Failed => {
+                    let _ = me.journal.store().finish_title_failed(&session);
+                }
+            }
+        });
+    }
+
+    /// Resume quick-chat title generation interrupted by a daemon stop or crash.
+    fn resume_pending_titles(self: &Arc<Self>) {
+        let store = self.journal.store();
+        let pending = match store.pending_title_chats() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not load pending chat titles");
+                return;
+            }
+        };
+        if pending.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let settings = (self.settings)();
+        let main = settings.model_or_fallback();
+        let model = settings.compaction_for(&main).summary_model;
+        let backend = match self.llm.backend_for(Some(settings.provider_kind())) {
+            Ok(b) => b,
+            Err(m) => {
+                tracing::debug!(error = %m, "cannot resume pending chat titles");
+                for session in pending {
+                    let _ = store.finish_title_failed(&session);
+                }
+                return;
+            }
+        };
+        for session in pending {
+            match store.opening_message(&session) {
+                Ok(Some((text, attachments))) => self.spawn_title_task(
+                    session,
+                    text,
+                    attachments,
+                    model.clone(),
+                    backend.clone(),
+                ),
+                _ => {
+                    let _ = store.finish_title_failed(&session);
+                }
+            }
+        }
     }
 
     /// After a turn that did real work (or rated a skill as failing), review it in the background
@@ -4016,6 +4169,15 @@ impl Daemon {
         tokio::spawn(async move {
             let start_seq = me.journal.store().last_seq(&session).unwrap_or(0);
             let approver: Arc<dyn Approver> = me.approvals.clone();
+            if let Work::Send {
+                text,
+                key,
+                attachments,
+                ..
+            } = &work
+            {
+                me.maybe_start_title(&session, text, attachments, key, &cfg, backend.clone());
+            }
             let review_backend = backend.clone();
             let agent = Agent::new(me.journal.clone(), backend, approver, cfg)
                 .with_allow_list(me.allow.clone())

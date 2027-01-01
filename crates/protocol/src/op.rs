@@ -25,6 +25,10 @@ pub enum Op {
         protocol_version: u32,
         /// Per-device token (revocable). `None` on trusted local sockets.
         token: Option<String>,
+        /// Additive client features such as `"session_title"` (see `CAP_SESSION_TITLE`). Old
+        /// clients omit it; the daemon only pushes opt-in messages to clients that name them here.
+        #[serde(default)]
+        capabilities: Vec<String>,
     },
     ListBots,
     /// Ask the daemon for the provider's model list with each model's

@@ -202,9 +202,17 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   started. An ordinary attended session (own memory read/write, jobs, delegation) except its
   workspace is `<data>/chats/<session id>/` and file tools are **not confined** to it
   (`AgentConfig.global_access`; vault dir off limits; outside writes are `Risk::Other`, so `auto`
-  still asks). Shares the wot's memory. `SessionSummary.title` = first line of opening message.
-  `Op::DeleteChat` removes an idle chat + directory (memory stays); crash-left empty chats swept
-  at startup. Only `sub`/`job` are unattended runs (`is_run_kind`).
+  still asks). Shares the wot's memory. `SessionSummary.title` is the stored title when there is
+  one (`title_source` `auto`|`user`), else the first line of the opening message (never a
+  secret-looking line). On a chat's opening message a background call to the cheap/summary model
+  (`core/src/title.rs`: low effort, 64 tokens, 8s timeout, one retry, message truncated and labelled
+  untrusted, attachments by name/type only, secret input skipped) stores a cleaned 3–6-word title;
+  pending generations resume at startup, it never touches the event log, prompt, status or
+  recency, and `ServerMessage::SessionTitle` is pushed live only to clients that advertise
+  `CAP_SESSION_TITLE` in `Op::Hello` (old clients keep polling). `Store::set_user_title` is the
+  rename store path; automatic titles never overwrite a user title. `Op::DeleteChat` removes an
+  idle chat + directory (memory stays); crash-left empty chats swept at startup. Only `sub`/`job`
+  are unattended runs (`is_run_kind`).
 
 ## UI contract
 

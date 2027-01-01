@@ -330,7 +330,7 @@ function onServer(m) {
   switch (m.type) {
     case "hello":
       // Handshake first; nothing else may be sent until it is acked.
-      ws.send(JSON.stringify({ req_id: "hello", op: { type: "hello", client: "web", protocol_version: PROTOCOL, token: null } }));
+      ws.send(JSON.stringify({ req_id: "hello", op: { type: "hello", client: "web", protocol_version: PROTOCOL, token: null, capabilities: ["session_title"] } }));
       return;
     case "ack": case "bots": case "sessions": case "session_created": case "memory": case "dreamed": case "skills": case "tidied": case "mcp": case "mcp_auth": case "error": {
       if (m.req_id === "hello") {
@@ -345,6 +345,11 @@ function onServer(m) {
     }
     case "snapshot": return onSnapshot(m);
     case "delta": return onDelta(m);
+    case "session_title": {
+      const ses = sessions.get(m.session);
+      if (ses) { ses.title = m.title || null; ses.titleSource = m.title_source || null; render(); }
+      return;
+    }
   }
 }
 
@@ -364,7 +369,7 @@ async function refresh() {
         sessions.set(sum.id, ses);
       }
       ses.bot = sum.bot; ses.peer = sum.peer || null; ses.updated = sum.updated_at_ms;
-      ses.kind = sum.kind || null; if (sum.title) ses.title = sum.title;
+      ses.kind = sum.kind || null; ses.title = sum.title || null; ses.titleSource = sum.title_source || null;
       if (ses.status === undefined) ses.status = sum.status;
       if (!ses.subscribed) subscribe(ses);
     }
@@ -480,7 +485,15 @@ function touch(ses) {
   render();
 }
 // First non-empty line, cut to 60 characters (the same rule the daemon uses for chat titles).
+// Text that looks like a credential is never copied into a title.
+function looksSecret(text) {
+  if (text.includes("-----BEGIN ")) return true;
+  if (/(?:password|passwd|secret|api[_ ]?key|token)\s*[:=]\s*\S{8,}/i.test(text)) return true;
+  return text.split(/[\s"',;()]+/).some((t) =>
+    /^(?:sk-|sk_|ghp_|gho_|ghu_|github_pat_|xoxb-|xoxp-|AKIA|AIza|eyJ)/.test(t) && t.length >= 19);
+}
 function titleOf(text) {
+  if (looksSecret(text)) return "";
   const line = (text.split("\n").map((l) => l.trim()).find((l) => l) || "");
   return line.length > 60 ? line.slice(0, 60) + "…" : line;
 }

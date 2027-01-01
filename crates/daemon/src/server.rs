@@ -16,7 +16,8 @@ use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use wot_core::journal::{Committed, Journal};
 use wot_protocol::{
-    ClientMessage, ErrorCode, Op, PROTOCOL_VERSION, ReqId, ServerMessage, SessionEvent, SessionId,
+    CAP_SESSION_TITLE, ClientMessage, ErrorCode, Op, PROTOCOL_VERSION, ReqId, ServerMessage,
+    SessionEvent, SessionId,
 };
 
 use crate::daemon::{Daemon, Reply};
@@ -197,9 +198,13 @@ where
         subs: HashMap::new(),
         greeted: false,
         access,
+        title_push: None,
     };
     conn.run(frames).await;
 
+    if let Some(handle) = conn.title_push.take() {
+        handle.abort();
+    }
     for (_, handle) in conn.subs.drain() {
         handle.abort();
     }
@@ -214,6 +219,8 @@ struct Conn {
     subs: HashMap<SessionId, JoinHandle<()>>,
     greeted: bool,
     access: Access,
+    /// Forwards opt-in title pushes into `out`; aborted when the connection ends.
+    title_push: Option<JoinHandle<()>>,
 }
 
 impl Conn {
@@ -299,9 +306,37 @@ impl Conn {
                     false
                 }
                 Op::Hello {
-                    protocol_version, ..
+                    protocol_version,
+                    capabilities,
+                    ..
                 } if protocol_version == PROTOCOL_VERSION => {
                     self.greeted = true;
+                    if capabilities.iter().any(|c| c == CAP_SESSION_TITLE) {
+                        let mut rx = self.daemon.subscribe_titles();
+                        let out = self.out.clone();
+                        let shutdown = self.daemon.shutdown_token();
+                        self.title_push = Some(tokio::spawn(async move {
+                            loop {
+                                tokio::select! {
+                                    _ = shutdown.cancelled() => return,
+                                    update = rx.recv() => match update {
+                                        Ok(u) => {
+                                            let msg = ServerMessage::SessionTitle {
+                                                session: u.session,
+                                                title: u.title,
+                                                title_source: u.title_source,
+                                            };
+                                            if out.send(msg).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                        Err(broadcast::error::RecvError::Closed) => return,
+                                    },
+                                }
+                            }
+                        }));
+                    }
                     self.send(ServerMessage::Ack { req_id }).await
                 }
                 Op::Hello {

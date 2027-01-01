@@ -10,13 +10,14 @@ use std::time::Duration;
 
 use client::{Phone, binary};
 use futures_util::SinkExt;
+use futures_util::future::BoxFuture;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use wot_client::Client;
-use wot_core::llm::{LlmError, LlmEvent};
+use wot_core::llm::{ChatRequest, LlmBackend, LlmError, LlmEvent, LlmStream};
 use wot_core::settings::Settings;
 use wot_core::testing::{ScriptedLlm, call, say};
 use wot_core::{journal::Journal, memory::MemoryStore, store::Store};
-use wot_daemon::{Daemon, FixedProvider, remote, server, socket};
+use wot_daemon::{Daemon, LlmProvider, remote, server, socket};
 use wot_protocol::*;
 use wot_remote::{ClientHello, Initiator, KeyPair, PairingLink};
 
@@ -35,10 +36,35 @@ impl Drop for Env {
     }
 }
 
+/// Routes automatic-title requests away from the scripted chat responses, like a real provider.
+struct MainOnly(Arc<ScriptedLlm>);
+
+impl LlmBackend for MainOnly {
+    fn stream<'a>(
+        &'a self,
+        req: &'a ChatRequest,
+        session: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<LlmStream, LlmError>> {
+        if wot_core::title::is_title_request(req) {
+            Box::pin(async { Err(LlmError::Api("no title script".into())) })
+        } else {
+            Box::pin(async move { LlmBackend::stream(self.0.as_ref(), req, session).await })
+        }
+    }
+}
+
+struct MainOnlyProvider(Arc<MainOnly>);
+
+impl LlmProvider for MainOnlyProvider {
+    fn backend(&self) -> Result<Arc<dyn LlmBackend>, String> {
+        Ok(self.0.clone())
+    }
+}
+
 async fn boot(dir: &std::path::Path, llm: Arc<ScriptedLlm>) -> (Arc<Daemon>, Client) {
     let daemon = Daemon::new(
         Arc::new(Journal::new(Store::open_in_memory().unwrap())),
-        Arc::new(FixedProvider(llm)),
+        Arc::new(MainOnlyProvider(Arc::new(MainOnly(llm)))),
         Settings::default,
         dir.join("bots"),
         Arc::new(MemoryStore::open_in_memory().unwrap()),

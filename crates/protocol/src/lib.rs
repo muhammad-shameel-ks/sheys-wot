@@ -24,6 +24,9 @@ pub use secret::*;
 /// Bumped on any breaking wire change. Checked during the `Hello` handshake.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// `Op::Hello` capability: the client folds unsolicited `ServerMessage::SessionTitle` pushes.
+pub const CAP_SESSION_TITLE: &str = "session_title";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +109,38 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             server_version: "0.1.0".into(),
         });
+    }
+
+    #[test]
+    fn old_hello_omits_capabilities_and_title_messages_roundtrip() {
+        let op: Op = serde_json::from_str(
+            r#"{"type":"hello","client":"old","protocol_version":1,"token":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(op, Op::Hello { capabilities, .. } if capabilities.is_empty()));
+
+        let msg = ServerMessage::SessionTitle {
+            session: SessionId("s1".into()),
+            title: Some("Plan my week".into()),
+            title_source: Some("auto".into()),
+        };
+        roundtrip(&msg);
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains(r#""type":"session_title""#), "json: {json}");
+
+        // Older `SessionSummary` JSON has no `title_source` field.
+        let old: SessionSummary = serde_json::from_str(
+            r#"{"id":"s1","bot":"default","status":"idle","workspace":null,
+                "updated_at_ms":1,"kind":"chat","title":"hi"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.title_source, None);
+        roundtrip(&old);
+        let newer = SessionSummary {
+            title_source: Some("user".into()),
+            ..old
+        };
+        roundtrip(&newer);
     }
 
     #[test]

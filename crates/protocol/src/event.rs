@@ -165,6 +165,16 @@ pub enum ServerMessage {
         req_id: ReqId,
         session: SessionId,
     },
+    /// A quick chat's title changed (generated in the background or renamed). Unsolicited:
+    /// sent only to connections that advertised [`crate::CAP_SESSION_TITLE`] in `Op::Hello`;
+    /// old clients never receive it and keep polling `Op::ListSessions`.
+    SessionTitle {
+        session: SessionId,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        title_source: Option<String>,
+    },
     Error {
         req_id: Option<ReqId>,
         code: ErrorCode,
@@ -552,9 +562,14 @@ pub struct SessionSummary {
     /// an ordinary wot session.
     #[serde(default)]
     pub kind: Option<String>,
-    /// Quick chats (`kind = chat`): the opening message, shortened. Absent for other sessions.
+    /// Quick chats (`kind = chat`): the chat's title — the generated or user-set title when
+    /// there is one, else the opening message shortened. Absent for other sessions.
     #[serde(default)]
     pub title: Option<String>,
+    /// Where `title` came from: `auto` (generated) or `user` (renamed). Absent when the title
+    /// is still the opening-message fallback or the session is not a quick chat.
+    #[serde(default)]
+    pub title_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

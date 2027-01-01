@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wot_protocol::{
-    BotId, PauseReason, PendingApproval, QueuedMessage, RunInfo, RunStatus, SecretRequest,
-    SessionEvent, SessionId, SessionSnapshot, SessionStatus, SessionSummary, TurnId,
+    Attachment, BotId, PauseReason, PendingApproval, QueuedMessage, RunInfo, RunStatus,
+    SecretRequest, SessionEvent, SessionId, SessionSnapshot, SessionStatus, SessionSummary, TurnId,
 };
 
 use crate::state;
@@ -76,7 +76,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_ms INTEGER NOT NULL,
     workspace  TEXT,
     origin     TEXT,
-    kind       TEXT
+    kind       TEXT,
+    title      TEXT,
+    title_source TEXT,
+    title_state  TEXT
 );
 CREATE TABLE IF NOT EXISTS runs (
     id             TEXT PRIMARY KEY,
@@ -140,6 +143,30 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has_kind {
         conn.execute_batch("ALTER TABLE sessions ADD COLUMN kind TEXT;")?;
     }
+    // Quick-chat titles: the stored title, who set it (`auto`/`user`), and the
+    // generation state (`pending`/`done`/`failed`) so a restart can resume a
+    // pending generation without retrying finished or user-titled chats.
+    for (column, ddl) in [
+        ("title", "ALTER TABLE sessions ADD COLUMN title TEXT;"),
+        (
+            "title_source",
+            "ALTER TABLE sessions ADD COLUMN title_source TEXT;",
+        ),
+        (
+            "title_state",
+            "ALTER TABLE sessions ADD COLUMN title_state TEXT;",
+        ),
+    ] {
+        let has_column = conn
+            .prepare("PRAGMA table_info(sessions)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .iter()
+            .any(|c| c == column);
+        if !has_column {
+            conn.execute_batch(ddl)?;
+        }
+    }
     // Runs gained the resolved model/effort a sub-agent ran with (for the
     // live sub-agent strip). `context_pct` is computed on read, never stored.
     for (column, ddl) in [
@@ -159,18 +186,39 @@ fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// First line of the opening message, cut to a list-friendly length.
-fn chat_title(text: &str) -> String {
+/// First line of the opening message, cut to a list-friendly length. A line that looks like a
+/// secret is never turned into a title.
+fn chat_title(text: &str) -> Option<String> {
     let line = text
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("");
+    if line.is_empty() || crate::memory::looks_secret(line) {
+        return None;
+    }
     let mut title: String = line.chars().take(60).collect();
     if line.chars().count() > 60 {
         title.push('…');
     }
-    title
+    Some(title)
+}
+
+/// Resolve a session's display title: the stored (generated or user-set) title wins; otherwise
+/// the opening-message fallback when this kind of row wants one.
+fn resolve_title(
+    stored: Option<String>,
+    opening: Option<String>,
+    fallback: bool,
+) -> Option<String> {
+    if let Some(t) = stored {
+        let t = t.trim();
+        return (!t.is_empty()).then(|| t.to_owned());
+    }
+    if !fallback {
+        return None;
+    }
+    opening.and_then(|t| chat_title(&t))
 }
 
 fn now_ms() -> i64 {
@@ -1137,16 +1185,23 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT s.id, s.bot, s.status, s.workspace, s.updated_ms, o.bot, s.kind,
-                    CASE WHEN s.kind = 'chat' THEN
-                      (SELECT COALESCE(NULLIF(TRIM(json_extract(e.payload, '$.text')), ''),
-                                       json_extract(e.payload, '$.attachments[0].name'))
-                         FROM events e
-                        WHERE e.session_id = s.id AND e.kind = 'user_message'
-                        ORDER BY e.seq LIMIT 1) END
+                    s.title, s.title_source,
+                    (SELECT COALESCE(NULLIF(TRIM(json_extract(e.payload, '$.text')), ''),
+                                     json_extract(e.payload, '$.attachments[0].name'))
+                       FROM events e
+                      WHERE e.session_id = s.id AND e.kind = 'user_message'
+                      ORDER BY e.seq LIMIT 1)
              FROM sessions s LEFT JOIN sessions o ON o.id = s.origin
              ORDER BY s.updated_ms DESC, s.id DESC",
         )?;
         let rows = stmt.query_map([], |r| {
+            let kind: Option<String> = r.get(6)?;
+            let stored: Option<String> = r.get(7)?;
+            let source: Option<String> = r.get(8)?;
+            let opening: Option<String> = r.get(9)?;
+            let is_chat = kind.as_deref() == Some("chat");
+            let title = resolve_title(stored, opening, is_chat);
+            let title_source = title.as_ref().and(source);
             Ok(SessionSummary {
                 id: SessionId(r.get(0)?),
                 bot: BotId(r.get(1)?),
@@ -1154,14 +1209,106 @@ impl Store {
                 workspace: r.get(3)?,
                 peer: r.get::<_, Option<String>>(5)?.map(BotId),
                 updated_at_ms: r.get(4)?,
-                kind: r.get(6)?,
-                title: r
-                    .get::<_, Option<String>>(7)?
-                    .map(|t| chat_title(&t))
-                    .filter(|t| !t.is_empty()),
+                kind,
+                title,
+                title_source,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Mark a quick chat's automatic title generation pending. Returns `false` if it already
+    /// has a title state (pending, done or failed), a user title, or is not a quick chat — so
+    /// an idempotent retry of the opening message never schedules a second generation.
+    pub fn begin_title_generation(&self, session: &SessionId) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE sessions SET title_state = 'pending'
+             WHERE id = ?1 AND kind = 'chat' AND title_state IS NULL AND title_source IS NULL",
+            params![session.0],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Store a generated title. Only applies to a pending chat whose title is not user-set;
+    /// never changes `updated_ms` or status, and returns `false` if the chat is gone or has
+    /// been renamed by the user in the meantime.
+    pub fn finish_title_auto(&self, session: &SessionId, title: &str) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE sessions SET title = ?2, title_source = 'auto', title_state = 'done'
+             WHERE id = ?1 AND kind = 'chat' AND title_state = 'pending'
+               AND COALESCE(title_source, '') != 'user'",
+            params![session.0, title],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Mark automatic title generation failed (or skipped for a secret input); the fallback
+    /// opening-message title stays and no automatic retry is scheduled from later messages.
+    pub fn finish_title_failed(&self, session: &SessionId) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE sessions SET title_state = 'failed'
+             WHERE id = ?1 AND kind = 'chat' AND title_state = 'pending'
+               AND COALESCE(title_source, '') != 'user'",
+            params![session.0],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Set (or clear, with `None`/blank) a quick chat's title as the user's own. An automatic
+    /// title can never replace it. Clean function for the upcoming rename op: returns whether
+    /// a quick chat was updated.
+    pub fn set_user_title(&self, session: &SessionId, title: Option<&str>) -> Result<bool> {
+        let n = match title.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => self.conn().execute(
+                "UPDATE sessions SET title = ?2, title_source = 'user', title_state = 'done'
+                 WHERE id = ?1 AND kind = 'chat'",
+                params![session.0, t],
+            )?,
+            None => self.conn().execute(
+                "UPDATE sessions SET title = NULL, title_source = NULL, title_state = 'done'
+                 WHERE id = ?1 AND kind = 'chat'",
+                params![session.0],
+            )?,
+        };
+        Ok(n > 0)
+    }
+
+    /// Quick chats whose automatic title generation was still pending (a daemon restart midway).
+    pub fn pending_title_chats(&self) -> Result<Vec<SessionId>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM sessions
+             WHERE kind = 'chat' AND title_state = 'pending'
+               AND COALESCE(title_source, '') != 'user'",
+        )?;
+        let rows = stmt.query_map([], |r| Ok(SessionId(r.get(0)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// The opening user message of a session (text + attachment metadata), if one was logged.
+    pub fn opening_message(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<(String, Vec<Attachment>)>> {
+        let payload: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT payload FROM events
+                 WHERE session_id = ?1 AND kind = 'user_message'
+                 ORDER BY seq LIMIT 1",
+                params![session.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        Ok(match serde_json::from_str::<SessionEvent>(&payload)? {
+            SessionEvent::UserMessage {
+                text, attachments, ..
+            } => Some((text, attachments)),
+            _ => None,
+        })
     }
 
     /// One bot's sessions only, newest first — the privacy boundary for the
@@ -1176,7 +1323,7 @@ impl Store {
     ) -> Result<Vec<BotSession>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT s.id, s.status, s.kind, s.created_ms, s.updated_ms,
+            "SELECT s.id, s.status, s.kind, s.created_ms, s.updated_ms, s.title,
                     (SELECT COALESCE(NULLIF(TRIM(json_extract(e.payload, '$.text')), ''),
                                      json_extract(e.payload, '$.attachments[0].name'))
                        FROM events e
@@ -1203,12 +1350,9 @@ impl Store {
                     kind: r.get(2)?,
                     created_ms: r.get(3)?,
                     updated_ms: r.get(4)?,
-                    title: r
-                        .get::<_, Option<String>>(5)?
-                        .map(|t| chat_title(&t))
-                        .filter(|t| !t.is_empty()),
-                    event_count: r.get::<_, i64>(6)? as u64,
-                    user_message_count: r.get::<_, i64>(7)? as u64,
+                    title: resolve_title(r.get(5)?, r.get(6)?, true),
+                    event_count: r.get::<_, i64>(7)? as u64,
+                    user_message_count: r.get::<_, i64>(8)? as u64,
                 })
             },
         )?;
@@ -1265,6 +1409,208 @@ mod tests {
         assert!(s.delete_session(&empty).unwrap());
         assert!(!s.delete_session(&empty).unwrap());
         assert!(s.snapshot(&empty).is_err());
+    }
+
+    #[test]
+    fn automatic_titles_are_recorded_neverbump_recency_and_never_override_user_titles() {
+        let s = Store::open_in_memory().unwrap();
+        let root = Path::new("/data/chats");
+        let chat = s.create_chat_session(&bot(), root).unwrap();
+        let plain = s.create_session(&bot(), None).unwrap();
+        let sub = s.create_session(&bot(), None).unwrap();
+        s.set_session_kind(&sub, "sub").unwrap();
+
+        assert!(!s.begin_title_generation(&plain).unwrap());
+        assert!(!s.begin_title_generation(&sub).unwrap());
+        assert_eq!(
+            s.opening_message(&chat).unwrap().map(|(t, _)| t),
+            None,
+            "no opening message yet"
+        );
+
+        let att = Attachment {
+            name: "report.csv".into(),
+            mime: "text/csv".into(),
+            size: 3,
+            path: "/w/attachments/report.csv".into(),
+        };
+        s.append(
+            &chat,
+            &SessionEvent::UserMessage {
+                turn: TurnId::new(),
+                text: "plan my week".into(),
+                attachments: vec![att.clone()],
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            s.opening_message(&chat).unwrap(),
+            Some(("plan my week".into(), vec![att]))
+        );
+
+        assert!(s.begin_title_generation(&chat).unwrap());
+        assert!(
+            !s.begin_title_generation(&chat).unwrap(),
+            "idempotent: pending is not scheduled twice"
+        );
+        assert_eq!(s.pending_title_chats().unwrap(), vec![chat.clone()]);
+        let before = s
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == chat)
+            .unwrap();
+        assert_eq!(before.title.as_deref(), Some("plan my week"));
+        assert_eq!(before.title_source, None);
+
+        assert!(s.finish_title_auto(&chat, "Weekly planning").unwrap());
+        assert!(
+            !s.finish_title_auto(&chat, "Overwrite").unwrap(),
+            "only a pending generation stores once"
+        );
+        let after = s
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == chat)
+            .unwrap();
+        assert_eq!(after.title.as_deref(), Some("Weekly planning"));
+        assert_eq!(after.title_source.as_deref(), Some("auto"));
+        assert_eq!(after.updated_at_ms, before.updated_at_ms, "no recency bump");
+        assert_eq!(after.status, before.status, "not busy");
+        assert!(s.pending_title_chats().unwrap().is_empty());
+
+        // A user rename lands while generation is pending: auto must not overwrite it.
+        let race = s.create_chat_session(&bot(), root).unwrap();
+        s.append(
+            &race,
+            &SessionEvent::UserMessage {
+                turn: TurnId::new(),
+                text: "original".into(),
+                attachments: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(s.begin_title_generation(&race).unwrap());
+        assert!(s.set_user_title(&race, Some("My name")).unwrap());
+        assert!(!s.finish_title_auto(&race, "Auto name").unwrap());
+        assert!(!s.finish_title_failed(&race).unwrap());
+        let renamed = s
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == race)
+            .unwrap();
+        assert_eq!(renamed.title.as_deref(), Some("My name"));
+        assert_eq!(renamed.title_source.as_deref(), Some("user"));
+        // Clearing the user title returns to the opening-message fallback.
+        assert!(s.set_user_title(&race, None).unwrap());
+        let cleared = s
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == race)
+            .unwrap();
+        assert_eq!(cleared.title.as_deref(), Some("original"));
+        assert_eq!(cleared.title_source, None);
+        assert!(!s.set_user_title(&plain, Some("x")).unwrap());
+
+        // A failed generation leaves the fallback and is not retried.
+        let failed = s.create_chat_session(&bot(), root).unwrap();
+        s.append(
+            &failed,
+            &SessionEvent::UserMessage {
+                turn: TurnId::new(),
+                text: "hello there".into(),
+                attachments: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(s.begin_title_generation(&failed).unwrap());
+        assert!(s.finish_title_failed(&failed).unwrap());
+        assert!(!s.begin_title_generation(&failed).unwrap());
+        let f = s
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == failed)
+            .unwrap();
+        assert_eq!(f.title.as_deref(), Some("hello there"));
+        assert_eq!(f.title_source, None);
+
+        // A secret-looking opening message never becomes a fallback title.
+        let secret = s.create_chat_session(&bot(), root).unwrap();
+        s.append(
+            &secret,
+            &SessionEvent::UserMessage {
+                turn: TurnId::new(),
+                text: "api key: sk-abcdefghijklmnopqrstuvwx".into(),
+                attachments: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        let sec = s
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == secret)
+            .unwrap();
+        assert_eq!(sec.title, None);
+    }
+
+    #[test]
+    fn old_databases_gain_title_columns_and_titles_persist_across_reopen() {
+        let path = std::env::temp_dir().join(format!("wot-store-migrate-{}.db", TurnId::new().0));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                     id TEXT PRIMARY KEY, bot TEXT NOT NULL, status TEXT NOT NULL,
+                     created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+                     workspace TEXT, origin TEXT, kind TEXT
+                 );
+                 INSERT INTO sessions (id, bot, status, created_ms, updated_ms, kind)
+                     VALUES ('old', 'default', 'idle', 1, 2, 'chat');",
+            )
+            .unwrap();
+        }
+        let old = SessionId("old".into());
+        let chat;
+        {
+            let s = Store::open(&path).unwrap();
+            assert_eq!(s.list_sessions().unwrap()[0].id, old);
+            chat = s
+                .create_chat_session(&bot(), Path::new("/data/chats"))
+                .unwrap();
+            s.append(
+                &chat,
+                &SessionEvent::UserMessage {
+                    turn: TurnId::new(),
+                    text: "first message".into(),
+                    attachments: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+            assert!(s.begin_title_generation(&chat).unwrap());
+            assert!(s.finish_title_auto(&chat, "Stored title").unwrap());
+        }
+        {
+            let s = Store::open(&path).unwrap();
+            let got = s
+                .list_sessions()
+                .unwrap()
+                .into_iter()
+                .find(|x| x.id == chat)
+                .unwrap();
+            assert_eq!(got.title.as_deref(), Some("Stored title"));
+            assert_eq!(got.title_source.as_deref(), Some("auto"));
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

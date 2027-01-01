@@ -21,6 +21,7 @@ pub mod skills_review;
 pub mod state;
 pub mod store;
 pub mod stuck;
+pub mod title;
 pub mod tools;
 pub mod user_path;
 pub mod vault;

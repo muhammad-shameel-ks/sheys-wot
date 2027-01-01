@@ -179,6 +179,10 @@ def decide(body, messages):
             meta,
         )
 
+    # Automatic chat-title requests are independent of the scripted turn.
+    if "You write short, descriptive titles for chats" in system_text:
+        return ("title", "text", "E2E chat title", 0.0, meta)
+
     # --- sub-agent -----------------------------------------------------
     if "# You are a sub-agent" in system_text:
         if not tool_results:
