@@ -7,7 +7,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::{ChatRequest, LlmError, LlmEvent, TokenUsage, sse::SseParser};
+use super::{ChatRequest, LlmError, LlmEvent, TokenUsage, chat_completions, sse::SseParser};
 
 pub const OPENCODE_GO_CHAT_URL: &str =
     "https://opencode.ai/inference/go/openai/v1/chat/completions";
@@ -46,77 +46,46 @@ impl OpenAiCompat {
         req: &ChatRequest,
         session_header: Option<&str>,
     ) -> Result<mpsc::Receiver<Result<LlmEvent, LlmError>>, LlmError> {
-        let mut body = json!({
-            "model": req.model,
-            "messages": req.messages,
-            "stream": true,
-            "stream_options": { "include_usage": true },
-        });
-        if !req.tools.is_empty() {
-            body["tools"] = Value::Array(req.tools.iter().map(|t| t.to_wire()).collect());
+        // A struct, not `json!`: the messages serialize straight from their shared base64
+        // instead of being copied into a `Value` first (a 20 MB video is ~27 MB of base64).
+        #[derive(serde::Serialize)]
+        struct Body<'a> {
+            model: &'a str,
+            messages: chat_completions::Messages<'a>,
+            stream: bool,
+            stream_options: Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tools: Option<Vec<Value>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            max_tokens: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            temperature: Option<f32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reasoning_effort: Option<&'static str>,
         }
-        if let Some(n) = req.max_tokens {
-            body["max_tokens"] = n.into();
-        }
-        if let Some(t) = req.temperature {
-            body["temperature"] = t.into();
-        }
-        if let Some(e) = req.reasoning_effort {
-            body["reasoning_effort"] = e.as_str().into();
-        }
+        let body = Body {
+            model: &req.model,
+            messages: chat_completions::Messages {
+                messages: &req.messages,
+                style: chat_completions::Style::for_model(&req.model),
+            },
+            stream: true,
+            stream_options: json!({ "include_usage": true }),
+            tools: (!req.tools.is_empty()).then(|| req.tools.iter().map(|t| t.to_wire()).collect()),
+            max_tokens: req.max_tokens,
+            temperature: req.temperature,
+            reasoning_effort: req.reasoning_effort.map(|e| e.as_str()),
+        };
 
-        let mut rb = self
-            .http
-            .post(&self.chat_url)
-            .header(AUTHORIZATION, format!("Bearer {}", self.api_key))
-            .header(CONTENT_TYPE, "application/json")
-            .header(USER_AGENT, UA)
-            .json(&body);
-        if let Some(id) = session_header {
-            rb = rb.header("x-opencode-session", id);
-        }
-
-        let resp = rb.send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let mut text = resp.text().await.unwrap_or_default();
-            text.truncate(2000);
-            return Err(LlmError::Status {
-                status: status.as_u16(),
-                body: text,
-            });
-        }
-
-        let (tx, rx) = mpsc::channel(64);
-        tokio::spawn(async move {
-            let mut parser = SseParser::default();
-            let mut bytes = resp.bytes_stream();
-            while let Some(chunk) = bytes.next().await {
-                let chunk = match chunk {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = tx.send(Err(e.into())).await;
-                        return;
-                    }
-                };
-                for data in parser.push(&chunk) {
-                    match parse_chunk(&data) {
-                        Ok(events) => {
-                            for ev in events {
-                                if tx.send(Ok(ev)).await.is_err() {
-                                    return; // receiver dropped: caller cancelled
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Err(e)).await;
-                            return;
-                        }
-                    }
-                }
-            }
-        });
-        Ok(rx)
+        let resp = post_json(
+            &self.http,
+            &self.chat_url,
+            &self.api_key,
+            session_header,
+            &body,
+        )
+        .await?;
+        Ok(pump_sse(resp, parse_chunk, || None))
     }
 }
 
@@ -128,6 +97,90 @@ impl LlmBackend for OpenAiCompat {
     ) -> BoxFuture<'a, Result<LlmStream, LlmError>> {
         Box::pin(OpenAiCompat::stream(self, req, session_id))
     }
+}
+
+/// POST `body` as JSON with the bearer key, the UA and (when given) `x-opencode-session`. A
+/// non-2xx reply becomes [`LlmError::Status`] with the start of its body. Shared by the
+/// chat-completions and Responses clients.
+pub(super) async fn post_json(
+    http: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    session_header: Option<&str>,
+    body: &impl serde::Serialize,
+) -> Result<reqwest::Response, LlmError> {
+    let mut rb = http
+        .post(url)
+        .header(AUTHORIZATION, format!("Bearer {api_key}"))
+        .header(CONTENT_TYPE, "application/json")
+        .header(USER_AGENT, UA)
+        .json(body);
+    if let Some(id) = session_header {
+        rb = rb.header("x-opencode-session", id);
+    }
+    let resp = rb.send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let mut text = resp.text().await.unwrap_or_default();
+        text.truncate(2000);
+        return Err(LlmError::Status {
+            status: status.as_u16(),
+            body: text,
+        });
+    }
+    Ok(resp)
+}
+
+/// Read an SSE response on a task, feeding each `data:` payload to `parse`. The receiver ends
+/// when the body does; a parse or transport failure is sent as `Err` and stops the stream.
+/// `at_end` runs once when the body ends cleanly: `Some(err)` reports a truncated stream.
+pub(super) fn pump_sse(
+    resp: reqwest::Response,
+    mut parse: impl FnMut(&str) -> Result<Vec<LlmEvent>, LlmError> + Send + 'static,
+    at_end: impl FnOnce() -> Option<LlmError> + Send + 'static,
+) -> mpsc::Receiver<Result<LlmEvent, LlmError>> {
+    let (tx, rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        let mut parser = SseParser::default();
+        let mut bytes = resp.bytes_stream();
+        loop {
+            // Also wake when the caller drops the receiver: an idle stream must not hold the
+            // connection open until the provider's next chunk.
+            let chunk = tokio::select! {
+                _ = tx.closed() => return,
+                c = bytes.next() => match c {
+                    Some(c) => c,
+                    None => break,
+                },
+            };
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(Err(e.into())).await;
+                    return;
+                }
+            };
+            for data in parser.push(&chunk) {
+                match parse(&data) {
+                    Ok(events) => {
+                        for ev in events {
+                            if tx.send(Ok(ev)).await.is_err() {
+                                return; // receiver dropped: caller cancelled
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(e) = at_end() {
+            let _ = tx.send(Err(e)).await;
+        }
+    });
+    rx
 }
 
 /// Parse one SSE `data:` payload into zero or more events.

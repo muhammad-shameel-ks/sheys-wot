@@ -150,6 +150,7 @@ async fn a_phone_pairs_chats_and_comes_back_without_a_code() {
             text: "ping".into(),
             idempotency_key: "k".into(),
             options: TurnOptions::default(),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -343,6 +344,61 @@ async fn phones_cannot_touch_secrets_servers_pairing_or_wipe() {
 }
 
 #[tokio::test]
+async fn phones_cannot_name_local_paths_but_can_still_chat() {
+    let mut env = start().await;
+    let (.., mut phone) = env.paired().await;
+    let with_file = |text: &str| Op::StartChat {
+        bot: None,
+        text: text.into(),
+        idempotency_key: TurnId::new().0,
+        options: TurnOptions::default(),
+        attachments: vec![AttachmentInput {
+            path: "/etc/hosts".into(),
+        }],
+    };
+    let reply = phone.request(with_file("look")).await.unwrap();
+    assert!(
+        matches!(
+            &reply,
+            ServerMessage::Error {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    let send = Op::SendMessage {
+        session: SessionId("s".into()),
+        text: "x".into(),
+        idempotency_key: "k".into(),
+        options: TurnOptions::default(),
+        attachments: vec![AttachmentInput {
+            path: "/etc/hosts".into(),
+        }],
+    };
+    let reply = phone.request(send).await.unwrap();
+    assert!(
+        matches!(
+            &reply,
+            ServerMessage::Error {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    let mut plain = with_file("hi");
+    if let Op::StartChat { attachments, .. } = &mut plain {
+        attachments.clear();
+    }
+    let reply = phone.request(plain).await.unwrap();
+    assert!(
+        matches!(reply, ServerMessage::SessionCreated { .. }),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
 async fn revoking_or_turning_it_off_disconnects_at_once() {
     let mut env = start().await;
     let (url, link, me, mut phone) = env.paired().await;
@@ -420,6 +476,7 @@ async fn chat(env: &mut Env, bot: Option<BotId>) -> SessionId {
         text: "connect my phone".into(),
         idempotency_key: TurnId::new().0,
         options: TurnOptions::default(),
+        attachments: Vec::new(),
     };
     match env.local.request(start).await.unwrap() {
         ServerMessage::SessionCreated { session, .. } => session,

@@ -106,6 +106,10 @@ impl ClaudeCodeBackend {
 }
 
 impl LlmBackend for ClaudeCodeBackend {
+    fn media_support(&self) -> super::media::MediaSupport {
+        super::media::MediaSupport::ImagesOnly
+    }
+
     fn stream<'a>(
         &'a self,
         req: &'a ChatRequest,
@@ -494,10 +498,17 @@ pub(crate) fn build_frames(messages: &[ChatMessage]) -> Result<(String, Vec<Valu
             "user" => {
                 let mut blocks = Vec::new();
                 text_blocks_append(message.content.as_deref(), &mut blocks);
-                for image in message.images.iter() {
+                // Anthropic image blocks take PNG, JPEG, GIF and WebP; anything else reaches the
+                // model by path (the prompt note says so).
+                for image in message.media.iter().filter(|m| {
+                    matches!(
+                        m.mime.as_str(),
+                        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                    )
+                }) {
                     blocks.push(json!({
                         "type": "image",
-                        "source": {"type": "base64", "media_type": "image/png", "data": image},
+                        "source": {"type": "base64", "media_type": image.mime, "data": image.data.as_str()},
                     }));
                 }
                 add_user(blocks, &mut frames);

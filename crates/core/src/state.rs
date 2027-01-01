@@ -137,9 +137,14 @@ pub fn fold_numbered_timed<'a>(
                     spend.input_tokens,
                 ));
             }
-            SessionEvent::MessageQueued { id, text } => snap.queue.push(QueuedMessage {
+            SessionEvent::MessageQueued {
+                id,
+                text,
+                attachments,
+            } => snap.queue.push(QueuedMessage {
                 id: id.clone(),
                 text: text.clone(),
+                attachments: attachments.clone(),
             }),
             SessionEvent::MessageDequeued { id, .. } => snap.queue.retain(|q| &q.id != id),
             SessionEvent::Rewound { to_seq } => {
@@ -154,7 +159,11 @@ pub fn fold_numbered_timed<'a>(
     let mut completed_turns: HashSet<TurnId> = HashSet::new();
     for (_, ts_ms, ev) in active {
         match ev {
-            SessionEvent::UserMessage { turn, text } => {
+            SessionEvent::UserMessage {
+                turn,
+                text,
+                attachments,
+            } => {
                 // A finished list has served its purpose once the user moves on; an automatic
                 // delivery is not the user. Clients mirror this rule.
                 if !is_delivery(text) && snap.todos.iter().all(|t| t.status == TodoStatus::Done) {
@@ -166,6 +175,7 @@ pub fn fold_numbered_timed<'a>(
                     text: text.clone(),
                     ts_ms,
                     reactions: Vec::new(),
+                    attachments: attachments.clone(),
                 });
             }
             SessionEvent::TodosUpdated { todos } => snap.todos = todos.clone(),
@@ -197,6 +207,7 @@ pub fn fold_numbered_timed<'a>(
                         text: text.clone(),
                         ts_ms,
                         reactions: Vec::new(),
+                        attachments: Vec::new(),
                     }),
                 }
             }
@@ -231,6 +242,7 @@ pub fn fold_numbered_timed<'a>(
                 text: crate::history::steer_text(from_bot, text),
                 ts_ms,
                 reactions: Vec::new(),
+                attachments: Vec::new(),
             }),
             SessionEvent::SecretRequested { request } => snap.pending_secrets.push(request.clone()),
             SessionEvent::SecretResolved { id, .. } => snap.pending_secrets.retain(|r| &r.id != id),
@@ -326,6 +338,17 @@ pub fn fold_numbered_timed<'a>(
                     u.compaction_last_after = Some(*tokens_after);
                 }
             }
+            SessionEvent::MediaDropped {
+                model,
+                kinds,
+                reason,
+                ..
+            } => snap.notices.push(Notice {
+                at_message: snap.messages.len() as u32,
+                kind: "media_dropped".into(),
+                title: format!("Left out {} for {model}", kinds.join(", ")),
+                detail: reason.clone(),
+            }),
             SessionEvent::SkillLearned {
                 name,
                 kind,
@@ -394,6 +417,7 @@ mod tests {
         let ev = |text: &str| SessionEvent::UserMessage {
             turn: t.clone(),
             text: text.into(),
+            attachments: Vec::new(),
         };
         let plain = vec![(1, ev("a")), (2, ev("b"))];
         match active_view(&plain) {
@@ -431,6 +455,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: turn.clone(),
                 text: "hi".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::AssistantTextDelta {
                 turn: turn.clone(),
@@ -499,6 +524,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t1.clone(),
                 text: "one".into(),
+                attachments: Vec::new(),
             },
             started(&t1, "bash"),
             started(&t1, "skill"),
@@ -523,6 +549,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t2.clone(),
                 text: "two".into(),
+                attachments: Vec::new(),
             },
             usage(&t2, 40, 10),
             usage(&t2, 60, 5),
@@ -582,6 +609,7 @@ mod tests {
                 SessionEvent::UserMessage {
                     turn: t.clone(),
                     text: "hi".into(),
+                    attachments: Vec::new(),
                 },
             ),
             (2, compacted(1000, 250)),  // saves 750
@@ -619,6 +647,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t.clone(),
                 text: "hi".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::MessageReacted {
                 turn: t.clone(),
@@ -652,6 +681,7 @@ mod tests {
                 SessionEvent::UserMessage {
                     turn: t1.clone(),
                     text: "first".into(),
+                    attachments: Vec::new(),
                 },
             ),
             (
@@ -667,6 +697,7 @@ mod tests {
                 SessionEvent::UserMessage {
                     turn: t2.clone(),
                     text: "wrong".into(),
+                    attachments: Vec::new(),
                 },
             ),
             (
@@ -695,6 +726,7 @@ mod tests {
                 SessionEvent::UserMessage {
                     turn: t3.clone(),
                     text: "right".into(),
+                    attachments: Vec::new(),
                 },
             ),
             (
@@ -725,6 +757,7 @@ mod tests {
                 SessionEvent::UserMessage {
                     turn: t.clone(),
                     text: "hi".into(),
+                    attachments: Vec::new(),
                 },
             ),
             (
@@ -766,6 +799,7 @@ mod tests {
                 SessionEvent::UserMessage {
                     turn: t2.clone(),
                     text: "hi".into(),
+                    attachments: Vec::new(),
                 },
             ),
             (

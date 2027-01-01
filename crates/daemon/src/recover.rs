@@ -77,6 +77,7 @@ mod tests {
             &SessionEvent::UserMessage {
                 turn: turn.clone(),
                 text: "x".into(),
+                attachments: Vec::new(),
             },
             None,
         )

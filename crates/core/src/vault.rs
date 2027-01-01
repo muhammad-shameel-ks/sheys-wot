@@ -149,6 +149,11 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 impl Vault {
+    /// The vault directory (what attachments may never be copied from).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn open(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),

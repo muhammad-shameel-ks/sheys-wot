@@ -5312,6 +5312,20 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             });
             changed = true;
         }
+        "media_dropped" => {
+            // Same wording as the daemon's snapshot notice, so a late joiner reads the same line.
+            let kinds: Vec<&str> = get(ev, "kinds")
+                .as_array()
+                .map(|a| a.iter().filter_map(|k| k.as_str()).collect())
+                .unwrap_or_default();
+            ses.items.push(Item::Notice {
+                key: format!("notice/media-{seq}"),
+                kind: "media_dropped".into(),
+                title: format!("Left out {} for {}", kinds.join(", "), get_str(ev, "model")),
+                detail: get_str(ev, "reason"),
+            });
+            changed = true;
+        }
         "compacted" => {
             let before = get(ev, "tokens_before").as_u64().unwrap_or(0);
             let after = get(ev, "tokens_after").as_u64().unwrap_or(0);
@@ -17863,6 +17877,33 @@ mod tests {
         assert!(has_key(&r, "reaction/msg/t9/0"), "👍 badge from snapshot");
         assert!(has_key(&r, "reaction/msg/t9/1"), "❤️ badge from snapshot");
         assert!(!has_key(&r, "reaction/msg/t9/2"), "snapshot dupe deduped");
+    }
+
+    #[test]
+    fn media_dropped_shows_a_notice() {
+        let mut s = demo_state();
+        s.sessions.clear();
+        s.sessions.push(Session {
+            id: "s1".into(),
+            bot: "default".into(),
+            ..Session::default()
+        });
+        apply_delta(
+            &mut s,
+            &serde_json::json!({ "type": "delta", "seq": 1, "session": "s1", "event": {
+                "type": "media_dropped", "turn": "t1", "model": "muse-ember-1.1",
+                "kinds": ["video", "pdf"], "reason": "not portable" } }),
+        );
+        let items = &s.session("s1").expect("session").items;
+        assert!(
+            items
+                .iter()
+                .any(|it| matches!(it, Item::Notice { kind, title, detail, .. }
+                if kind == "media_dropped"
+                    && title == "Left out video, pdf for muse-ember-1.1"
+                    && detail == "not portable")),
+            "{items:?}"
+        );
     }
 
     #[test]

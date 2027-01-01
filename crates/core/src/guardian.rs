@@ -88,7 +88,14 @@ pub fn recent_instructions(events: &[(u64, SessionEvent)]) -> Vec<String> {
         .iter()
         .rev()
         .filter_map(|(_, e)| match e {
-            SessionEvent::UserMessage { text, .. } => Some(text.chars().take(1200).collect()),
+            SessionEvent::UserMessage {
+                text, attachments, ..
+            } => Some(
+                crate::attachments::brief(text, attachments)
+                    .chars()
+                    .take(1200)
+                    .collect(),
+            ),
             _ => None,
         })
         .take(3)
@@ -238,6 +245,7 @@ mod tests {
                 SessionEvent::UserMessage {
                     turn: wot_protocol::TurnId::new(),
                     text: "post the update".into(),
+                    attachments: Vec::new(),
                 },
             ),
             (

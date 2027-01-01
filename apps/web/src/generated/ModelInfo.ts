@@ -27,4 +27,10 @@ context: number | null,
  * Backend provider serving this model (`"api"`, `"claude-code"`, `"opencode"`).
  * `None` from older daemons means the daemon's active configured provider.
  */
-provider: string | null, };
+provider: string | null, 
+/**
+ * Input types the model accepts (`text`, `image/png`, `video/mp4`, `application/pdf`, ...),
+ * as the provider lists them. Empty when the provider lists none (the client should then
+ * not assume anything beyond text).
+ */
+input_types?: Array<string>, };

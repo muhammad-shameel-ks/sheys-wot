@@ -352,8 +352,11 @@ impl<'a> Pieces<'a> {
         self.idx += 1;
         let seq = *seq;
         match ev {
-            SessionEvent::UserMessage { text, .. } => {
+            SessionEvent::UserMessage {
+                text, attachments, ..
+            } => {
                 self.flush_assistant();
+                let text = crate::attachments::brief(text, attachments);
                 self.ready.push_back(Piece {
                     seq,
                     text: format!("[seq {seq}] [User]: {text}"),
@@ -745,6 +748,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t1.clone(),
                 text: "plan the sqlite migration\nsecond line".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::AssistantTextDelta {
                 turn: t1.clone(),
@@ -805,6 +809,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t2.clone(),
                 text: "follow up question".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::AssistantTextDelta {
                 turn: t2.clone(),
@@ -820,6 +825,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: TurnId::new(),
                 text: "bob secret banana topic".into(),
+                attachments: Vec::new(),
             },
         );
         let mut f = f;
@@ -1004,6 +1010,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t1.clone(),
                 text: "keep this".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::AssistantTextDelta {
                 turn: t1.clone(),
@@ -1013,6 +1020,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t2.clone(),
                 text: "wrong turn text".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::AssistantTextDelta {
                 turn: t2.clone(),
@@ -1023,6 +1031,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t3.clone(),
                 text: "right turn".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::AssistantTextDelta {
                 turn: t3,
@@ -1062,6 +1071,7 @@ mod tests {
                 SessionEvent::UserMessage {
                     turn: t.clone(),
                     text: format!("block{i:02} {}", "x".repeat(400)),
+                    attachments: Vec::new(),
                 },
             );
             append(
@@ -1182,6 +1192,7 @@ mod tests {
                 SessionEvent::UserMessage {
                     turn: t.clone(),
                     text: format!("entry{i:02} {}", "u".repeat(120)),
+                    attachments: Vec::new(),
                 },
             );
             append(
@@ -1252,6 +1263,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t,
                 text: format!("{} über-needle {}", "é".repeat(200), "z".repeat(200)),
+                attachments: Vec::new(),
             },
         );
         let c = ctx(&f, "ada");

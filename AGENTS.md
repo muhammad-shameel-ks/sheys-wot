@@ -171,6 +171,29 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   `reset`): own face always, any wot's for the default wot (re-checked in the daemon). The default wot always
   wears a crown (client-drawn, not stored). Desktop editor: `face_editor::open(st, wot)` (Settings > Wots page header,
   chat overflow "Face"); snap scenes `face-editor`, `face-gallery`.
+- **Attachments** (`core/src/attachments.rs`, `core/src/llm/{media,chat_completions}.rs`, `daemon.rs::send_with_attachments`):
+  `Op::StartChat`/`SendMessage` carry `attachments: [{path}]` (absolute local paths; max 10, 100 MB each, regular files,
+  never from the vault dir). The daemon copies them into `<session workspace>/attachments/` (sanitized, suffixed
+  on collision, refuses an `attachments` symlink) **before** logging, off the executor; refusals are op errors with no
+  partial copies or empty chat. Events/snapshots/queue carry `Attachment{name,mime,size,path}`, never bytes. Phones
+  (`Access::Phone`) may not attach (`allowed_remotely`); socket/web clients may. Queued messages keep them (removal
+  deletes the copies). The prompt gets a deterministic note (name, type, size, path) on the user message; model-native
+  media goes as parts when the model's `modalities.input` (from the model list, `llm/opencode.rs`) accepts the type and
+  it is under the per-kind inline cap (`MediaPolicy`, greedy oldest-first, so later messages never change earlier
+  decisions); else the note says why it was not shown. Bytes are read once into a bounded memo
+  (`load_media`), so rebuilds stay byte-identical even if the wot edits/deletes its copy. Non-image media is sent only
+  over APIs that carry it (`attachments::api_carries`); CLI backends get images only. A provider media refusal retries once
+  without non-image media and logs `MediaDropped` (kept for later prompts of that model). `ModelInfo.input_types`
+  reports what is really sent. Vision off (`settings.compaction.vision`) drops images only.
+- **Two wire APIs for OpenCode Go** (`core/src/llm/{go,openai,responses}.rs`): `GoBackend` speaks each model in its native
+  API, chosen per model (never per message) from the model list's `api` map (`attachments::api_for`): `responses` only when
+  listed without `chat-completions` (muse-ember), else chat-completions (also for models with no metadata, custom
+  endpoints and `messages`/`generate-content`-native ones, which get images inline and video/audio/PDF by path).
+  The Responses client is stateless (`store:false`, full history, frozen system prompt as `instructions`), maps
+  text/reasoning/parallel tool calls/usage (cached tokens)/effort onto the same `LlmEvent`s, maps rate-limit,
+  context-too-long and overload errors onto `LlmError::Status`, and reports a stream that ends before
+  `response.completed` as an error. Every request carries `x-opencode-session` (OpenCode Go refuses it otherwise).
+  Media: `input_image`, `input_video`, `input_file` (audio is not sent over Responses).
 - **Quick chats** (`sessions.kind = "chat"`): app opens a draft chat with the *default wot*
   (`Settings.default_bot`, else built-in `default`; `BotInfo.is_default`; `Op::SetDefaultBot`,
   `wot default-bot`). Nothing exists until the first message: `Op::StartChat{bot?, text,
@@ -203,6 +226,8 @@ Durable events (arrive as `SessionEvent`s, and as `SessionSnapshot.notices` for 
   `focus`): clear "context compacted" marker with expandable summary and token drop; never
   render `frames` (large base64 PNGs) as chat content; `/compact [focus]` sends `Op::Compact`.
   `shaken`: quiet "freed context" note.
+- `media_dropped` (`model`, `kinds`, `reason`): the model refused inline video/audio/PDF and the step was retried without
+  it; quiet notice.
 - `skill_learned` (`change_id` revertible): show in chat, link to diff/revert.
 - `message_queued` / `message_dequeued` (`sent`): waiting messages with "send now" and remove;
   `queue` in snapshot for late joiners.

@@ -14,6 +14,9 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 - Desktop: attach files to a message with the new + button, by dropping them on the chat or by pasting, in a roomier
   two-row message box.
+- Wots receive attached files (`attachments` on `start_chat`/`send_message`): the daemon keeps a copy in the workspace,
+  and models that accept images, video, audio or PDFs get them directly. Not available from paired phones.
+- Models whose only native API is Responses (such as Muse Ember) are now used through it, so they can watch video.
 - Remote access for phones through your own tunnel (`wot remote on wss://wot.example.com`), end-to-end encrypted so
   the tunnel provider cannot read it. `wot pair` shows a one-time QR code; `wot devices list|revoke` manages paired
   phones. Off by default. The mobile app itself does not exist yet.

@@ -193,8 +193,9 @@ fn fingerprint(command: &str, req: &ChatRequest, count: usize) -> u64 {
             add(&c.function.arguments);
         }
         add(m.tool_call_id.as_deref().unwrap_or(""));
-        for image in m.images.iter() {
-            add(image);
+        for media in m.media.iter() {
+            add(&media.mime);
+            add(&media.data);
         }
     }
     h.digest()

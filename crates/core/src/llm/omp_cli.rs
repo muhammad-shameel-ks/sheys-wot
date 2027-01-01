@@ -81,10 +81,12 @@ impl OmpBackend {
             cmd.arg("--thinking").arg(thinking_flag(effort));
         }
         for (i, image) in images.iter().enumerate() {
-            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(image) else {
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(image.data.as_str())
+            else {
                 continue;
             };
-            let path = temp.path().join(format!("image-{i}.png"));
+            let ext = super::prompt_protocol::image_extension(&image.mime);
+            let path = temp.path().join(format!("image-{i}.{ext}"));
             if std::fs::write(&path, bytes).is_ok() {
                 cmd.arg(format!("@{}", path.display()));
             }
@@ -125,6 +127,10 @@ impl OmpBackend {
 }
 
 impl LlmBackend for OmpBackend {
+    fn media_support(&self) -> super::media::MediaSupport {
+        super::media::MediaSupport::ImagesOnly
+    }
+
     fn stream<'a>(
         &'a self,
         req: &'a ChatRequest,

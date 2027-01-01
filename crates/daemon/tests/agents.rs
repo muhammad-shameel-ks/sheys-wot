@@ -442,6 +442,7 @@ async fn send(
             text: text.into(),
             idempotency_key: TurnId::new().0,
             options,
+            attachments: Vec::new(),
         })
         .await;
     if let Err(e) = sent {
@@ -590,6 +591,7 @@ async fn stopping_a_turn_ends_the_cli() {
         text: "never answer".into(),
         idempotency_key: TurnId::new().0,
         options: on("claude-code", Some("sonnet"), None),
+        attachments: Vec::new(),
     })
     .await
     .unwrap();
