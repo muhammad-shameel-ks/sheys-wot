@@ -756,6 +756,7 @@ pub(crate) fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize) 
                 .size(12.0, 12.0)
                 .shrink()
                 .center()
+                .help("Failed")
                 .a11y_hidden()
                 .child(icons::icon(
                     &format!("tool-fail-icon/{call}"),

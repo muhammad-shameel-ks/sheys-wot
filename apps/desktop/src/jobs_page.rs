@@ -1123,6 +1123,7 @@ fn rail_close_btn(key: &str) -> El {
     el().key(key.to_string())
         .role("button")
         .label("Close routines".to_string())
+        .help("Close routines")
         .size(32.0, 32.0)
         .center()
         .radius(16.0)
@@ -1144,6 +1145,7 @@ fn rail_gear_btn(key: &str) -> El {
     el().key(key.to_string())
         .role("button")
         .label("Open Jobs in Settings".to_string())
+        .help("Open Jobs in Settings")
         .size(32.0, 32.0)
         .center()
         .radius(16.0)
@@ -1510,11 +1512,15 @@ fn rail_l1(s: &State) -> El {
                 .size(8.0, 8.0)
                 .shrink();
             if running_job {
-                leading = status_dot("running");
+                leading = leading.child(status_dot("running")).help("Running");
             } else if job.last_status.as_deref() == Some("failed") {
-                leading = dot_for_status("failed");
+                leading = leading
+                    .child(dot_for_status("failed"))
+                    .help("Last run failed");
             } else if job.last_status.as_deref() == Some("blocked") {
-                leading = dot_for_status("blocked");
+                leading = leading
+                    .child(dot_for_status("blocked"))
+                    .help("Last run blocked");
             }
             panel_col = panel_col.child(
                 row()
@@ -2699,7 +2705,8 @@ pub fn modal_view(s: &State) -> El {
                 .child(
                     el().key("job-create-close")
                         .role("button")
-                        .label("Close".to_string())
+                        .label("Close job form".to_string())
+                        .help("Close job form")
                         .size(30.0, 30.0)
                         .center()
                         .radius(15.0)

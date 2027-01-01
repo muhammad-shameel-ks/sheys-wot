@@ -547,6 +547,7 @@ fn step_button(
     let mut btn = el()
         .key(key.to_string())
         .label(label.to_string())
+        .help(label.to_string())
         .size(32.0, 32.0)
         .center()
         .shrink()
@@ -623,6 +624,23 @@ fn stepper(
     on_up: impl Fn(&mut State, &mut Tx) + 'static,
     on_reset: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
+    let cap = |s: &str| {
+        let mut chars = s.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        }
+    };
+    let down_label = if can_down {
+        format!("Decrease {what}")
+    } else {
+        format!("{} is already at its minimum", cap(what))
+    };
+    let up_label = if can_up {
+        format!("Increase {what}")
+    } else {
+        format!("{} is already at its maximum", cap(what))
+    };
     row()
         .key(format!("{key}-stepper"))
         .gap(6.0)
@@ -630,7 +648,7 @@ fn stepper(
         .shrink()
         .child(step_button(
             &format!("{key}-minus"),
-            &format!("Decrease {what}"),
+            &down_label,
             minus_glyph(c(if can_down { TEXT } else { TEXT3 })),
             can_down,
             on_down,
@@ -645,7 +663,7 @@ fn stepper(
         )
         .child(step_button(
             &format!("{key}-plus"),
-            &format!("Increase {what}"),
+            &up_label,
             plus_glyph(c(if can_up { TEXT } else { TEXT3 })),
             can_up,
             on_up,

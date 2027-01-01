@@ -413,7 +413,8 @@ pub fn modal_view(s: &State) -> El {
                 .child(
                     el().key("secrets-form-close")
                         .role("button")
-                        .label("Close".to_string())
+                        .label("Close secret form".to_string())
+                        .help("Close secret form")
                         .size(30.0, 30.0)
                         .center()
                         .radius(15.0)

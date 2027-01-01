@@ -725,6 +725,11 @@ pub(crate) fn panel(s: &State, win_h: f32) -> Option<El> {
     let accent = session_accent_color(s, ses);
     let key = collapse_key(&ses.id);
     let collapsed = s.expanded.contains(&key);
+    let header_label = if collapsed {
+        "Show activity"
+    } else {
+        "Hide activity"
+    };
     let mut card = attached_card(col())
         .key("activity-panel")
         .motion(motion::REFLOW)
@@ -732,11 +737,9 @@ pub(crate) fn panel(s: &State, win_h: f32) -> Option<El> {
             row()
                 .key("activity-header")
                 .role("button")
-                .label(if collapsed {
-                    "Show activity"
-                } else {
-                    "Hide activity"
-                })
+                .label(header_label.to_string())
+                .help(header_label)
+                .help_above()
                 .w_full()
                 .h(36.0)
                 .pl(14.0)
@@ -901,6 +904,7 @@ fn window_button(key: &str, label: &str, icon: El, on_press: impl Fn(&mut State)
         .role("button")
         .label(label.to_string())
         .help(label.to_string())
+        .help_above()
         .size(28.0, 28.0)
         .center()
         .radius(14.0)

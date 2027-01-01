@@ -12,6 +12,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Added
 
+- Desktop: tooltips on icon-only buttons and unlabelled status dots (short, theme-aware and following text size), such as new chat, filters, send, stop, close and run status.
 - Quick chats get short, meaningful automatic titles in the background (cheap model, one retry, cleaned in code),
   shown live in the sidebar and kept across restarts; a failed or secret-looking chat keeps its first-line title.
 - Desktop: attach files to a message with the new + button, by dropping them on the chat or by pasting, in a roomier

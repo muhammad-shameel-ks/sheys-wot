@@ -737,7 +737,7 @@ fn preview(s: &State, a: &Attachment, key: &str, side: f32, radius: f32) -> El {
 fn chip(s: &State, a: &Attachment, key: &str, tools: Option<&str>) -> El {
     let path = a.path.clone();
     let mut label = format!("Open {}", a.name);
-    let mut help = a.name.clone();
+    let mut help = label.clone();
     let mut meta = meta_label(a);
     if let Some(wot) = tools {
         let why = format!(
@@ -794,10 +794,12 @@ fn chip(s: &State, a: &Attachment, key: &str, tools: Option<&str>) -> El {
 
 fn remove_button(a: &Attachment, key: &str) -> El {
     let path = a.path.clone();
+    let label = format!("Remove {}", a.name);
     el().key(format!("{key}/remove"))
         .role("button")
-        .label(format!("Remove {}", a.name))
-        .help("Remove")
+        .label(label.clone())
+        .help(label)
+        .help_above()
         .size(28.0, 28.0)
         .shrink_by(0.0)
         .mr(2.0)
@@ -857,6 +859,7 @@ pub(crate) fn strip(s: &State) -> Option<El> {
             let key = format!("attach/{}", a.path.display());
             chips = chips.child(
                 chip(s, a, &key, tools)
+                    .help_above()
                     .transition(enter_snap())
                     .enter_in_instant()
                     .child(remove_button(a, &key)),
@@ -932,7 +935,7 @@ pub(crate) fn above_bubble(
                 .key(id)
                 .role("button")
                 .label(format!("Open {}", a.name))
-                .help(a.name.clone())
+                .help(format!("Open {}", a.name))
                 .press_scale(0.97)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .on_press(move |st: &mut State, tx: &mut Tx| open(st, tx, &path))
@@ -960,7 +963,7 @@ pub(crate) fn queued(s: &State, q: &QueuedMsg) -> Option<El> {
         .flex_wrap()
         .gap(6.0);
     for (i, a) in q.attachments.iter().enumerate() {
-        chips = chips.child(chip(s, a, &format!("queue-file/{}/{i}", q.id), None));
+        chips = chips.child(chip(s, a, &format!("queue-file/{}/{i}", q.id), None).help_above());
     }
     Some(
         row()

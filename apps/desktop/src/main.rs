@@ -7553,6 +7553,7 @@ fn action_button(
     el().key(key)
         .role("button")
         .label(label.to_string())
+        .help(label)
         .size(28.0, 28.0)
         .center()
         .radius(8.0)
@@ -7607,7 +7608,7 @@ fn message_actions_view(s: &State, ses: &Session) -> Option<El> {
     let lk = last_key.clone();
     let like_btn = action_button(
         format!("act-like/{last_key}"),
-        "Like",
+        if liked { "Remove like" } else { "Like" },
         thumb_icon(
             "act-like-icon",
             if liked { TEXT } else { TEXT3 },
@@ -7619,7 +7620,11 @@ fn message_actions_view(s: &State, ses: &Session) -> Option<El> {
     let dk = last_key.clone();
     let dislike_btn = action_button(
         format!("act-dislike/{last_key}"),
-        "Dislike",
+        if disliked {
+            "Remove dislike"
+        } else {
+            "Dislike"
+        },
         thumb_icon(
             "act-dislike-icon",
             if disliked { TEXT } else { TEXT3 },
@@ -8518,6 +8523,7 @@ fn queue_icon_button(
         .role("button")
         .label(label.to_string())
         .help(label)
+        .help_above()
         .size(28.0, 28.0)
         .center()
         .radius(14.0)
@@ -12407,10 +12413,11 @@ fn composer_popup(s: &State) -> Option<El> {
 
 /// Panel close button (drawn × in a 28px hit slot): closes both composer
 /// panels and hands typing back to the composer, like the Esc path.
-fn panel_close_btn(key: &str, icon_key: &str) -> El {
+fn panel_close_btn(key: &str, icon_key: &str, label: &str) -> El {
     el().key(key.to_string())
         .role("button")
-        .label("Close".to_string())
+        .label(label.to_string())
+        .help(label)
         .size(28.0, 28.0)
         .center()
         .radius(14.0)
@@ -12640,10 +12647,12 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
                 active,
             ),
         };
+        let tab_label = tab.label();
         let mut btn = el()
             .key(tab.rail_key().to_string())
             .role("button")
-            .label(tab.label().to_string())
+            .label(tab_label.to_string())
+            .help(tab_label)
             .w(48.0)
             .h(36.0)
             .center()
@@ -12674,6 +12683,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
             el().key("model-rail/add-provider")
                 .role("button")
                 .label("Configure providers".to_string())
+                .help("Configure providers")
                 .w(48.0)
                 .h(34.0)
                 .center()
@@ -12849,14 +12859,16 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
         }
         let star_prov = choice.provider.clone();
         let star_id = choice.id.clone();
+        let star_label = if fav {
+            format!("Unstar {}", choice.id)
+        } else {
+            format!("Star {}", choice.id)
+        };
         let star_btn = el()
             .key(star_key.clone())
             .role("button")
-            .label(if fav {
-                format!("Unstar {}", choice.id)
-            } else {
-                format!("Star {}", choice.id)
-            })
+            .label(star_label.clone())
+            .help(star_label)
             .size(24.0, 24.0)
             .center()
             .radius(6.0)
@@ -13057,10 +13069,11 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
                         .align(Align::End)
                         .truncate(),
                 )
-                .child(
-                    panel_close_btn("models-close", "models-close-icon")
-                        .label("Close models".to_string()),
-                ),
+                .child(panel_close_btn(
+                    "models-close",
+                    "models-close-icon",
+                    "Close models",
+                )),
         )
         .child(
             col()
@@ -13518,7 +13531,11 @@ fn usage_panel(s: &State, win_h: f32) -> Option<El> {
                         .color(c(TEXT))
                         .grow(1.0),
                 )
-                .child(panel_close_btn("usage-close", "usage-close-icon")),
+                .child(panel_close_btn(
+                    "usage-close",
+                    "usage-close-icon",
+                    "Close usage",
+                )),
         );
     // Scrolling body under the pinned header: the card is capped at
     // `panel_max_h`, so at short windows the Weekly/Monthly Go rows stay
@@ -13916,14 +13933,16 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
     // edge), so opening never shifts it.
     {
         let rail_open = s.jobs.rail_open;
+        let rail_label = if rail_open {
+            "Hide routines"
+        } else {
+            "Show routines"
+        };
         right_head = right_head.child(
             el().key("jobs-rail-toggle")
                 .role("button")
-                .label(if rail_open {
-                    "Close routines".to_string()
-                } else {
-                    "Routines".to_string()
-                })
+                .label(rail_label.to_string())
+                .help(rail_label)
                 .size(32.0, 32.0)
                 .center()
                 .radius(16.0)
@@ -13973,10 +13992,16 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
             .map(|x| x.bot.clone())
             .unwrap_or_else(|| s.display_bot());
         let menu_toggle = HEADER_MENU_KEY.to_string();
+        let (overflow_label, overflow_help) = if menu_open {
+            ("Close menu", "")
+        } else {
+            ("More actions for this wot", "More actions for this wot")
+        };
         right_head = right_head.child(
             el().key("overflow-btn")
                 .role("button")
-                .label("More actions for this wot".to_string())
+                .label(overflow_label.to_string())
+                .help(overflow_help)
                 .size(32.0, 32.0)
                 .center()
                 .radius(16.0)
@@ -14327,6 +14352,8 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
             .key("jump-latest-btn")
             .role("button")
             .label("Jump to latest")
+            .help("Jump to latest")
+            .help_above()
             .size(36.0, 36.0)
             .center()
             .radius(18.0)
@@ -14498,11 +14525,30 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
     main
 }
 
+/// Rune's built-in `.help` tooltip look: theme roles so it reads in every palette, `body()` so it
+/// follows the text-size setting, and a short hover delay. Placement flips at window edges and
+/// Rune hides it on press or while a popup covers its control.
+fn tooltip_look() -> rune::HelpLook {
+    let dark = theme::THEMES[theme::active_theme()].dark;
+    rune::HelpLook::system(dark)
+        .fill(c(SURFACE2))
+        .ink(c(TEXT))
+        .ring(1.0, c(BORDER3))
+        .radius(8.0)
+        .padding(8.0, 5.0)
+        .font(body(13.0, 400.0))
+        .gap(6.0)
+        .margin(8.0)
+        .delay(0.35)
+        .skip_delay(0.25)
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Appearance first: every c()/body() call in the tree reads the active palette and text scale,
     // and Rune's zoom lays out in view points (window / scale) from the very first frame.
     theme::activate(&s.appearance);
     cx.zoom(s.appearance.scale);
+    cx.help_look(tooltip_look());
     // Pause decorative loops while unfocused so Rune can enter its idle rest.
     // Headless runs (--snap/--script) and tests stay animated.
     set_ambient_animation(cfg!(test) || rune::is_headless() || cx.window_focused());
@@ -29346,5 +29392,201 @@ mod tests {
             "no sweep loop after the run finished"
         );
         let _ = ones;
+    }
+
+    fn help_of(r: &Runtime<State>, key: &str) -> Option<String> {
+        r.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("element {key} present"))
+            .help
+    }
+
+    fn label_of(r: &Runtime<State>, key: &str) -> Option<String> {
+        r.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("element {key} present"))
+            .label
+    }
+
+    /// Icon-only controls carry a tooltip matching their accessible label; a
+    /// disabled Send says why it is disabled.
+    #[test]
+    fn icon_only_controls_have_help_text() {
+        let mut r = rt();
+        r.frame(0.0);
+        settle_frames(&mut r, 10);
+        for key in [
+            "panel-toggle",
+            "rail/chats",
+            "rail/wots",
+            "settings-btn",
+            "filter-btn",
+            "search-btn",
+            "panel-add-btn",
+            "overflow-btn",
+            "jobs-rail-toggle",
+            "composer-attach",
+            "composer-slot-stop",
+        ] {
+            let help = help_of(&r, key).unwrap_or_else(|| panic!("{key} has help text"));
+            assert!(!help.is_empty(), "{key}: help text is non-empty");
+            assert_eq!(
+                Some(help),
+                label_of(&r, key),
+                "{key}: tooltip matches its accessible label"
+            );
+        }
+        // Idle with a draft shows the Send arrow; empty starts disabled.
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.status = "idle".into();
+                ses.approvals.clear();
+            }
+            s.sel = Sel::Session("demo-chat-1".into());
+            s.selected_bot = "launch-bot".into();
+            s.draft = TextEdit::new("hello");
+        });
+        settle_frames(&mut r, 10);
+        // Message actions (copy, like, dislike) are icon-only.
+        for prefix in ["act-copy/", "act-like/", "act-dislike/"] {
+            let e = r
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with(prefix)))
+                .unwrap_or_else(|| panic!("{prefix} control present"));
+            assert!(e.help.is_some(), "{prefix} has help text");
+            assert_eq!(e.help, e.label, "{prefix}: tooltip matches its label");
+        }
+        assert_eq!(
+            help_of(&r, "composer-slot-send").as_deref(),
+            Some("Send message")
+        );
+        assert_eq!(
+            label_of(&r, "composer-slot-send").as_deref(),
+            Some("Send message")
+        );
+        r.update(|s, _| s.draft = TextEdit::new(""));
+        settle_frames(&mut r, 10);
+        assert_eq!(
+            help_of(&r, "composer-slot-send").as_deref(),
+            Some("Type a message or attach a file"),
+            "disabled Send explains why"
+        );
+        // Docked routines rail icon buttons and the settings close X.
+        jobs_click(&mut r, "jobs-rail-toggle");
+        for key in ["jobs-rail-close", "jobs-rail-gear"] {
+            let help = help_of(&r, key).unwrap_or_else(|| panic!("{key} has help text"));
+            assert_eq!(
+                Some(help),
+                label_of(&r, key),
+                "{key}: tooltip matches its label"
+            );
+        }
+        jobs_click(&mut r, "jobs-rail-toggle");
+        r.update(|s, _| settings_page::open_at(s, settings_page::RailDest::Basics));
+        settle_frames(&mut r, 10);
+        assert_eq!(
+            help_of(&r, "settings-close").as_deref(),
+            Some("Close settings")
+        );
+    }
+
+    /// Toggle buttons name the action they will take now; a menu button has
+    /// no tooltip while the menu it opened is open.
+    #[test]
+    fn toggle_tooltips_say_the_current_action() {
+        let mut r = rt();
+        r.frame(0.0);
+        settle_frames(&mut r, 10);
+        assert_eq!(help_of(&r, "panel-toggle").as_deref(), Some("Hide sidebar"));
+        assert_eq!(
+            label_of(&r, "panel-toggle").as_deref(),
+            Some("Hide sidebar")
+        );
+        jobs_click(&mut r, "panel-toggle");
+        assert_eq!(help_of(&r, "panel-toggle").as_deref(), Some("Show sidebar"));
+        assert_eq!(
+            label_of(&r, "panel-toggle").as_deref(),
+            Some("Show sidebar")
+        );
+        jobs_click(&mut r, "panel-toggle");
+        assert_eq!(help_of(&r, "panel-toggle").as_deref(), Some("Hide sidebar"));
+
+        // Filter button: the open menu suppresses its tooltip; closing restores it.
+        assert_eq!(help_of(&r, "filter-btn").as_deref(), Some("Filter chats"));
+        jobs_click(&mut r, "filter-btn");
+        assert_eq!(
+            label_of(&r, "filter-btn").as_deref(),
+            Some("Close filter menu")
+        );
+        assert_eq!(
+            help_of(&r, "filter-btn"),
+            None,
+            "no tooltip while its menu is open"
+        );
+        jobs_click(&mut r, "filter-btn");
+        assert_eq!(help_of(&r, "filter-btn").as_deref(), Some("Filter chats"));
+
+        // Search button toggles open/closed too.
+        assert_eq!(help_of(&r, "search-btn").as_deref(), Some("Search chats"));
+        jobs_click(&mut r, "search-btn");
+        assert_eq!(help_of(&r, "search-btn").as_deref(), Some("Close search"));
+        assert_eq!(label_of(&r, "search-btn").as_deref(), Some("Close search"));
+        jobs_click(&mut r, "search-btn");
+        assert_eq!(help_of(&r, "search-btn").as_deref(), Some("Search chats"));
+
+        // Routines header toggle.
+        assert_eq!(
+            help_of(&r, "jobs-rail-toggle").as_deref(),
+            Some("Show routines")
+        );
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert_eq!(
+            help_of(&r, "jobs-rail-toggle").as_deref(),
+            Some("Hide routines")
+        );
+        assert_eq!(
+            label_of(&r, "jobs-rail-toggle").as_deref(),
+            Some("Hide routines")
+        );
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert_eq!(
+            help_of(&r, "jobs-rail-toggle").as_deref(),
+            Some("Show routines")
+        );
+
+        // Overflow menu toggle: label says close while open, no tooltip then.
+        assert_eq!(
+            help_of(&r, "overflow-btn").as_deref(),
+            Some("More actions for this wot")
+        );
+        jobs_click(&mut r, "overflow-btn");
+        assert_eq!(label_of(&r, "overflow-btn").as_deref(), Some("Close menu"));
+        assert_eq!(help_of(&r, "overflow-btn"), None);
+        jobs_click(&mut r, "overflow-btn");
+        assert_eq!(
+            help_of(&r, "overflow-btn").as_deref(),
+            Some("More actions for this wot")
+        );
+    }
+
+    /// Controls with a visible text label get no tooltip.
+    #[test]
+    fn labelled_buttons_have_no_help_tooltip() {
+        let mut r = rt();
+        r.frame(0.0);
+        settle_frames(&mut r, 10);
+        // The model picker shows its current value (and chevron) in words.
+        assert!(label_of(&r, "composer-model-label").is_some());
+        assert_eq!(help_of(&r, "composer-model-label"), None);
+        // "New routine" is a labelled pill in the routines rail footer.
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert_eq!(
+            label_of(&r, "jobs-rail-new").as_deref(),
+            Some("New routine")
+        );
+        assert_eq!(help_of(&r, "jobs-rail-new"), None);
     }
 }

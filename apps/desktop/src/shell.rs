@@ -600,7 +600,9 @@ fn panel(s: &State) -> El {
         );
     if let Some(f) = &p.filter {
         let on = (f.active)(s);
-        let label = if on {
+        let label = if s.shell.filter_open {
+            "Close filter menu".to_string()
+        } else if on {
             format!("Filter {} (on)", def.label.to_lowercase())
         } else {
             format!("Filter {}", def.label.to_lowercase())
@@ -612,6 +614,10 @@ fn panel(s: &State) -> El {
             s.shell.filter_open || on,
             |st, _| st.shell.filter_open = !st.shell.filter_open,
         );
+        if s.shell.filter_open {
+            // No tooltip while the menu this button opened is showing.
+            btn = btn.help("");
+        }
         if on {
             btn = btn.child(
                 el().key("filter-on")
@@ -624,10 +630,15 @@ fn panel(s: &State) -> El {
         }
         head = head.child(btn);
     }
+    let search_label = if s.search_open {
+        "Close search"
+    } else {
+        p.search_hint
+    };
     head = head
         .child(head_button(
             "search-btn",
-            p.search_hint,
+            search_label,
             icons::Icon::Search,
             s.search_open,
             |st, tx| {
@@ -1582,8 +1593,22 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
         Some((kind, _)) => activity_dot_fill(kind, accent_hex),
         None => dot_fill,
     };
+    let dot_help = match &activity {
+        Some((BotActivity::NeedsApproval, _)) => "Needs approval",
+        Some((BotActivity::Error, _)) => "Paused",
+        Some(_) => "Working",
+        None => match bot.status.as_str() {
+            "awaiting_approval" => "Needs approval",
+            "paused" => "Paused",
+            "running" => "Working",
+            _ => "Idle",
+        },
+    };
     let trailing = el()
         .key("botrow-dot")
+        .label(dot_help.to_string())
+        .help(dot_help)
+        .help_side(rune::Side::Right)
         .size(8.0, 8.0)
         .radius(4.0)
         .fill(dot_fill)

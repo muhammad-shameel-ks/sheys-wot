@@ -50,16 +50,23 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
     let slot_kind = slot_state(has_text, running_now);
     let slot_armed = running_now || has_text;
     let (slot_key, slot_label, slot_glyph_kind) = match slot_kind {
-        SlotKind::Send => ("composer-slot-send", "Send", "send"),
-        SlotKind::Stop => ("composer-slot-stop", "Stop", "stop"),
+        SlotKind::Send => ("composer-slot-send", "Send message", "send"),
+        SlotKind::Stop => ("composer-slot-stop", "Stop this reply", "stop"),
     };
     let slot_glyph_color = match slot_kind {
         SlotKind::Send if has_text => tc(Role::OnAccent),
         SlotKind::Stop => c(TEXT),
         SlotKind::Send => c(TEXT3), // dimmed arrow on the disabled Send
     };
+    let slot_help = if slot_armed {
+        slot_label
+    } else {
+        "Type a message or attach a file"
+    };
     let mut slot = el()
         .key(slot_key.to_string())
+        .help(slot_help)
+        .help_above()
         .size(CONTROL, CONTROL)
         .center()
         .radius(CONTROL / 2.0)
@@ -311,6 +318,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         .role("button")
         .label("Attach files")
         .help("Attach files")
+        .help_above()
         .size(CONTROL, CONTROL)
         .shrink_by(0.0)
         .center()
