@@ -206,7 +206,7 @@ pub(crate) fn live_status<'a>(s: &'a State, b: &'a Bot) -> &'a str {
 fn sessions_of(s: &State, id: &str) -> usize {
     s.sessions
         .iter()
-        .filter(|x| x.bot == id && !matches!(x.kind.as_deref(), Some("sub" | "job")))
+        .filter(|x| x.bot == id && !matches!(x.kind.as_deref(), Some("sub" | "job" | "work")))
         .count()
 }
 

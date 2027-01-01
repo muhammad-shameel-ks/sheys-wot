@@ -14,6 +14,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 - Work: wots can start, follow and stop coding agents in your projects (new `work` tool), and coding agents can start
   other agents (`wot` MCP tools). Starting one follows the chat's approval mode.
+- Desktop: Work section for coding agents — projects and workspaces in the panel (search, filter, row menus, archive warnings), a New workspace flow on the normal composer with project/worktree/base pickers, agent transcripts with approval cards, queue, steer, todos and question cards, and a lineage view of agents started by chats or other agents (breadcrumb, sibling steps, child strip, family tree, shortcuts, waiting marks on ancestors).
 - Desktop: clicking a picture opens it inside the app, fitted to the window, with arrow keys through a message's pictures
   and "Open in system viewer" for the usual one. Other files open as before.
 - Desktop: tooltips on icon-only buttons and unlabelled status dots (short, theme-aware and following text size), such as new chat, filters, send, stop and run status.

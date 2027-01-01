@@ -48,6 +48,7 @@ mod ipc;
 mod jobs_page;
 mod library;
 mod lightbox;
+mod lineage;
 mod links;
 mod live_md;
 mod markdown;
@@ -63,6 +64,8 @@ mod tool_detail;
 mod tool_group;
 mod updates;
 mod updates_page;
+mod work;
+mod work_page;
 mod wot_admin;
 mod wots_page;
 
@@ -638,6 +641,8 @@ struct Session {
     secrets: Vec<SecretReq>,
     /// A phone pairing the wot started: its id and when it expires (epoch ms).
     pairing: Option<(String, i64)>,
+    /// What a coding agent waits for the user to answer.
+    questions: Vec<work::Question>,
     queue: Vec<QueuedMsg>,
     /// The wot's todo list, shown in the activity panel.
     todos: Vec<activity::Todo>,
@@ -1201,6 +1206,7 @@ struct State {
     /// a change in any of these (plus the 2s cadence while a matching
     /// run shows as running) is the only thing that re-lists runs.
     sub_strip_fetch_session: Option<String>,
+    work: work::WorkState,
     sub_strip_last_fetch_t: f64,
     sub_strip_seen_session: Option<String>,
     sub_strip_delegate_call: Option<String>,
@@ -2673,7 +2679,7 @@ fn bot_activity_fingerprint(s: &State) -> u64 {
 /// expression). Quick chats animate only on their own Chats row, so the
 /// Wots section ignores them (running, approval and error alike).
 fn feeds_wot_row(ses: &Session) -> bool {
-    ses.kind.as_deref() != Some("chat")
+    !matches!(ses.kind.as_deref(), Some("chat" | "work"))
 }
 
 fn ensure_bot_activity(s: &mut State) {
@@ -4090,6 +4096,7 @@ fn demo_state() -> State {
         search: TextEdit::new(""),
         suppress_edit: None,
         sub_strip_fetch_session: None,
+        work: work::WorkState::default(),
         sub_strip_last_fetch_t: -100.0,
         sub_strip_seen_session: None,
         sub_strip_delegate_call: None,
@@ -4404,7 +4411,7 @@ fn io_loop_at(
         {
             let hello = serde_json::json!({
                 "req_id": "hello",
-                "op": { "type": "hello", "client": "desktop", "protocol_version": 1, "token": token, "capabilities": ["session_title", "chat_meta"] }
+                "op": { "type": "hello", "client": "desktop", "protocol_version": 1, "token": token, "capabilities": ["session_title", "chat_meta", "work"] }
             })
             .to_string();
             let mut ok = false;
@@ -4504,6 +4511,7 @@ fn setup(s: &mut State, waker: Waker) {
         return;
     }
     s.shell.collapsed = shell::load_collapsed_at(&desktop_config_path());
+    work::load_at(s, &desktop_config_path());
     load_model_favorites(s);
     s.session_models = load_session_models_at(&desktop_config_path());
     s.activity_closed = activity::Closed::load_at(&desktop_config_path());
@@ -4651,7 +4659,8 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
     let mut changed = false;
     let keep_ids: HashSet<String> = arr.iter().map(|x| get_str(x, "id")).collect();
     let before_len = s.sessions.len();
-    s.sessions.retain(|x| keep_ids.contains(&x.id));
+    s.sessions
+        .retain(|x| keep_ids.contains(&x.id) || work::is_work(x));
     if s.sessions.len() != before_len {
         changed = true;
     }
@@ -4681,8 +4690,8 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
     for sum in arr {
         let id = get_str(sum, "id");
         let kind = get(sum, "kind").as_str().map(|x| x.to_string());
-        if matches!(kind.as_deref(), Some("sub") | Some("job")) {
-            continue; // runs are not chats
+        if matches!(kind.as_deref(), Some("sub" | "job" | "work")) {
+            continue; // runs are not chats, and Work lists its own
         }
         let bot = get_str(sum, "bot");
         let peer = get(sum, "peer").as_str().map(|x| x.to_string());
@@ -4982,6 +4991,12 @@ fn apply_snapshot_inner(
         })
         .unwrap_or_default();
     ses.pairing = phones_page::request_of(get(snap, "pending_pairing"));
+    let asked = get(snap, "pending_questions").as_array();
+    ses.questions = asked
+        .into_iter()
+        .flatten()
+        .map(work::parse_question)
+        .collect();
     for sec in &ses.secrets {
         if !s.secret_drafts.iter().any(|(k, _)| k == &sec.id) {
             s.secret_drafts.push((sec.id.clone(), TextEdit::new("")));
@@ -5076,9 +5091,9 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
     if seq > 0 && seq <= ses.seq {
         return false; // dedupe replayed deltas
     }
-    // The agent window replays a run from its first event; a live delta left
+    // The agent window and Work replay from the first event; a live delta left
     // over from an earlier subscription would make the replay look seen.
-    if ses.seq == 0 && seq > 1 && ses.kind.as_deref() == Some("sub") {
+    if ses.seq == 0 && seq > 1 && matches!(ses.kind.as_deref(), Some("sub" | "work")) {
         return false;
     }
     ses.seq = seq.max(ses.seq);
@@ -5332,6 +5347,9 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                 ses.status = "running".into();
                 changed = true;
             }
+        }
+        "question_requested" | "question_resolved" => {
+            changed = work::fold_question(ses, &etype, ev);
         }
         "secret_requested" => {
             let r = get(ev, "request");
@@ -5720,6 +5738,7 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.sessions_reply_seen = false;
     s.pending.clear();
     s.pending_persistent_send = None;
+    s.work = work::WorkState::default();
     attachments::reset(s);
     s.draft_persistent = false;
     s.pending_delete_chats.clear();
@@ -5800,6 +5819,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     // An answer owed by the previous connection never comes.
                     s.providers_loading = false;
                     request_providers(s);
+                    work::on_connected(s);
                     s.last_list_t = 0.0;
                 }
                 "connecting" => {
@@ -5819,6 +5839,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     s.daemon_version.clear();
                     s.subscribed.clear();
                     attachments::restore_all(s);
+                    work::on_disconnected(s);
                     s.pending_persistent_send = None;
                     if s.demo {
                         s.conn_label = "Demo · wotd not reachable yet".into();
@@ -6063,6 +6084,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             }
             changed
         }
+        "error" if work::too_old(s, &get_str(msg, "message")) => true,
         "error" => {
             set_error_note(s, get_str(msg, "message"));
             // A failed wipe must unbusy the danger zone and say so where
@@ -6093,6 +6115,9 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     let why = s.error_note.clone();
                     let code = get_str(msg, "code");
                     chat_meta_failed(s, &req, &kind, &arg, &code, &why);
+                } else if kind.starts_with("work_") {
+                    let why = s.error_note.clone();
+                    work::failed(s, &kind, &arg, &why);
                 } else if kind.starts_with("phones_") {
                     let why = std::mem::take(&mut s.error_note);
                     phones_page::failed(s, &kind, why);
@@ -6131,6 +6156,9 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
         "runs" => jobs_page::handle_runs(s, msg),
         "secrets" => secrets_page::handle_secrets(s, msg),
         "remote" | "remote_check" | "pairing" => phones_page::handle(s, msg),
+        "work" | "work_changed" | "branches" | "work_started" | "work_archive" => {
+            work::handle(s, msg)
+        }
         "global_prompt" => {
             let a = wot_admin::handle_global(s, msg);
             let b = onboarding::handle_global(s, msg);
@@ -6158,6 +6186,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     s.chat_meta_rollback.remove(&req);
                     false
                 }
+                Some((kind, arg)) => work::acked(s, &kind, &arg),
                 _ => false,
             }
         }
@@ -6342,6 +6371,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if lightbox::tick(s) {
         changed = true;
     }
+    changed |= work::tick(s);
     // Jump-to-latest button press (set by `on_press`, consumed on the
     // first poll after it): glide to the bottom. Landing at the max
     // re-attaches stick-bottom follow.
@@ -6367,6 +6397,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                 && x.approvals.is_empty()
                 && x.secrets.is_empty()
                 && x.pairing.is_none()
+                && x.questions.is_empty()
                 && x.status != "running"
                 && x.status != "paused")
         });
@@ -6432,6 +6463,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     let scroll_moved = s.chat_scroll_moved.swap(false, Ordering::Relaxed);
     if scroll_moved && s.chat_menu.is_some() {
         close_chat_menu(s);
+        changed = true;
+    }
+    if scroll_moved && s.work.menu.take().is_some() {
         changed = true;
     }
     // Stamp run starts on the running transition (M-B3): whatever fold
@@ -6546,6 +6580,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
 /// `bot_activity`'s needs-approval cases).
 fn session_needs_approval(ses: &Session) -> bool {
     !ses.approvals.is_empty()
+        || !ses.questions.is_empty()
         || ses.status == "awaiting_approval"
         || (ses.status == "paused"
             && ses
@@ -6595,7 +6630,7 @@ fn open_bot(s: &mut State, bot_id: &str) {
             .filter(|x| {
                 x.bot == bot_id
                     && x.peer.is_none()
-                    && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job"))
+                    && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job" | "work"))
                     && !x.id.starts_with("demo-chat")
             })
             .max_by(|a, b| {
@@ -6660,6 +6695,7 @@ fn open_session_by_id(s: &mut State, id: &str) {
     s.error_note.clear();
     close_chat_menu(s);
     let was_selected = matches!(&s.sel, Sel::Session(cur) if cur == id);
+    work::prepare_open(s, id);
     if s.session(id).is_none() {
         let mut ses = Session::default();
         ses.id = id.to_string();
@@ -6764,14 +6800,20 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
     let text = serialize_draft_pills(&s.draft.text, &pills)
         .trim()
         .to_string();
+    if work::composing(s) {
+        return work::start(s, text);
+    }
     if text.is_empty() && s.attach.files.is_empty() {
         return;
     }
+    // A coding agent has slash commands of its own.
+    let to_agent = work::current(s).is_some();
     // Exact-text panel/recall commands, never chat messages: opening
     // a panel clears the command text (a closed panel leaves an
     // empty composer); /undo recall replaces it with the recalled
     // text (or errors honestly and keeps it).
     match text.as_str() {
+        _ if to_agent => {}
         "/models" | "/model" => {
             s.draft.clear();
             open_panel(s, MODELS_PANEL_KEY);
@@ -6791,7 +6833,7 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
     // Slash command, not a chat message (web contract): /compact acts
     // on the current session; with no session yet it errors honestly
     // and keeps the draft (nothing to compact).
-    if let Some(focus) = parse_compact_command(&text) {
+    if let Some(focus) = parse_compact_command(&text).filter(|_| !to_agent) {
         match s.sel.clone() {
             Sel::Session(sid) => {
                 if !s.demo {
@@ -7296,8 +7338,9 @@ fn edit_first(s: &mut State, approval: &Approval) {
 
 fn begin_edit(s: &mut State, item_key: &str) {
     let cur = match s.cur() {
-        Some(x) => x,
-        None => return,
+        // What a coding agent was told is told.
+        Some(x) if !work::is_work(x) => x,
+        _ => return,
     };
     for it in &cur.items {
         if it.key() == item_key {
@@ -11096,6 +11139,8 @@ fn save_session_model(s: &mut State, sid: &str) {
 fn restore_session_model(s: &mut State, sid: &str) {
     if let Some(st) = s.session_models.get(sid).cloned() {
         apply_session_model_state(s, &st);
+    } else if let Some(st) = work::model_state(s, sid) {
+        apply_session_model_state(s, &st);
     } else {
         clear_session_model_override(s);
     }
@@ -11294,6 +11339,9 @@ fn provider_tabs_for(s: &State) -> Vec<ModelRailTab> {
 /// default and the current pick always show, so the selector can never hide
 /// what a message will be sent to.
 pub(crate) fn provider_enabled(s: &State, id: &str) -> bool {
+    if let Some(agents) = work::providers(s) {
+        return agents.contains(&id);
+    }
     if id == effective_default_provider(s) || id == active_provider(s) {
         return true;
     }
@@ -11760,7 +11808,11 @@ fn select_draft_model_choice(s: &mut State, choice: ModelChoice) {
     };
     let eff_prov = effective_default_provider(s);
     let eff_model = effective_default_model(s);
-    if choice.provider == eff_prov && choice.id == eff_model {
+    if work::in_view(s) {
+        // The saved default is the wots'; an agent is told its model outright.
+        s.draft_provider = Some(choice.provider.clone());
+        s.draft_model = Some(choice.id.clone());
+    } else if choice.provider == eff_prov && choice.id == eff_model {
         s.draft_provider = None;
         s.draft_model = None;
     } else {
@@ -11814,6 +11866,9 @@ fn select_model_rail_tab(s: &mut State, tab: ModelRailTab) {
 /// model, and `effort` when explicitly set (or `"auto"` when explicitly
 /// overriding a non-Auto `settings.default_effort`).
 fn turn_options_json(s: &State) -> serde_json::Value {
+    if work::current(s).is_some() {
+        return work::turn_options(s);
+    }
     let mut obj = serde_json::Map::new();
     let eff_prov = effective_default_provider(s);
     if !draft_pick_dropped(s) {
@@ -12203,7 +12258,7 @@ fn maybe_refresh_subagent_strip(s: &mut State, t: f64) {
     if !s.connected || s.demo {
         return;
     }
-    let Some(cur) = s.cur() else {
+    let Some(cur) = s.cur().filter(|x| !work::is_work(x)) else {
         s.sub_strip_fetch_session = None;
         s.sub_strip_seen_session = None;
         s.sub_strip_delegate_call = None;
@@ -12346,7 +12401,8 @@ fn popup_open(s: &State) -> Option<PopupOpen> {
 }
 
 fn compute_popup_open(s: &State) -> Option<PopupOpen> {
-    if panel_is_open(s) {
+    // Wot mentions and commands mean nothing to a coding agent.
+    if panel_is_open(s) || work::in_view(s) {
         return None;
     }
     let (_at, query, kind) = composer_trigger(&s.draft.text)?;
@@ -12570,6 +12626,7 @@ fn modal_overlay_open(s: &State) -> bool {
         || s.wot_admin.open
         || any_form_modal_open(s)
         || s.onboarding.active
+        || s.work.archive.is_some()
 }
 
 /// The "Update available" popup is mounted only when no modal/onboarding
@@ -12621,6 +12678,9 @@ fn global_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// true = consumed.
 fn root_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if global_key(s, ev, tx) {
+        return true;
+    }
+    if !s.settings_open && work_page::on_key(s, ev, tx) {
         return true;
     }
     let modal_open = modal_overlay_open(s);
@@ -14363,6 +14423,9 @@ fn usage_go_unavailable_row(line: &str) -> El {
 /// The pill on the chat header's centreline, in new and started chats alike.
 /// Pinned out of flow from the stream wrap so it paints and hits above both.
 fn pill_overlay(s: &State) -> Option<El> {
+    if work::in_view(s) {
+        return None;
+    }
     Some(
         row()
             .key("centre-pill-overlay")
@@ -14580,7 +14643,8 @@ fn overlay(key: &'static str, card: El) -> El {
 fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
     // ---- main
     let bot_id = s.display_bot();
-    let bot = s.bot(&bot_id);
+    let in_work = work::in_view(s);
+    let bot = s.bot(&bot_id).filter(|_| !in_work);
     let accent_hex = bot
         .map(|b| b.look.light.as_str())
         // No bot in context: neutral themed muted, never the global teal ACCENTS[0].
@@ -14599,16 +14663,21 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .center_y();
+        .center_y()
+        .children(work::current(s).map(|a| lineage::header(s, a)));
 
-    let mut right_head = row().key("head-right").gap(8.0).center_y();
+    let mut right_head = row()
+        .key("head-right")
+        .gap(8.0)
+        .center_y()
+        .children(lineage::header_buttons(s));
     let menu_open = s.expanded.contains(HEADER_MENU_KEY);
     let mut menu_slot = el().key("header-menu-slot").w_full().h(0.0);
     // Docked routines rail toggle: the monitor icon at the chat header's
     // right (reference "{Bot}'s computer"). Same 32px slot/size in both
     // states, left of the overflow button (which stays pinned at the right
     // edge), so opening never shifts it.
-    {
+    if !in_work {
         let rail_open = s.jobs.rail_open;
         let rail_label = if rail_open {
             "Hide routines"
@@ -14666,6 +14735,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
         // Secrets, so it shows on the empty launch draft too (menu
         // targets the composer's wot there), not only once a session exists.
         let menu_bot = ses
+            .filter(|_| !in_work)
             .map(|x| x.bot.clone())
             .unwrap_or_else(|| s.display_bot());
         let menu_toggle = HEADER_MENU_KEY.to_string();
@@ -14674,7 +14744,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
         } else {
             ("More actions for this wot", "More actions for this wot")
         };
-        right_head = right_head.child(
+        let overflow = (!in_work).then(|| {
             el().key("overflow-btn")
                 .role("button")
                 .label(overflow_label.to_string())
@@ -14698,9 +14768,10 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
                     NavIcon::Overflow,
                     "overflow-icon",
                     if menu_open { TEXT } else { TEXT2 },
-                )),
-        );
-        if menu_open {
+                ))
+        });
+        right_head = right_head.children(overflow);
+        if menu_open && !in_work {
             // Out-of-flow overlay under the `…` button, not an in-flow
             // row: top 64 = 56 header + 8 gap, right 24 = the header's
             // right padding (the 220 px card's right edge aligns with
@@ -14794,14 +14865,14 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
             Some(c) => c.expr,
             None => session_expr(x),
         };
-        let chat_bot = s.bot(&x.bot);
+        let chat_bot = s.bot(&x.bot).filter(|_| !in_work);
         if vis > 0 {
             stream_inner = stream_inner.child(load_earlier_view(&x.id));
         }
         let mut rel = 0usize;
         while rel < window.len() {
             let idx = vis + rel;
-            if Some(rel) == run_start {
+            if Some(rel) == run_start && !in_work {
                 stream_inner = stream_inner.child(memo_latest_avatar(
                     s,
                     x,
@@ -14857,6 +14928,9 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
         if let Some((id, expires)) = &x.pairing {
             stream_inner = stream_inner.child(phones_page::pairing_card(s, id, *expires));
         }
+        for q in &x.questions {
+            stream_inner = stream_inner.child(work_page::question_card(x, q));
+        }
         if x.status == "running" {
             let running_tool = running_tool_label(x);
             let verb: String = if ses.map(|y| y.streaming_turn.is_some()).unwrap_or(false) {
@@ -14872,7 +14946,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
                 "Working".into()
             };
             let verb = thinking_label(&verb, x.run_started_t, s.clock_t);
-            if run_start.is_none() {
+            if run_start.is_none() && !in_work {
                 stream_inner = stream_inner.child(memo_latest_avatar(
                     s,
                     x,
@@ -14940,6 +15014,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
             && x.approvals.is_empty()
             && x.secrets.is_empty()
             && x.pairing.is_none()
+            && x.questions.is_empty()
             && x.status != "running"
             && x.status != "paused"
     });
@@ -15196,6 +15271,15 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
         );
     }
 
+    main = main.children(lineage::strip(s));
+    if let Some(line) = work_page::native_line(s) {
+        return main.child(line);
+    }
+    if !work_page::has_composer(s) {
+        return main;
+    }
+    main = main.children(work_page::above_composer(s));
+
     // ---- composer (composer.rs); files dropped anywhere on the chat attach to it
     main = main.child(composer::zone(s, win_h, cx.is_reduced_motion()));
     main = attachments::drop_target(s, main);
@@ -15247,6 +15331,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Sidebar chat-row menu: root-level anchored overlay, never clipped by the list or surface.
     if let Some(menu) = chat_menu_view(s) {
         root = root.child(menu);
+    }
+    if shell::page(s).is_none() {
+        root = root.children(work_page::overlay_view(s));
     }
     // "Update available" popup: pinned under the header at the right, above
     // the chat but below modal scrims. Hidden whenever Settings or any
@@ -15312,7 +15399,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if s.secrets_admin.show_form {
         Some(("modal-overlay", secrets_page::modal_view(s)))
     } else {
-        None
+        work_page::archive_modal(s).map(|card| ("modal-overlay", card))
     };
     if let Some((key, card)) = modal {
         root = root.child(overlay(key, card));
@@ -16255,6 +16342,12 @@ fn main() {
             ("attachments-sent", attachments::sent_scene),
             ("lightbox", |s: &mut State| lightbox::scene(s, false)),
             ("lightbox-small", |s: &mut State| lightbox::scene(s, true)),
+            ("work-empty", work_page::empty_scene),
+            ("work-new", work_page::new_scene),
+            ("work-agent", work_page::agent_scene),
+            ("work-question", work_page::question_scene),
+            ("work-lineage", work_page::lineage_scene),
+            ("work-archive-warning", work_page::archive_scene),
             ("activity", |s: &mut State| activity::scene(s, false, false)),
             ("activity-collapsed", |s: &mut State| {
                 activity::scene(s, true, false)

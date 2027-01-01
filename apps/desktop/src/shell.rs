@@ -20,7 +20,7 @@ pub(crate) const INSET: f32 = 8.0;
 /// `SURFACE_RADIUS - PANEL_PAD`.
 pub(crate) const SURFACE_RADIUS: f32 = 18.0;
 const PANEL_PAD: f32 = 8.0;
-const ROW_RADIUS: f32 = SURFACE_RADIUS - PANEL_PAD; // = R_CONTROL
+pub(crate) const ROW_RADIUS: f32 = SURFACE_RADIUS - PANEL_PAD; // = R_CONTROL
 /// Panel header height; equal to the chat header's, so both rows of controls share a centreline.
 pub(crate) const HEADER_H: f32 = 56.0;
 /// Below this width the chat column is unusable, so the panel makes room for it.
@@ -35,6 +35,7 @@ const CHAT_ROW_H: f32 = 34.0;
 pub(crate) enum Section {
     #[default]
     Chats,
+    Work,
     Wots,
     Jobs,
     Memory,
@@ -114,7 +115,7 @@ struct SectionDef {
     body: Body,
 }
 
-static SECTIONS: [SectionDef; 7] = [
+static SECTIONS: [SectionDef; 8] = [
     SectionDef {
         id: Section::Chats,
         slug: "chats",
@@ -137,6 +138,23 @@ static SECTIONS: [SectionDef; 7] = [
                     .filter(|x| x.kind.as_deref() == Some("chat") && session_needs_approval(x))
                     .count()
             },
+        }),
+    },
+    SectionDef {
+        id: Section::Work,
+        slug: "work",
+        label: "Work",
+        icon: icons::Icon::Code,
+        body: Body::Panel(Panel {
+            list: work_page::panel,
+            search_hint: "Search work",
+            add_label: "New workspace",
+            add: |s| work::open_new(s, None),
+            filter: Some(Filter {
+                menu: work_page::filter_menu,
+                active: |s| s.work.status != StatusFilter::All,
+            }),
+            waiting: work::waiting,
         }),
     },
     SectionDef {
@@ -286,6 +304,7 @@ pub(crate) fn follow_selection(s: &mut State) {
     match s.cur().map(|x| x.kind.as_deref()) {
         Some(None) => set_section(s, Section::Wots),
         Some(Some("chat")) => set_section(s, Section::Chats),
+        Some(Some("work")) => set_section(s, Section::Work),
         None if s.draft_persistent => set_section(s, Section::Wots),
         None => set_section(s, Section::Chats),
         // Run transcripts are in neither list.
@@ -300,6 +319,11 @@ fn press_section(s: &mut State, def: &'static SectionDef, win_w: f32) {
         Body::Panel(_) => {
             if s.shell.page {
                 settings_page::close(s);
+            }
+            if def.id == Section::Work {
+                work::enter(s);
+            } else {
+                work::leave(s);
             }
             set_section(s, def.id);
             show_panel(s, win_w);
@@ -463,7 +487,7 @@ fn rail(s: &State, win_w: f32) -> El {
             &format!("rail/{}", def.slug),
             &match waiting {
                 0 => def.label.to_string(),
-                n => format!("{} \u{b7} {n} waiting for approval", def.label),
+                n => format!("{} \u{b7} {n} waiting for you", def.label),
             },
             def.icon,
             active == Some(def.id),
@@ -800,7 +824,7 @@ fn head_button(
         ))
 }
 
-fn empty_line(key: &str, words: &str) -> El {
+pub(crate) fn empty_line(key: &str, words: &str) -> El {
     text(words.to_string())
         .key(key.to_string())
         .ml(10.0)
@@ -813,7 +837,7 @@ fn empty_line(key: &str, words: &str) -> El {
 
 const FILTER_MENU_W: f32 = 196.0;
 
-fn filter_menu() -> El {
+pub(crate) fn filter_menu() -> El {
     col()
         .key("filter-menu")
         .w(FILTER_MENU_W)
@@ -876,7 +900,11 @@ fn filter_row(
     r
 }
 
-fn status_rows(mut menu: El, now: StatusFilter, set: fn(&mut State, StatusFilter)) -> El {
+pub(crate) fn status_rows(
+    mut menu: El,
+    now: StatusFilter,
+    set: fn(&mut State, StatusFilter),
+) -> El {
     for (value, label) in StatusFilter::ALL {
         menu = menu.child(filter_row(
             format!("filter-status/{label}"),
@@ -1265,7 +1293,8 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
     let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
     // The default wot answers most chats: only another one is worth naming.
     let tag = (chat.bot != s.default_bot()).then(|| s.bot_tag(&chat.bot));
-    let waiting = session_needs_approval(chat);
+    // Or an agent it started, which is a click away in the strip.
+    let waiting = session_needs_approval(chat) || lineage::waiting_below(s, &chat.id);
     let selected = matches!(&s.sel, Sel::Session(id) if id == &chat.id);
     let menu_open = s.chat_menu.as_ref().is_some_and(|m| m.session == chat.id);
     let renaming = s.chat_rename.as_ref().is_some_and(|r| r.session == chat.id);
@@ -1568,7 +1597,7 @@ pub(crate) fn latest_line(ses: &Session) -> Option<String> {
 pub(crate) fn bot_row_selected(s: &State, bot_id: &str) -> bool {
     match &s.sel {
         Sel::Session(id) => s.session(id).is_some_and(|x| {
-            x.bot == bot_id && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job"))
+            x.bot == bot_id && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job" | "work"))
         }),
         // A wot without a conversation yet opens as a draft to it.
         Sel::Draft => s.draft_persistent && s.draft_bot == bot_id,
@@ -1732,6 +1761,9 @@ fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
 /// Centre of an empty transcript. A new chat greets like any assistant; the first message to
 /// a wot opened from Wots shows who it goes to.
 pub(crate) fn empty_chat(s: &State) -> El {
+    if work::composing(s) {
+        return work_page::hero(s);
+    }
     let hero = col().key("empty-centre").w_full().center().gap(8.0);
     let dm = s.draft_persistent || s.cur().is_some_and(|x| x.kind.as_deref() != Some("chat"));
     let bot_id = s.display_bot();
@@ -1859,7 +1891,13 @@ mod tests {
             match &def.body {
                 Body::Panel(_) => {
                     assert_eq!(text_of(&r, "panel-title").as_deref(), Some(def.label));
-                    assert!(has(&r, "composer"), "{}: chat beside the panel", def.slug);
+                    // Work without a project offers to add one instead.
+                    let beside = if def.id == Section::Work {
+                        "work-add-first"
+                    } else {
+                        "composer"
+                    };
+                    assert!(has(&r, beside), "{}: content beside the panel", def.slug);
                 }
                 Body::Page(_) => {
                     assert!(!has(&r, "sidebar"), "{}: page has no panel", def.slug);
