@@ -24,9 +24,7 @@ pub(crate) const ROW_RADIUS: f32 = SURFACE_RADIUS - PANEL_PAD; // = R_CONTROL
 /// Panel header height; equal to the chat header's, so both rows of controls share a centreline.
 pub(crate) const HEADER_H: f32 = 56.0;
 /// Below this width the chat column is unusable, so the panel makes room for it.
-const MIN_MAIN_W: f32 = 400.0;
-/// Width of the docked routines rail with its divider.
-const DOCKED_W: f32 = 301.0;
+pub(crate) const MIN_MAIN_W: f32 = 400.0;
 const CHAT_ROW_H: f32 = 34.0;
 
 // ---------------------------------------------------------------- state
@@ -239,10 +237,14 @@ pub(crate) fn active_section(s: &State) -> Option<Section> {
     (!s.settings_open).then_some(s.shell.section)
 }
 
-/// Whether a panel fits beside a usable chat column (and the docked routines rail).
+/// What the side panel takes from the surface, its gap included.
+fn side_width(s: &State, win_w: f32) -> f32 {
+    side_panel::width(s, win_w - RAIL_W - INSET).map_or(0.0, |w| w + INSET)
+}
+
+/// Whether a panel fits beside a usable chat column (and the side panel).
 fn panel_fits(s: &State, win_w: f32) -> bool {
-    let docked = if s.jobs.rail_open { DOCKED_W } else { 0.0 };
-    win_w - RAIL_W - INSET - PANEL_W - 1.0 - docked >= MIN_MAIN_W
+    win_w - RAIL_W - INSET - PANEL_W - 1.0 - side_width(s, win_w) >= MIN_MAIN_W
 }
 
 pub(crate) fn panel_shown(s: &State, win_w: f32) -> bool {
@@ -274,11 +276,11 @@ pub(crate) fn load_collapsed_at(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Bring the panel back. In a window too narrow for both, the routines rail gives way to it.
+/// Bring the panel back. In a window too narrow for both, the side panel gives way to it.
 fn show_panel(s: &mut State, win_w: f32) {
     set_collapsed(s, false);
     if !panel_fits(s, win_w) {
-        jobs_page::close_rail(s);
+        side_panel::close(s);
     }
 }
 
@@ -358,34 +360,32 @@ pub(crate) fn frame(s: &State, win_w: f32, content: El) -> El {
     } else {
         surface = surface.child(content);
     }
-    if s.jobs.rail_open {
-        surface = surface
-            .child(divider("jobs-rail-divider"))
-            .child(jobs_page::rail_panel(s));
+    let mut body = row()
+        .key("shell-body")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .pr(INSET)
+        .pb(INSET)
+        .child(rail(s, win_w))
+        .child(surface);
+    if let Some(w) = side_panel::width(s, win_w - RAIL_W - INSET) {
+        for part in side_panel::view(s, w) {
+            body = body.child(part);
+        }
     }
     col()
         .key("shell")
         .w_full()
         .h_full()
         .child(strip(s, win_w))
-        .child(
-            row()
-                .key("shell-body")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .pr(INSET)
-                .pb(INSET)
-                .child(rail(s, win_w))
-                .child(surface),
-        )
+        .child(body)
 }
 
 /// A page's share of the surface.
 pub(crate) fn page_width(s: &State, win_w: f32) -> f32 {
-    let docked = if s.jobs.rail_open { DOCKED_W } else { 0.0 };
-    win_w - RAIL_W - INSET - docked
+    win_w - RAIL_W - INSET - side_width(s, win_w)
 }
 
 /// Sidebar chat/group row height follows the text-size setting so text never clips.
@@ -1934,15 +1934,15 @@ mod tests {
     }
 
     #[test]
-    fn surface_is_inset_and_holds_panel_content_and_docked_rail() {
+    fn surface_is_inset_and_side_panel_is_its_own_rounded_surface() {
         let mut r = rt_at(1400.0, 800.0);
         r.update(|s, _| jobs_page::show_rail_scene(s, 1, None, None));
         settle(&mut r);
         let s = rect(&r, "surface");
+        let p = rect(&r, "side-panel");
         assert_eq!([s[0], s[1]], [RAIL_W, STRIP_H]);
-        assert!((s[0] + s[2] - (1400.0 - INSET)).abs() < 1.0, "{s:?}");
         assert!((s[1] + s[3] - (800.0 - INSET)).abs() < 1.0, "{s:?}");
-        for key in ["sidebar", "stream-wrap", "composer", "jobs-rail"] {
+        for key in ["sidebar", "stream-wrap", "composer"] {
             let b = rect(&r, key);
             assert!(
                 b[0] >= s[0] - 0.5
@@ -1952,6 +1952,18 @@ mod tests {
                 "{key} inside the surface: {b:?} {s:?}"
             );
         }
+        assert!(
+            (p[0] - (s[0] + s[2]) - INSET).abs() < 1.5,
+            "panel sits to the right of the chat with a gap: surface {s:?} panel {p:?}"
+        );
+        assert!(
+            (p[0] + p[2] - (1400.0 - INSET)).abs() < 1.0,
+            "panel right edge on the window inset: {p:?}"
+        );
+        assert!(
+            (p[1] - STRIP_H).abs() < 0.5 && (p[1] + p[3] - (800.0 - INSET)).abs() < 1.0,
+            "panel spans the surface's height: {p:?}"
+        );
     }
 
     #[test]
@@ -1989,18 +2001,26 @@ mod tests {
     }
 
     #[test]
-    fn narrow_window_trades_the_panel_for_the_docked_rail() {
+    fn narrow_window_trades_the_section_panel_for_the_side_panel_and_back() {
         let mut r = rt_at(900.0, 600.0);
         assert!(
             has(&r, "sidebar"),
             "the minimum window still fits the panel"
         );
-        r.update(|s, _| jobs_page::show_rail_scene(s, 1, None, None));
-        settle(&mut r);
-        assert!(!has(&r, "sidebar") && has(&r, "jobs-rail"));
+        tap(&mut r, "side-toggle");
+        assert!(
+            !has(&r, "sidebar") && has(&r, "side-panel"),
+            "the side panel takes the room from the section panel"
+        );
         assert!(!r.state.shell.collapsed, "the user's choice is untouched");
-        tap(&mut r, "panel-toggle");
-        assert!(has(&r, "sidebar") && !has(&r, "jobs-rail"));
+        // A section rail press gives the room back to the section panel, so the side panel gives
+        // way until it is opened again.
+        tap(&mut r, "rail/wots");
+        assert!(
+            has(&r, "sidebar") && !has(&r, "side-panel"),
+            "the side panel yields to the section panel"
+        );
+        assert!(!r.state.side.open, "and remembers that it yielded");
     }
 
     #[test]

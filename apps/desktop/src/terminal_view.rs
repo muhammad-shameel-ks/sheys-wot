@@ -145,16 +145,48 @@ pub(crate) fn handle(s: &mut State, msg: &serde_json::Value) -> bool {
     }
     set_info(s, info);
     let req = get_str(msg, "req_id");
-    if s.pending
-        .get(&req)
-        .is_some_and(|(kind, _)| kind == "term_open")
+    let asked = s.pending.get(&req).map(|(kind, _)| kind.clone());
+    if matches!(asked.as_deref(), Some("term_open" | "term_new"))
         && let Some((_, old)) = s.pending.remove(&req)
     {
         let id = get_str(info, "id");
         s.terminals.focus_next = Some(id.clone());
-        s.terminals.replaced.insert(old, id);
+        if !old.is_empty() {
+            s.terminals.replaced.insert(old, id);
+        }
     }
     true
+}
+
+#[cfg(test)]
+/// Put a terminal of `target` into the state, as a `Terminal` reply would.
+pub(crate) fn set_info_for_test(s: &mut State, id: &str, target: serde_json::Value) {
+    let mut info = json!({"id": id, "target": target, "title": "shell", "cols": 80, "rows": 24});
+    if let Some(obj) = info.as_object_mut() {
+        obj.insert("exit_code".into(), serde_json::Value::Null);
+    }
+    set_info(s, &info);
+}
+
+/// A terminal opened in `target` (its wire `WorkTarget` JSON), if there is one.
+pub(crate) fn for_target(s: &State, target: &serde_json::Value) -> Option<String> {
+    let same = |t: &&Term| t.target == *target;
+    s.terminals
+        .terms
+        .iter()
+        .filter(|(_, t)| t.target == *target && !t.ended)
+        .chain(s.terminals.terms.iter().filter(|(_, t)| same(t)))
+        .map(|(id, _)| id.clone())
+        .next()
+}
+
+/// Start a new shell in `target`; the daemon's `Terminal` reply adds it.
+pub(crate) fn open_target(s: &mut State, target: serde_json::Value) {
+    let req = s.next_req();
+    let op = json!({"type": "open_terminal", "target": target, "cols": 80, "rows": 24});
+    if send_op_with_id(s, req.clone(), op) {
+        s.pending.insert(req, ("term_new".into(), String::new()));
+    }
 }
 
 /// A request of this module failed.

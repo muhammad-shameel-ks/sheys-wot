@@ -32,10 +32,10 @@ pub(crate) const PANEL_MAX_LINES: usize = 30;
 const CHUNK: usize = 64;
 /// Panel / diff palette (GitHub-dark-like tints on the near-black panel).
 const PANEL_BG: &str = "#101010";
-const ADD_BG: &str = "#0f2418";
-const ADD_FG: &str = "#8ee6a9";
-const DEL_BG: &str = "#2b1416";
-const DEL_FG: &str = "#ff9b95";
+pub(crate) const ADD_BG: &str = "#0f2418";
+pub(crate) const ADD_FG: &str = "#8ee6a9";
+pub(crate) const DEL_BG: &str = "#2b1416";
+pub(crate) const DEL_FG: &str = "#ff9b95";
 const GUTTER: &str = "#5c5c61";
 
 // ------------------------------------------------------------- parsing

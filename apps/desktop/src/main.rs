@@ -41,8 +41,11 @@ use rune::{
 mod activity;
 mod appearance_page;
 mod attachments;
+mod code;
 mod composer;
+mod context_view;
 mod face_editor;
+mod file_view;
 mod icons;
 mod ipc;
 mod jobs_page;
@@ -53,12 +56,15 @@ mod links;
 mod live_md;
 mod markdown;
 mod mcp_page;
+mod media_view;
 mod onboarding;
 mod phones_page;
 mod qr;
+mod review_view;
 mod secrets_page;
 mod settings_page;
 mod shell;
+mod side_panel;
 mod terminal_view;
 mod theme;
 mod tool_detail;
@@ -1200,6 +1206,7 @@ struct State {
     search_open: bool,
     search: TextEdit,
     shell: shell::ShellState,
+    side: side_panel::SideState,
     suppress_edit: Option<(String, String)>, // (turn, text) of a locally-applied edit
     /// Sub-agent strip fetch state (see `maybe_refresh_subagent_strip`):
     /// the session the last `list_runs` fetch was issued for, its
@@ -4094,6 +4101,7 @@ fn demo_state() -> State {
         earlier_auto_latched: false,
         scroll_pos: Arc::new(Mutex::new(rune::ScrollPos::default())),
         shell: Default::default(),
+        side: Default::default(),
         search_open: false,
         search: TextEdit::new(""),
         suppress_edit: None,
@@ -4515,6 +4523,7 @@ fn setup(s: &mut State, waker: Waker) {
     }
     s.shell.collapsed = shell::load_collapsed_at(&desktop_config_path());
     work::load_at(s, &desktop_config_path());
+    side_panel::load_at(&mut s.side, &desktop_config_path());
     load_model_favorites(s);
     s.session_models = load_session_models_at(&desktop_config_path());
     s.activity_closed = activity::Closed::load_at(&desktop_config_path());
@@ -6070,6 +6079,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // Secret drafts for resolved ids are pruned after the fold —
             // but only when a draft is actually stale (Perf-UI1: no
             // per-token HashSet clone when nothing is pending/dangling).
+            side_panel::on_delta(s, msg);
             let changed = apply_delta(s, msg);
             if changed && !s.secret_drafts.is_empty() {
                 let has_stale = s.secret_drafts.iter().any(|(id, _)| {
@@ -6089,6 +6099,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             changed
         }
         "error" if work::too_old(s, &get_str(msg, "message")) => true,
+        "error" if side_panel::failed(s, &get_str(msg, "req_id"), &get_str(msg, "message")) => true,
         "error" => {
             set_error_note(s, get_str(msg, "message"));
             // A failed wipe must unbusy the danger zone and say so where
@@ -6159,6 +6170,9 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
         "memory" | "dreamed" => library::handle_memory(s, msg),
         "skills" | "tidied" => library::handle_skills(s, msg),
         "mcp" | "mcp_auth" => mcp_page::handle_mcp(s, msg),
+        "context_usage" | "work_changes" | "work_files" | "work_file" | "media" => {
+            side_panel::handle(s, msg)
+        }
         "jobs" => jobs_page::handle_jobs(s, msg),
         "runs" => jobs_page::handle_runs(s, msg),
         "secrets" => secrets_page::handle_secrets(s, msg),
@@ -6353,7 +6367,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // when disconnected (demo seed stays local).
     if s.connected
         && t - s.jobs.last_refresh_t >= 10.0
-        && (s.jobs.rail_open || settings_page::on_page(s, settings_page::RailDest::Jobs))
+        && (jobs_page::rail_open(s) || settings_page::on_page(s, settings_page::RailDest::Jobs))
     {
         jobs_page::refresh_now(s);
     }
@@ -6457,8 +6471,11 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if settings_page::on_page(s, settings_page::RailDest::Skills) {
         library::ensure_skills_visible(s);
     }
-    if settings_page::on_page(s, settings_page::RailDest::Jobs) || s.jobs.rail_open {
+    if settings_page::on_page(s, settings_page::RailDest::Jobs) || jobs_page::rail_open(s) {
         jobs_page::ensure_jobs_cache(s);
+    }
+    if side_panel::sync(s) {
+        changed = true;
     }
     if s.settings_open {
         settings_page::ensure_model_options(s);
@@ -6535,19 +6552,19 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                     settings_page::RailDest::Updates => updates_page::on_open(s),
                     _ => {}
                 }
-            } else if bot_changed && s.jobs.rail_open {
+            } else if bot_changed && jobs_page::rail_open(s) {
                 jobs_page::refresh_now(s);
             }
             s.last_settings_rail = Some(rail_dest);
             changed = true;
-        } else if bot_changed && s.jobs.rail_open {
+        } else if bot_changed && jobs_page::rail_open(s) {
             // Bot switch with a settings section open: Chat is mounted
             // underneath, so refetch the docked rail for the new wot.
             jobs_page::refresh_now(s);
         }
     } else {
         s.last_settings_rail = None;
-        if bot_changed && s.jobs.rail_open {
+        if bot_changed && jobs_page::rail_open(s) {
             jobs_page::refresh_now(s);
         }
     }
@@ -9025,8 +9042,6 @@ enum NavIcon {
     Face,
     Plus,
     Overflow,
-    /// Monitor/screen: the docked "{Bot}'s computer" rail toggle.
-    Monitor,
     Gear,
 }
 
@@ -9044,7 +9059,6 @@ impl NavIcon {
             Self::Face => icons::Icon::CircleFilled,
             Self::Plus => icons::Icon::Plus,
             Self::Overflow => icons::Icon::Ellipsis,
-            Self::Monitor => icons::Icon::Monitor,
             Self::Gear => icons::Icon::Settings,
         }
     }
@@ -12653,7 +12667,7 @@ fn update_popup_visible(s: &State) -> bool {
 /// on the root (so focused text fields cannot swallow Cmd+-) and `AppSpec::on_key` (so the
 /// keys work when nothing is focused).
 fn global_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if lightbox::key(s, ev) {
+    if lightbox::key(s, ev) || side_panel::on_key(s, ev, tx) {
         return true;
     }
     if let Key::Command(ch) = ev.key {
@@ -14689,40 +14703,9 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
         .children(lineage::header_buttons(s));
     let menu_open = s.expanded.contains(HEADER_MENU_KEY);
     let mut menu_slot = el().key("header-menu-slot").w_full().h(0.0);
-    // Docked routines rail toggle: the monitor icon at the chat header's
-    // right (reference "{Bot}'s computer"). Same 32px slot/size in both
-    // states, left of the overflow button (which stays pinned at the right
-    // edge), so opening never shifts it.
-    if !in_work {
-        let rail_open = s.jobs.rail_open;
-        let rail_label = if rail_open {
-            "Hide routines"
-        } else {
-            "Show routines"
-        };
-        right_head = right_head.child(
-            el().key("jobs-rail-toggle")
-                .role("button")
-                .label(rail_label.to_string())
-                .help(rail_label)
-                .size(32.0, 32.0)
-                .center()
-                .radius(R_CONTROL)
-                .fill(if rail_open { c(SURFACE2) } else { c(SURFACE) })
-                .border(1.0, if rail_open { c(BORDER3) } else { c(BORDER2) })
-                .hover_fill(c(SURFACE2))
-                .press_scale(0.97)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .on_press(|st: &mut State| jobs_page::toggle_rail(st))
-                .shrink()
-                .child(nav_icon(
-                    NavIcon::Monitor,
-                    "jobs-rail-toggle-icon",
-                    if rail_open { TEXT } else { TEXT2 },
-                )),
-        );
-    }
+    // While the side panel is open its own header carries the toggle.
+    let toggle_w = if s.side.open { 0.0 } else { 40.0 };
+    right_head = right_head.children(side_panel::usage_button(s));
     {
         if let Some(x) = ses {
             if x.status == "paused" {
@@ -14790,14 +14773,17 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
         if menu_open && !in_work {
             // Out-of-flow overlay under the `…` button, not an in-flow
             // row: top 64 = 56 header + 8 gap, right 24 = the header's
-            // right padding (the 220 px card's right edge aligns with
-            // the button's). In flow this grew the layout by the menu
+            // right padding and the panel toggle beside the button (the
+            // 220 px card's right edge aligns with the button's). In flow this grew the layout by the menu
             // height and pushed the transcript down on every toggle.
             menu_slot = row()
                 .key("header-menu-row")
-                .pin(None, Some(64.0), Some(24.0), None)
+                .pin(None, Some(64.0), Some(24.0 + toggle_w), None)
                 .child(overflow_menu(&menu_bot));
         }
+    }
+    if toggle_w > 0.0 {
+        right_head = right_head.child(side_panel::toggle_button(s));
     }
 
     let header = row()
@@ -15387,16 +15373,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // icon rail, so its gear stays uncovered while the scrim still covers it.
     if s.settings_open && !s.shell.page {
         let left_offset = settings_page::modal_left_offset(win_w);
-        let mut settings_overlay = el()
+        let settings_overlay = el()
             .key("settings-modal-overlay")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .w_full()
             .h_full()
             .fill(c("#000000b3"))
             .pl(left_offset);
-        if left_offset > 0.0 && s.jobs.rail_open {
-            settings_overlay = settings_overlay.pr(settings_page::DOCKED_RAIL_SPACE);
-        }
         root = root.child(
             settings_overlay
                 .center()
@@ -16555,6 +16538,23 @@ fn main() {
                 open_settings_scene(s, settings_page::RailDest::Jobs);
                 jobs_page::show_rail_scene(s, 1, None, None);
             }),
+            ("side-launcher", |s: &mut State| side_panel::scene(s, None)),
+            ("side-context", |s: &mut State| {
+                side_panel::scene(s, Some(side_panel::Tab::Context));
+            }),
+            ("side-review", |s: &mut State| {
+                side_panel::scene(s, Some(side_panel::Tab::Review));
+            }),
+            ("side-file", |s: &mut State| {
+                side_panel::scene(s, None);
+                let target = side_panel::Target::Session("demo-chat-1".into());
+                side_panel::open_file(s, target, "crates/core/src/session.rs");
+            }),
+            ("side-media", |s: &mut State| {
+                side_panel::scene(s, Some(side_panel::Tab::Media));
+            }),
+            // Every tab open; for the smallest window (`--size 900x600`).
+            ("side-narrow", side_panel::narrow_scene),
             ("secrets", |s: &mut State| {
                 open_settings_scene(s, settings_page::RailDest::Secrets);
             }),
@@ -20934,14 +20934,14 @@ mod tests {
     }
 
     #[test]
-    fn docked_rail_narrows_chat_column_and_close_restores_layout() {
+    fn side_panel_narrows_chat_column_and_close_restores_layout() {
         let mut r = rt();
         r.frame(0.0);
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
-        assert!(r.find("jobs-rail").is_none(), "rail closed at start");
-        assert!(!r.state.jobs.rail_open, "rail state closed by default");
+        assert!(r.find("side-panel").is_none(), "panel closed at start");
+        assert!(!r.state.side.open, "panel state closed by default");
         let sidebar_closed = jobs_rect_of(&r, "sidebar");
         // Main-pane column bounds are derived from the allocated row
         // (sidebar + 1px divider .. window/rail edge): the kit reports a
@@ -20956,30 +20956,42 @@ mod tests {
             (jobs_centre_x(composer_closed) - main_closed_centre).abs() < 2.0,
             "closed composer centred in main: composer {composer_closed:?} centre {main_closed_centre}"
         );
-        // Open via the real chat-header monitor toggle.
-        jobs_click(&mut r, "jobs-rail-toggle");
-        assert!(r.state.jobs.rail_open, "toggle opens the rail");
-        let rail = jobs_rect_of(&r, "jobs-rail");
-        // Allocated main column: sidebar+divider .. rail-divider.
-        let main_open_right = rail[0] - 1.0;
+        // Open via the chat-header panel toggle, then pick Routines in the launcher.
+        jobs_click(&mut r, "side-toggle");
+        jobs_click(&mut r, "side-open/routines");
+        assert!(r.state.side.open, "toggle opens the panel");
+        assert_eq!(
+            side_panel::showing(&r.state),
+            Some(side_panel::Tab::Routines),
+            "Routines tab is showing"
+        );
+        let panel = jobs_rect_of(&r, "side-panel");
+        let surface = jobs_rect_of(&r, "surface");
+        let want_w =
+            side_panel::width(&r.state, 1280.0 - shell::RAIL_W - shell::INSET).expect("panel fits");
+        // Its own rounded surface beside the chat, a small gap between them, right edge on the
+        // window inset; sidebar untouched.
+        assert!(
+            (panel[2] - want_w).abs() < 1.0,
+            "panel width {want_w}: {panel:?}"
+        );
+        assert!(
+            (panel[0] + panel[2] - surface_right).abs() < 1.5,
+            "panel right edge on the window inset: {panel:?}"
+        );
+        assert!(
+            (panel[0] - (surface[0] + surface[2]) - shell::INSET).abs() < 1.5,
+            "gap between chat surface and panel: surface {surface:?} panel {panel:?}"
+        );
+        // Allocated chat column: sidebar+divider .. surface right edge.
+        let main_open_right = surface[0] + surface[2];
         let main_open_centre = (main_left + main_open_right) / 2.0;
         let sidebar_open = jobs_rect_of(&r, "sidebar");
         let composer_open = jobs_rect_of(&r, "composer-bar");
         let pill_open = jobs_rect_of(&r, "centre-bot-pill");
         let stream_open = jobs_rect_of(&r, "stream-wrap");
-        // Docked third column: 300px, right edge on the surface edge, a 1px
-        // divider between main and rail; sidebar untouched.
-        assert!((rail[2] - 300.0).abs() < 1.0, "rail width 300: {rail:?}");
-        assert!(
-            (rail[0] + rail[2] - surface_right).abs() < 1.5,
-            "rail right edge on the surface edge: {rail:?}"
-        );
-        assert!(
-            (rail[0] - main_open_right - 1.0).abs() < 1.5,
-            "divider between main and rail: main right {main_open_right} rail {rail:?}"
-        );
         assert_eq!(sidebar_open, sidebar_closed, "sidebar unmoved");
-        // Chat column narrowed into the middle: composer and transcript
+        // Chat column narrowed: composer and transcript
         // sit wholly inside the (smaller) main pane and re-centre on it.
         assert!(
             composer_open[0] >= main_left - 0.5
@@ -20999,12 +21011,12 @@ mod tests {
                 && stream_open[0] + stream_open[2] <= main_open_right + 0.5,
             "transcript inside chat column: stream {stream_open:?} column {main_left}..{main_open_right}"
         );
-        // The column really narrowed (composer centre moved left ~150px).
+        // The column really narrowed (composer centre moved left).
         assert!(
             jobs_centre_x(composer_closed) - jobs_centre_x(composer_open) > 100.0,
             "composer shifted left into middle column"
         );
-        // L1 reference anatomy is mounted.
+        // The Routines tab carries the old rail's L1 anatomy.
         assert!(r.find("jobs-rail-preview").is_some(), "preview card");
         assert!(r.find("jobs-rail-job/j1").is_some(), "routines rows");
         assert!(r.find("jobs-rail-new").is_some(), "+ New routine footer");
@@ -21015,11 +21027,14 @@ mod tests {
             (new_btn[3] - PILL_BUTTON_HEIGHT).abs() < 1.0,
             "+ New routine height is the standard pill height: {new_btn:?}"
         );
-        // X in the rail header closes it and layout returns to today's main.
-        jobs_click(&mut r, "jobs-rail-close");
-        assert!(!r.state.jobs.rail_open, "X closes the rail");
+        // The panel's own header toggle closes it and layout returns to today's main.
+        jobs_click(&mut r, "side-toggle");
+        assert!(!r.state.side.open, "toggle closes the panel");
         r.frame(1.0 / 60.0);
-        assert!(r.find("jobs-rail").is_none(), "rail unmounted when closed");
+        assert!(
+            r.find("side-panel").is_none(),
+            "panel unmounted when closed"
+        );
         let composer_back = jobs_rect_of(&r, "composer-bar");
         assert!(
             (composer_back[0] - composer_closed[0]).abs() < 2.0
@@ -21033,7 +21048,7 @@ mod tests {
     }
 
     #[test]
-    fn docked_rail_on_jobs_section_keeps_table_actions_visible() {
+    fn side_panel_on_jobs_section_keeps_table_actions_visible() {
         let mut r = rt();
         r.frame(0.0);
         for _ in 0..30 {
@@ -21044,26 +21059,31 @@ mod tests {
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
-        assert!(r.state.jobs.rail_open);
+        assert!(jobs_page::rail_open(&r.state));
         assert!(r.state.settings_open);
         assert_eq!(
             settings_page::selected_dest(&r.state),
             settings_page::RailDest::Jobs
         );
-        let rail = jobs_rect_of(&r, "jobs-rail");
-        // The Jobs page fills the surface left of the docked rail, without
-        // a panel; the table and its Actions are never covered by the rail.
+        let panel = jobs_rect_of(&r, "side-panel");
+        // The Jobs page fills the surface left of the side panel, without
+        // a section panel; the table and its Actions are never covered by it.
         assert!(r.find("sidebar").is_none(), "a page has no panel");
         let main_left = shell::RAIL_W;
-        let main_right = rail[0] - 1.0;
+        let main_right = panel[0] - shell::INSET;
         assert!(r.find("settings-modal-card").is_none(), "a page, no modal");
         let table = jobs_rect_of(&r, "jobs-table");
         let actions = jobs_rect_of(&r, "jobs-row-actions/j1");
         let actions2 = jobs_rect_of(&r, "jobs-row-actions/j2");
-        assert!((rail[2] - 300.0).abs() < 1.0, "rail width 300: {rail:?}");
+        let want_w =
+            side_panel::width(&r.state, 1280.0 - shell::RAIL_W - shell::INSET).expect("panel fits");
         assert!(
-            (rail[0] - main_right - 1.0).abs() < 1.5,
-            "rail docked after main, not over it: main right {main_right} rail {rail:?}"
+            (panel[2] - want_w).abs() < 1.0,
+            "panel width {want_w}: {panel:?}"
+        );
+        assert!(
+            (panel[0] + panel[2] - (1280.0 - shell::INSET)).abs() < 1.5,
+            "panel right edge on the window inset: {panel:?}"
         );
         for (label, a) in [("j1", actions), ("j2", actions2)] {
             assert!(
@@ -21071,8 +21091,8 @@ mod tests {
                 "{label} Actions inside main pane: {a:?} main right {main_right}"
             );
             assert!(
-                a[0] + a[2] < rail[0] - 0.5,
-                "{label} Actions not covered by rail: {a:?} rail {rail:?}"
+                a[0] + a[2] < panel[0] - 0.5,
+                "{label} Actions not covered by the panel: {a:?} panel {panel:?}"
             );
             assert!(
                 a[0] >= main_left - 0.5,
@@ -21083,14 +21103,17 @@ mod tests {
             table[0] + table[2] <= main_right + 0.5,
             "table inside main pane: {table:?} main right {main_right}"
         );
-        // Closing the rail gives its width to the page.
-        jobs_click(&mut r, "jobs-rail-close");
-        assert!(!r.state.jobs.rail_open, "X closes the rail");
-        assert!(r.find("jobs-rail").is_none(), "rail unmounted when closed");
+        // Closing the panel gives its width to the page.
+        jobs_click(&mut r, "side-toggle");
+        assert!(!r.state.side.open, "toggle closes the panel");
+        assert!(
+            r.find("side-panel").is_none(),
+            "panel unmounted when closed"
+        );
         let table_wide = jobs_rect_of(&r, "jobs-table");
         assert!(
             table_wide[2] > table[2] + 200.0,
-            "page reclaims the rail space: {table:?} -> {table_wide:?}"
+            "page reclaims the panel space: {table:?} -> {table_wide:?}"
         );
         // Back returns to the chat.
         jobs_click(&mut r, "settings-back");
@@ -21099,17 +21122,21 @@ mod tests {
     }
 
     #[test]
-    fn rail_gear_opens_settings_at_jobs_and_monitor_toggle_reopens_rail() {
+    fn routines_gear_opens_settings_at_jobs_and_panel_toggle_reopens_it() {
         let mut r = rt();
         r.frame(0.0);
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
-        // Open the rail from Chat via the header monitor toggle.
-        jobs_click(&mut r, "jobs-rail-toggle");
-        assert!(r.state.jobs.rail_open, "monitor opens the rail");
-        assert!(r.find("jobs-rail-gear").is_some(), "gear in rail header");
-        // Gear press opens the Jobs page; the rail stays docked beside it.
+        // Open the panel from Chat, then the Routines tab from the launcher.
+        jobs_click(&mut r, "side-toggle");
+        jobs_click(&mut r, "side-open/routines");
+        assert!(r.state.side.open, "toggle opens the panel");
+        assert!(
+            r.find("jobs-rail-gear").is_some(),
+            "gear in routines header"
+        );
+        // Gear press opens the Jobs page; the panel stays beside it.
         jobs_click(&mut r, "jobs-rail-gear");
         assert!(r.state.settings_open, "gear opens the page");
         assert_eq!(
@@ -21117,27 +21144,39 @@ mod tests {
             settings_page::RailDest::Jobs,
             "on Jobs"
         );
-        assert!(r.state.jobs.rail_open, "rail stays open beside the page");
+        assert!(
+            jobs_page::rail_open(&r.state),
+            "routines stay open beside the page"
+        );
         assert!(r.find("jobs-page").is_some(), "Jobs page mounted");
-        // Back to the chat, then rail X closes the rail; monitor reopens it.
+        assert!(
+            r.find("side-panel").is_some(),
+            "panel mounted beside the page"
+        );
+        // Back to the chat, then the panel toggle closes the panel and reopens it with the
+        // Routines tab it was on.
         jobs_click(&mut r, "settings-back");
         assert!(!r.state.settings_open);
-        jobs_click(&mut r, "jobs-rail-close");
-        assert!(!r.state.jobs.rail_open, "X closes the rail");
-        assert!(r.find("jobs-rail").is_none(), "rail unmounted when closed");
-        jobs_click(&mut r, "jobs-rail-toggle");
-        assert!(r.state.jobs.rail_open, "monitor reopens the rail");
-        assert!(r.find("jobs-rail").is_some(), "rail remounted");
+        jobs_click(&mut r, "side-toggle");
+        assert!(!r.state.side.open, "toggle closes the panel");
+        assert!(
+            r.find("side-panel").is_none(),
+            "panel unmounted when closed"
+        );
+        jobs_click(&mut r, "side-toggle");
+        assert!(r.state.side.open, "toggle reopens the panel");
+        assert!(r.find("jobs-rail").is_some(), "Routines tab remounted");
     }
 
     #[test]
-    fn rail_row_clicks_drill_l1_l2_l3_and_back() {
+    fn routines_rows_drill_l1_l2_l3_and_back() {
         let mut r = rt();
         r.frame(0.0);
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
-        jobs_click(&mut r, "jobs-rail-toggle");
+        jobs_click(&mut r, "side-toggle");
+        jobs_click(&mut r, "side-open/routines");
         assert_eq!(r.state.jobs.rail_level, 1);
         assert!(r.find("jobs-rail-preview").is_some(), "preview card at L1");
         assert!(r.find("jobs-rail-running/r1").is_some(), "running pinned");
@@ -21243,18 +21282,18 @@ mod tests {
         assert_eq!(r.state.jobs.selected_job, None, "job selection cleared");
         assert_eq!(r.state.jobs.selected_run, None, "run selection cleared");
         assert_eq!(r.state.jobs.rail_level, 1, "drill back at routines");
-        assert!(r.state.jobs.rail_open, "rail itself stays open");
+        assert!(jobs_page::rail_open(&r.state), "Routines tab stays open");
         assert!(
             r.find("jobs-rail-l1").is_some(),
-            "rail renders the new wot's routines level"
+            "Routines tab renders the new wot's routines level"
         );
     }
 
     #[test]
-    fn jobs_table_actions_stay_in_main_at_900px_with_rail_open() {
-        // Minimum window (900x600) with the docked rail open: every row's
+    fn jobs_table_actions_stay_in_main_at_900px_with_panel_open() {
+        // Minimum window (900x600) with the side panel open on Routines: every row's
         // Actions (Run/Pause/Delete pills) must stay inside the Jobs page,
-        // between the icon rail and the docked rail — columns
+        // between the icon rail and the side panel — columns
         // squeeze/truncate, Actions are never covered or hidden.
         let env = Env {
             system_dark: true,
@@ -21268,13 +21307,22 @@ mod tests {
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
-        let rail = jobs_rect_of(&r, "jobs-rail");
+        let panel = jobs_rect_of(&r, "side-panel");
         let main_left = shell::RAIL_W;
-        let main_right = rail[0] - 1.0;
-        assert!((rail[2] - 300.0).abs() < 1.0, "rail stays 300px: {rail:?}");
+        let main_right = panel[0] - shell::INSET;
+        let want_w =
+            side_panel::width(&r.state, 900.0 - shell::RAIL_W - shell::INSET).expect("panel fits");
         assert!(
-            (rail[0] + rail[2] - (900.0 - shell::INSET)).abs() < 1.5,
-            "rail right edge on the surface edge: {rail:?}"
+            (panel[2] - want_w).abs() < 1.0,
+            "panel width {want_w}: {panel:?}"
+        );
+        assert!(
+            panel[2] >= side_panel::MIN_W,
+            "panel never narrower than its minimum: {panel:?}"
+        );
+        assert!(
+            (panel[0] + panel[2] - (900.0 - shell::INSET)).abs() < 1.5,
+            "panel right edge on the window inset: {panel:?}"
         );
         for jid in ["j1", "j2", "j3", "j4"] {
             for key in [
@@ -30375,7 +30423,7 @@ mod tests {
             "search-btn",
             "panel-add-btn",
             "overflow-btn",
-            "jobs-rail-toggle",
+            "side-toggle",
             "composer-attach",
             "composer-slot-stop",
         ] {
@@ -30423,16 +30471,17 @@ mod tests {
             Some("Type a message or attach a file"),
             "disabled Send explains why"
         );
-        // Docked routines rail gear, and the close Xs.
-        jobs_click(&mut r, "jobs-rail-toggle");
+        // Routines tab gear, and the panel/tab close Xs.
+        jobs_click(&mut r, "side-toggle");
+        jobs_click(&mut r, "side-open/routines");
         assert_eq!(
             help_of(&r, "jobs-rail-gear"),
             label_of(&r, "jobs-rail-gear")
         );
         // A plain close X explains itself: labelled, but no tooltip.
-        assert!(label_of(&r, "jobs-rail-close").is_some());
-        assert_eq!(help_of(&r, "jobs-rail-close"), None);
-        jobs_click(&mut r, "jobs-rail-toggle");
+        assert!(label_of(&r, "side-tab-close/routines").is_some());
+        assert_eq!(help_of(&r, "side-tab-close/routines"), None);
+        jobs_click(&mut r, "side-toggle");
         r.update(|s, _| settings_page::open_at(s, settings_page::RailDest::Basics));
         settle_frames(&mut r, 10);
         assert!(label_of(&r, "settings-close").is_some());
@@ -30483,24 +30532,24 @@ mod tests {
         jobs_click(&mut r, "search-btn");
         assert_eq!(help_of(&r, "search-btn").as_deref(), Some("Search chats"));
 
-        // Routines header toggle.
+        // Side panel toggle: the chat header's button opens, the panel's own closes.
         assert_eq!(
-            help_of(&r, "jobs-rail-toggle").as_deref(),
-            Some("Show routines")
+            help_of(&r, "side-toggle").as_deref(),
+            Some("Show side panel")
         );
-        jobs_click(&mut r, "jobs-rail-toggle");
+        jobs_click(&mut r, "side-toggle");
         assert_eq!(
-            help_of(&r, "jobs-rail-toggle").as_deref(),
-            Some("Hide routines")
+            help_of(&r, "side-toggle").as_deref(),
+            Some("Hide side panel")
         );
         assert_eq!(
-            label_of(&r, "jobs-rail-toggle").as_deref(),
-            Some("Hide routines")
+            label_of(&r, "side-toggle").as_deref(),
+            Some("Hide side panel")
         );
-        jobs_click(&mut r, "jobs-rail-toggle");
+        jobs_click(&mut r, "side-toggle");
         assert_eq!(
-            help_of(&r, "jobs-rail-toggle").as_deref(),
-            Some("Show routines")
+            help_of(&r, "side-toggle").as_deref(),
+            Some("Show side panel")
         );
 
         // Overflow menu toggle: label says close while open, no tooltip then.
@@ -30527,8 +30576,9 @@ mod tests {
         // The model picker shows its current value (and chevron) in words.
         assert!(label_of(&r, "composer-model-label").is_some());
         assert_eq!(help_of(&r, "composer-model-label"), None);
-        // "New routine" is a labelled pill in the routines rail footer.
-        jobs_click(&mut r, "jobs-rail-toggle");
+        // "New routine" is a labelled pill in the Routines tab footer.
+        jobs_click(&mut r, "side-toggle");
+        jobs_click(&mut r, "side-open/routines");
         assert_eq!(
             label_of(&r, "jobs-rail-new").as_deref(),
             Some("New routine")
