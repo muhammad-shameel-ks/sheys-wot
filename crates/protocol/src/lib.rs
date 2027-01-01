@@ -24,8 +24,12 @@ pub use secret::*;
 /// Bumped on any breaking wire change. Checked during the `Hello` handshake.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// `Op::Hello` capability: the client folds unsolicited `ServerMessage::SessionTitle` pushes.
+/// `Op::Hello` capability: the client folds unsolicited `ServerMessage::SessionTitle` pushes
+/// (automatic chat titles, the older title-only push).
 pub const CAP_SESSION_TITLE: &str = "session_title";
+/// `Op::Hello` capability: the client folds unsolicited `ServerMessage::SessionMeta` pushes
+/// (a quick chat's title, pin and read state changing live).
+pub const CAP_CHAT_META: &str = "chat_meta";
 
 #[cfg(test)]
 mod tests {
@@ -141,6 +145,61 @@ mod tests {
             ..old
         };
         roundtrip(&newer);
+    }
+
+    #[test]
+    fn chat_meta_ops_and_push_roundtrip_and_old_summaries_omit_false_fields() {
+        for op in [
+            Op::SetChatPinned {
+                session: SessionId("s1".into()),
+                pinned: true,
+            },
+            Op::SetChatUnread {
+                session: SessionId("s1".into()),
+                unread: true,
+            },
+            Op::RenameChat {
+                session: SessionId("s1".into()),
+                title: Some("Plan".into()),
+            },
+            Op::RenameChat {
+                session: SessionId("s1".into()),
+                title: None,
+            },
+        ] {
+            roundtrip(&op);
+        }
+        let msg = ServerMessage::SessionMeta {
+            session: SessionId("s1".into()),
+            title: Some("Plan".into()),
+            title_source: Some("user".into()),
+            pinned: true,
+            unread: true,
+        };
+        roundtrip(&msg);
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains(r#""type":"session_meta""#), "json: {json}");
+        // Old SessionSummary JSON leaves the optional chat-meta fields out; false ones are
+        // omitted on the wire too.
+        let old: SessionSummary = serde_json::from_str(
+            r#"{"id":"s1","bot":"default","status":"idle","workspace":null,
+                "updated_at_ms":1,"kind":"chat","title":"hi"}"#,
+        )
+        .unwrap();
+        assert!(!old.pinned && !old.unread);
+        let plain = serde_json::to_string(&old).unwrap();
+        assert!(
+            !plain.contains("pinned") && !plain.contains("unread"),
+            "{plain}"
+        );
+        let pinned = SessionSummary {
+            pinned: true,
+            unread: true,
+            ..old
+        };
+        roundtrip(&pinned);
+        let json = serde_json::to_string(&pinned).unwrap();
+        assert!(json.contains(r#""pinned":true"#) && json.contains(r#""unread":true"#));
     }
 
     #[test]

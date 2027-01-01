@@ -25,8 +25,9 @@ pub enum Op {
         protocol_version: u32,
         /// Per-device token (revocable). `None` on trusted local sockets.
         token: Option<String>,
-        /// Additive client features such as `"session_title"` (see `CAP_SESSION_TITLE`). Old
-        /// clients omit it; the daemon only pushes opt-in messages to clients that name them here.
+        /// Additive client features such as `"session_title"` / `"chat_meta"` (see
+        /// `CAP_SESSION_TITLE` and `CAP_CHAT_META`). Old clients omit it; the daemon only pushes
+        /// opt-in messages to clients that name them here.
         #[serde(default)]
         capabilities: Vec<String>,
     },
@@ -115,6 +116,26 @@ pub enum Op {
     /// running chat is refused.
     DeleteChat {
         session: SessionId,
+    },
+    /// Pin or unpin a quick chat (`kind = chat`). Pinned chats sit in a Pinned group above the
+    /// recency groups. Never changes recency, status, the event log or the prompt. Replies `Ack`.
+    SetChatPinned {
+        session: SessionId,
+        pinned: bool,
+    },
+    /// Mark a quick chat unread (or read). Only `kind = chat`; never changes recency, status,
+    /// the event log or the prompt. Replies `Ack`.
+    SetChatUnread {
+        session: SessionId,
+        unread: bool,
+    },
+    /// Rename a quick chat (`kind = chat`), or with `None`/blank return to the fallback title.
+    /// The daemon trims, makes it one line, strips control characters, caps the length and
+    /// refuses text that looks like a secret. Replies `Ack`.
+    RenameChat {
+        session: SessionId,
+        #[serde(default)]
+        title: Option<String>,
     },
     /// A wot's memory: core notes, archival memories (newest/most important first, or the best
     /// matches for `query`) and, with a query, matching past conversations.

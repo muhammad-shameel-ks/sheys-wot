@@ -249,12 +249,17 @@ impl From<StoreError> for OpError {
     }
 }
 
-/// A quick-chat title change pushed live to clients that advertised `CAP_SESSION_TITLE`.
+/// A quick-chat metadata change pushed live to clients that opted into `CAP_CHAT_META`
+/// (or the older title-only `CAP_SESSION_TITLE`).
 #[derive(Debug, Clone)]
-pub(crate) struct TitleUpdate {
+pub(crate) struct MetaUpdate {
     pub session: SessionId,
     pub title: Option<String>,
     pub title_source: Option<String>,
+    pub pinned: bool,
+    pub unread: bool,
+    /// Whether the title changed (drives the older `SessionTitle` push).
+    pub title_changed: bool,
 }
 
 pub enum Reply {
@@ -357,6 +362,53 @@ const DAY_MS: i64 = 86_400_000;
 fn is_run_kind(kind: Option<&str>) -> bool {
     matches!(kind, Some("sub" | "job"))
 }
+/// Clean a user-supplied quick-chat name: one line, trimmed, control characters stripped,
+/// capped like automatic titles, and refused when it looks like a secret. An empty result
+/// clears the user title (falling back to the automatic/first-line title).
+fn clean_user_chat_title(raw: &str) -> Result<Option<String>, OpError> {
+    let mut flat = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            if ch.is_whitespace() {
+                flat.push(' ');
+            }
+        } else {
+            flat.push(ch);
+        }
+    }
+    let single = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.is_empty() {
+        return Ok(None);
+    }
+    if wot_core::memory::looks_secret(&single) {
+        return Err(OpError::new(
+            ErrorCode::BadRequest,
+            "a chat title cannot look like a secret",
+        ));
+    }
+    let mut title: String = single
+        .chars()
+        .take(wot_core::title::MAX_TITLE_CHARS)
+        .collect();
+    if single.chars().count() > wot_core::title::MAX_TITLE_CHARS {
+        title = single
+            .chars()
+            .take(wot_core::title::MAX_TITLE_CHARS - 1)
+            .collect();
+        while title.ends_with(char::is_whitespace) {
+            title.pop();
+        }
+        title.push('…');
+    }
+    if wot_core::memory::looks_secret(&title) {
+        return Err(OpError::new(
+            ErrorCode::BadRequest,
+            "a chat title cannot look like a secret",
+        ));
+    }
+    Ok(Some(title))
+}
+
 /// A wot must have been quiet this long before its transcript is dreamed over.
 const IDLE_BEFORE_DREAM_MS: i64 = 20 * 60 * 1000;
 const DREAM_EVERY_MS: i64 = 6 * 60 * 60 * 1000;
@@ -449,8 +501,8 @@ pub struct Daemon {
     /// Fired whenever a run reaches a terminal status, so a waiting
     /// `delegate` wakes at once instead of polling `get_run`.
     pub(crate) run_finished: tokio::sync::Notify,
-    /// Quick-chat title changes, for connections that opted into `CAP_SESSION_TITLE`.
-    title_updates: tokio::sync::broadcast::Sender<TitleUpdate>,
+    /// Quick-chat metadata changes, for connections that opted into chat-meta pushes.
+    meta_updates: tokio::sync::broadcast::Sender<MetaUpdate>,
 }
 
 /// `Op::GetGoUsage` payload (everything but the reply's `req_id`).
@@ -811,7 +863,7 @@ impl Daemon {
             wipe_lock: Mutex::new(()),
             snapshot_cache: Mutex::new(SnapshotCache::default()),
             run_finished: tokio::sync::Notify::new(),
-            title_updates: tokio::sync::broadcast::channel(64).0,
+            meta_updates: tokio::sync::broadcast::channel(64).0,
         });
         daemon.sweep_empty_chats();
         daemon.resume_pending_titles();
@@ -1139,6 +1191,9 @@ impl Daemon {
                 self.start_chat(bot, text, idempotency_key, options)
             }
             Op::DeleteChat { session } => self.delete_chat(&session),
+            Op::SetChatPinned { session, pinned } => self.set_chat_pinned(&session, pinned),
+            Op::SetChatUnread { session, unread } => self.set_chat_unread(&session, unread),
+            Op::RenameChat { session, title } => self.rename_chat(&session, title.as_deref()),
             Op::WipeAllData => self.wipe_all_data(),
             Op::SendMessage {
                 session,
@@ -2185,21 +2240,23 @@ impl Daemon {
         text
     }
 
-    pub(crate) fn subscribe_titles(&self) -> tokio::sync::broadcast::Receiver<TitleUpdate> {
-        self.title_updates.subscribe()
+    pub(crate) fn subscribe_meta(&self) -> tokio::sync::broadcast::Receiver<MetaUpdate> {
+        self.meta_updates.subscribe()
     }
 
-    /// Push a title change to connected clients that opted into the capability.
-    pub(crate) fn publish_title(
-        &self,
-        session: &SessionId,
-        title: Option<String>,
-        title_source: Option<&str>,
-    ) {
-        let _ = self.title_updates.send(TitleUpdate {
+    /// Push a session's current chat metadata to connected clients that opted in. Only
+    /// `title_changed` updates reach old `CAP_SESSION_TITLE` clients (as `SessionTitle`).
+    pub(crate) fn publish_meta(&self, session: &SessionId, title_changed: bool) {
+        let Ok(Some(meta)) = self.journal.store().session_summary(session) else {
+            return;
+        };
+        let _ = self.meta_updates.send(MetaUpdate {
             session: session.clone(),
-            title,
-            title_source: title_source.map(str::to_owned),
+            title: meta.title,
+            title_source: meta.title_source,
+            pinned: meta.pinned,
+            unread: meta.unread,
+            title_changed,
         });
     }
 
@@ -2270,7 +2327,7 @@ impl Daemon {
             match outcome {
                 wot_core::title::TitleOutcome::Generated(title) => {
                     match me.journal.store().finish_title_auto(&session, &title) {
-                        Ok(true) => me.publish_title(&session, Some(title), Some("auto")),
+                        Ok(true) => me.publish_meta(&session, true),
                         Ok(false) => {}
                         Err(e) => {
                             tracing::warn!(%session, error = %e, "could not store chat title")
@@ -2849,6 +2906,63 @@ impl Daemon {
         }
     }
 
+    /// Require an existing quick chat (`kind = chat`) for a chat-management op.
+    fn require_chat(&self, session: &SessionId, action: &str) -> Result<(), OpError> {
+        let store = self.journal.store();
+        store.session_info(session)?; // NotFound early
+        if store.session_kind(session)?.as_deref() != Some("chat") {
+            return Err(OpError::new(
+                ErrorCode::BadRequest,
+                format!("only quick chats can be {action}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn set_chat_pinned(&self, session: &SessionId, pinned: bool) -> Result<Reply, OpError> {
+        self.require_chat(session, "pinned")?;
+        if self.journal.store().set_chat_pinned(session, pinned)? {
+            self.publish_meta(session, false);
+        }
+        Ok(Reply::Ack)
+    }
+
+    fn set_chat_unread(&self, session: &SessionId, unread: bool) -> Result<Reply, OpError> {
+        self.require_chat(session, "marked read or unread")?;
+        if self.journal.store().set_chat_unread(session, unread)? {
+            self.publish_meta(session, false);
+        }
+        Ok(Reply::Ack)
+    }
+
+    fn rename_chat(&self, session: &SessionId, title: Option<&str>) -> Result<Reply, OpError> {
+        self.require_chat(session, "renamed")?;
+        let cleaned = clean_user_chat_title(title.unwrap_or(""))?;
+        if !self
+            .journal
+            .store()
+            .set_user_title(session, cleaned.as_deref())?
+        {
+            return Err(OpError::new(
+                ErrorCode::NotFound,
+                format!("no such quick chat: {session}"),
+            ));
+        }
+        self.publish_meta(session, true);
+        Ok(Reply::Ack)
+    }
+
+    /// Mark a quick chat read when a message is sent in it; publishes the change when it was
+    /// unread so every client agrees.
+    fn mark_chat_read(&self, session: &SessionId) {
+        let store = self.journal.store();
+        if store.session_kind(session).ok().flatten().as_deref() == Some("chat")
+            && store.set_chat_unread(session, false).unwrap_or(false)
+        {
+            self.publish_meta(session, false);
+        }
+    }
+
     fn delete_chat(&self, session: &SessionId) -> Result<Reply, OpError> {
         let store = self.journal.store();
         store.session_info(session)?; // NotFound early
@@ -3308,6 +3422,7 @@ impl Daemon {
         own_copies: bool,
     ) -> Result<Reply, OpError> {
         self.check_sendable(&session, &text, &key, attachments.len())?;
+        self.mark_chat_read(&session);
         let provider_override = options
             .provider
             .as_deref()

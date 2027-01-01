@@ -34,8 +34,8 @@ use shell::{close_sidebar_search, refresh_chat_order};
 use rune::tok::motion;
 use rune::{
     Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, GrowthSpec, Key, KeyEvent, LoopSpec, Mark,
-    MarkRange, PillStyle, Pixels, PointerEvent, ScrollFade, ScrollSpec, Sequence, Span, TextEdit,
-    TextStyle, Transition, Tx, Waker, auto_grow, col, el, memo, row, text, text_input,
+    MarkRange, PillStyle, Pixels, PointerEvent, ScrollFade, ScrollSpec, Sequence, Side, Span,
+    TextEdit, TextStyle, Transition, Tx, Waker, auto_grow, col, el, memo, row, text, text_input,
 };
 
 mod activity;
@@ -561,6 +561,11 @@ struct Session {
     /// opened from the bot row so its card can be answered.
     peer: Option<String>,
     title: Option<String>,
+    title_source: Option<String>,
+    /// Pinned quick chat: sits in the Pinned group at the top of the Chats list.
+    pinned: bool,
+    /// Quick chat marked unread until opened (or a message is sent in it).
+    unread: bool,
     status: String,
     seq: u64,
     /// Last activity, epoch ms: the daemon's `SessionSummary.updated_at_ms`
@@ -868,6 +873,78 @@ struct ToolCache {
     expr: Expr,
 }
 
+/// One item in a sidebar chat row's three-dot menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ChatMenuAction {
+    Pin,
+    Unread,
+    Rename,
+    Delete,
+}
+
+impl ChatMenuAction {
+    pub(crate) const ALL: [ChatMenuAction; 4] = [
+        ChatMenuAction::Pin,
+        ChatMenuAction::Unread,
+        ChatMenuAction::Rename,
+        ChatMenuAction::Delete,
+    ];
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            ChatMenuAction::Pin => "chat-menu-pin",
+            ChatMenuAction::Unread => "chat-menu-unread",
+            ChatMenuAction::Rename => "chat-menu-rename",
+            ChatMenuAction::Delete => "chat-menu-delete",
+        }
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            ChatMenuAction::Pin => "pin",
+            ChatMenuAction::Unread => "unread",
+            ChatMenuAction::Rename => "rename",
+            ChatMenuAction::Delete => "delete",
+        }
+    }
+}
+
+/// Open chat actions menu on a row.
+#[derive(Clone, Debug)]
+pub(crate) struct ChatMenu {
+    pub session: String,
+    /// Keyboard-highlighted item index into [`ChatMenuAction::ALL`].
+    pub index: usize,
+}
+
+/// Active inline rename row.
+#[derive(Clone, Debug)]
+pub(crate) struct ChatRename {
+    pub session: String,
+}
+
+/// Rollback data for an optimistic chat metadata update.
+#[derive(Clone, Debug)]
+enum ChatMetaRollback {
+    Pinned {
+        session: String,
+        old: bool,
+    },
+    Unread {
+        session: String,
+        old: bool,
+    },
+    Title {
+        session: String,
+        old_title: Option<String>,
+        old_source: Option<String>,
+    },
+    Delete {
+        session: String,
+        value: Box<Session>,
+    },
+}
+
 struct State {
     bots: Vec<Bot>,
     /// Roster index by bot id (rebuilt in `apply_bots`): replaces the
@@ -1012,9 +1089,6 @@ struct State {
     /// Manual-reconnect signal for the io thread (SB-B1): the profile
     /// row's tiny Retry press sets it and `io_loop`'s backoff sleeps wake early.
     reconnect: Arc<AtomicBool>,
-    /// Chat-row delete confirm arm (SB-B2): the session id whose delete
-    /// slot is armed to "Sure?" after a first press; `None` = no arm.
-    confirm_delete: Option<String>,
     /// Deferred chat deletes (SB-C2): session id → poll-clock deadline.
     /// A confirmed delete hides the row locally at once and parks the id
     /// here; the real `delete_chat` op goes out only when `poll` flushes
@@ -1033,6 +1107,21 @@ struct State {
     writer: Arc<Mutex<Option<DaemonStream>>>,
     req_seq: u64,
     pending: HashMap<String, (String, String)>, // req_id -> (kind, arg)
+    /// Optimistic chat metadata (pin / unread / rename / delete) rollback data keyed by req_id.
+    chat_meta_rollback: HashMap<String, ChatMetaRollback>,
+    /// Open three-dot menu on a sidebar chat row (one at a time).
+    chat_menu: Option<ChatMenu>,
+    /// Inline title edit in a sidebar chat row.
+    chat_rename: Option<ChatRename>,
+    /// The rename field lost focus: save on the next poll so the click that blurred it cannot
+    /// also open a chat row in the same gesture.
+    chat_rename_blur_pending: bool,
+    /// Text buffer for the inline rename editor (separate from the stored title so a live
+    /// automatic title push never overwrites what is being typed).
+    rename_draft: TextEdit,
+    /// Last offset of the panel scroller, paired with a moved flag: scrolling closes the menu.
+    chat_scroll_pos: Arc<Mutex<[f32; 2]>>,
+    chat_scroll_moved: Arc<AtomicBool>,
     /// First message stashed while a persistent-session create is in
     /// flight (`create_persistent` pending kind): sent via
     /// `SendMessage` when the `SessionCreated` reply lands.
@@ -3951,7 +4040,6 @@ fn demo_state() -> State {
         conn_label: "Demo · wotd not reachable yet".into(),
         daemon_version: String::new(),
         reconnect: Arc::new(AtomicBool::new(false)),
-        confirm_delete: None,
         pending_delete_chats: HashMap::new(),
         connected: false,
         demo: true,
@@ -3961,6 +4049,13 @@ fn demo_state() -> State {
         writer: Arc::new(Mutex::new(None)),
         req_seq: 0,
         pending: HashMap::new(),
+        chat_meta_rollback: HashMap::new(),
+        chat_menu: None,
+        chat_rename: None,
+        chat_rename_blur_pending: false,
+        rename_draft: TextEdit::new(""),
+        chat_scroll_pos: Arc::new(Mutex::new([0.0, 0.0])),
+        chat_scroll_moved: Arc::new(AtomicBool::new(false)),
         pending_persistent_send: None,
         subscribed: HashSet::new(),
         secret_drafts: Vec::new(),
@@ -4291,7 +4386,7 @@ fn io_loop_at(
         {
             let hello = serde_json::json!({
                 "req_id": "hello",
-                "op": { "type": "hello", "client": "desktop", "protocol_version": 1, "token": token, "capabilities": ["session_title"] }
+                "op": { "type": "hello", "client": "desktop", "protocol_version": 1, "token": token, "capabilities": ["session_title", "chat_meta"] }
             })
             .to_string();
             let mut ok = false;
@@ -4542,6 +4637,21 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
     if s.sessions.len() != before_len {
         changed = true;
     }
+    // The chat being deleted elsewhere while its menu or rename is open.
+    if s.chat_menu
+        .as_ref()
+        .is_some_and(|m| s.session(&m.session).is_none())
+    {
+        s.chat_menu = None;
+        changed = true;
+    }
+    if s.chat_rename
+        .as_ref()
+        .is_some_and(|r| s.session(&r.session).is_none())
+    {
+        cancel_chat_rename(s);
+        changed = true;
+    }
     // id -> index (F6): replaces the per-summary linear `session()`
     // scan (was O(S) renders of O(S) summaries).
     let mut index: HashMap<String, usize> = s
@@ -4559,18 +4669,36 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
         let bot = get_str(sum, "bot");
         let peer = get(sum, "peer").as_str().map(|x| x.to_string());
         let title = get(sum, "title").as_str().map(|x| x.to_string());
+        let title_source = get(sum, "title_source")
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .map(|x| x.to_string());
+        let pinned = get(sum, "pinned").as_bool().unwrap_or(false);
+        let unread = get(sum, "unread").as_bool().unwrap_or(false);
         let status = get_str(sum, "status");
         let updated_at_ms = get_i64(sum, "updated_at_ms");
+        // A live relist must not overwrite the title under an inline editor.
+        let editing = s.chat_rename.as_ref().is_some_and(|r| r.session == id);
         match index.get(&id).copied() {
             Some(i) => {
                 let ses = &mut s.sessions[i];
-                if ses.bot != bot || ses.kind != kind || ses.title != title {
+                if ses.bot != bot
+                    || ses.kind != kind
+                    || (!editing && (ses.title != title || ses.title_source != title_source))
+                    || ses.pinned != pinned
+                    || ses.unread != unread
+                {
                     changed = true;
                 }
                 ses.bot = bot;
                 ses.kind = kind;
                 ses.peer = peer;
-                ses.title = title;
+                if !editing {
+                    ses.title = title;
+                    ses.title_source = title_source;
+                }
+                ses.pinned = pinned;
+                ses.unread = unread;
                 let new_status = if ses.status.is_empty() {
                     status.clone()
                 } else {
@@ -4594,6 +4722,9 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
                 ses.kind = kind;
                 ses.peer = peer;
                 ses.title = title;
+                ses.title_source = title_source;
+                ses.pinned = pinned;
+                ses.unread = unread;
                 ses.status = status;
                 ses.updated_at_ms = updated_at_ms;
                 index.insert(id.clone(), s.sessions.len());
@@ -4685,6 +4816,9 @@ fn apply_snapshot_inner(
                 kind: x.kind.clone(),
                 peer: x.peer.clone(),
                 title: x.title.clone(),
+                title_source: x.title_source.clone(),
+                pinned: x.pinned,
+                unread: x.unread,
                 status: x.status.clone(),
                 updated_at_ms: x.updated_at_ms,
                 // F1: a snapshot rebuild is a wholesale item replace —
@@ -5571,7 +5705,11 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     attachments::reset(s);
     s.draft_persistent = false;
     s.pending_delete_chats.clear();
-    s.confirm_delete = None;
+    s.chat_meta_rollback.clear();
+    s.chat_menu = None;
+    s.chat_rename = None;
+    s.chat_rename_blur_pending = false;
+    s.rename_draft = TextEdit::new("");
     s.secret_drafts.clear();
     s.suppress_edit = None;
     s.editing = None;
@@ -5634,6 +5772,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     // clearing it here would strand the selection on demo-launch.
                     s.conn_label = format!("Connected · wotd {}", get_str(msg, "version"));
                     s.subscribed.clear();
+                    reset_chat_transients_on_reconnect(s);
                     // F6: a reconnect must re-run the full relist
                     // applies (resubscription), never hash-skip.
                     s.bots_reply_seen = false;
@@ -5680,7 +5819,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             Some(a) => apply_sessions(s, a),
             None => false,
         },
-        // Unsolicited title update (daemon push to clients with the capability):
+        // Unsolicited title update (daemon push to older title-capable clients):
         // update the row/title/search without touching recency or status.
         "session_title" => {
             let sid = get_str(msg, "session");
@@ -5688,13 +5827,53 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                 .as_str()
                 .filter(|t| !t.is_empty())
                 .map(str::to_owned);
+            let source = get(msg, "title_source")
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let editing = s.chat_rename.as_ref().is_some_and(|r| r.session == sid);
             match s.session_mut(&sid) {
-                Some(ses) if ses.title != title => {
+                Some(ses) if !editing && (ses.title != title || ses.title_source != source) => {
                     ses.title = title;
+                    ses.title_source = source;
                     true
                 }
                 _ => false,
             }
+        }
+        // General chat metadata push (title + pin + read state) for clients that advertised
+        // `chat_meta`. Never touches recency or status; a live title never overwrites an
+        // inline rename's buffered text.
+        "session_meta" => {
+            let sid = get_str(msg, "session");
+            let title = get(msg, "title")
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let title_source = get(msg, "title_source")
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let pinned = get(msg, "pinned").as_bool().unwrap_or(false);
+            let unread = get(msg, "unread").as_bool().unwrap_or(false);
+            let editing = s.chat_rename.as_ref().is_some_and(|r| r.session == sid);
+            let mut changed = false;
+            if let Some(ses) = s.session_mut(&sid) {
+                if !editing && (ses.title != title || ses.title_source != title_source) {
+                    ses.title = title;
+                    ses.title_source = title_source;
+                    changed = true;
+                }
+                if ses.pinned != pinned {
+                    ses.pinned = pinned;
+                    changed = true;
+                }
+                if ses.unread != unread {
+                    ses.unread = unread;
+                    changed = true;
+                }
+            }
+            changed
         }
         // Reply to `list_models`: entries are protocol `ModelInfo` objects
         // (`id`/`efforts`/`reasoning`/`context`); plain strings and
@@ -5871,9 +6050,32 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // A failed wipe must unbusy the danger zone and say so where
             // the user is looking (the Settings footer, not just chat).
             let req = get_str(msg, "req_id");
+            let why_text = get_str(msg, "message");
+            // An older daemon cannot parse the new chat ops and answers with a request-less
+            // "invalid message" error: roll back every optimistic chat update honestly.
+            if why_text.contains("invalid message") || why_text.contains("unknown variant") {
+                let stale: Vec<String> = s
+                    .pending
+                    .iter()
+                    .filter(|(r, (k, _))| {
+                        k.starts_with("chat_") && (req.is_empty() || r.as_str() == req)
+                    })
+                    .map(|(r, _)| r.clone())
+                    .collect();
+                let code = get_str(msg, "code");
+                for r in stale {
+                    if let Some((kind, arg)) = s.pending.remove(&r) {
+                        chat_meta_failed(s, &r, &kind, &arg, &code, &why_text);
+                    }
+                }
+            }
             attachments::restore(s, &req);
-            if let Some((kind, _)) = s.pending.remove(&req) {
-                if kind.starts_with("phones_") {
+            if let Some((kind, arg)) = s.pending.remove(&req) {
+                if kind.starts_with("chat_") {
+                    let why = s.error_note.clone();
+                    let code = get_str(msg, "code");
+                    chat_meta_failed(s, &req, &kind, &arg, &code, &why);
+                } else if kind.starts_with("phones_") {
                     let why = std::mem::take(&mut s.error_note);
                     phones_page::failed(s, &kind, why);
                 } else if kind == "check_api_key" {
@@ -5933,6 +6135,10 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                 Some((kind, name)) if kind == "update_bot" => {
                     wots_page::persona_saved(s, &name);
                     true
+                }
+                Some((kind, _)) if kind.starts_with("chat_") => {
+                    s.chat_meta_rollback.remove(&req);
+                    false
                 }
                 _ => false,
             }
@@ -6201,6 +6407,12 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if flush_expired_chat_deletes(s, t) {
         changed = true;
     }
+    // Scrolling the sidebar closes the row menu.
+    let scroll_moved = s.chat_scroll_moved.swap(false, Ordering::Relaxed);
+    if scroll_moved && s.chat_menu.is_some() {
+        close_chat_menu(s);
+        changed = true;
+    }
     // Stamp run starts on the running transition (M-B3): whatever fold
     // set a session running (delta, snapshot, demo send) starts its
     // elapsed clock here, on the poll clock; an already-stamped run
@@ -6272,6 +6484,13 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
     }
     s.last_display_bot = bot_now;
+    if s.chat_rename_blur_pending {
+        s.chat_rename_blur_pending = false;
+        if s.chat_rename.is_some() {
+            commit_chat_rename(s, tx);
+            changed = true;
+        }
+    }
     // Sidebar Chats order, recomputed after every fold/flush above (and
     // after handler-side search edits / send stamps): a changed order
     // rekeys the virtual row list in place and flags this frame.
@@ -6336,6 +6555,7 @@ fn awaiting_approval_session(s: &State, bot_id: &str) -> Option<String> {
 
 fn open_bot(s: &mut State, bot_id: &str) {
     s.error_note.clear();
+    close_chat_menu(s);
     s.selected_bot = bot_id.to_string();
     s.draft_bot = bot_id.to_string();
     s.editing = None;
@@ -6396,6 +6616,7 @@ fn open_bot(s: &mut State, bot_id: &str) {
 /// A new quick chat, always starting on the default wot.
 fn new_chat(s: &mut State) {
     s.error_note.clear();
+    close_chat_menu(s);
     s.selected_bot = s.default_bot();
     s.draft_bot = s.selected_bot.clone();
     s.sel = Sel::Draft;
@@ -6416,6 +6637,8 @@ fn new_chat(s: &mut State) {
 /// subscribing if needed; the snapshot/deltas fill it in.
 fn open_session_by_id(s: &mut State, id: &str) {
     s.error_note.clear();
+    close_chat_menu(s);
+    let was_selected = matches!(&s.sel, Sel::Session(cur) if cur == id);
     if s.session(id).is_none() {
         let mut ses = Session::default();
         ses.id = id.to_string();
@@ -6431,6 +6654,14 @@ fn open_session_by_id(s: &mut State, id: &str) {
     }
     // Already subscribed but history evicted (MED 8): refetch snapshot.
     refetch_evicted_session(s, id);
+    // Opening a chat marks it read (unless it is already the open chat: choosing Mark as unread
+    // on the open chat keeps it unread until the user leaves and comes back).
+    if !was_selected
+        && s.session(id)
+            .is_some_and(|x| x.kind.as_deref() == Some("chat") && x.unread)
+    {
+        set_chat_unread_optimistic(s, id, false);
+    }
     s.sel = Sel::Session(id.to_string());
     s.draft_persistent = false;
     s.editing = None;
@@ -6653,6 +6884,7 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
                         reactions: Vec::new(),
                     });
                     ses.status = "running".into();
+                    ses.unread = false;
                     bump_session_activity(ses, now_ms());
                 }
                 schedule_demo_reply(s);
@@ -6671,7 +6903,12 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
                     }),
                     &files,
                 );
-                if !send_op_with_id(s, req.clone(), op) {
+                if send_op_with_id(s, req.clone(), op) {
+                    // Sending in a chat marks it read (the daemon does too and pushes it).
+                    if let Some(ses) = s.session_mut(&sid) {
+                        ses.unread = false;
+                    }
+                } else {
                     unsent = Some(req);
                 }
             }
@@ -7144,21 +7381,280 @@ fn submit_secret(s: &mut State, session_id: &str, req: &SecretReq, value: Option
     s.secret_drafts.retain(|(id, _)| id != &req.id);
 }
 
-/// What a chat-row delete-slot press does (SB-B2): the first press arms
-/// the confirm state on that row; only a second press while armed
-/// deletes. Pure so the arm logic is unit-testable without a frame.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DeleteAction {
-    Arm,
-    Confirm,
+/// Close the sidebar chat row's three-dot menu.
+fn close_chat_menu(s: &mut State) {
+    s.chat_menu = None;
 }
 
-fn chat_delete_action(armed: Option<&str>, sid: &str) -> DeleteAction {
-    if armed == Some(sid) {
-        DeleteAction::Confirm
-    } else {
-        DeleteAction::Arm
+/// Open the three-dot menu on `sid` with its first item highlighted and focused.
+fn open_chat_menu(s: &mut State, sid: &str, tx: &mut Tx) {
+    if s.session(sid).is_none() || s.chat_rename.is_some() {
+        return;
     }
+    s.chat_menu = Some(ChatMenu {
+        session: sid.to_string(),
+        index: 0,
+    });
+    tx.focus(ChatMenuAction::ALL[0].key(), false);
+}
+
+fn toggle_chat_menu(s: &mut State, sid: &str, tx: &mut Tx) {
+    if s.chat_menu.as_ref().is_some_and(|m| m.session == sid) {
+        close_chat_menu(s);
+    } else {
+        open_chat_menu(s, sid, tx);
+    }
+}
+
+/// Optimistic pin/unpin; rolls back and reports an honest error if the daemon refuses.
+fn set_chat_pinned_optimistic(s: &mut State, sid: &str, pinned: bool) {
+    let Some(old) = s.session(sid).map(|x| x.pinned) else {
+        return;
+    };
+    if old == pinned {
+        return;
+    }
+    if let Some(ses) = s.session_mut(sid) {
+        ses.pinned = pinned;
+    }
+    if s.demo {
+        return;
+    }
+    let req = s.next_req();
+    let op = serde_json::json!({ "type": "set_chat_pinned", "session": sid, "pinned": pinned });
+    if !send_op_with_id(s, req.clone(), op) {
+        if let Some(ses) = s.session_mut(sid) {
+            ses.pinned = old;
+        }
+        set_error_note(s, "Not connected. The chat was not updated.");
+        return;
+    }
+    s.pending
+        .insert(req.clone(), ("chat_pin".into(), sid.to_string()));
+    s.chat_meta_rollback.insert(
+        req,
+        ChatMetaRollback::Pinned {
+            session: sid.to_string(),
+            old,
+        },
+    );
+}
+
+fn toggle_chat_pin(s: &mut State, sid: &str) {
+    let Some(pinned) = s.session(sid).map(|x| x.pinned) else {
+        return;
+    };
+    set_chat_pinned_optimistic(s, sid, !pinned);
+}
+
+/// Optimistic unread/read; rolls back and reports an honest error if the daemon refuses.
+fn set_chat_unread_optimistic(s: &mut State, sid: &str, unread: bool) {
+    let Some(old) = s.session(sid).map(|x| x.unread) else {
+        return;
+    };
+    if old == unread {
+        return;
+    }
+    if let Some(ses) = s.session_mut(sid) {
+        ses.unread = unread;
+    }
+    if s.demo {
+        return;
+    }
+    let req = s.next_req();
+    let op = serde_json::json!({ "type": "set_chat_unread", "session": sid, "unread": unread });
+    if !send_op_with_id(s, req.clone(), op) {
+        if let Some(ses) = s.session_mut(sid) {
+            ses.unread = old;
+        }
+        set_error_note(s, "Not connected. The chat was not updated.");
+        return;
+    }
+    s.pending
+        .insert(req.clone(), ("chat_unread".into(), sid.to_string()));
+    s.chat_meta_rollback.insert(
+        req,
+        ChatMetaRollback::Unread {
+            session: sid.to_string(),
+            old,
+        },
+    );
+}
+
+fn toggle_chat_unread(s: &mut State, sid: &str) {
+    let Some(unread) = s.session(sid).map(|x| x.unread) else {
+        return;
+    };
+    set_chat_unread_optimistic(s, sid, !unread);
+}
+
+/// Start editing a chat row's title inline, with the current text selected.
+fn begin_chat_rename(s: &mut State, sid: &str, tx: &mut Tx) {
+    let Some(ses) = s.session(sid) else {
+        return;
+    };
+    let title = ses.title.clone().unwrap_or_default();
+    close_chat_menu(s);
+    s.rename_draft = TextEdit::new(title);
+    let len = s.rename_draft.text.len();
+    s.rename_draft.anchor = 0;
+    s.rename_draft.focus = len;
+    s.rename_draft.focused = true;
+    s.chat_rename = Some(ChatRename {
+        session: sid.to_string(),
+    });
+    tx.focus(format!("chat-rename-input/{sid}"), false);
+}
+
+/// Cancel an inline rename without changing the stored title.
+fn cancel_chat_rename(s: &mut State) {
+    s.chat_rename_blur_pending = false;
+    if s.chat_rename.take().is_some() {
+        s.rename_draft.focused = false;
+    }
+}
+
+/// Enter/Esc inside the inline rename field: Enter saves, Esc cancels.
+fn chat_rename_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Enter => {
+            commit_chat_rename(s, tx);
+            true
+        }
+        Key::Escape => {
+            cancel_chat_rename(s);
+            if s.connected {
+                list_all(s);
+            }
+            tx.focus("composer", false);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Commit the inline rename optimistically, keeping rollback data for a daemon refusal.
+fn commit_chat_rename(s: &mut State, _tx: &mut Tx) {
+    s.chat_rename_blur_pending = false;
+    let Some(rename) = s.chat_rename.take() else {
+        return;
+    };
+    s.rename_draft.focused = false;
+    let sid = rename.session;
+    let Some(ses) = s.session(&sid) else {
+        return;
+    };
+    let raw = s.rename_draft.text.clone();
+    let trimmed = raw.trim();
+    let optimistic = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    let old_title = ses.title.clone();
+    let old_source = ses.title_source.clone();
+    if let Some(ses) = s.session_mut(&sid) {
+        ses.title = optimistic;
+        ses.title_source = (!trimmed.is_empty()).then(|| "user".to_string());
+    }
+    if s.demo {
+        return;
+    }
+    let req = s.next_req();
+    let title_value = if trimmed.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(raw)
+    };
+    let op = serde_json::json!({ "type": "rename_chat", "session": sid, "title": title_value });
+    if !send_op_with_id(s, req.clone(), op) {
+        if let Some(ses) = s.session_mut(&sid) {
+            ses.title = old_title;
+            ses.title_source = old_source;
+        }
+        set_error_note(s, "Not connected. The rename was not saved.");
+        return;
+    }
+    s.pending
+        .insert(req.clone(), ("chat_rename".into(), sid.clone()));
+    s.chat_meta_rollback.insert(
+        req,
+        ChatMetaRollback::Title {
+            session: sid,
+            old_title,
+            old_source,
+        },
+    );
+}
+
+/// Run a chat row menu action (and close the menu first).
+fn run_chat_menu_action(s: &mut State, sid: &str, action: ChatMenuAction, tx: &mut Tx) {
+    close_chat_menu(s);
+    match action {
+        ChatMenuAction::Pin => toggle_chat_pin(s, sid),
+        ChatMenuAction::Unread => toggle_chat_unread(s, sid),
+        ChatMenuAction::Rename => begin_chat_rename(s, sid, tx),
+        ChatMenuAction::Delete => delete_chat_from_menu(s, sid),
+    }
+}
+
+/// Delete chosen from the row menu: no extra "Sure?" step, but keep the deferred Undo window
+/// and refuse a chat whose turn is running (with a clear message).
+fn delete_chat_from_menu(s: &mut State, sid: &str) {
+    let Some(ses) = s.session(sid) else {
+        return;
+    };
+    if ses.status == "running" || session_needs_approval(ses) {
+        set_error_note(s, "Stop the chat before deleting it.");
+        return;
+    }
+    defer_chat_delete(s, sid, s.clock_t);
+}
+
+/// Roll back an optimistic chat metadata update after a daemon refusal and surface an honest
+/// message (including for an older daemon that does not know the op).
+fn chat_meta_failed(s: &mut State, req: &str, kind: &str, _arg: &str, code: &str, why: &str) {
+    let msg = if why.contains("invalid message") || why.contains("unknown variant") {
+        "This daemon doesn't support this chat action; update wotd.".to_string()
+    } else if kind == "chat_delete" && (why.contains("stop the chat") || why.contains("running")) {
+        "Stop the chat before deleting it.".to_string()
+    } else {
+        why.to_string()
+    };
+    set_error_note(s, msg);
+    match s.chat_meta_rollback.remove(req) {
+        Some(ChatMetaRollback::Pinned { session, old }) => {
+            if let Some(ses) = s.session_mut(&session) {
+                ses.pinned = old;
+            }
+        }
+        Some(ChatMetaRollback::Unread { session, old }) => {
+            if let Some(ses) = s.session_mut(&session) {
+                ses.unread = old;
+            }
+        }
+        Some(ChatMetaRollback::Title {
+            session,
+            old_title,
+            old_source,
+        }) => {
+            if let Some(ses) = s.session_mut(&session) {
+                ses.title = old_title;
+                ses.title_source = old_source;
+            }
+        }
+        Some(ChatMetaRollback::Delete { session, value })
+            if code != "not_found" && s.session(&session).is_none() =>
+        {
+            s.sessions.push(*value);
+        }
+        _ => {}
+    }
+}
+
+/// On a daemon reconnect, drop transient menu/rename state and in-flight optimistic rollbacks;
+/// the fresh `list_sessions` reply is authoritative.
+fn reset_chat_transients_on_reconnect(s: &mut State) {
+    close_chat_menu(s);
+    cancel_chat_rename(s);
+    s.pending.retain(|_, (kind, _)| !kind.starts_with("chat_"));
+    s.chat_meta_rollback.clear();
 }
 
 /// Deferred-delete Undo window (SB-C2), on the poll clock — the same
@@ -7182,20 +7678,6 @@ fn expired_chat_deletes(pending: &HashMap<String, f64>, now: f64) -> Vec<String>
         .collect();
     ids.sort();
     ids
-}
-
-/// Chat-row delete press (SB-B2 + SB-C2): arm on first press; a second
-/// press while armed hides the row locally as a pending delete with a
-/// 5s Undo window — no daemon op yet. Selecting another row clears the
-/// arm (the sidebar row press handler), as does the confirm itself.
-fn press_chat_delete(s: &mut State, sid: &str) {
-    match chat_delete_action(s.confirm_delete.as_deref(), sid) {
-        DeleteAction::Arm => s.confirm_delete = Some(sid.to_string()),
-        DeleteAction::Confirm => {
-            s.confirm_delete = None;
-            defer_chat_delete(s, sid, s.clock_t);
-        }
-    }
 }
 
 /// Park a confirmed chat delete (SB-C2): record the deadline, move the
@@ -7248,19 +7730,29 @@ fn flush_expired_chat_deletes(s: &mut State, now: f64) -> bool {
 
 /// The real chat delete, reached only from the SB-C2 flush: send the
 /// daemon op (unless demo) and, only once it is sent, drop the
-/// session locally. Returns false when the op could not be sent, so
-/// the caller keeps the pending delete for the next tick's retry.
+/// session locally. Keeps a rollback copy so a daemon refusal (for
+/// example a chat that started running meanwhile) restores the row.
+/// Returns false when the op could not be sent, so the caller keeps
+/// the pending delete for the next tick's retry.
 fn delete_chat(s: &mut State, sid: &str) -> bool {
-    if !s.demo
-        && !send_op(
-            s,
-            serde_json::json!({ "type": "delete_chat", "session": sid }),
-        )
-    {
-        return false;
-    }
-    if s.confirm_delete.as_deref() == Some(sid) {
-        s.confirm_delete = None;
+    let backup = s.session(sid).cloned();
+    if !s.demo {
+        let req = s.next_req();
+        let op = serde_json::json!({ "type": "delete_chat", "session": sid });
+        if !send_op_with_id(s, req.clone(), op) {
+            return false;
+        }
+        if let Some(ses) = backup {
+            s.chat_meta_rollback.insert(
+                req.clone(),
+                ChatMetaRollback::Delete {
+                    session: sid.to_string(),
+                    value: Box::new(ses),
+                },
+            );
+        }
+        s.pending
+            .insert(req, ("chat_delete".into(), sid.to_string()));
     }
     s.sessions.retain(|x| x.id != sid);
     if s.sel == Sel::Session(sid.to_string()) {
@@ -9873,6 +10365,123 @@ fn overflow_menu(persona_bot: &str) -> El {
     )
 }
 
+/// The sidebar chat row's three-dot menu (root-level anchored overlay so it is never clipped by
+/// the scrolling list or the rounded surface; flips up near the window bottom). Uses the same
+/// card/row language as `overflow_menu`, drawn Lucide icons, Delete last and red after a hairline.
+fn chat_menu_view(s: &State) -> Option<El> {
+    let menu = s.chat_menu.as_ref()?;
+    let ses = s.session(&menu.session)?;
+    let sid = ses.id.clone();
+    let title = ses.title.clone().unwrap_or_else(|| "New chat".into());
+    let pinned = ses.pinned;
+    let unread = ses.unread;
+    let mut card = col()
+        .key("chat-menu")
+        .role("menu")
+        .label(format!("Chat actions for {title}"))
+        .w(196.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(12.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .motion(motion::POP)
+        .enter_in_instant();
+    let n = ChatMenuAction::ALL.len();
+    for (idx, action) in ChatMenuAction::ALL.into_iter().enumerate() {
+        if action == ChatMenuAction::Delete {
+            card = card.child(
+                hairline_el("chat-menu-div", BORDER2)
+                    .mt(4.0)
+                    .mb(4.0)
+                    .shrink_by(0.0),
+            );
+        }
+        let (label, icon, danger) = match action {
+            ChatMenuAction::Pin => (
+                if pinned { "Unpin" } else { "Pin" },
+                if pinned {
+                    icons::Icon::PinOff
+                } else {
+                    icons::Icon::Pin
+                },
+                false,
+            ),
+            ChatMenuAction::Unread => (
+                if unread {
+                    "Mark as read"
+                } else {
+                    "Mark as unread"
+                },
+                if unread {
+                    icons::Icon::MailOpen
+                } else {
+                    icons::Icon::Mail
+                },
+                false,
+            ),
+            ChatMenuAction::Rename => ("Rename", icons::Icon::Pencil, false),
+            ChatMenuAction::Delete => ("Delete", icons::Icon::Trash2, true),
+        };
+        let sid_item = sid.clone();
+        let mut item = el()
+            .key(action.key().to_string())
+            .role("menuitem")
+            .label(label.to_string())
+            .focusable(true)
+            .w_full()
+            .h(32.0 * theme::text_scale())
+            .px(8.0)
+            .gap(8.0)
+            .radius(8.0)
+            .center_y()
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .focus_ring(1.5, 2.0, c(TEXT))
+            .preserve_focus_on_press(true)
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                run_chat_menu_action(st, &sid_item, action, tx);
+            })
+            .shrink_by(0.0);
+        if menu.index.min(n - 1) == idx {
+            item = item.fill(c(BUBBLE_BOT)).border(1.0, c(BORDER3)).autofocus();
+        }
+        card = card.child(
+            item.child(icons::icon(
+                &format!("chat-menu-icon-{}", action.slug()),
+                icon,
+                16.0,
+                c(if danger { RED } else { TEXT3 }),
+            ))
+            .child(
+                text(label.to_string())
+                    .font(body(13.0, 500.0))
+                    .color(c(if danger { RED } else { TEXT2 }))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+        );
+    }
+    // Outside press closes (non-blocking). Exempt the trigger strip above/below the card's
+    // right edge (the menu button sits on the row, anchored to the card's right edge) so its
+    // own press toggles closed instead of close-then-reopen.
+    let card = dismiss_outside(
+        card,
+        |p: PointerEvent| {
+            p.x >= p.w - 28.0
+                && p.x <= p.w
+                && ((p.y < 0.0 && p.y >= -44.0) || (p.y > p.h && p.y <= p.h + 44.0))
+        },
+        |st: &mut State| close_chat_menu(st),
+    );
+    Some(card.anchored(format!("chat/{sid}"), Side::Bottom, Align::End, 4.0))
+}
+
 /// Expanded-set key for the floating centre-pill bot menu (closed by
 /// default; cleared on every draft/session switch — `open_bot`,
 /// `new_chat`, `open_session_by_id`).
@@ -11987,10 +12596,52 @@ fn root_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if global_key(s, ev, tx) {
         return true;
     }
+    let modal_open = modal_overlay_open(s);
+    // Sidebar chat too menu: arrows move, Enter activates, Esc closes.
+    if let Some(menu) = s.chat_menu.clone()
+        && !modal_open
+    {
+        let n = ChatMenuAction::ALL.len();
+        match ev.key {
+            Key::Down | Key::Up => {
+                let idx = if matches!(ev.key, Key::Down) {
+                    (menu.index + 1) % n
+                } else {
+                    (menu.index + n - 1) % n
+                };
+                if let Some(m) = s.chat_menu.as_mut() {
+                    m.index = idx;
+                }
+                tx.focus(ChatMenuAction::ALL[idx].key(), false);
+                return true;
+            }
+            Key::Enter => {
+                let action = ChatMenuAction::ALL[menu.index.min(n - 1)];
+                run_chat_menu_action(s, &menu.session, action, tx);
+                return true;
+            }
+            Key::Escape => {
+                close_chat_menu(s);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if let Some(rename) = s.chat_rename.clone()
+        && !modal_open
+        && matches!(ev.key, Key::Escape)
+    {
+        cancel_chat_rename(s);
+        let _ = rename;
+        if s.connected {
+            list_all(s);
+        }
+        tx.focus("composer", false);
+        return true;
+    }
     if !matches!(ev.key, Key::Escape) {
         return false;
     }
-    let modal_open = modal_overlay_open(s);
     if !modal_open {
         if s.shell.filter_open {
             shell::close_filter(s);
@@ -14566,6 +15217,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_key_preview(root_preview_key)
         .fill(c(WINDOW_BG))
         .child(shell::frame(s, win_w, content));
+    // Sidebar chat-row menu: root-level anchored overlay, never clipped by the list or surface.
+    if let Some(menu) = chat_menu_view(s) {
+        root = root.child(menu);
+    }
     // "Update available" popup: pinned under the header at the right, above
     // the chat but below modal scrims. Hidden whenever Settings or any
     // modal/onboarding is open. Escape (root_preview_key) and outside
@@ -15185,6 +15840,101 @@ fn on_rest(s: &mut State, _tx: &mut Tx) -> bool {
     false
 }
 
+/// Chat-row menu proof scenes (added for the row three-dot menu).
+fn chat_hover_scene(s: &mut State) {
+    shell::history_scene(s);
+    new_chat(s);
+    rune::scene_hover("chat/demo-chat-h2");
+}
+
+fn chat_menu_scene(s: &mut State, target: &str, index: usize) {
+    shell::history_scene(s);
+    new_chat(s);
+    s.chat_menu = Some(ChatMenu {
+        session: target.to_string(),
+        index,
+    });
+}
+
+fn chat_menu_bottom_scene(s: &mut State) {
+    shell::history_scene(s);
+    let now = now_ms();
+    let titles = [
+        "Archive: launch retro notes",
+        "Archive: vendor shortlist",
+        "Archive: press draft v1",
+        "Archive: weekly metrics",
+        "Archive: onboarding feedback",
+        "Archive: pricing appendix",
+        "Archive: legal review notes",
+        "Archive: design handoff",
+        "Archive: beta feedback",
+        "Archive: support themes",
+        "Archive: roadmap draft",
+        "Archive: hiring notes",
+        "Archive: event checklist",
+        "Archive: budget draft",
+        "Archive: partner update",
+        "Archive: quarter planning",
+    ];
+    for (i, title) in titles.into_iter().enumerate() {
+        s.sessions.push(Session {
+            id: format!("demo-chat-h{}", 10 + i),
+            bot: "launch-bot".into(),
+            kind: Some("chat".into()),
+            title: Some(title.into()),
+            status: "idle".into(),
+            updated_at_ms: now - (42 + i as i64) * 86_400_000 - i as i64,
+            ..Default::default()
+        });
+    }
+    new_chat(s);
+    refresh_chat_order(s);
+    s.chat_menu = Some(ChatMenu {
+        session: "demo-chat-h13".into(),
+        index: 0,
+    });
+}
+
+fn chat_pinned_scene(s: &mut State) {
+    shell::history_scene(s);
+    for id in ["demo-chat-h4", "demo-chat-h8"] {
+        if let Some(ses) = s.session_mut(id) {
+            ses.pinned = true;
+        }
+    }
+    new_chat(s);
+    refresh_chat_order(s);
+}
+
+fn chat_unread_scene(s: &mut State) {
+    shell::history_scene(s);
+    // h0 is running (Working wins), h1 needs approval (amber wins), h2 is idle (unread dot).
+    for id in ["demo-chat-h0", "demo-chat-h1", "demo-chat-h2"] {
+        if let Some(ses) = s.session_mut(id) {
+            ses.unread = true;
+        }
+    }
+    new_chat(s);
+    refresh_chat_order(s);
+}
+
+fn chat_rename_scene(s: &mut State) {
+    shell::history_scene(s);
+    new_chat(s);
+    refresh_chat_order(s);
+    let title = "Plan the team offsite";
+    s.rename_draft = TextEdit::new(title.to_string());
+    let len = s.rename_draft.text.len();
+    s.rename_draft.anchor = 0;
+    s.rename_draft.focus = len;
+    s.rename_draft.focused = true;
+    s.chat_rename = Some(ChatRename {
+        session: "demo-chat-h2".into(),
+    });
+    rune::scene_focus("chat-rename-input/demo-chat-h2", true);
+}
+
 fn main() {
     rune::set_app_id("dev.sheys.wot.desktop");
     let startup = theme::startup_appearance();
@@ -15228,6 +15978,17 @@ fn main() {
             ("shell-empty", |s: &mut State| {
                 s.sessions.clear();
                 new_chat(s);
+            }),
+            ("chat-hover", chat_hover_scene),
+            ("chat-menu", |s: &mut State| {
+                chat_menu_scene(s, "demo-chat-h2", 0);
+            }),
+            ("chat-menu-bottom", chat_menu_bottom_scene),
+            ("chat-pinned", chat_pinned_scene),
+            ("chat-unread", chat_unread_scene),
+            ("chat-rename", chat_rename_scene),
+            ("chat-900", |s: &mut State| {
+                chat_menu_scene(s, "demo-chat-h2", 0);
             }),
             ("tools", tools_detail_scene),
             ("tool-group-collapsed", |s: &mut State| {
@@ -15939,7 +16700,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::{bot_row_selected, sort_chats_by_recency};
+    use crate::shell::{ChatRow, StatusFilter, bot_row_selected, sort_chats_by_recency};
     use rune::{Env, Runtime};
 
     fn rt() -> Runtime<State> {
@@ -19329,25 +20090,28 @@ mod tests {
     }
 
     #[test]
-    fn chat_delete_arms_before_it_deletes() {
-        assert_eq!(chat_delete_action(None, "s1"), DeleteAction::Arm);
-        assert_eq!(chat_delete_action(Some("s1"), "s1"), DeleteAction::Confirm);
-        assert_eq!(chat_delete_action(Some("s2"), "s1"), DeleteAction::Arm);
+    fn chat_delete_from_menu_defers_with_undo_and_refuses_running_chats() {
         let mut s = demo_state();
         s.clock_t = 10.0;
-        press_chat_delete(&mut s, "demo-launch");
-        assert_eq!(s.confirm_delete.as_deref(), Some("demo-launch"));
+        // A running chat cannot be deleted; the refusal is a clear message and no pending delete.
+        if let Some(ses) = s.session_mut("demo-launch") {
+            ses.status = "running".into();
+        }
+        delete_chat_from_menu(&mut s, "demo-launch");
+        assert!(s.pending_delete_chats.is_empty());
+        assert_eq!(s.error_note, "Stop the chat before deleting it.");
+        assert!(s.session("demo-launch").is_some());
+        if let Some(ses) = s.session_mut("demo-launch") {
+            ses.status = "idle".into();
+            ses.approvals.clear();
+            ses.paused_reason = None;
+        }
+        s.error_note.clear();
+        // Choosing Delete in the menu goes straight to the deferred Undo window (no "Sure?").
+        delete_chat_from_menu(&mut s, "demo-launch");
         assert!(
             s.session("demo-launch").is_some(),
-            "first press only arms — nothing deleted yet"
-        );
-        press_chat_delete(&mut s, "demo-launch");
-        assert!(s.confirm_delete.is_none());
-        // SB-C2: the confirm defers — the row survives locally as a
-        // pending delete with a 5s deadline, and no flush happens early.
-        assert!(
-            s.session("demo-launch").is_some(),
-            "second press parks a pending delete — session still here"
+            "deferred delete parks the row — session still here"
         );
         assert_eq!(
             s.pending_delete_chats.get("demo-launch"),
@@ -19367,9 +20131,8 @@ mod tests {
             !flush_expired_chat_deletes(&mut s, 999.0),
             "cancelled stays kept"
         );
-        // Re-confirm and let the window expire: the poll flush deletes.
-        press_chat_delete(&mut s, "demo-launch");
-        press_chat_delete(&mut s, "demo-launch");
+        // Delete again and let the window expire: the poll flush deletes.
+        delete_chat_from_menu(&mut s, "demo-launch");
         assert!(flush_expired_chat_deletes(
             &mut s,
             chat_delete_deadline(10.0)
@@ -29584,5 +30347,729 @@ mod tests {
             Some("New routine")
         );
         assert_eq!(help_of(&r, "jobs-rail-new"), None);
+    }
+
+    // ---------------------------------------------------------------- chat row three-dot menu
+
+    #[cfg(unix)]
+    fn wire_state() -> (State, std::os::unix::net::UnixStream) {
+        let mut s = demo_state();
+        s.demo = false;
+        let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        *s.writer.lock().unwrap() = Some(writer);
+        (s, reader)
+    }
+
+    fn pending_req_for(s: &State, kind: &str) -> Option<String> {
+        s.pending
+            .iter()
+            .find(|(_, (k, _))| k == kind)
+            .map(|(req, _)| req.clone())
+    }
+
+    fn key_event(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        }
+    }
+
+    fn chat_session(id: &str, updated: i64, pinned: bool, status: &str, bot: &str) -> Session {
+        let mut ses = Session::default();
+        ses.id = id.into();
+        ses.bot = bot.into();
+        ses.kind = Some("chat".into());
+        ses.title = Some(format!("Chat {id}"));
+        ses.status = status.into();
+        ses.updated_at_ms = updated;
+        ses.pinned = pinned;
+        ses
+    }
+
+    #[test]
+    fn chat_row_menu_opens_on_hover_button_right_click_and_works_by_keyboard() {
+        let mut r = rt();
+        r.frame(0.0);
+        let row_rect = keyed_rect(&r, "chat/demo-chat-1").expect("chat row mounted");
+        let cx = row_rect[0] + 50.0;
+        let cy = row_rect[1] + row_rect[3] / 2.0;
+        let btn_key = "chat-menu-btn/demo-chat-1";
+        let opacity = |r: &Runtime<State>| {
+            r.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(btn_key))
+                .map(|e| e.opacity)
+                .unwrap_or(-1.0)
+        };
+        // Rest: the trailing slot holds the tag/dot; the button is invisible.
+        assert!(opacity(&r) < 0.05, "button hidden at rest");
+        // Hover reveals the three-dot button on that row.
+        r.pointer_move(cx, cy);
+        settle_frames(&mut r, 8);
+        assert!(opacity(&r) > 0.95, "hover shows the three-dot button");
+        r.pointer_move(700.0, 700.0);
+        settle_frames(&mut r, 8);
+        assert!(opacity(&r) < 0.05, "pointer leave hides it again");
+        // Selecting the row keeps the button visible.
+        r.pointer_down(cx, cy);
+        r.pointer_up(cx, cy);
+        settle_frames(&mut r, 4);
+        assert_eq!(r.state.sel, Sel::Session("demo-chat-1".into()));
+        assert!(opacity(&r) > 0.95, "selected row shows the button");
+        // Clicking the three-dot button opens the menu with the four labelled items.
+        let (bx, by) = r.find(btn_key).expect("menu button pressable");
+        r.pointer_down(bx, by);
+        r.pointer_up(bx, by);
+        settle_frames(&mut r, 6);
+        assert!(r.state.chat_menu.is_some(), "menu opens");
+        assert!(has_key(&r, "chat-menu"), "menu card mounted at root");
+        for key in [
+            "chat-menu-pin",
+            "chat-menu-unread",
+            "chat-menu-rename",
+            "chat-menu-delete",
+        ] {
+            assert!(has_key(&r, key), "{key} mounted");
+        }
+        let pin_y = keyed_rect(&r, "chat-menu-pin").unwrap()[1];
+        let del_y = keyed_rect(&r, "chat-menu-delete").unwrap()[1];
+        assert!(pin_y < del_y, "Delete is last");
+        let delete_text = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.text.as_deref() == Some("Delete"))
+            .expect("Delete label");
+        assert_eq!(delete_text.text_color, Some(c(RED)), "Delete is red");
+        let pin_label = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("chat-menu-pin"))
+            .and_then(|e| e.label);
+        assert_eq!(pin_label.as_deref(), Some("Pin"));
+        // Keyboard: arrows move the highlight/focus, Enter activates.
+        r.key(key_event(Key::Down));
+        settle_frames(&mut r, 2);
+        assert_eq!(r.state.chat_menu.as_ref().unwrap().index, 1);
+        let focused = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("chat-menu-unread"))
+            .map(|e| e.focused)
+            .unwrap_or(false);
+        assert!(focused, "arrow moves focus to the next menu item");
+        r.key(key_event(Key::Up));
+        settle_frames(&mut r, 2);
+        assert_eq!(r.state.chat_menu.as_ref().unwrap().index, 0);
+        r.key(key_event(Key::Enter));
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_menu.is_none(), "Enter closes the menu");
+        assert!(
+            r.state.session("demo-chat-1").unwrap().pinned,
+            "Pin action ran"
+        );
+        // Esc closes, outside press closes.
+        let (bx, by) = r.find(btn_key).expect("menu button pressable");
+        r.pointer_down(bx, by);
+        r.pointer_up(bx, by);
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_menu.is_some());
+        r.key(key_event(Key::Escape));
+        settle_frames(&mut r, 2);
+        assert!(r.state.chat_menu.is_none(), "Esc closes the menu");
+        // Right-click opens the same menu (row moved to the Pinned group, so re-read its rect).
+        let row_rect = keyed_rect(&r, "chat/demo-chat-1").expect("chat row mounted");
+        let cx = row_rect[0] + 50.0;
+        let cy = row_rect[1] + row_rect[3] / 2.0;
+        r.button_down(cx, cy, rune::PointerButton::Secondary);
+        r.button_up(cx, cy, rune::PointerButton::Secondary);
+        settle_frames(&mut r, 4);
+        assert!(
+            r.state
+                .chat_menu
+                .as_ref()
+                .is_some_and(|m| m.session == "demo-chat-1"),
+            "right-click opens the row menu"
+        );
+        // Outside click closes it again.
+        let (mx, my) = r.find("composer").expect("composer");
+        r.pointer_down(mx, my);
+        r.pointer_up(mx, my);
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_menu.is_none(), "outside press closes the menu");
+        // Menu button while open closes it (its own press, not close-then-reopen).
+        let (bx, by) = r.find(btn_key).expect("menu button pressable");
+        r.pointer_down(bx, by);
+        r.pointer_up(bx, by);
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_menu.is_some(), "button opens");
+        let (bx, by) = r.find(btn_key).expect("menu button pressable");
+        r.pointer_down(bx, by);
+        r.pointer_up(bx, by);
+        settle_frames(&mut r, 4);
+        assert!(
+            r.state.chat_menu.is_none(),
+            "pressing the button while its menu is open closes it"
+        );
+    }
+
+    #[test]
+    fn chat_menu_closes_on_scroll() {
+        let mut r = rt();
+        seed_chats(&mut r, 120);
+        settle_frames(&mut r, 40);
+        let row = keyed_rect(&r, "chat/seed-chat-00000").expect("top row mounted");
+        let cx = row[0] + 50.0;
+        let cy = row[1] + row[3] / 2.0;
+        r.button_down(cx, cy, rune::PointerButton::Secondary);
+        r.button_up(cx, cy, rune::PointerButton::Secondary);
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_menu.is_some(), "menu opened");
+        r.update(|_, tx| tx.scroll_to_instant("panel-scroll/chats", 0.0, 200.0));
+        settle_frames(&mut r, 8);
+        assert!(r.state.chat_menu.is_none(), "scrolling closes the menu");
+    }
+
+    #[test]
+    fn chat_menu_pin_and_unread_roll_back_on_daemon_error() {
+        let (mut s, _reader) = wire_state();
+        s.clock_t = 1.0;
+        assert!(!s.session("demo-chat-1").unwrap().pinned);
+        toggle_chat_pin(&mut s, "demo-chat-1");
+        assert!(s.session("demo-chat-1").unwrap().pinned, "optimistic pin");
+        let req = pending_req_for(&s, "chat_pin").expect("pin op pending");
+        // An older daemon refuses the unknown op with a parse error.
+        apply_message(
+            &mut s,
+            &serde_json::json!({
+                "type": "error", "req_id": req, "code": "bad_request",
+                "message": "invalid message: unknown variant `set_chat_pinned`"
+            }),
+        );
+        assert!(
+            !s.session("demo-chat-1").unwrap().pinned,
+            "error rolls back pin"
+        );
+        assert!(s.pending.is_empty() && s.chat_meta_rollback.is_empty());
+        assert!(
+            s.error_note
+                .contains("daemon doesn't support this chat action"),
+            "honest older-daemon message: {}",
+            s.error_note
+        );
+        // Successful pin ack keeps the optimistic state and clears rollback data.
+        toggle_chat_pin(&mut s, "demo-chat-1");
+        let req = pending_req_for(&s, "chat_pin").expect("pin op pending");
+        apply_message(&mut s, &serde_json::json!({ "type": "ack", "req_id": req }));
+        assert!(s.session("demo-chat-1").unwrap().pinned);
+        assert!(s.pending.is_empty() && s.chat_meta_rollback.is_empty());
+
+        // Unread toggles optimistically and rolls back when the daemon refuses.
+        toggle_chat_unread(&mut s, "demo-chat-1");
+        assert!(s.session("demo-chat-1").unwrap().unread);
+        let req = pending_req_for(&s, "chat_unread").expect("unread op pending");
+        apply_message(
+            &mut s,
+            &serde_json::json!({
+                "type": "error", "req_id": req, "code": "bad_request",
+                "message": "only quick chats can be marked read or unread"
+            }),
+        );
+        assert!(!s.session("demo-chat-1").unwrap().unread, "rollback unread");
+        assert_eq!(
+            s.error_note,
+            "only quick chats can be marked read or unread"
+        );
+        // An older daemon rejects the whole op JSON with a request-less invalid-message error.
+        toggle_chat_unread(&mut s, "demo-chat-1");
+        assert!(s.session("demo-chat-1").unwrap().unread);
+        apply_message(
+            &mut s,
+            &serde_json::json!({
+                "type": "error", "req_id": null, "code": "bad_request",
+                "message": "invalid message: unknown variant `set_chat_unread`"
+            }),
+        );
+        assert!(
+            !s.session("demo-chat-1").unwrap().unread,
+            "request-less old-daemon error still rolls back"
+        );
+        assert!(s.pending.is_empty() && s.chat_meta_rollback.is_empty());
+        assert!(s.error_note.contains("daemon doesn't support"));
+    }
+
+    #[test]
+    fn pinned_chats_group_above_today_once_respect_search_and_filters_and_stay_virtual() {
+        let mut s = demo_state();
+        let now = now_ms();
+        const DAY: i64 = 86_400_000;
+        s.sessions = vec![
+            chat_session("p-old", now - 3 * DAY, true, "idle", "launch-bot"),
+            chat_session("p-new", now - 1000, true, "running", "data-bot"),
+            chat_session("u-new", now - 500, false, "idle", "launch-bot"),
+            chat_session("u-old", now - 30 * DAY, false, "idle", "data-bot"),
+        ];
+        s.sessions[0].title = Some("Pinned needle".into());
+        s.sessions[2].title = Some("Today needle".into());
+        s.sel = Sel::Draft;
+        s.shell.chat_rows.clear();
+        s.chat_order.clear();
+        s.chat_order_seen = false;
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["p-new", "p-old", "u-new", "u-old"]);
+        assert_eq!(
+            s.shell.chat_rows,
+            vec![
+                ChatRow::Group("Pinned"),
+                ChatRow::Chat(0),
+                ChatRow::Chat(1),
+                ChatRow::Group("Today"),
+                ChatRow::Chat(2),
+                ChatRow::Group("Older"),
+                ChatRow::Chat(3),
+            ]
+        );
+        // Search keeps only matches and keeps the Pinned group only when a pinned chat matches.
+        s.search = TextEdit::new("needle");
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["p-old", "u-new"]);
+        assert_eq!(
+            s.shell.chat_rows,
+            vec![
+                ChatRow::Group("Pinned"),
+                ChatRow::Chat(0),
+                ChatRow::Group("Today"),
+                ChatRow::Chat(1),
+            ]
+        );
+        s.search = TextEdit::new("no-such-chat");
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, Vec::<String>::new());
+        assert!(s.shell.chat_rows.is_empty());
+        // Filters apply inside Pinned too.
+        s.search = TextEdit::new("");
+        s.shell.chat_status = StatusFilter::Running;
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["p-new"]);
+        s.shell.chat_status = StatusFilter::All;
+        s.shell.chat_bot = Some("launch-bot".into());
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["p-old", "u-new"]);
+
+        // Virtualized list with many chats: pinned rows at the top, keys and selection reveal work.
+        let mut r = rt();
+        seed_chats(&mut r, 400);
+        r.update(|s, _| {
+            s.session_mut("seed-chat-00010").unwrap().pinned = true;
+            s.session_mut("seed-chat-00250").unwrap().pinned = true;
+        });
+        settle_frames(&mut r, 60);
+        assert_eq!(
+            &r.state.chat_order[..2],
+            &["seed-chat-00010".to_string(), "seed-chat-00250".to_string()],
+            "pinned newest first, each shown once"
+        );
+        let count = |id: &str| r.state.chat_order.iter().filter(|x| *x == id).count();
+        assert_eq!(count("seed-chat-00010"), 1);
+        assert_eq!(count("seed-chat-00250"), 1);
+        assert!(has_key(&r, "chat-group/Pinned"), "Pinned heading mounted");
+        assert!(
+            has_key(&r, "chat/seed-chat-00010"),
+            "top pinned row mounted"
+        );
+        assert!(mounted_chat_rows(&r) <= 150, "list stays virtualized");
+        r.update(|s, _| s.sel = Sel::Session("seed-chat-00150".into()));
+        let mut shown = false;
+        for _ in 0..300 {
+            r.frame(1.0 / 60.0);
+            if let (Some(rect), Some(sc)) = (
+                keyed_rect(&r, "chat/seed-chat-00150"),
+                keyed_rect(&r, "panel-scroll/chats"),
+            ) && rect[1] >= sc[1] - 0.5
+                && rect[1] + rect[3] <= sc[1] + sc[3] + 0.5
+            {
+                shown = true;
+                break;
+            }
+        }
+        assert!(
+            shown,
+            "selection reveal reaches a deep chat below pinned rows"
+        );
+    }
+
+    #[test]
+    fn session_meta_push_and_relist_carry_pinned_unread_and_title_without_recency() {
+        let mut s = demo_state();
+        s.demo = false;
+        apply_sessions(
+            &mut s,
+            serde_json::json!([
+                { "id": "chat-a", "bot": "launch-bot", "status": "idle", "kind": "chat",
+                  "title": "A", "pinned": true, "unread": true, "updated_at_ms": 100 },
+                { "id": "chat-b", "bot": "launch-bot", "status": "idle", "kind": "chat",
+                  "title": "B", "updated_at_ms": 200 },
+            ])
+            .as_array()
+            .unwrap(),
+        );
+        let a = s.session("chat-a").unwrap();
+        assert!(a.pinned && a.unread);
+        assert!(!s.session("chat-b").unwrap().pinned);
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["chat-a", "chat-b"]);
+        let updated = s.session("chat-a").unwrap().updated_at_ms;
+        let status = s.session("chat-a").unwrap().status.clone();
+        s.inbox.lock().unwrap().push_back(serde_json::json!({
+            "type": "session_meta",
+            "session": "chat-a",
+            "title": "Live meta title",
+            "title_source": "user",
+            "pinned": false,
+            "unread": false
+        }));
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, 1.0, &mut tx));
+        let a = s.session("chat-a").unwrap();
+        assert_eq!(a.title.as_deref(), Some("Live meta title"));
+        assert_eq!(a.title_source.as_deref(), Some("user"));
+        assert!(!a.pinned && !a.unread);
+        assert_eq!(a.updated_at_ms, updated, "meta push never bumps recency");
+        assert_eq!(a.status, status, "meta push never changes status");
+        refresh_chat_order(&mut s);
+        assert_eq!(s.chat_order, ["chat-b", "chat-a"]);
+    }
+
+    #[test]
+    fn unread_rules_dot_precedence_open_leave_send_and_no_auto_unread() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.session_mut("demo-chat-1").unwrap().unread = true;
+        });
+        settle_frames(&mut r, 4);
+        assert!(has_key(&r, "chat-unread/demo-chat-1"), "unread dot shows");
+        // Working wins over the unread dot.
+        r.update(|s, _| {
+            let ses = s.session_mut("demo-chat-1").unwrap();
+            ses.status = "running".into();
+        });
+        settle_frames(&mut r, 4);
+        assert!(has_key(&r, "chat-activity/demo-chat-1"));
+        assert!(!has_key(&r, "chat-unread/demo-chat-1"));
+        // The amber needs-approval dot wins too.
+        r.update(|s, _| {
+            let ses = s.session_mut("demo-chat-1").unwrap();
+            ses.status = "awaiting_approval".into();
+        });
+        settle_frames(&mut r, 4);
+        assert!(has_key(&r, "chat-waiting/demo-chat-1"));
+        assert!(!has_key(&r, "chat-unread/demo-chat-1"));
+        // Back to idle: unread dot returns until opened.
+        r.update(|s, _| {
+            let ses = s.session_mut("demo-chat-1").unwrap();
+            ses.status = "idle".into();
+            ses.approvals.clear();
+        });
+        settle_frames(&mut r, 4);
+        assert!(has_key(&r, "chat-unread/demo-chat-1"));
+
+        // State rules: opening marks read; marking the open chat unread keeps it unread until
+        // leaving and coming back, or sending.
+        let mut s = demo_state();
+        let mut other = Session::default();
+        other.id = "chat-b".into();
+        other.bot = "launch-bot".into();
+        other.kind = Some("chat".into());
+        other.title = Some("Other".into());
+        other.status = "idle".into();
+        s.sessions.push(other);
+        s.sel = Sel::Session("demo-launch".into());
+        s.session_mut("demo-chat-1").unwrap().unread = true;
+        open_session_by_id(&mut s, "demo-chat-1");
+        assert!(
+            !s.session("demo-chat-1").unwrap().unread,
+            "opening a chat marks it read"
+        );
+        set_chat_unread_optimistic(&mut s, "demo-chat-1", true);
+        assert!(
+            s.session("demo-chat-1").unwrap().unread,
+            "marking the open chat unread keeps it unread"
+        );
+        open_session_by_id(&mut s, "demo-chat-1");
+        assert!(
+            s.session("demo-chat-1").unwrap().unread,
+            "staying on it does not mark it read"
+        );
+        open_session_by_id(&mut s, "chat-b");
+        open_session_by_id(&mut s, "demo-chat-1");
+        assert!(
+            !s.session("demo-chat-1").unwrap().unread,
+            "leaving and coming back marks it read"
+        );
+        // Sending marks read.
+        set_chat_unread_optimistic(&mut s, "demo-chat-1", true);
+        s.draft = TextEdit::new("hello again");
+        let mut tx = Tx::default();
+        send_current(&mut s, &mut tx);
+        assert!(
+            !s.session("demo-chat-1").unwrap().unread,
+            "sending marks the chat read"
+        );
+        // New replies never mark a chat unread automatically.
+        let mut s2 = demo_state();
+        s2.sel = Sel::Session("demo-launch".into());
+        apply_delta(
+            &mut s2,
+            &serde_json::json!({
+                "type": "delta", "seq": 1, "session": "demo-chat-1",
+                "event": { "type": "assistant_text_delta", "turn": "t", "text": "hi" }
+            }),
+        );
+        assert!(!s2.session("demo-chat-1").unwrap().unread);
+    }
+
+    #[test]
+    fn inline_rename_selects_saves_cancels_on_blur_freezes_order_and_ignores_auto_title() {
+        let mut r = rt();
+        r.frame(0.0);
+        let before_title = r.state.session("demo-chat-1").unwrap().title.clone();
+        // Start editing from the state helper (same as choosing Rename in the menu).
+        r.update(|s, tx| begin_chat_rename(s, "demo-chat-1", tx));
+        settle_frames(&mut r, 6);
+        assert!(
+            has_key(&r, "chat-rename-input/demo-chat-1"),
+            "input mounted"
+        );
+        let (anchor, focus) = {
+            let s = &r.state;
+            (s.rename_draft.anchor, s.rename_draft.focus)
+        };
+        assert_eq!(anchor, 0);
+        assert_eq!(
+            focus,
+            r.state.rename_draft.text.len(),
+            "current title fully selected"
+        );
+        // Typing replaces the selection: the selection is live.
+        r.key(key_event(Key::Text("Typed".into())));
+        settle_frames(&mut r, 2);
+        assert_eq!(r.state.rename_draft.text, "Typed");
+        // Esc cancels and leaves the stored title alone.
+        r.key(key_event(Key::Escape));
+        settle_frames(&mut r, 2);
+        assert!(r.state.chat_rename.is_none());
+        assert_eq!(r.state.session("demo-chat-1").unwrap().title, before_title);
+
+        // Enter saves.
+        r.update(|s, tx| begin_chat_rename(s, "demo-chat-1", tx));
+        settle_frames(&mut r, 4);
+        r.key(key_event(Key::Text("Saved name".into())));
+        settle_frames(&mut r, 2);
+        r.key(key_event(Key::Enter));
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_rename.is_none());
+        let ses = r.state.session("demo-chat-1").unwrap();
+        assert_eq!(ses.title.as_deref(), Some("Saved name"));
+        assert_eq!(ses.title_source.as_deref(), Some("user"));
+
+        // Clicking away (a row press while editing) saves and does not open the chat or reorder.
+        r.update(|s, tx| {
+            s.sel = Sel::Session("demo-launch".into());
+            begin_chat_rename(s, "demo-chat-1", tx);
+        });
+        settle_frames(&mut r, 4);
+        let order_before = r.state.chat_order.clone();
+        r.update(|s, _| {
+            s.rename_draft = TextEdit::new("Blurred name");
+            let len = s.rename_draft.text.len();
+            s.rename_draft.anchor = 0;
+            s.rename_draft.focus = len;
+            s.rename_draft.focused = true;
+            // A live automatic title arrives and a recency bump would normally reorder.
+            if let Some(other) = s.session_mut("demo-chat-1") {
+                other.updated_at_ms = 99_000_000;
+            }
+            s.inbox.lock().unwrap().push_back(serde_json::json!({
+                "type": "session_title", "session": "demo-chat-1",
+                "title": "Auto title", "title_source": "auto"
+            }));
+        });
+        settle_frames(&mut r, 4);
+        assert_eq!(
+            r.state.rename_draft.text, "Blurred name",
+            "live automatic title never overwrites the text being typed"
+        );
+        assert_eq!(
+            r.state.chat_order, order_before,
+            "list order is frozen while editing"
+        );
+        // Click the row's leading edge (outside the input): saves, does not open the chat.
+        let row = keyed_rect(&r, "chat/demo-chat-1").expect("row mounted");
+        let (px, py) = (row[0] + 12.0, row[1] + row[3] / 2.0);
+        r.pointer_down(px, py);
+        r.pointer_up(px, py);
+        settle_frames(&mut r, 6);
+        assert!(r.state.chat_rename.is_none(), "blur saved and closed");
+        assert_eq!(
+            r.state.sel,
+            Sel::Session("demo-launch".into()),
+            "row press while editing did not open the chat"
+        );
+        assert_eq!(
+            r.state.session("demo-chat-1").unwrap().title.as_deref(),
+            Some("Blurred name")
+        );
+    }
+
+    #[test]
+    fn inline_rename_rolls_back_and_shows_daemon_error() {
+        let (mut s, _reader) = wire_state();
+        s.sel = Sel::Session("demo-chat-1".into());
+        let old = s.session("demo-chat-1").unwrap().title.clone();
+        begin_chat_rename(&mut s, "demo-chat-1", &mut Tx::default());
+        s.rename_draft = TextEdit::new("Refused name");
+        commit_chat_rename(&mut s, &mut Tx::default());
+        assert_eq!(
+            s.session("demo-chat-1").unwrap().title.as_deref(),
+            Some("Refused name"),
+            "rename shown optimistically"
+        );
+        let req = pending_req_for(&s, "chat_rename").expect("rename op pending");
+        apply_message(
+            &mut s,
+            &serde_json::json!({
+                "type": "error", "req_id": req, "code": "bad_request",
+                "message": "a chat title cannot look like a secret"
+            }),
+        );
+        assert_eq!(
+            s.session("demo-chat-1").unwrap().title,
+            old,
+            "daemon refusal restores the old title"
+        );
+        assert_eq!(
+            s.error_note, "a chat title cannot look like a secret",
+            "refusal error shown"
+        );
+        assert!(s.pending.is_empty() && s.chat_meta_rollback.is_empty());
+    }
+
+    #[test]
+    fn delete_menu_item_defers_with_undo_and_refuses_running_chats_and_rolls_back_on_error() {
+        let mut r = rt();
+        r.frame(0.0);
+        let row = keyed_rect(&r, "chat/demo-chat-1").expect("chat row");
+        let cx = row[0] + 50.0;
+        let cy = row[1] + row[3] / 2.0;
+        r.button_down(cx, cy, rune::PointerButton::Secondary);
+        r.button_up(cx, cy, rune::PointerButton::Secondary);
+        settle_frames(&mut r, 4);
+        let (dx, dy) = r.find("chat-menu-delete").expect("Delete item");
+        r.pointer_down(dx, dy);
+        r.pointer_up(dx, dy);
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_menu.is_none(), "menu closed after action");
+        assert!(
+            r.state.pending_delete_chats.contains_key("demo-chat-1"),
+            "Delete defers straight to Undo (no extra Sure? step)"
+        );
+        assert!(
+            has_key(&r, "chat-undo-btn/demo-chat-1"),
+            "Undo strip mounted"
+        );
+        let (ux, uy) = r.find("chat-undo-btn/demo-chat-1").expect("Undo button");
+        r.pointer_down(ux, uy);
+        r.pointer_up(ux, uy);
+        settle_frames(&mut r, 4);
+        assert!(!r.state.pending_delete_chats.contains_key("demo-chat-1"));
+        assert!(has_key(&r, "chat/demo-chat-1"), "Undo restores the row");
+        // Running chat cannot be deleted; clear message, nothing parked.
+        r.update(|s, _| {
+            s.session_mut("demo-chat-1").unwrap().status = "running".into();
+        });
+        settle_frames(&mut r, 2);
+        r.button_down(cx, cy, rune::PointerButton::Secondary);
+        r.button_up(cx, cy, rune::PointerButton::Secondary);
+        settle_frames(&mut r, 4);
+        let (dx, dy) = r.find("chat-menu-delete").expect("Delete item");
+        r.pointer_down(dx, dy);
+        r.pointer_up(dx, dy);
+        settle_frames(&mut r, 4);
+        assert!(!r.state.pending_delete_chats.contains_key("demo-chat-1"));
+        assert_eq!(r.state.error_note, "Stop the chat before deleting it.");
+
+        // Daemon refusal after the deferred window restores the row.
+        let (mut s, _reader) = wire_state();
+        s.clock_t = 5.0;
+        assert!(delete_chat(&mut s, "demo-chat-1"));
+        assert!(s.session("demo-chat-1").is_none());
+        let req = pending_req_for(&s, "chat_delete").expect("delete op pending");
+        apply_message(
+            &mut s,
+            &serde_json::json!({
+                "type": "error", "req_id": req, "code": "bad_request",
+                "message": "stop the chat before deleting it"
+            }),
+        );
+        assert!(
+            s.session("demo-chat-1").is_some(),
+            "refused delete restores row"
+        );
+        assert_eq!(s.error_note, "Stop the chat before deleting it.");
+        assert!(s.pending.is_empty() && s.chat_meta_rollback.is_empty());
+    }
+
+    #[test]
+    fn deleted_elsewhere_closes_menu_and_rename_and_reconnect_resets_transients() {
+        let mut s = demo_state();
+        s.chat_menu = Some(ChatMenu {
+            session: "demo-chat-1".into(),
+            index: 0,
+        });
+        s.chat_rename = Some(ChatRename {
+            session: "demo-chat-1".into(),
+        });
+        apply_sessions(
+            &mut s,
+            serde_json::json!([{ "id": "other", "bot": "launch-bot", "status": "idle",
+                                "kind": "chat", "title": "Other", "updated_at_ms": 1 }])
+            .as_array()
+            .unwrap(),
+        );
+        assert!(
+            s.chat_menu.is_none(),
+            "menu closed when its chat disappears"
+        );
+        assert!(
+            s.chat_rename.is_none(),
+            "rename cancelled when its chat disappears"
+        );
+        assert!(s.session("demo-chat-1").is_none());
+
+        let mut s = demo_state();
+        s.chat_menu = Some(ChatMenu {
+            session: "demo-chat-1".into(),
+            index: 0,
+        });
+        s.chat_rename = Some(ChatRename {
+            session: "demo-chat-1".into(),
+        });
+        s.pending
+            .insert("r1".into(), ("chat_pin".into(), "demo-chat-1".into()));
+        s.chat_meta_rollback.insert(
+            "r1".into(),
+            ChatMetaRollback::Pinned {
+                session: "demo-chat-1".into(),
+                old: false,
+            },
+        );
+        apply_message(
+            &mut s,
+            &serde_json::json!({ "type": "_daemon", "state": "connected", "version": "1" }),
+        );
+        assert!(s.chat_menu.is_none(), "reconnect closes the menu");
+        assert!(s.chat_rename.is_none(), "reconnect cancels rename");
+        assert!(s.pending.is_empty(), "stale optimistic ops dropped");
+        assert!(s.chat_meta_rollback.is_empty());
     }
 }
