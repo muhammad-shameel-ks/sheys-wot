@@ -1931,11 +1931,7 @@ mod tests {
 
     #[test]
     fn appearance_round_trips_and_preserves_unknown_desktop_keys() {
-        let dir = std::env::temp_dir().join(format!(
-            "wot-appearance-test-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("t")
-        ));
+        let dir = std::env::temp_dir().join(format!("wot-appearance-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("desktop.json");

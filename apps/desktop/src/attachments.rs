@@ -1458,7 +1458,8 @@ mod tests {
         let chosen = picker_chosen_model(&r.state);
         r.state.attach.files = vec![file("a.pdf")];
         frames(&mut r);
-        let meta = |r: &Runtime<State>| label_of(r, "attach//demo/a.pdf/meta").unwrap();
+        let key = format!("attach/{}/meta", file("a.pdf").path.display());
+        let meta = |r: &Runtime<State>| label_of(r, &key).unwrap();
         assert_eq!(meta(&r), "PDF \u{b7} 1 B", "types unknown: no hint");
         let entry = |id: &str, t: Vec<String>| ModelEntry {
             id: id.into(),
