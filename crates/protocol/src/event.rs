@@ -67,6 +67,15 @@ pub enum ServerMessage {
         #[serde(default)]
         message: Option<String>,
     },
+    /// Reply to `Op::GetGreetings`. `name` is the user's first name as memory has it (never the
+    /// account name), absent when unknown. `{name}` in a line stands for it.
+    Greetings {
+        req_id: ReqId,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        lines: Vec<String>,
+    },
     /// Reply to `Op::CheckApiKey`. `status` is `"valid" | "invalid" | "no_subscription" | "network"`.
     ApiKeyCheck {
         req_id: ReqId,

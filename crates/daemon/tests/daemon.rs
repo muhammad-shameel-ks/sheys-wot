@@ -3054,6 +3054,42 @@ async fn idle_wots_dream_by_themselves_and_housekeeping_runs_daily() {
 }
 
 #[tokio::test]
+async fn greetings_are_written_for_a_client_that_shows_them() {
+    let env = start(vec![say(
+        r#"{"name":null,"lines":["What are we building, {name}?","Fancy a chess puzzle?","Where shall we start?"]}"#,
+    )])
+    .await;
+    let mut c = connect(&env).await;
+    std::fs::create_dir_all(env._dir.0.join("shared")).unwrap();
+    std::fs::write(
+        env._dir.0.join("shared/USER.md"),
+        "- Name: Ada\n- likes chess\n",
+    )
+    .unwrap();
+    let now = wot_core::memory::now_ms();
+    // Nobody shows greetings: no model call.
+    env.daemon.passive_tick(now).await;
+    assert_eq!(env.llm.requests().len(), 0);
+
+    async fn ask(c: &mut Client) -> (Option<String>, Vec<String>) {
+        match c.request(Op::GetGreetings).await.unwrap() {
+            ServerMessage::Greetings { name, lines, .. } => (name, lines),
+            other => panic!("{other:?}"),
+        }
+    }
+    // The name is known at once, the lines after the next round.
+    assert_eq!(ask(&mut c).await, (Some("Ada".into()), vec![]));
+    env.daemon.passive_tick(now).await;
+    let (name, lines) = ask(&mut c).await;
+    assert_eq!((name.as_deref(), lines.len()), (Some("Ada"), 3));
+    // Fresh lines are kept, and a wipe takes them along.
+    env.daemon.passive_tick(now + 60_000).await;
+    assert_eq!(env.llm.requests().len(), 1);
+    c.request(Op::WipeAllData).await.unwrap();
+    assert_eq!(ask(&mut c).await, (None, vec![]));
+}
+
+#[tokio::test]
 async fn passive_learning_can_be_switched_off_and_pinned_skills_are_untouchable() {
     let env = start_with(
         vec![

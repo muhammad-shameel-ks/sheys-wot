@@ -312,7 +312,6 @@ pub struct SettingsState {
     pub omp_model: TextEdit,
     pub agents_off: BTreeSet<String>,
     /// Search box inside the open agent-model dropdown.
-    pub cli_model_query: TextEdit,
     pub default_effort: Option<String>,
     pub default_mode: Option<String>,
     pub passive_learning: Option<bool>,
@@ -386,11 +385,6 @@ pub struct SettingsState {
     /// poll, instead of the O(n²) dedup+clone per view. The gen
     /// counter bumps on every recompute (tests assert steady polls
     /// are cache hits).
-    pub model_opts_cache: Vec<String>,
-    pub model_opts_key_gen: u64,
-    pub model_opts_key_current: String,
-    pub model_opts_valid: bool,
-    pub model_opts_cache_gen: u64,
     /// Last selected non-page settings section, so the page back arrow
     /// returns there (defaults to General).
     pub last_section: String,
@@ -406,7 +400,6 @@ impl Default for SettingsState {
             opencode_model: TextEdit::new(""),
             omp_model: TextEdit::new(""),
             agents_off: BTreeSet::new(),
-            cli_model_query: TextEdit::new(""),
             default_effort: None,
             default_mode: None,
             passive_learning: None,
@@ -449,11 +442,6 @@ impl Default for SettingsState {
             persona_busy: false,
             persona_status: String::new(),
             persona_error: false,
-            model_opts_cache: Vec::new(),
-            model_opts_key_gen: 0,
-            model_opts_key_current: String::new(),
-            model_opts_valid: false,
-            model_opts_cache_gen: 0,
             last_section: "General".to_string(),
         }
     }
@@ -675,13 +663,7 @@ pub(crate) fn toggle(s: &mut State) {
 /// open (the modal's Escape preview consumes the key then).
 fn close_dropdowns(s: &mut State) -> bool {
     let mut closed = false;
-    for key in [
-        MODEL_MENU_OPEN,
-        WOT_MENU_OPEN,
-        EFFORT_MENU_OPEN,
-        WEB_SEARCH_MENU_OPEN,
-        CLI_MODEL_MENU_OPEN,
-    ] {
+    for key in [MODEL_MENU_OPEN, WOT_MENU_OPEN, WEB_SEARCH_MENU_OPEN] {
         closed |= s.expanded.remove(key);
     }
     closed
@@ -730,6 +712,7 @@ fn on_open_with(s: &mut State, reload: impl FnOnce(&mut State)) {
 /// [`reload_saved_defaults`]) when the form has no unsaved draft.
 pub fn on_open(s: &mut State) {
     on_open_with(s, reload_saved_defaults);
+    crate::notify::check_permission(s);
 }
 
 /// Validate the form and atomically write the patched document. Invalid
@@ -980,7 +963,7 @@ fn touched(s: &mut State) {
     s.settings.saved_flash = false;
 }
 
-fn set_effort(s: &mut State, v: &str) {
+pub(crate) fn set_effort(s: &mut State, v: &str) {
     touched(s);
     s.settings.default_effort = match v {
         "auto" => None,
@@ -1111,7 +1094,6 @@ fn toggle_agent(s: &mut State, id: &str) {
 /// and the model picker must agree with them. Only their own keys are
 /// written, so other unsaved edits in the form stay unsaved.
 fn apply_providers(s: &mut State) {
-    s.expanded.remove(CLI_MODEL_MENU_OPEN);
     let mut fields = fields_from_doc(&s.settings.doc);
     fields.provider = s.settings.provider.clone();
     fields.claude_code_model = s.settings.claude_code_model.text.clone();
@@ -1585,19 +1567,35 @@ pub(crate) fn cli_model_options(
     out
 }
 
-fn pick_claude_model(s: &mut State, v: &str) {
-    s.settings.claude_code_model.text = v.to_string();
-    apply_providers(s);
+/// The provider new chats start with, as the form has it.
+pub(crate) fn form_provider(s: &State) -> String {
+    s.settings
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("api")
+        .to_string()
 }
 
-fn pick_opencode_model(s: &mut State, v: &str) {
-    s.settings.opencode_model.text = v.to_string();
-    apply_providers(s);
-}
-
-fn pick_omp_model(s: &mut State, v: &str) {
-    s.settings.omp_model.text = v.to_string();
-    apply_providers(s);
+/// Make `id` on `provider` the default. The provider and an agent's model apply at once (see
+/// `apply_providers`); the API model waits for Save. A thinking level the model doesn't offer
+/// goes back to Auto.
+pub(crate) fn pick_default_model(s: &mut State, provider: &str, id: &str) {
+    touched(s);
+    let field = match provider {
+        "claude-code" => &mut s.settings.claude_code_model,
+        "opencode" => &mut s.settings.opencode_model,
+        "omp" => &mut s.settings.omp_model,
+        _ => &mut s.settings.default_model,
+    };
+    field.text = id.to_string();
+    let models = all_model_entries(s);
+    let prev = s.settings.default_effort.take();
+    s.settings.default_effort = effort_after_model_change_for(Some(provider), id, &models, prev);
+    if provider != "api" || form_provider(s) != "api" {
+        set_default_provider(s, provider);
+    }
 }
 
 /// One merged row in the agent-model dropdown: aliases (`sonnet`) fold into
@@ -1820,121 +1818,39 @@ pub(crate) fn searchable_cli_model_menu(
     )
 }
 
-fn cli_model_menu(
-    s: &State,
-    provider: &str,
-    rows: &[CliModelRow],
-    selected: &str,
-    pick: fn(&mut State, &str),
-) -> El {
-    let key = format!("settings-{provider}-model-menu");
-    searchable_cli_model_menu(
-        &key,
-        &s.settings.cli_model_query,
-        |st: &mut State| &mut st.settings.cli_model_query,
-        provider,
-        rows,
-        selected,
-        pick,
-        CLI_MODEL_MENU_OPEN,
-    )
-}
-
-fn cli_model_field(
-    s: &State,
-    provider: &str,
-    label: &str,
-    current: &str,
-    fallback: &str,
-    fallback_models: &[&str],
-    pick: fn(&mut State, &str),
-) -> El {
-    let known = provider_models_for(s, provider);
-    let options = cli_model_options(current, known, fallback_models);
-    let value = if current.trim().is_empty() {
-        fallback.to_string()
-    } else {
-        current.trim().to_string()
-    };
-    let rows = cli_model_rows(&cli_model_inputs(s, provider, &options));
-    let pill_label = rows
-        .iter()
-        .find(|r| r.ids.contains(&value))
-        .map(|r| r.label.clone())
-        .unwrap_or_else(|| value.clone());
-    let open = s.expanded.contains(CLI_MODEL_MENU_OPEN);
-    let enabled = dropdown_pill_enabled(options.len(), s.settings.saving);
-    let menu = if open {
-        Some(cli_model_menu(s, provider, &rows, &value, pick))
-    } else {
-        None
-    };
+/// The default model: a field that opens the composer's own picker underneath
+/// (`settings_model_picker`), so both places offer the same models the same way.
+fn default_model_field(s: &State) -> El {
+    let provider = form_provider(s);
+    let model = default_model_for_provider(s, &provider);
     col()
-        .key(format!("settings-field-{provider}-model"))
+        .key("settings-field-model")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .child(
-            text(label.to_string())
+            text("Default model".to_string())
+                .key("settings-field-model-label")
                 .font(body(13.0, 500.0))
                 .color(c(TEXT3)),
         )
         .child(
             dropdown_pill(
-                &format!("settings-val-{provider}-model"),
-                label,
-                &pill_label,
+                "settings-val-model",
+                "Default model",
+                &model_label(s, &provider, &model),
                 Some(provider_icon(
-                    Some(super::model_icon_provider(
-                        provider,
-                        rows.iter()
-                            .find(|r| r.ids.contains(&value))
-                            .map_or(value.as_str(), |r| r.ids[0].as_str()),
-                    )),
-                    &format!("settings-val-{provider}-model/icon"),
+                    Some(super::model_icon_provider(&provider, &model)),
+                    "settings-val-model/icon",
                     true,
                 )),
-                CLI_MODEL_MENU_OPEN,
-                open,
-                enabled,
-                menu,
+                MODEL_MENU_OPEN,
+                s.expanded.contains(MODEL_MENU_OPEN),
+                !s.settings.saving,
+                None,
             )
             .mt(6.0),
         )
-}
-
-fn provider_model_field(s: &State) -> El {
-    let st = &s.settings;
-    match st.provider.as_deref() {
-        Some("claude-code") => cli_model_field(
-            s,
-            "claude-code",
-            "Claude Code model",
-            &st.claude_code_model.text,
-            "sonnet",
-            &["sonnet", "opus", "fable"],
-            pick_claude_model,
-        ),
-        Some("opencode") => cli_model_field(
-            s,
-            "opencode",
-            "OpenCode model",
-            &st.opencode_model.text,
-            "opencode/big-pickle",
-            &["opencode/big-pickle"],
-            pick_opencode_model,
-        ),
-        Some("omp") => cli_model_field(
-            s,
-            "omp",
-            "Oh My Pi model",
-            &st.omp_model.text,
-            "anthropic/claude-sonnet-5-5",
-            &["anthropic/claude-sonnet-5-5"],
-            pick_omp_model,
-        ),
-        _ => default_model_field(s),
-    }
 }
 
 fn provider_model_summary(s: &State) -> String {
@@ -2141,8 +2057,6 @@ const SETTINGS_RAIL_LABELS: [&str; 8] = [
 
 pub(crate) const MODEL_MENU_OPEN: &str = "settings/model-menu/open";
 pub(crate) const WOT_MENU_OPEN: &str = "settings/wot-menu/open";
-pub(crate) const EFFORT_MENU_OPEN: &str = "settings/effort-menu/open";
-pub(crate) const CLI_MODEL_MENU_OPEN: &str = "settings/cli-model-menu/open";
 pub(crate) const WEB_SEARCH_MENU_OPEN: &str = "settings/web-search-menu/open";
 
 pub(crate) fn wrap(key: &str, s: &str) -> El {
@@ -2154,13 +2068,14 @@ pub(crate) fn hairline(key: &str) -> El {
 }
 
 fn toggle_expanded(s: &mut State, key: &str) {
+    if key == MODEL_MENU_OPEN {
+        toggle_settings_picker(s);
+        return;
+    }
     if !s.expanded.remove(key) {
         s.expanded.insert(key.to_string());
-        if key == CLI_MODEL_MENU_OPEN {
-            // Fresh search, caret ready to type.
-            s.settings.cli_model_query.clear();
-            s.settings.cli_model_query.focused = true;
-        } else if key == crate::onboarding::ONB_MODEL_MENU_OPEN {
+        // Fresh search, caret ready to type.
+        if key == crate::onboarding::ONB_MODEL_MENU_OPEN {
             s.onboarding.model_query.clear();
             s.onboarding.model_query.focused = true;
         }
@@ -2344,14 +2259,6 @@ fn effort_summary_for(
 
 /// Switching the default model resets an effort the new model doesn't
 /// offer back to Auto (`None`); a supported effort carries over.
-pub(crate) fn effort_after_model_change(
-    new_model: &str,
-    models: &[ModelEntry],
-    current: Option<String>,
-) -> Option<String> {
-    effort_after_model_change_for(None, new_model, models, current)
-}
-
 pub(crate) fn effort_after_model_change_for(
     provider: Option<&str>,
     new_model: &str,
@@ -2425,46 +2332,6 @@ pub(crate) fn model_options(current: &str, known: &[ModelEntry]) -> Vec<String> 
         }
     }
     out
-}
-
-/// Poll-time model-options cache (F10): recompute only when the
-/// models generation or the current-model text changed. Called from
-/// `main::poll` only on the Settings page; the view reads the cache
-/// (and builds the dropdown menu only when open).
-pub fn ensure_model_options(s: &mut State) {
-    let current = s.settings.default_model.text.trim().to_string();
-    if s.settings.model_opts_valid
-        && s.settings.model_opts_key_gen == s.models_gen
-        && s.settings.model_opts_key_current == current
-    {
-        return;
-    }
-    let opts = model_options(&s.settings.default_model.text, &s.models);
-    let mgen = s.models_gen;
-    let st = &mut s.settings;
-    st.model_opts_cache = opts;
-    st.model_opts_key_gen = mgen;
-    st.model_opts_key_current = current;
-    st.model_opts_valid = true;
-    st.model_opts_cache_gen = st.model_opts_cache_gen.wrapping_add(1);
-}
-
-/// Whether the cached model options match the current inputs.
-fn model_opts_fresh(s: &State) -> bool {
-    s.settings.model_opts_valid
-        && s.settings.model_opts_key_gen == s.models_gen
-        && s.settings.model_opts_key_current == s.settings.default_model.text.trim()
-}
-
-/// Options for the view: the poll cache when fresh, else a direct
-/// compute (a view rendered before any poll). Only the open-menu
-/// path clones the cached strings.
-fn model_options_for_view(s: &State) -> Vec<String> {
-    if model_opts_fresh(s) {
-        s.settings.model_opts_cache.clone()
-    } else {
-        model_options(&s.settings.default_model.text, &s.models)
-    }
 }
 
 pub(crate) fn model_display(current: &str) -> String {
@@ -2570,7 +2437,12 @@ pub(crate) fn dropdown_pill(
             .motion(motion::SNAP)
             .on_press(move |st: &mut State, tx: &mut Tx| {
                 toggle_expanded(st, &toggle_key);
-                tx.focus(&pill_key, false);
+                if toggle_key == MODEL_MENU_OPEN && st.expanded.contains(MODEL_MENU_OPEN) {
+                    // The picker opens ready to search, as in the composer.
+                    tx.focus("model-search", false);
+                } else {
+                    tx.focus(&pill_key, false);
+                }
             });
     }
     let pill = pill.child(inner);
@@ -2690,15 +2562,6 @@ pub(crate) fn dropdown_menu(
         |p: PointerEvent| p.y < 0.0 && p.y >= -40.0,
         vec![close_key.to_string()],
     )
-}
-
-fn pick_model(s: &mut State, v: &str) {
-    touched(s);
-    s.settings.default_model.text = v.to_string();
-    // Switching models resets an effort the new model doesn't offer to Auto.
-    let prev = s.settings.default_effort.take();
-    s.settings.default_effort = effort_after_model_change(v, &s.models, prev);
-    s.expanded.remove(EFFORT_MENU_OPEN);
 }
 
 pub(crate) fn pick_wot(s: &mut State, v: &str) {
@@ -3165,51 +3028,20 @@ fn segmented_block(
     labelled_block(key, title, summary, segmented(key, options, setter))
 }
 
-/// The Effort block for the selected model. Short ladders (Auto + up to 3
-/// levels) render as segments; longer ones (up to Auto + 6) use the
-/// model-pill dropdown pattern so the Basics card never overflows. A
-/// single-option ladder (toggle-only / non-reasoning) renders one Auto
-/// segment. The summary line carries the toggle-only/stale notes.
+/// How hard the default model thinks: the picker's slider. The summary line carries the notes
+/// about models without levels and stale settings.
 fn effort_block(s: &State, key: &str, summary: &str, options: &[EffortOption]) -> El {
-    if options.len() > 4 {
-        let selected = options.iter().find(|o| o.active).unwrap_or(&options[0]);
-        // F10: the menu (and its option clones) only build when open;
-        // `dropdown_pill` mounts it solely in that state anyway.
-        let open = s.expanded.contains(EFFORT_MENU_OPEN);
-        let menu = if open {
-            let menu_opts: Vec<(String, String)> = options
-                .iter()
-                .map(|o| (o.value.clone(), o.label.clone()))
-                .collect();
-            Some(dropdown_menu(
-                "settings-effort-menu",
-                &menu_opts,
-                &selected.value,
-                set_effort,
-                EFFORT_MENU_OPEN,
-            ))
-        } else {
-            None
-        };
-        let enabled = dropdown_pill_enabled(options.len(), s.settings.saving);
-        let control = dropdown_pill(
-            "settings-val-effort",
-            "Effort",
-            &selected.label,
-            None,
-            EFFORT_MENU_OPEN,
-            open,
-            enabled,
-            menu,
-        );
-        labelled_block(key, "Effort", summary, control)
-    } else {
-        let tuples: Vec<(&str, &str, bool)> = options
-            .iter()
-            .map(|o| (o.value.as_str(), o.label.as_str(), o.active))
-            .collect();
-        labelled_block(key, "Effort", summary, segmented(key, &tuples, set_effort))
-    }
+    let offered: Vec<EffortOption> = options.iter().filter(|o| !o.unsupported).cloned().collect();
+    let slider = effort::slider(
+        "settings-effort",
+        320.0,
+        &offered,
+        "",
+        effort_accent(s, true),
+        false,
+        |s: &mut State, wire: &str, _tx: &mut Tx| set_effort(s, wire),
+    );
+    labelled_block(key, "Thinking", summary, slider)
 }
 
 /// Focus rings (S25/S-C1): text fields drive a TEXT border from the
@@ -3438,65 +3270,6 @@ fn web_search_block(s: &State) -> El {
         ))
 }
 
-/// Shared Default-model dropdown field: label-above pill whose menu
-/// picks via [`pick_model`] (Save-gated, like every settings field;
-/// picking also resets an effort the new model doesn't offer).
-/// Rendered by both Basics and General — they never render together
-/// (rail filter), so the keys are shared safely.
-fn default_model_field(s: &State) -> El {
-    let st = &s.settings;
-    // F10: options come from the poll-maintained cache (no per-view
-    // O(n²) dedup); the menu clones them only when open. When closed,
-    // only the cached count feeds the enabled check.
-    let open = s.expanded.contains(MODEL_MENU_OPEN);
-    let model_value = model_display(&st.default_model.text);
-    let opts_len = if model_opts_fresh(s) {
-        st.model_opts_cache.len()
-    } else {
-        model_options(&st.default_model.text, &s.models).len()
-    };
-    let model_enabled = dropdown_pill_enabled(opts_len, st.saving);
-    let menu = if open {
-        let model_opts: Vec<(String, String)> = model_options_for_view(s)
-            .into_iter()
-            .map(|m| (m.clone(), m))
-            .collect();
-        Some(dropdown_menu(
-            "settings-model-menu",
-            &model_opts,
-            &model_value,
-            pick_model,
-            MODEL_MENU_OPEN,
-        ))
-    } else {
-        None
-    };
-    col()
-        .key("settings-field-model")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .child(
-            text("Default model".to_string())
-                .key("settings-field-model-label")
-                .font(body(13.0, 500.0))
-                .color(c(TEXT3)),
-        )
-        .child(
-            dropdown_pill(
-                "settings-val-model",
-                "Default model",
-                &model_value,
-                None,
-                MODEL_MENU_OPEN,
-                open,
-                model_enabled,
-                menu,
-            )
-            .mt(6.0),
-        )
-}
-
 /// Shared Default-wot dropdown field: label-above pill whose menu
 /// picks via [`pick_wot`] (immediate daemon op, no Save). Rendered by
 /// both Basics and General.
@@ -3576,8 +3349,13 @@ fn default_fields_block(s: &State) -> El {
                 .w_full()
                 .gap(16.0)
                 .mt(6.0)
-                .child(provider_model_field(s))
+                .child(default_model_field(s))
                 .child(default_wot_field(s)),
+        )
+        .children(
+            s.expanded
+                .contains(MODEL_MENU_OPEN)
+                .then(|| settings_model_picker(s).mt(8.0)),
         )
         .child(wrap("settings-field-model-summary", &provider_model_summary(s)).mt(8.0))
 }
@@ -3877,6 +3655,7 @@ fn general_group(s: &State) -> El {
             value_el,
         )
     }));
+    rows.extend(notification_rows(s));
     rows.push(row_control(
         "settings-setup-row",
         "Setup wizard",
@@ -3884,6 +3663,41 @@ fn general_group(s: &State) -> El {
         mini_pill("settings-run-setup", "Run setup again", false, run_setup_again),
     ));
     group("settings-general", "General", 0, rows)
+}
+
+/// Notifications on this computer; both apply at once.
+fn notification_rows(s: &State) -> Vec<El> {
+    use crate::notify;
+    let on = notify::is_on(s);
+    let mut rows = vec![row_control(
+        "settings-notify-row",
+        "Notifications",
+        "When a reply is finished or a wot needs you, while this app is in the background.",
+        switch("settings-val-notify", "Notifications", on, notify::set_on),
+    )];
+    if on && s.notify.denied {
+        rows.push(row_control(
+            "settings-notify-denied",
+            "Blocked by the system",
+            "Notifications for this app are turned off in the system settings.",
+            mini_pill("settings-notify-system", "Open settings", false, |_| {
+                std::thread::spawn(rune_notify::open_settings);
+            }),
+        ));
+    } else if on {
+        rows.push(row_control(
+            "settings-notify-sound-row",
+            "Notification sound",
+            "Play the system's sound with them.",
+            switch(
+                "settings-val-notify-sound",
+                "Notification sound",
+                notify::has_sound(s),
+                notify::set_sound,
+            ),
+        ));
+    }
+    rows
 }
 
 /// "Run setup again": close Settings and reopen the welcome wizard so
@@ -4682,7 +4496,7 @@ mod tests {
     }
 
     #[test]
-    fn long_dropdown_menu_is_height_capped_and_scrolls() {
+    fn settings_model_picker_is_height_capped_and_scrolls() {
         let mut s = crate::demo_state();
         s.settings_open = true;
         s.last_settings_open = true;
@@ -4697,33 +4511,20 @@ mod tests {
             r.state.expanded.contains(MODEL_MENU_OPEN),
             "model dropdown opens"
         );
-        let menu = rect_of(&r, "settings-model-menu");
+        let menu = rect_of(&r, "models-panel");
+        assert!(menu[3] <= 331.0, "the picker stays capped: {menu:?}");
         assert!(
-            menu[3] <= 300.0,
-            "long model menu stays capped, height {}: {menu:?}",
-            menu[3]
+            r.find("model-rail/add-provider").is_none(),
+            "the providers are right above it here"
         );
+        tap(&mut r, "models-show-more");
+        settle(&mut r, 10);
         let list = r
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("settings-model-menu/list") && !e.exiting)
-            .expect("model menu options list mounted");
-        assert!(
-            list.scroll_axes[1],
-            "model menu options scroll vertically: {:?}",
-            list.scroll_axes
-        );
-        assert!(
-            list.rect[3] <= DROPDOWN_MENU_LIST_MAX_H + 0.5,
-            "option list height bounded: {:?}",
-            list.rect
-        );
-        assert!(
-            r.elements()
-                .into_iter()
-                .any(|e| { e.key.as_deref() == Some("settings-model-menu/opt-39") && !e.exiting }),
-            "all options stay built for scrolling"
-        );
+            .find(|e| e.key.as_deref() == Some("models-list-scroll") && !e.exiting)
+            .expect("model list mounted");
+        assert!(list.scroll_axes[1], "the model list scrolls");
         // The pinned Save bar stays visible inside the window.
         let bar = rect_of(&r, "settings-savebar");
         assert!(
@@ -4733,7 +4534,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_model_menu_is_capped_and_rail_switch_closes_it() {
+    fn settings_model_picker_sets_agent_defaults_and_rail_switch_closes_it() {
         let mut s = crate::demo_state();
         s.settings_open = true;
         s.last_settings_open = true;
@@ -4759,57 +4560,36 @@ mod tests {
         r.frame(0.0);
         settle(&mut r, 4);
 
-        tap(&mut r, "settings-val-claude-code-model");
+        tap(&mut r, "settings-val-model");
         assert!(
-            r.state.expanded.contains(CLI_MODEL_MENU_OPEN),
-            "CLI model dropdown opens"
+            r.state.expanded.contains(MODEL_MENU_OPEN),
+            "the picker opens"
         );
-        let menu = rect_of(&r, "settings-claude-code-model-menu");
-        assert!(
-            menu[3] <= 300.5,
-            "long CLI model menu stays capped, height {}: {menu:?}",
-            menu[3]
+        settle(&mut r, 10);
+        tap(&mut r, "model-item/claude-model-02");
+        assert_eq!(r.state.settings.claude_code_model.text, "claude-model-02");
+        assert_eq!(
+            r.state.draft_model, None,
+            "the chat's own pick is untouched"
         );
-        let list = r
-            .elements()
-            .into_iter()
-            .find(|e| {
-                e.key.as_deref() == Some("settings-claude-code-model-menu/list") && !e.exiting
-            })
-            .expect("CLI model menu options list mounted");
-        assert!(
-            list.scroll_axes[1],
-            "CLI model menu options scroll vertically: {:?}",
-            list.scroll_axes
-        );
-        assert!(
-            list.rect[3] <= DROPDOWN_MENU_LIST_MAX_H + 0.5,
-            "CLI option list height bounded: {:?}",
-            list.rect
-        );
+        assert!(r.state.expanded.contains(MODEL_MENU_OPEN), "stays open");
 
-        // Switching rail destination closes the CLI menu and unmounts it.
+        // Switching rail destination closes the picker and unmounts it.
         tap(&mut r, "settings-rail-basics");
         assert_eq!(selected_dest(&r.state), RailDest::Basics);
         assert!(
-            !r.state.expanded.contains(CLI_MODEL_MENU_OPEN),
-            "rail switch closes CLI model menu"
+            !r.state.expanded.contains(MODEL_MENU_OPEN),
+            "rail switch closes the picker"
         );
         assert!(
-            r.find("settings-claude-code-model-menu").is_none(),
-            "CLI menu unmounted after rail switch"
+            r.find("models-panel").is_none(),
+            "picker unmounted after rail switch"
         );
     }
 
     #[test]
     fn select_dest_closes_every_dropdown_key() {
-        let keys = [
-            MODEL_MENU_OPEN,
-            WOT_MENU_OPEN,
-            EFFORT_MENU_OPEN,
-            WEB_SEARCH_MENU_OPEN,
-            CLI_MODEL_MENU_OPEN,
-        ];
+        let keys = [MODEL_MENU_OPEN, WOT_MENU_OPEN, WEB_SEARCH_MENU_OPEN];
         let mut s = crate::demo_state();
         for key in keys {
             s.expanded.insert(key.to_string());
@@ -5400,17 +5180,27 @@ mod tests {
         assert!(summary.contains("isn't offered by this model"), "{summary}");
         // Switching to that model resets the stale effort to Auto...
         assert_eq!(
-            effort_after_model_change("deepseek-v4.1-flash", &models, Some("medium".to_string())),
+            effort_after_model_change_for(
+                None,
+                "deepseek-v4.1-flash",
+                &models,
+                Some("medium".to_string())
+            ),
             None
         );
         // ...while a supported effort carries over.
         assert_eq!(
-            effort_after_model_change("deepseek-v4.1-flash", &models, Some("max".to_string())),
+            effort_after_model_change_for(
+                None,
+                "deepseek-v4.1-flash",
+                &models,
+                Some("max".to_string())
+            ),
             Some("max".to_string())
         );
         // And Auto stays Auto.
         assert_eq!(
-            effort_after_model_change("deepseek-v4.1-flash", &models, None),
+            effort_after_model_change_for(None, "deepseek-v4.1-flash", &models, None),
             None
         );
     }
@@ -5579,8 +5369,8 @@ mod tests {
 
     #[test]
     fn picking_a_model_on_general_resets_unsupported_effort() {
-        // General renders the shared `default_model_field`, whose menu
-        // picks through `pick_model` — the same handler Basics uses.
+        // General and Basics share `default_model_field`, whose picker
+        // picks through `pick_default_model`.
         // Flash has no "medium": it must reset to Auto (None).
         let mut s = crate::demo_state();
         s.models = vec![meta_entry(
@@ -5590,12 +5380,12 @@ mod tests {
         )];
         s.settings.default_model.text = "kimi-k3".to_string();
         s.settings.default_effort = Some("medium".to_string());
-        pick_model(&mut s, "deepseek-v4.1-flash");
+        pick_default_model(&mut s, "api", "deepseek-v4.1-flash");
         assert_eq!(s.settings.default_model.text, "deepseek-v4.1-flash");
         assert_eq!(s.settings.default_effort, None, "medium resets to Auto");
         // A supported effort carries over the same pick.
         s.settings.default_effort = Some("high".to_string());
-        pick_model(&mut s, "deepseek-v4.1-flash");
+        pick_default_model(&mut s, "api", "deepseek-v4.1-flash");
         assert_eq!(s.settings.default_effort.as_deref(), Some("high"));
     }
 }

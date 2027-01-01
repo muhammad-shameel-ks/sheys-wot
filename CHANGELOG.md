@@ -19,16 +19,27 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
   and "Open in system viewer" for the usual one. Other files open as before.
 - Desktop: a resizable right side panel toggled from the chat header beside the context ring, with tabs for Review (diffs), Browser (local servers opened in your system browser), Terminal, Open file, Media, Context usage and Routines; its tabs have shortcuts (⌃⌘R/B/T/P/M/K on macOS, Ctrl+Shift+R/B/T/P/M/K elsewhere).
 - Desktop: Work workspaces get split panes with tabs for agents, terminals, files and changes; layouts, dividers and open tabs are saved per workspace.
+- Desktop: system notifications on macOS, Windows and Linux when a reply is finished, a wot needs you or a job is stuck,
+  only while the app is in the background; pressing one opens the chat. Switches for them and their sound in Settings > General.
+- Desktop: code blocks show their language and a Copy button, and so do commands (a command on its own line, approval cards, bash details).
+- Desktop: replies can be selected with the mouse, across paragraphs and code.
+- Desktop: new chats greet you in many ways, by the name your wots remember, with a few personal lines written now and then
+  in the background (`get_greetings`; off with passive learning).
 
 ### Changed
 
 - Desktop: the Wots item in the rail shows a wot's face (one waiting for you, else the default wot).
 - Desktop: squarer corners on buttons, inputs, cards, menus and modals, to match the app shell.
 - Desktop: QR codes in chat sit centred on their own, without a card.
+- Desktop: the thinking level is an animated slider, and stands apart from the model name in the message box.
+- Desktop: Settings uses the same model picker as the message box.
+- Desktop: a chat is accented in its wot's colour (links, list marks, your messages, main buttons, the model picker).
+- The guardian allows by default and stops only what is destructive, leaks data or reaches outside what you asked for.
 
 ### Fixed
 
 - Desktop: switches that are on no longer show a light line sticking out above them.
+- Windows: starting the desktop app or its background commands no longer opens a terminal window.
 
 ## [0.1.0-beta.6] - 2027-01-01
 

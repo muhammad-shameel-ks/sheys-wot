@@ -51,7 +51,7 @@ Source: "{#Src}\wot-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 #if HasDesktop
-Name: "{autoprograms}\Wot"; Filename: "{app}\wot-desktop.exe"
+Name: "{autoprograms}\Wot"; Filename: "{app}\wot-desktop.exe"; AppUserModelID: "dev.sheys.wot.desktop"
 #endif
 
 [Run]

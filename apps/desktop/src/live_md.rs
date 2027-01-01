@@ -228,6 +228,17 @@ fn presentable(tail: &str) -> usize {
     if backticks || is_marker(word) {
         return last_at;
     }
+    // A line that so far is only a code span is either a command on its own (a code block) or
+    // the start of a sentence: the next words tell.
+    if word.starts_with('`') && word.len() <= MAX_LINK_HOLD {
+        let ticks = word.len() - word.trim_start_matches('`').len();
+        if word[ticks..]
+            .split_once('`')
+            .is_none_or(|(_, after)| after.trim_start_matches('`').is_empty())
+        {
+            return last_at;
+        }
+    }
     match open_link(last) {
         Some(i) if last.len() - i <= MAX_LINK_HOLD => last_at + i,
         _ => tail.len(),
@@ -325,6 +336,8 @@ mod tests {
             ("Hi\n```qr\nhttps://exam", "Hi\n"),
             ("see [the docs](https://ex", "see "),
             ("see [the", "see "),
+            ("Run:\n`npm ins", "Run:\n"),
+            ("Run:\n`npm install`", "Run:\n"),
             ("| a | b |\n|--", ""),
             ("```\nlet a = 1;\n``", "```\nlet a = 1;\n"),
         ] {
@@ -333,6 +346,7 @@ mod tests {
         for whole in [
             "some **bold te",
             "a `[x` b",
+            "`npm i` adds",
             "item [1] and [2](u) more",
             "```\n| a |\n[x",
             "| a | b |\n|---|---|\n| 1",
@@ -346,7 +360,10 @@ mod tests {
     fn formatting_applies_while_the_text_is_open() {
         use crate::markdown::Block;
         assert_eq!(at("## Title wo"), [Block::Heading(2, "Title wo".into())]);
-        assert_eq!(at("```rust\nfn a"), [Block::Code("fn a".into())]);
+        assert_eq!(
+            at("```rust\nfn a"),
+            [Block::Code("rust".into(), "fn a".into())]
+        );
         assert_eq!(at(""), []);
     }
 

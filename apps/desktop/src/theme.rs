@@ -1357,6 +1357,23 @@ pub fn fixed(hex: &str) -> Color {
     })
 }
 
+/// WCAG contrast ratio. Rune colours are linear light, so luminance is a weighted sum.
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    let (a, b) = (lum(a), lum(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `accent` as text on the chat background: unchanged where it reads well, else moved towards
+/// the text colour until it does (pale accents on light themes, very dark custom ones).
+pub fn readable_accent(accent: Color) -> Color {
+    let (bg, ink) = (tc(Role::ShellBg), tc(Role::Text));
+    (0..=20)
+        .map(|step| accent.mix(ink, step as f32 / 20.0))
+        .find(|col| contrast_ratio(*col, bg) >= 4.5)
+        .unwrap_or(ink)
+}
+
 /// Theme-aware colour lookup for existing call sites: default token hex values resolve through
 /// the active palette; everything else (unique fixed colours) resolves as a fixed colour.
 #[inline]

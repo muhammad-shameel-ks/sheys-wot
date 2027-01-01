@@ -283,7 +283,7 @@ pub(crate) fn zone(s: &State, room: pane::Room, reduced_motion: bool) -> El {
     };
     let label_text = match &effort_label {
         Some(e) => format!("{short_name} {e}"),
-        None => short_name,
+        None => short_name.clone(),
     };
     let open = s.expanded.contains(MODELS_PANEL_KEY);
     let model = row()
@@ -326,7 +326,7 @@ pub(crate) fn zone(s: &State, room: pane::Room, reduced_motion: bool) -> El {
             true,
         ))
         .child(
-            text(label_text)
+            text(short_name)
                 .key("composer-model-text")
                 .font(body(13.0, 500.0))
                 .color(c(TEXT2))
@@ -334,6 +334,20 @@ pub(crate) fn zone(s: &State, room: pane::Room, reduced_motion: bool) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
+        .children(effort_label.map(|word| {
+            // Thinking is its own thing next to the model: in the wot's colour, and quiet while
+            // it is left to the model.
+            text(word)
+                .key("composer-effort-text")
+                .font(body(13.0, 500.0))
+                .color(if active_effort.is_some() {
+                    effort_accent(s, false)
+                } else {
+                    c(TEXT3)
+                })
+                .motion(motion::SNAP)
+                .shrink_by(0.0)
+        }))
         .child(centre_chevron("composer-model-chevron", open));
     let attach = el()
         .key("composer-attach")

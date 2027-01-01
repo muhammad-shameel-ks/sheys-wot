@@ -114,6 +114,7 @@ fn allowed_remotely(op: &Op) -> bool {
         | Op::ListModels
         | Op::ListProviders { .. }
         | Op::GetGoUsage
+        | Op::GetGreetings
         | Op::CreateBot { .. }
         | Op::UpdateBot { .. }
         | Op::SetBotAppearance { .. }
@@ -559,6 +560,15 @@ impl Conn {
                     fetched_at_ms: usage.fetched_at_ms,
                     error: usage.error,
                     message: usage.message,
+                })
+                .await
+            }
+            Op::GetGreetings => {
+                let made = self.daemon.greetings();
+                self.send(ServerMessage::Greetings {
+                    req_id,
+                    name: made.name,
+                    lines: made.lines,
                 })
                 .await
             }

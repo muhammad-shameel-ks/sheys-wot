@@ -75,7 +75,7 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   host in secret's allowed hosts) or `bash` (`secrets: [...]` → env for one command). Per-secret
   autonomy (needs hosts) routes every use through the **guardian** (`core/src/guardian.rs`): a
   cheap-model review of call + purpose + owner's last instructions (never tool output/web
-  content) → allow / deny / ask, logged as `guardian_review`. Non-autonomous secrets always ask
+  content), allowing by default with hard and soft deny rules → allow / deny / ask, logged as `guardian_review`. Non-autonomous secrets always ask
   and "approve for session" never covers them; `yolo` skips both. Hard limits: host allowlist,
   unreadable values, scrubbing. `bash` with an autonomous secret is judged, not host-pinned.
   CLI `wot secret list|set [--auto --host H]|delete`.
@@ -151,6 +151,13 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   = onboarded if an API key or a non-`default` wot exists. `Op::WipeAllData` writes `onboarded: false` (kept key
   must not hide the wizard) and the desktop wipe ack reopens the wizard. Desktop shows it full-window instead of
   the launch chat; CLI offers it on a TTY before `chat`/`run`/`web`.
+- **Greetings** (`core/src/greetings.rs`, `apps/desktop/src/hello.rs`): `Op::GetGreetings` returns the user's name (from
+  `USER.md`, never the account) and personal lines for an empty new chat. The idle passive tick writes new lines with the
+  cheap model, only if a client asked in the last 3 days; secrets and touchy subjects are filtered in code, both ways.
+  `<data>/shared/greetings.json`, never in a prompt. The desktop mixes them with built-in lines.
+- **Notifications** (`apps/desktop/src/notify.rs`, `rune-notify`): client-side, from status changes seen in `poll`, only
+  while no window is focused. `desktop.json` `notifications` / `notification_sound` (`off`). macOS posts natively only from
+  a `.app`; a bare binary falls back to `osascript` (not clickable). Windows needs `notify::register` first in `main`.
 - **Wot management** (`daemon.rs::delete_bot`, `tools/wots.rs`): `Op::DeleteBot{bot}` (CLI
   `wot wots [list|rm]`, desktop Settings > General > Wots, typed-name confirm) removes the wot dir,
   sessions/runs, jobs, private memory, per-wot MCP config; refused for the default wot and while any

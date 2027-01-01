@@ -16,6 +16,9 @@
 //! handled by Rune's property classes (spatial lanes snap to a short fade).
 
 #![forbid(unsafe_code)]
+// A windowed app on Windows: starting it must not open a terminal. Debug builds keep the console
+// for their output.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 // The event-fold code mirrors the web UI's if-chain fold step-for-step, and sessions
 // are built default-then-filled from snapshot JSON — both read clearer un-collapsed.
 #![allow(clippy::collapsible_if, clippy::field_reassign_with_default)]
@@ -44,8 +47,10 @@ mod attachments;
 mod code;
 mod composer;
 mod context_view;
+mod effort;
 mod face_editor;
 mod file_view;
+mod hello;
 mod icons;
 mod ipc;
 mod jobs_page;
@@ -57,6 +62,7 @@ mod live_md;
 mod markdown;
 mod mcp_page;
 mod media_view;
+mod notify;
 mod onboarding;
 mod pane;
 mod panes;
@@ -164,6 +170,8 @@ const RELAY_BODY_W: f32 = 600.0;
 /// column).
 const USER_BUBBLE_RADIUS: f32 = R_CARD;
 const USER_BUBBLE_MAX_W: f32 = 504.0;
+/// How much of the wot's colour tints the user's bubbles (linear light, so small).
+const BUBBLE_ACCENT: f32 = 0.035;
 
 /// (light, base) per avatar accent.
 const ACCENTS: [(&str, &str); 6] = [
@@ -571,7 +579,7 @@ struct SecretReq {
     hosts: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct QueuedMsg {
     id: String,
     text: String,
@@ -1127,6 +1135,12 @@ struct State {
     /// Bumped on every appearance change; mixed into memo row versions and virtual-list
     /// versions so coloured/measured cached rows rebuild (markdown, tools, avatars, lists).
     appearance_gen: u64,
+    /// The code block copied just now and when (`markdown::copy_button`), and a counter that
+    /// makes the rows showing it rebuild.
+    code_copied: Option<(String, f64)>,
+    code_copied_gen: u64,
+    notify: notify::Notify,
+    hello: hello::Hello,
     appearance_page: appearance_page::PageState,
     /// Last zoom scale pushed to the window size limits (min window size follows scale).
     window_limits_scale: f32,
@@ -3968,6 +3982,10 @@ fn demo_state() -> State {
         settings: settings_page::SettingsState::default(),
         appearance: theme::Appearance::default(),
         appearance_gen: 0,
+        code_copied: None,
+        code_copied_gen: 0,
+        notify: Default::default(),
+        hello: Default::default(),
         appearance_page: appearance_page::PageState::default(),
         window_limits_scale: 0.0,
         library: library::LibraryState::default(),
@@ -4374,6 +4392,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.activity_closed = activity::Closed::load_at(&desktop_config_path());
     updates_page::load_persisted(s);
     s.updates.waker = Some(waker.clone());
+    notify::setup(s, waker.clone());
     if std::env::var_os("WOT_NO_UPDATE_CHECK").is_none() {
         updates::spawn_background_checks(s.inbox.clone(), waker.clone());
     }
@@ -4559,6 +4578,9 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
         let id = get_str(sum, "id");
         let kind = get(sum, "kind").as_str().map(|x| x.to_string());
         if matches!(kind.as_deref(), Some("sub" | "job" | "work")) {
+            if kind.as_deref() == Some("job") {
+                notify::job_run(s, sum);
+            }
             continue; // runs are not chats, and Work lists its own
         }
         let bot = get_str(sum, "bot");
@@ -4679,6 +4701,7 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
             b.preview = preview;
         }
     }
+    notify::listed(s, &keep_ids);
     s.sessions_reply_fp = fp;
     s.sessions_reply_seen = true;
     if panes::prune_sessions(s, &gone, first_sessions_reply) {
@@ -5697,6 +5720,9 @@ fn fold_message(s: &mut State, msg: &serde_json::Value) -> bool {
     let t = get_str(msg, "type");
     match t.as_str() {
         "_update" => updates_page::handle_update(s, msg),
+        "_notify_click" | "_notify_permission" => notify::apply(s, msg),
+        "greetings" => hello::apply(s, msg),
+        "error" if hello::swallow_error(s, &get_str(msg, "message")) => false,
         "_daemon" => {
             match get_str(msg, "state").as_str() {
                 "connected" => {
@@ -6287,6 +6313,13 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
         over
     });
+    if let Some((_, at)) = &s.code_copied
+        && t - at >= markdown::COPIED_FOR - 0.05
+    {
+        s.code_copied = None;
+        s.code_copied_gen = s.code_copied_gen.wrapping_add(1);
+        changed = true;
+    }
     changed |= s.each_pane(false, |s| demo_reply_due(s, t));
     // Periodic re-list (no push for roster changes; same 3s cadence as the web UI).
     if s.connected && t - s.last_list_t > 3.0 {
@@ -6319,6 +6352,8 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    notify::tick(s);
+    hello::tick(s, t);
     if step_live_replies(s, t, tx) {
         changed = true;
     }
@@ -6372,9 +6407,6 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     }
     if side_panel::sync(s) {
         changed = true;
-    }
-    if s.settings_open {
-        settings_page::ensure_model_options(s);
     }
     wot_admin::sync_starter(s);
     onboarding::sync_starter(s);
@@ -6601,6 +6633,7 @@ fn open_bot(s: &mut State, bot_id: &str) {
 /// A new quick chat, always starting on the default wot.
 fn new_chat(s: &mut State) {
     s.error_note.clear();
+    hello::next(s);
     close_chat_menu(s);
     s.selected_bot = s.default_bot();
     s.draft_bot = s.selected_bot.clone();
@@ -8825,7 +8858,13 @@ fn mention_chip(key: String, bots: &[Bot], mention: &str) -> El {
         chip = chip.child(avatar(&bots[bi], 18.0, bi, false));
         label = bots[bi].label();
     }
-    chip.child(text(label).font(body(13.0, 700.0)).color(c(TEXT)).shrink())
+    chip.child(
+        text(label)
+            .font(body(13.0, 700.0))
+            .color(c(TEXT))
+            .shrink()
+            .selectable(true),
+    )
 }
 
 /// Word-span wrapping text with long-token chunking (ported from the
@@ -9152,6 +9191,27 @@ pub(crate) fn session_accent_color(s: &State, ses: &Session) -> Color {
         .unwrap_or_else(|| c(TEXT3))
 }
 
+/// The colour of the chat's wot for text and marks inside that chat; `None` (the neutral
+/// colours) when the wot is unknown.
+pub(crate) fn chat_accent(s: &State, ses: &Session) -> Option<Color> {
+    let bot = s.bot(&ses.bot)?;
+    Some(theme::readable_accent(fixed(&bot.look.light)))
+}
+
+/// How markdown is drawn in a chat: its wot's colour, mention chips, copy feedback.
+pub(crate) fn chat_md<'a>(
+    s: &'a State,
+    ses: Option<&Session>,
+    key_prefix: &'a str,
+) -> markdown::MdCtx<'a> {
+    markdown::MdCtx {
+        bots: Some(&s.bots),
+        key_prefix,
+        accent: ses.and_then(|ses| chat_accent(s, ses)),
+        copied: s.code_copied.as_ref().map(|(id, _)| id.as_str()),
+    }
+}
+
 // --- Transcript row memoization (F1) -----------------------------------
 //
 // Every settled transcript row is built inside `memo(id, version)`:
@@ -9191,6 +9251,7 @@ fn transcript_row_version(s: &State, ses: &Session, idx: usize, rel: usize) -> u
     h = fnv_mix(h, s.roster_gen);
     h = fnv_mix(h, s.bots.len() as u64);
     h = fnv_mix(h, s.appearance_gen);
+    h = fnv_mix(h, s.code_copied_gen);
     match &ses.items[idx] {
         Item::Date(d) => {
             h = fnv_str(h, d);
@@ -9520,7 +9581,14 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
             let editing = s.editing.as_deref() == Some(item.key());
             // Claude-style user bubble (design §3): small dark raised
             // fill, body-white text, radius 18, ~70% of the 720 column.
-            let bubble_fill = if editing { c("#2c2c2c") } else { c(BUBBLE_BOT) };
+            let bubble_fill = if editing {
+                c("#2c2c2c")
+            } else {
+                match chat_accent(s, ses) {
+                    Some(accent) => c(BUBBLE_BOT).mix(accent, BUBBLE_ACCENT),
+                    None => c(BUBBLE_BOT),
+                }
+            };
             let mut bubble = col()
                 .key(key.clone())
                 .radius(USER_BUBBLE_RADIUS)
@@ -9660,32 +9728,30 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 .opacity(if ses.status == "paused" { 0.65 } else { 1.0 });
             // Finished replies come from the parse cache; a live one is formatted as it grows
             // (`live_md`), with the same elements, so completing it moves nothing.
+            let md = chat_md(s, Some(ses), key);
             let content = if streaming {
                 let mut caret = el()
                     .key("stream-caret")
                     .mt(4.0)
                     .size(2.0, 14.0)
                     .radius(1.0)
-                    .fill(c(TEXT3));
+                    .fill(md.accent.unwrap_or_else(|| c(TEXT3)));
                 if ambient_animations() {
                     caret = caret.looping(LoopSpec::opacity(1.06, 0.0, 0.15, 1.0).fps(30.0));
                 }
                 match ses.live.as_ref().filter(|l| l.key == *key) {
                     Some(live) => markdown::render_live(
                         live,
-                        &s.bots,
-                        s.roster_gen,
-                        s.appearance_gen,
-                        key,
+                        &md,
+                        (s.roster_gen, s.appearance_gen, s.code_copied_gen),
                         caret,
                     ),
                     None => {
-                        markdown::render_markdown_parsed(&s.md_parsed(key, txt), Some(&s.bots), key)
-                            .child(caret)
+                        markdown::render_markdown_parsed(&s.md_parsed(key, txt), &md).child(caret)
                     }
                 }
             } else {
-                markdown::render_markdown_parsed(&s.md_parsed(key, txt), Some(&s.bots), key)
+                markdown::render_markdown_parsed(&s.md_parsed(key, txt), &md)
             };
             // A QR code is centred in the chat, so its reply takes the whole column.
             let measure = if txt.contains("```qr") { 720.0 } else { 640.0 };
@@ -9990,12 +10056,41 @@ fn session_button_label(pattern: Option<&str>) -> String {
     }
 }
 
-fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
+/// A shell approval's summary (`$ command`, maybe under the guardian's reason and followed by the
+/// secrets it uses) as: what is asked, the command, and the rest.
+fn approval_command(a: &Approval) -> Option<(String, &str, &str)> {
+    if a.tool != "bash" {
+        return None;
+    }
+    let (why, command) = match a.summary.strip_prefix("$ ") {
+        Some(command) => ("", command),
+        None => a.summary.split_once("\n$ ")?,
+    };
+    let (command, rest) = match command.rfind("  [with secrets: ") {
+        Some(at) => command.split_at(at),
+        None => (command, ""),
+    };
+    let why = if why.is_empty() {
+        "Run this command?"
+    } else {
+        why
+    };
+    Some((why.to_string(), command, rest.trim()))
+}
+
+fn approval_view(s: &State, ses: &Session, a: &Approval, idx: usize) -> El {
     let sid = ses.id.clone();
     let aid = a.id.clone();
     let mut lines = a.summary.splitn(2, '\n');
-    let title = lines.next().unwrap_or(a.tool.as_str()).to_string();
-    let subtitle = lines.next().unwrap_or("").to_string();
+    let mut title = lines.next().unwrap_or(a.tool.as_str()).to_string();
+    let mut subtitle = lines.next().unwrap_or("").to_string();
+    let mut command = None;
+    if let Some((why, cmd, rest)) = approval_command(a) {
+        (title, subtitle) = (why, rest.to_string());
+        command = Some(cmd);
+    }
+    let code_id = format!("approval-code/{}", a.id);
+    let md = chat_md(s, Some(ses), &code_id);
     let primary_label = a.primary.clone().unwrap_or_else(|| "Approve once".into());
     let secondary_label = a.secondary.clone();
     let mut buttons = row()
@@ -10006,14 +10101,21 @@ fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
         .flex_wrap();
     {
         let (sid1, aid1) = (sid.clone(), aid.clone());
-        buttons = buttons.child(pill_button(
+        let approve_btn = pill_button(
             "approval-primary".into(),
             primary_label,
             true,
             move |st: &mut State| {
                 approve(st, &aid1, "approve_once", &sid1);
             },
-        ));
+        );
+        buttons = buttons.child(match md.accent {
+            Some(accent) => approve_btn
+                .fill(accent)
+                .border(1.0, accent)
+                .hover_fill(accent.mix(c(TEXT), 0.2)),
+            None => approve_btn,
+        });
     }
     if let Some(sec) = secondary_label {
         let a2 = a.clone();
@@ -10082,6 +10184,13 @@ fn approval_view(ses: &Session, a: &Approval, idx: usize) -> El {
             )
             .mt(6.0),
         );
+    if let Some(command) = command {
+        card = card.child(
+            markdown::one_selection(el().key("approval-command").w_full().mt(10.0)).child(
+                markdown::code_block("md-code0", &code_id, "sh", command, &md, false),
+            ),
+        );
+    }
     if !subtitle.is_empty() {
         card = card.child(
             wrap_text(
@@ -11117,7 +11226,6 @@ fn reset_model_search(s: &mut State) {
     s.model_query.clear();
     s.model_query.focused = false;
     s.model_sel = None;
-    s.effort_sel = None;
     s.model_focus = ModelPickerFocus::Models;
     s.model_show_all = false;
 }
@@ -11361,7 +11469,14 @@ fn models_for_provider(s: &State, provider: &str) -> Vec<ModelChoice> {
         let name = model_raw_display_name(s, provider, &id);
         push(&id, name.as_deref(), &mut out);
     }
-    if provider == active_provider(s) {
+    if picker_in_settings(s) {
+        // The form's own choice, saved or not.
+        if provider == settings_page::form_provider(s) {
+            let id = default_model_for_provider(s, provider);
+            let name = model_raw_display_name(s, provider, &id);
+            push(&id, name.as_deref(), &mut out);
+        }
+    } else if provider == active_provider(s) {
         if let Some(m) = &s.draft_model {
             let name = model_raw_display_name(s, provider, m);
             push(m, name.as_deref(), &mut out);
@@ -11675,8 +11790,7 @@ fn visible_model_choices(s: &State) -> (Vec<ModelChoice>, usize) {
     if searching || s.model_show_all || filtered.len() <= COLLAPSED_LIMIT {
         return (filtered, 0);
     }
-    let cur_prov = active_provider(s);
-    let cur_model = picker_chosen_model(s);
+    let (cur_prov, cur_model) = picked_now(s);
     let mut visible: Vec<ModelChoice> = filtered.iter().take(COLLAPSED_LIMIT).cloned().collect();
     if let Some(pos) = filtered
         .iter()
@@ -11711,6 +11825,98 @@ fn toggle_favorite(s: &mut State, provider: &str, id: &str) {
         });
     }
     save_model_favorites(s);
+}
+
+/// The picker is open in Settings, where it sets the defaults, not in the composer.
+fn picker_in_settings(s: &State) -> bool {
+    s.expanded.contains(settings_page::MODEL_MENU_OPEN)
+}
+
+/// Provider and model the open picker marks as chosen.
+fn picked_now(s: &State) -> (String, String) {
+    if picker_in_settings(s) {
+        let provider = settings_page::form_provider(s);
+        let model = default_model_for_provider(s, &provider);
+        (provider, model)
+    } else {
+        (active_provider(s), picker_chosen_model(s))
+    }
+}
+
+/// Pick a row in the open picker.
+fn pick_model_choice(s: &mut State, choice: ModelChoice) {
+    if picker_in_settings(s) {
+        settings_page::pick_default_model(s, &choice.provider, &choice.id);
+    } else {
+        select_draft_model_choice(s, choice);
+    }
+}
+
+/// Set the thinking level from the open picker, which stays open: a slider is tried, not picked.
+/// The keyboard follows the pointer there.
+fn pick_effort(s: &mut State, wire: &str, tx: &mut Tx) {
+    focus_slider(s, tx);
+    if picker_in_settings(s) {
+        settings_page::set_effort(s, wire);
+    } else {
+        set_draft_effort(s, wire);
+    }
+}
+
+/// Keyboard to a part of the open picker. In Settings it lies over the panes, not in one.
+fn focus_in_picker(s: &State, tx: &mut Tx, key: &str) {
+    if picker_in_settings(s) {
+        tx.focus(key, false);
+    } else {
+        pane::focus(s, tx, key);
+    }
+}
+
+fn focus_slider(s: &mut State, tx: &mut Tx) {
+    s.model_focus = ModelPickerFocus::Reasoning;
+    s.model_query.focused = false;
+    focus_in_picker(s, tx, "models-reasoning-col");
+}
+
+/// Close the open picker and hand the keyboard back to where it was opened.
+fn close_picker(s: &mut State, tx: &mut Tx) {
+    if picker_in_settings(s) {
+        s.expanded.remove(settings_page::MODEL_MENU_OPEN);
+        reset_model_search(s);
+        tx.focus("settings-val-model", false);
+    } else {
+        close_panels(s);
+        s.draft.focused = true;
+        pane::focus(s, tx, "composer");
+    }
+}
+
+/// Open (or close) the picker from the default model field in Settings. Unlike `open_panel` it
+/// keeps the form as it is: there may be unsaved changes in it.
+pub(crate) fn toggle_settings_picker(s: &mut State) {
+    let was_open = s.expanded.remove(settings_page::MODEL_MENU_OPEN);
+    close_panels(s);
+    if was_open {
+        return;
+    }
+    s.expanded
+        .insert(settings_page::MODEL_MENU_OPEN.to_string());
+    s.model_query.focused = true;
+    s.model_rail = ModelRailTab::from_provider(&settings_page::form_provider(s));
+    request_models(s);
+    request_providers(s);
+}
+
+/// The colour the thinking level is drawn in: the chat's wot, or the default wot in Settings.
+fn effort_accent(s: &State, in_settings: bool) -> Color {
+    let id = if in_settings {
+        s.default_bot()
+    } else {
+        s.display_bot()
+    };
+    s.bot(&id)
+        .map(|b| theme::readable_accent(fixed(&b.look.light)))
+        .unwrap_or(c(TEXT))
 }
 
 /// The active model for the current draft/session (override or saved default).
@@ -11753,7 +11959,11 @@ fn thinking_options_for_choice(
     model: &str,
 ) -> Vec<settings_page::EffortOption> {
     let all = all_model_entries(s);
-    let active = active_effort_wire(s);
+    let active = if picker_in_settings(s) {
+        s.settings.default_effort.clone()
+    } else {
+        active_effort_wire(s)
+    };
     settings_page::effort_options_for_provider(Some(provider), model, &all, active.as_deref())
         .into_iter()
         .filter(|o| !o.unsupported)
@@ -11792,27 +12002,22 @@ fn select_draft_model_choice(s: &mut State, choice: ModelChoice) {
     if let Sel::Session(sid) = s.sel.clone() {
         save_session_model(s, &sid);
     }
-    s.effort_sel = None;
 }
 
-/// Set reasoning effort (`"auto"` or explicit wire value, or `None` to clear
-/// back to the saved default), save for the current session, close `/model`,
-/// and return focus to the composer.
-fn select_draft_effort(s: &mut State, effort: Option<String>) {
-    s.draft_effort = match effort.as_deref() {
-        None => None,
-        Some("auto") => s
+/// Set the thinking level for what is sent next (`"auto"` or a wire value) and keep it with the
+/// current session.
+fn set_draft_effort(s: &mut State, wire: &str) {
+    s.draft_effort = match wire {
+        "auto" => s
             .settings
             .default_effort
             .as_ref()
             .map(|_| "auto".to_string()),
-        Some(w) => Some(w.to_string()),
+        w => Some(w.to_string()),
     };
     if let Sel::Session(sid) = s.sel.clone() {
         save_session_model(s, &sid);
     }
-    close_panels(s);
-    s.draft.focused = true;
 }
 
 /// Switch left-rail tab in `/model`: resets search query/selection/collapsed view
@@ -11823,7 +12028,6 @@ fn select_model_rail_tab(s: &mut State, tab: ModelRailTab) {
     s.model_query.clear();
     s.model_query.focused = true;
     s.model_sel = None;
-    s.effort_sel = None;
     s.model_show_all = false;
 }
 
@@ -13138,183 +13342,115 @@ fn panel_close_btn(key: &str, icon_key: &str, label: &str) -> El {
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .preserve_focus_on_press(true)
-        .on_press(pane::press_tx(|st: &mut State, tx: &mut Tx| {
-            close_panels(st);
-            st.draft.focused = true;
-            pane::focus(st, tx, "composer");
-        }))
+        .on_press(pane::press_tx(close_picker))
         .shrink()
         .child(delete_icon(icon_key, TEXT3))
 }
 
-/// Key handling for the 3-pane `/model` popover (search/models list + Reasoning).
-/// Supports `⌘1..⌘9` quick select, `Up/Down` row wrapping in the focused pane,
-/// `Tab` / `Right` / `Left` between Models and Reasoning, `Enter` to confirm
-/// (models -> focus Reasoning; reasoning -> close and refocus composer), and `Esc`.
+/// Keys in the model picker: `⌘1..⌘9` picks a row and closes, `Up/Down` move through the models,
+/// `Tab`/`Right` go to the thinking slider, where arrows change the level at once (`Left` from
+/// Auto goes back). `Enter` on a model goes on to the slider, and there closes; `Esc` steps back.
 fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if !s.expanded.contains(MODELS_PANEL_KEY) {
+    if !s.expanded.contains(MODELS_PANEL_KEY) && !picker_in_settings(s) {
         return false;
     }
     if s.model_query.focused {
         s.model_focus = ModelPickerFocus::Models;
     }
+    fn to_models(s: &mut State, tx: &mut Tx) {
+        s.model_focus = ModelPickerFocus::Models;
+        s.model_query.focused = true;
+        focus_in_picker(s, tx, "model-search");
+    }
     let (visible, _) = visible_model_choices(s);
-    let cur_prov = active_provider(s);
-    let cur_model = picker_chosen_model(s);
-    let thinking = thinking_options_for_choice(s, &cur_prov, &cur_model);
+    let on_slider = s.model_focus == ModelPickerFocus::Reasoning;
     match &ev.key {
         Key::Command(ch)
             if ('1'..='9').contains(ch) && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt =>
         {
             let idx = (*ch as usize) - ('1' as usize);
-            if let Some(choice) = visible.get(idx).cloned() {
-                select_draft_model_choice(s, choice);
-                close_panels(s);
-                s.draft.focused = true;
-                pane::focus(s, tx, "composer");
-                return true;
-            }
-            false
+            let Some(choice) = visible.get(idx).cloned() else {
+                return false;
+            };
+            pick_model_choice(s, choice);
+            close_picker(s, tx);
+            true
+        }
+        Key::Tab if on_slider => {
+            to_models(s, tx);
+            true
         }
         Key::Tab => {
-            if s.model_focus == ModelPickerFocus::Models {
-                s.model_focus = ModelPickerFocus::Reasoning;
-                s.model_query.focused = false;
-                s.effort_sel = thinking.iter().position(|o| o.active).or(Some(0));
-                pane::focus(s, tx, "models-reasoning-col");
-            } else {
-                s.model_focus = ModelPickerFocus::Models;
-                s.model_query.focused = true;
-                pane::focus(s, tx, "model-search");
+            focus_slider(s, tx);
+            true
+        }
+        Key::Left | Key::Right | Key::Up | Key::Down if on_slider => {
+            let (provider, model) = picked_now(s);
+            let levels = thinking_options_for_choice(s, &provider, &model);
+            let at = levels.iter().position(|o| o.active).unwrap_or(0);
+            let next = match ev.key {
+                Key::Right | Key::Up => (at + 1).min(levels.len().saturating_sub(1)),
+                _ if at > 0 => at - 1,
+                Key::Left => {
+                    to_models(s, tx);
+                    return true;
+                }
+                _ => at,
+            };
+            if next != at {
+                pick_effort(s, &levels[next].value, tx);
             }
             true
         }
-        Key::Right
-            if s.model_focus == ModelPickerFocus::Models
-                && s.model_query.focus == s.model_query.text.len() =>
-        {
-            s.model_focus = ModelPickerFocus::Reasoning;
-            s.model_query.focused = false;
-            s.effort_sel = thinking.iter().position(|o| o.active).or(Some(0));
-            pane::focus(s, tx, "models-reasoning-col");
+        Key::Right if s.model_query.focus == s.model_query.text.len() => {
+            focus_slider(s, tx);
             true
         }
-        Key::Left if s.model_focus == ModelPickerFocus::Reasoning => {
-            s.model_focus = ModelPickerFocus::Models;
+        Key::Down | Key::Up => {
+            let n = visible.len();
+            if n > 0 {
+                let down = ev.key == Key::Down;
+                s.model_sel = Some(match s.model_sel.filter(|i| *i < n) {
+                    None if down => 0,
+                    None => n - 1,
+                    Some(i) if down => (i + 1) % n,
+                    Some(i) => (i + n - 1) % n,
+                });
+            }
+            true
+        }
+        Key::Enter if on_slider => {
+            close_picker(s, tx);
+            true
+        }
+        Key::Enter => {
+            let i = s.model_sel.filter(|&i| i < visible.len()).unwrap_or(0);
+            if let Some(picked) = visible.get(i).cloned() {
+                pick_model_choice(s, picked);
+                focus_slider(s, tx);
+            }
+            true
+        }
+        Key::Escape if on_slider => {
+            to_models(s, tx);
+            true
+        }
+        Key::Escape if !s.model_query.text.is_empty() => {
+            s.model_query.clear();
+            s.model_sel = None;
             s.model_query.focused = true;
-            pane::focus(s, tx, "model-search");
             true
         }
-        Key::Down => {
-            match s.model_focus {
-                ModelPickerFocus::Models => {
-                    let n = visible.len();
-                    if n > 0 {
-                        let next = match s.model_sel.filter(|i| *i < n) {
-                            None => 0,
-                            Some(i) => (i + 1) % n,
-                        };
-                        s.model_sel = Some(next);
-                    }
-                }
-                ModelPickerFocus::Reasoning => {
-                    let n = thinking.len();
-                    if n > 0 {
-                        let next = match s.effort_sel.filter(|i| *i < n) {
-                            None => 0,
-                            Some(i) => (i + 1) % n,
-                        };
-                        s.effort_sel = Some(next);
-                    }
-                }
-            }
+        Key::Escape => {
+            close_picker(s, tx);
             true
         }
-        Key::Up => {
-            match s.model_focus {
-                ModelPickerFocus::Models => {
-                    let n = visible.len();
-                    if n > 0 {
-                        let next = match s.model_sel.filter(|i| *i < n) {
-                            None => n - 1,
-                            Some(i) => (i + n - 1) % n,
-                        };
-                        s.model_sel = Some(next);
-                    }
-                }
-                ModelPickerFocus::Reasoning => {
-                    let n = thinking.len();
-                    if n > 0 {
-                        let next = match s.effort_sel.filter(|i| *i < n) {
-                            None => n - 1,
-                            Some(i) => (i + n - 1) % n,
-                        };
-                        s.effort_sel = Some(next);
-                    }
-                }
-            }
-            true
-        }
-        Key::Enter => match s.model_focus {
-            ModelPickerFocus::Models => {
-                if visible.is_empty() {
-                    return true;
-                }
-                let i = s.model_sel.filter(|&i| i < visible.len()).unwrap_or(0);
-                let picked = visible[i].clone();
-                select_draft_model_choice(s, picked.clone());
-                let next_thinking = thinking_options_for_choice(s, &picked.provider, &picked.id);
-                s.model_focus = ModelPickerFocus::Reasoning;
-                s.model_query.focused = false;
-                s.effort_sel = next_thinking.iter().position(|o| o.active).or(Some(0));
-                pane::focus(s, tx, "models-reasoning-col");
-                true
-            }
-            ModelPickerFocus::Reasoning => {
-                if thinking.is_empty() {
-                    close_panels(s);
-                    s.draft.focused = true;
-                    pane::focus(s, tx, "composer");
-                    return true;
-                }
-                let i = s
-                    .effort_sel
-                    .filter(|&i| i < thinking.len())
-                    .or_else(|| thinking.iter().position(|o| o.active))
-                    .unwrap_or(0);
-                select_draft_effort(s, Some(thinking[i].value.clone()));
-                pane::focus(s, tx, "composer");
-                true
-            }
-        },
-        Key::Escape => match s.model_focus {
-            ModelPickerFocus::Reasoning => {
-                s.model_focus = ModelPickerFocus::Models;
-                s.model_query.focused = true;
-                pane::focus(s, tx, "model-search");
-                true
-            }
-            ModelPickerFocus::Models => {
-                if !s.model_query.text.is_empty() {
-                    s.model_query.clear();
-                    s.model_sel = None;
-                    s.model_query.focused = true;
-                    true
-                } else {
-                    close_panels(s);
-                    s.draft.focused = true;
-                    pane::focus(s, tx, "composer");
-                    true
-                }
-            }
-        },
-        Key::Text(_) | Key::Backspace | Key::Delete => match s.model_focus {
-            ModelPickerFocus::Models => {
+        Key::Text(_) | Key::Backspace | Key::Delete => {
+            if !on_slider {
                 s.model_sel = None;
-                false
             }
-            ModelPickerFocus::Reasoning => true,
-        },
+            on_slider
+        }
         _ => false,
     }
 }
@@ -13332,10 +13468,46 @@ fn models_panel(s: &State, room: pane::Room) -> Option<El> {
     }
     // The card gives way to what attached files add to the composer.
     let win_h = room.win_h - attachments::strip_height(s);
-    const RAIL_BLUE: &str = "#3b82f6";
-    let cur_prov = active_provider(s);
-    let cur_model = picker_chosen_model(s);
-    let body_cap = (panel_max_h(win_h) - 64.0).max(120.0);
+    let card = model_picker(s, attached_card(row()), panel_max_h(win_h));
+    // Outside press closes both panels; exempt the composer model selector
+    // band directly underneath so its own toggle closes cleanly instead of
+    // close-then-reopen.
+    let card = dismiss_outside(
+        card,
+        move |p: PointerEvent| composer::on_toolbar(&p, room.bottom),
+        close_panels,
+    );
+    Some(attached_row("models-panel-row", card))
+}
+
+/// The same picker under the default model field in Settings.
+pub(crate) fn settings_model_picker(s: &State) -> El {
+    let card = row()
+        .w_full()
+        .radius(R_MENU)
+        .fill(c(SURFACE))
+        .border(1.0, c(BORDER2));
+    // The field's own press toggles the picker, so a press on it (left half, just above) is
+    // not an outside press.
+    dismiss_outside(
+        model_picker(s, card, 330.0),
+        |p: PointerEvent| p.y < 0.0 && p.y >= -110.0 && p.x <= p.w / 2.0,
+        |s: &mut State| {
+            s.expanded.remove(settings_page::MODEL_MENU_OPEN);
+            reset_model_search(s);
+        },
+    )
+}
+
+/// Width of the picker's thinking column.
+const EFFORT_COL_W: f32 = 212.0;
+
+/// The picker itself, on `card`: providers, models, and how hard the chosen one thinks.
+fn model_picker(s: &State, card: El, max_h: f32) -> El {
+    let in_settings = picker_in_settings(s);
+    let accent = effort_accent(s, in_settings);
+    let (cur_prov, cur_model) = picked_now(s);
+    let body_cap = (max_h - 64.0).max(120.0);
 
     // ---- 1. Left provider rail (★ + configured/installed providers + '+' Settings)
     let mut rail = col().key("models-rail").w(48.0).py(8.0).gap(4.0).shrink();
@@ -13383,14 +13555,15 @@ fn models_panel(s: &State, room: pane::Room) -> Option<El> {
                     .absolute(45.0, 7.0)
                     .size(3.0, 22.0)
                     .radius(1.5)
-                    .fill(c(RAIL_BLUE)),
+                    .fill(accent),
             );
         }
         rail = rail.child(btn);
     }
-    rail = rail
-        .child(el().key("models-rail-spacer").grow(1.0).min_h(12.0))
-        .child(
+    rail = rail.child(el().key("models-rail-spacer").grow(1.0).min_h(12.0));
+    // In Settings the providers are right above.
+    if !in_settings {
+        rail = rail.child(
             el().key("model-rail/add-provider")
                 .role("button")
                 .label("Configure providers".to_string())
@@ -13413,6 +13586,7 @@ fn models_panel(s: &State, room: pane::Room) -> Option<El> {
                     c(TEXT2),
                 )),
         );
+    }
 
     // ---- 2. Middle column: search input + blue underline + scrollable model rows
     let (visible, hidden_count) = visible_model_choices(s);
@@ -13456,16 +13630,16 @@ fn models_panel(s: &State, room: pane::Room) -> Option<El> {
 
     let mid_focused = s.model_focus == ModelPickerFocus::Models || s.model_query.focused;
     let (line_h, line_color) = if mid_focused {
-        (1.5, RAIL_BLUE)
+        (1.5, accent)
     } else {
-        (1.0, BORDER)
+        (1.0, c(BORDER))
     };
     let search_underline = el()
         .key("models-search-underline")
         .w_full()
         .px(12.0)
         .mb(6.0)
-        .child(el().w_full().h(line_h).fill(c(line_color)));
+        .child(el().w_full().h(line_h).fill(line_color));
 
     let mut list = col().key("models-list").w_full().pb(6.0);
     if visible.is_empty() {
@@ -13542,7 +13716,7 @@ fn models_panel(s: &State, room: pane::Room) -> Option<El> {
             .motion(motion::SNAP)
             .preserve_focus_on_press(true)
             .on_press(pane::press_tx(move |st: &mut State, tx: &mut Tx| {
-                select_draft_model_choice(st, click_choice.clone());
+                pick_model_choice(st, click_choice.clone());
                 st.model_focus = ModelPickerFocus::Models;
                 st.model_query.focused = true;
                 pane::focus(st, tx, "model-search");
@@ -13683,75 +13857,22 @@ fn models_panel(s: &State, room: pane::Room) -> Option<El> {
                 .child(list),
         );
 
-    // ---- 3. Right column: Reasoning header + vertical effort rows
+    // ---- 3. Right column: how hard it thinks
     let thinking = thinking_options_for_choice(s, &cur_prov, &cur_model);
-    let def_wire = s.settings.default_effort.as_deref().unwrap_or("auto");
-    let kb_effort_sel = if s.model_focus == ModelPickerFocus::Reasoning {
-        s.effort_sel.filter(|i| *i < thinking.len())
-    } else {
-        None
-    };
-    let mut effort_list = col().key("models-effort-list").w_full().px(6.0).pb(6.0);
-    for (pos, opt) in thinking.into_iter().enumerate() {
-        let label = reasoning_wire_label(&opt.value);
-        let is_default = opt.value == def_wire;
-        let kb_highlighted = kb_effort_sel == Some(pos);
-        let wire_val = opt.value.clone();
-        let mut erow = row()
-            .key(format!("model-effort/{}", opt.value))
-            .role("button")
-            .label(label.clone())
-            .w_full()
-            .h(34.0)
-            .px(10.0)
-            .gap(6.0)
-            .center_y()
-            .radius(R_CHIP)
-            .hover_fill(c(BUBBLE_BOT))
-            .press_scale(0.98)
-            .token_press_motion(motion::INSTANT, motion::SNAP)
-            .motion(motion::SNAP)
-            .preserve_focus_on_press(true)
-            .on_press(pane::press_tx(move |st: &mut State, tx: &mut Tx| {
-                select_draft_effort(st, Some(wire_val.clone()));
-                pane::focus(st, tx, "composer");
-            }))
-            .child(
-                text(label)
-                    .font(body(13.0, if opt.active { 600.0 } else { 500.0 }))
-                    .color(c(if opt.active { TEXT } else { TEXT2 }))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            );
-        if is_default {
-            erow = erow.child(
-                text("Default".to_string())
-                    .key(format!("model-effort-default/{}", opt.value))
-                    .font(body(12.0, 400.0))
-                    .color(c(MUTED))
-                    .shrink(),
-            );
-        }
-        if opt.active {
-            erow = erow.child(icons::icon(
-                &format!("model-effort-check/{}", opt.value),
-                icons::Icon::Check,
-                13.0,
-                c(TEXT2),
-            ));
-        }
-        if kb_highlighted {
-            erow = erow.fill(c(SURFACE2)).border(1.0, c(BORDER3));
-        }
-        effort_list = effort_list.child(erow);
-    }
+    let slider = effort::slider(
+        "model-effort",
+        EFFORT_COL_W - 32.0,
+        &thinking,
+        s.settings.default_effort.as_deref().unwrap_or("auto"),
+        accent,
+        s.model_focus == ModelPickerFocus::Reasoning,
+        pick_effort,
+    );
 
     let short_name = short_model_label(&model_label(s, &cur_prov, &cur_model));
     let reasoning_col = col()
         .key("models-reasoning-col")
-        .w(196.0)
+        .w(EFFORT_COL_W)
         .shrink()
         .py(8.0)
         .focusable(true)
@@ -13764,7 +13885,7 @@ fn models_panel(s: &State, room: pane::Room) -> Option<El> {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text("Reasoning".to_string())
+                    text("Thinking".to_string())
                         .font(body(13.0, 500.0))
                         .color(c(TEXT3))
                         .shrink(),
@@ -13788,18 +13909,16 @@ fn models_panel(s: &State, room: pane::Room) -> Option<El> {
         )
         .child(
             col()
-                .key("models-reasoning-scroll")
+                .key("models-reasoning-body")
                 .w_full()
-                .max_h(body_cap)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(effort_list),
+                .px(16.0)
+                .pt(6.0)
+                .pb(8.0)
+                .child(slider),
         );
 
-    let card = attached_card(row())
-        .key("models-panel")
-        .max_h(panel_max_h(win_h))
+    card.key("models-panel")
+        .max_h(max_h)
         .transition(enter_snap())
         .motion(motion::POP)
         .on_key_preview(pane::given(models_preview_key))
@@ -13807,17 +13926,7 @@ fn models_panel(s: &State, room: pane::Room) -> Option<El> {
         .child(el().key("models-div-1").w(1.0).fill(c(BORDER)))
         .child(mid_col)
         .child(el().key("models-div-2").w(1.0).fill(c(BORDER)))
-        .child(reasoning_col);
-
-    // Outside press closes both panels; exempt the composer model selector
-    // band directly underneath so its own toggle closes cleanly instead of
-    // close-then-reopen.
-    let card = dismiss_outside(
-        card,
-        move |p: PointerEvent| composer::on_toolbar(&p, room.bottom),
-        close_panels,
-    );
-    Some(attached_row("models-panel-row", card))
+        .child(reasoning_col)
 }
 
 /// Usage table columns: the bar and value columns are fixed, the label takes
@@ -14861,7 +14970,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, room: pane::Room) -> El {
             }
         }
         for (i, a) in x.approvals.iter().enumerate() {
-            stream_inner = stream_inner.child(approval_view(x, a, i));
+            stream_inner = stream_inner.child(approval_view(s, x, a, i));
         }
         for (i, sec) in x.secrets.iter().enumerate() {
             let didx = s
@@ -16047,6 +16156,7 @@ fn chat_rename_scene(s: &mut State) {
 
 fn main() {
     rune::set_app_id("dev.sheys.wot.desktop");
+    notify::register();
     let startup = theme::startup_appearance();
     rune::App::new(AppSpec::<State> {
         scenes: &[
@@ -16333,6 +16443,10 @@ fn main() {
             }),
             ("attachments", attachments::scene),
             ("attachments-many", attachments::many_scene),
+            ("models-max", |s: &mut State| {
+                open_panel(s, MODELS_PANEL_KEY);
+                s.draft_effort = Some("max".into());
+            }),
             ("attachments-models", |s: &mut State| {
                 attachments::scene(s);
                 open_panel(s, MODELS_PANEL_KEY);
@@ -16468,7 +16582,7 @@ fn main() {
                     ],
                     ..Default::default()
                 }];
-                s.expanded.insert(settings_page::CLI_MODEL_MENU_OPEN.into());
+                toggle_settings_picker(s);
             }),
             // Danger-zone proof frame (docs/built-wipe/settings-danger.png):
             // General tab, confirm panel open with the word typed (armed).
@@ -17268,7 +17382,7 @@ mod tests {
         let mut r = rt();
         r.frame(0.0);
         // Longest ladder (gpt-6-luna shape: Auto + 6 levels) on Basics:
-        // the control must render as the dropdown pill and fit the card.
+        // the slider must fit the card.
         // Enter Settings first and let its on-open load settle, then set
         // the fields (the load would otherwise overwrite them from disk).
         r.update(|s, _| {
@@ -17290,18 +17404,13 @@ mod tests {
         for _ in 0..10 {
             r.frame(1.0 / 60.0);
         }
-        assert!(
-            r.find("settings-val-effort").is_some(),
-            "long ladder uses the dropdown pill"
-        );
         let card = rect_of(&r, "settings-basics-block");
-        let pill = rect_of(&r, "settings-val-effort");
+        let pill = rect_of(&r, "settings-effort-slider");
         assert!(
             pill[0] >= card[0] - 0.5 && pill[0] + pill[2] <= card[0] + card[2] + 0.5,
-            "effort pill {pill:?} fits basics card {card:?}"
+            "slider {pill:?} fits basics card {card:?}"
         );
-        // Short ladder (DeepSeek Flash: Auto + low/high/max) renders as
-        // segments and also fits inside the card.
+        // And for a short ladder (DeepSeek Flash: Auto + low/high/max).
         r.update(|s, _| {
             s.models = vec![entry("deepseek-v4.1-flash", &["low", "high", "max"])];
             s.settings.default_model.text = "deepseek-v4.1-flash".to_string();
@@ -17310,15 +17419,11 @@ mod tests {
         for _ in 0..10 {
             r.frame(1.0 / 60.0);
         }
-        assert!(
-            r.find("settings-val-effort").is_none(),
-            "short ladder is segments"
-        );
         let card = rect_of(&r, "settings-basics-block");
-        let track = rect_of(&r, "settings/effort");
+        let track = rect_of(&r, "settings-effort-slider");
         assert!(
             track[0] >= card[0] - 0.5 && track[0] + track[2] <= card[0] + card[2] + 0.5,
-            "effort segments {track:?} fit basics card {card:?}"
+            "slider {track:?} fits basics card {card:?}"
         );
     }
 
@@ -17388,10 +17493,10 @@ mod tests {
         tap(&mut r, "settings-val-model");
         settle(&mut r);
         assert!(
-            r.find("settings-model-menu/opt-1").is_some(),
+            r.find("model-item/deepseek-v4.1-flash").is_some(),
             "model menu opens on General"
         );
-        tap(&mut r, "settings-model-menu/opt-1");
+        tap(&mut r, "model-item/deepseek-v4.1-flash");
         settle(&mut r);
         assert_eq!(
             r.state.settings.default_model.text, "deepseek-v4.1-flash",
@@ -17526,20 +17631,20 @@ mod tests {
         assert!(r.find("settings-provider-default-claude-code").is_some());
         assert!(provider_enabled(&r.state, "opencode"));
         assert!(r.find("settings-provider-claude-code-status").is_some());
-        assert!(r.find("settings-val-claude-code-model").is_some());
+        assert!(r.find("settings-val-model").is_some());
         // Auto-pulled Claude models feed the dropdown (sonnet, opus).
         // The model field sits below the provider rows.
         let (cx, cy) = r.find("settings-scroll").expect("settings scroller");
         r.wheel(cx, cy, -300.0);
         settle(&mut r);
-        tap(&mut r, "settings-val-claude-code-model");
+        tap(&mut r, "settings-val-model");
         settle(&mut r);
-        assert!(r.find("settings-claude-code-model-menu/opt-0").is_some());
+        assert!(r.find("model-item/sonnet").is_some());
         // The open model menu extends below the fold at this window size.
         let (cx, cy) = r.find("settings-scroll").expect("settings scroller");
         r.wheel(cx, cy, -500.0);
         settle(&mut r);
-        tap(&mut r, "settings-claude-code-model-menu/opt-1");
+        tap(&mut r, "model-item/opus");
         settle(&mut r);
         assert_eq!(r.state.settings.claude_code_model.text, "opus");
         // Back to the top so the provider rows are on screen again.
@@ -17553,15 +17658,14 @@ mod tests {
         settle(&mut r);
         assert_eq!(r.state.settings.provider.as_deref(), Some("opencode"));
         assert_eq!(r.state.settings.opencode_model.text, "opencode/big-pickle");
-        assert!(r.find("settings-val-opencode-model").is_some());
-        assert!(r.find("settings-val-claude-code-model").is_none());
+        assert!(r.find("settings-val-model").is_some());
         // The model field sits below the provider rows.
         let (cx, cy) = r.find("settings-scroll").expect("settings scroller");
         r.wheel(cx, cy, -300.0);
         settle(&mut r);
-        tap(&mut r, "settings-val-opencode-model");
+        tap(&mut r, "settings-val-model");
         settle(&mut r);
-        assert!(r.find("settings-opencode-model-menu/opt-1").is_some());
+        assert!(r.find("model-item/opencode-go/kimi-k3").is_some());
 
         // Oh My Pi has its own row/model and icon.
         let (cx, cy) = r.find("settings-scroll").expect("settings scroller");
@@ -17574,7 +17678,7 @@ mod tests {
             r.state.settings.omp_model.text,
             "anthropic/claude-sonnet-5-5"
         );
-        assert!(r.find("settings-val-omp-model").is_some());
+        assert!(r.find("settings-val-model").is_some());
 
         // Turning the default off moves the default to the API.
         tap(&mut r, "settings-provider-toggle-omp");
@@ -22338,9 +22442,9 @@ mod tests {
             r.state.expanded.contains(settings_page::MODEL_MENU_OPEN),
             "pill press opens the model dropdown"
         );
-        assert!(r.find("settings-model-menu").is_some(), "menu card mounted");
+        assert!(has_key(&r, "models-panel"), "menu card mounted");
         // Card padding press: still open.
-        let card = rect_of(&r, "settings-model-menu");
+        let card = rect_of(&r, "models-panel");
         r.pointer_down(card[0] + 3.0, card[1] + 3.0);
         r.pointer_up(card[0] + 3.0, card[1] + 3.0);
         r.frame(1.0 / 60.0);
@@ -23717,19 +23821,19 @@ mod tests {
             serde_json::json!({ "models": ["deepseek-v4.1-flash"] }),
             "picked model rides TurnOptions"
         );
-        // Effort selection closes the panel and updates TurnOptions.
-        select_draft_effort(&mut s, Some("high".to_string()));
+        // Setting the level updates TurnOptions and leaves the picker open.
+        set_draft_effort(&mut s, "high");
         assert_eq!(s.draft_effort.as_deref(), Some("high"));
         assert!(
-            !s.expanded.contains(MODELS_PANEL_KEY),
-            "picking a reasoning effort closes the panel"
+            s.expanded.contains(MODELS_PANEL_KEY),
+            "trying a level keeps the picker open"
         );
         assert_eq!(
             turn_options_json(&s),
             serde_json::json!({ "models": ["deepseek-v4.1-flash"], "effort": "high" }),
         );
         // Auto when settings.default_effort is None sends no effort key.
-        select_draft_effort(&mut s, Some("auto".to_string()));
+        set_draft_effort(&mut s, "auto");
         assert_eq!(s.draft_effort, None);
         assert_eq!(
             turn_options_json(&s),
@@ -23737,7 +23841,7 @@ mod tests {
         );
         // Auto when settings.default_effort is non-Auto overrides explicitly.
         s.settings.default_effort = Some("high".to_string());
-        select_draft_effort(&mut s, Some("auto".to_string()));
+        set_draft_effort(&mut s, "auto");
         assert_eq!(s.draft_effort.as_deref(), Some("auto"));
         assert_eq!(
             turn_options_json(&s),
@@ -23754,12 +23858,12 @@ mod tests {
             },
         );
         assert_eq!(s.draft_model, None);
-        select_draft_effort(&mut s, Some("none".to_string()));
+        set_draft_effort(&mut s, "none");
         assert_eq!(
             turn_options_json(&s),
             serde_json::json!({ "effort": "none" }),
         );
-        select_draft_effort(&mut s, None);
+        set_draft_effort(&mut s, "auto");
         assert_eq!(turn_options_json(&s), serde_json::json!({}));
 
         // Display names, short names, and reasoning effort labels.
@@ -24187,12 +24291,17 @@ mod tests {
         r.frame(1.0 / 60.0);
         assert_eq!(r.state.draft_effort.as_deref(), Some("high"));
         assert!(
+            r.state.expanded.contains(MODELS_PANEL_KEY),
+            "trying a level keeps the picker open"
+        );
+        composer_key(&mut r, Key::Enter);
+        assert!(
             !r.state.expanded.contains(MODELS_PANEL_KEY),
-            "picking a reasoning effort closes the panel"
+            "Enter on the slider closes the picker"
         );
         assert!(
             r.state.draft.focused,
-            "effort tap returns focus to the composer"
+            "closing returns focus to the composer"
         );
         for ch in ["/", "u", "s", "a", "g", "e"] {
             r.key(rune::KeyEvent {
@@ -24278,13 +24387,14 @@ mod tests {
             r.find("model-effort/max").is_some(),
             "picked model's reasoning options shown"
         );
-        // Clicking a reasoning option closes the panel and refocuses composer.
+        // Pressing the slider sets the level; Enter closes and refocuses the composer.
         let (x, y) = r.find("model-effort/max").expect("max effort row");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
         r.frame(1.0 / 60.0);
         assert_eq!(r.state.draft_effort.as_deref(), Some("max"));
+        composer_key(&mut r, Key::Enter);
         assert!(!r.state.expanded.contains(MODELS_PANEL_KEY));
         assert!(r.state.draft.focused);
         assert_eq!(
@@ -24315,6 +24425,119 @@ mod tests {
             turn_options_json(&r.state),
             serde_json::json!({ "models": ["deepseek-v4-pro"] }),
         );
+    }
+
+    #[test]
+    fn replies_select_across_blocks_and_code_copies() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            let text = "First words here.\n\n```sh\nmake test\n```\n\nLast words.";
+            let ses = s.cur_mut().expect("open chat");
+            ses.approvals.clear();
+            ses.status = "idle".into();
+            ses.items = vec![Item::Assistant {
+                scan: scan_of(text),
+                key: "msg/sel".into(),
+                turn: "sel".into(),
+                text: text.into(),
+                worked_s: None,
+            }];
+            ses.visible_from = 0;
+            ses.items_gen += 1;
+        });
+        settle_frames(&mut r, 30);
+        let at = |r: &Runtime<State>, want: &str| {
+            r.elements()
+                .into_iter()
+                .find(|e| e.text.as_deref().is_some_and(|t| t.contains(want)))
+                .unwrap_or_else(|| {
+                    let all: Vec<_> = r.elements().into_iter().filter_map(|e| e.text).collect();
+                    panic!("{want} on screen: {all:?}")
+                })
+                .rect
+        };
+        let (from, to) = (at(&r, "First"), at(&r, "words."));
+        r.pointer_down(from[0] + 1.0, from[1] + from[3] / 2.0);
+        r.pointer_move(to[0] + to[2] - 1.0, to[1] + to[3] / 2.0);
+        r.pointer_up(to[0] + to[2] - 1.0, to[1] + to[3] / 2.0);
+        r.frame(1.0 / 60.0);
+        // What Copy takes, not the raw selection: each word is its own element on screen.
+        let mut job = r.begin_selection_copy().expect("a selection");
+        let budget = rune::SelectionCopyBudget::new(usize::MAX, usize::MAX);
+        let picked = format!("{:?}", r.step_selection_copy(&mut job, budget));
+        for part in ["First words here.", "make test", "Last words."] {
+            assert!(picked.contains(part), "{part:?} in {picked}");
+        }
+        assert!(!picked.contains("Shell"), "only the message: {picked}");
+        assert!(!picked.contains("<p>"), "words stay together: {picked}");
+
+        let copy = at(&r, "Copy");
+        r.pointer_down(copy[0] + 2.0, copy[1] + 2.0);
+        r.pointer_up(copy[0] + 2.0, copy[1] + 2.0);
+        settle_frames(&mut r, 3);
+        let write = r.take_copy_request();
+        let done = r.state.code_copied.is_some();
+        assert!(
+            write.is_some() || done,
+            "the button copies: {write:?} {done}"
+        );
+    }
+
+    #[test]
+    fn thinking_slider_drags_glides_and_steps() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.models = vec![ModelEntry {
+                id: "kimi-k3".into(),
+                efforts: ["low", "medium", "high", "max"].map(String::from).to_vec(),
+                reasoning: true,
+                has_metadata: true,
+                ..Default::default()
+            }];
+            open_panel(s, MODELS_PANEL_KEY);
+        });
+        settle_frames(&mut r, 30);
+        let empty = keyed_rect(&r, "model-effort-fill").expect("fill")[2];
+        // Drag from Auto to the far right.
+        let track = keyed_rect(&r, "model-effort-track").expect("track");
+        let y = track[1] + track[3] / 2.0;
+        r.pointer_down(track[0] + 4.0, y);
+        assert_eq!(r.state.draft_effort, None);
+        r.pointer_move(track[0] + track[2] * 0.5, y);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.draft_effort.as_deref(), Some("medium"));
+        r.pointer_move(track[0] + track[2] + 40.0, y);
+        r.pointer_up(track[0] + track[2] + 40.0, y);
+        r.frame(1.0 / 60.0);
+        assert_eq!(r.state.draft_effort.as_deref(), Some("max"));
+        let moving = keyed_rect(&r, "model-effort-fill").unwrap()[2];
+        settle_frames(&mut r, 90);
+        let full = keyed_rect(&r, "model-effort-fill").unwrap()[2];
+        assert!((full - track[2]).abs() < 1.0, "filled to the end: {full}");
+        assert!(
+            empty < moving && moving < full,
+            "and glides there: {empty} -> {moving} -> {full}"
+        );
+        assert!(
+            has_key(&r, "model-effort-particle-3-0"),
+            "the top level rushes"
+        );
+        assert_eq!(
+            element_text(&r, "model-effort-name").as_deref(),
+            Some("Max")
+        );
+        // Arrows change the level at once; Left from Auto goes back to the models.
+        composer_key(&mut r, Key::Left);
+        assert_eq!(r.state.draft_effort.as_deref(), Some("high"));
+        for _ in 0..3 {
+            composer_key(&mut r, Key::Left);
+        }
+        assert_eq!(r.state.draft_effort, None);
+        composer_key(&mut r, Key::Left);
+        assert_eq!(r.state.model_focus, ModelPickerFocus::Models);
+        assert!(r.state.expanded.contains(MODELS_PANEL_KEY));
     }
 
     #[test]
@@ -24599,7 +24822,12 @@ mod tests {
         // Composer label shows short name + effort and '+' navigates to Settings.
         assert_eq!(
             element_text(&r, "composer-model-text").as_deref(),
-            Some("Sonnet 5.5 High")
+            Some("Sonnet 5.5")
+        );
+        assert_eq!(
+            element_text(&r, "composer-effort-text").as_deref(),
+            Some("High"),
+            "thinking is shown apart from the model name"
         );
         tap(&mut r, "composer-model-label");
         settle(&mut r);
@@ -27755,9 +27983,8 @@ mod tests {
     }
 
     #[test]
-    fn settings_closed_dropdowns_build_no_menu_and_cache_options() {
-        // F10: with every dropdown closed, no menu elements mount,
-        // and the model-options cache is a hit across steady polls.
+    fn settings_closed_dropdowns_build_no_menu() {
+        // F10: with every dropdown closed, no menu elements mount.
         let mut s = demo_state();
         s.settings_open = true;
         s.last_settings_open = true;
@@ -27787,22 +28014,12 @@ mod tests {
             "model pill mounted (Basics/General field rendered)"
         );
         for menu in [
-            "settings-model-menu",
+            "models-panel",
             "settings-wot-menu",
             "settings-web-search-menu",
-            "settings-effort-menu",
         ] {
             assert!(r.find(menu).is_none(), "closed dropdown builds no {menu}");
         }
-        assert!(r.state.settings.model_opts_valid, "options cache computed");
-        let g = r.state.settings.model_opts_cache_gen;
-        for _ in 0..30 {
-            r.frame(1.0 / 60.0);
-        }
-        assert_eq!(
-            r.state.settings.model_opts_cache_gen, g,
-            "steady Settings polls hit the model-options cache"
-        );
     }
 
     #[cfg(unix)]

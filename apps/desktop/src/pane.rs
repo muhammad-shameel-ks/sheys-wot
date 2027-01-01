@@ -68,8 +68,6 @@ pub(crate) struct Pane {
     /// then wrapping). Search and focus reset on panel close.
     pub model_query: TextEdit,
     pub model_sel: Option<usize>,
-    /// Highlighted row inside the Reasoning column when focused there.
-    pub effort_sel: Option<usize>,
     /// Active left-rail tab in the 3-pane `/model` popover.
     pub model_rail: ModelRailTab,
     /// Keyboard focus column (`Models` search/list vs `Reasoning`).
@@ -170,7 +168,6 @@ impl Pane {
             draft_effort: None,
             model_query: TextEdit::new(""),
             model_sel: None,
-            effort_sel: None,
             model_rail: ModelRailTab::Api,
             model_focus: ModelPickerFocus::Models,
             model_show_all: false,

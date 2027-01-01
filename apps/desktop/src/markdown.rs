@@ -18,15 +18,59 @@
 //! `rich_text` split, which is what makes the flex-wrap row wrap at word
 //! boundaries. `@mentions` are recognised at render time, like `rich_text`.
 
-use crate::R_CARD;
 use crate::live_md::LiveReply;
-use crate::{BORDER, BORDER2, Bot, MENTION, State, TEXT, TEXT2, TEXT3, body, c, links, pane, qr};
+use crate::{
+    BORDER, BORDER2, Bot, MENTION, State, TEXT, TEXT2, TEXT3, body, c, icons, links, motion, pane,
+    qr,
+};
+use crate::{R_CARD, R_INNER};
 use rune::{Color, Curve, Easing, El, TextStyle, Transition, Tx, col, el, memo, row, text};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Colour for inline code spans.
+/// Colour for inline code spans where no wot sets the accent.
 const CODE_COLOR: &str = "#7ee0c3";
+
+/// How long a code block's button says "Copied".
+pub(crate) const COPIED_FOR: f64 = 1.6;
+
+/// What a surface adds to the plain text it draws.
+#[derive(Clone, Copy)]
+pub(crate) struct MdCtx<'a> {
+    /// Roster for @mention chips; `None` keeps mentions as text.
+    pub(crate) bots: Option<&'a [Bot]>,
+    /// Namespaces chip, link and copy-button keys per message.
+    pub(crate) key_prefix: &'a str,
+    /// The colour of the wot this chat is with, readable on the chat's background.
+    pub(crate) accent: Option<Color>,
+    /// The code block that was copied just now (`State::code_copied`).
+    pub(crate) copied: Option<&'a str>,
+}
+
+impl<'a> MdCtx<'a> {
+    /// No roster and no accent: text that is not part of a chat.
+    pub(crate) fn plain(key_prefix: &'a str) -> Self {
+        Self {
+            bots: None,
+            key_prefix,
+            accent: None,
+            copied: None,
+        }
+    }
+
+    fn accent_or(&self, hex: &str) -> Color {
+        self.accent.unwrap_or_else(|| c(hex))
+    }
+
+    /// Text the reader can select and copy, highlighted in the wot's colour.
+    fn select(&self, el: El) -> El {
+        let el = el.selectable(true);
+        match self.accent {
+            Some(accent) => el.selection_color(accent.alpha(0.32)),
+            None => el,
+        }
+    }
+}
 
 const HEADING_SIZES: [f32; 6] = [20.0, 17.0, 15.0, 14.0, 13.0, 13.0];
 
@@ -60,7 +104,8 @@ pub struct TableData {
 pub enum Block {
     Heading(u8, String),
     Para(String),
-    Code(String),
+    /// Language as written after the fence (empty when none), and the code.
+    Code(String, String),
     /// A ```` ```qr ```` fence: its text, drawn as a QR code.
     Qr(String),
     List(Vec<ListItem>),
@@ -79,8 +124,21 @@ pub(crate) struct Span {
     pub(crate) link: Option<Arc<str>>,
 }
 
+/// ```` ``` ```` opens or closes a fence, unless the line closes it again itself
+/// (```` ```npm i``` ````): that is a code span.
 pub(crate) fn is_fence(line: &str) -> bool {
-    line.trim_start().starts_with("```")
+    line.trim_start()
+        .strip_prefix("```")
+        .is_some_and(|rest| !rest.trim_start_matches('`').contains('`'))
+}
+
+/// The code of a line that is nothing but one code span: a command on a line of its own.
+fn only_code(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let inner = t.trim_start_matches('`');
+    let ticks = t.len() - inner.len();
+    let inner = inner.strip_suffix(&t[..ticks])?.trim();
+    (ticks > 0 && !inner.is_empty() && !inner.contains('`')).then_some(inner)
 }
 
 /// `# Title` … `###### Title`; the space after the hashes is required.
@@ -278,7 +336,7 @@ pub fn parse_blocks(source: &str) -> Vec<Block> {
             continue;
         }
         if is_fence(line) {
-            let qr = line.trim().trim_start_matches('`').trim() == "qr";
+            let lang = line.trim().trim_start_matches('`').trim();
             i += 1;
             let mut body: Vec<&str> = Vec::new();
             while i < lines.len() && !is_fence(lines[i]) {
@@ -292,10 +350,11 @@ pub fn parse_blocks(source: &str) -> Vec<Block> {
             while code.ends_with('\n') {
                 code.truncate(code.len() - 1);
             }
-            blocks.push(if qr && !code.trim().is_empty() {
+            blocks.push(if lang == "qr" && !code.trim().is_empty() {
                 Block::Qr(code.trim().to_string())
             } else {
-                Block::Code(code)
+                let lang = lang.split_whitespace().next().unwrap_or_default();
+                Block::Code(lang.to_string(), code)
             });
             continue;
         }
@@ -369,7 +428,11 @@ pub fn parse_blocks(source: &str) -> Vec<Block> {
             parts.push(lines[i].trim().to_string());
             i += 1;
         }
-        blocks.push(Block::Para(parts.join(" ")));
+        let commands: Option<Vec<&str>> = parts.iter().map(|p| only_code(p)).collect();
+        blocks.push(match commands {
+            Some(lines) => Block::Code(String::new(), lines.join("\n")),
+            None => Block::Para(parts.join(" ")),
+        });
     }
     if blocks.is_empty() {
         vec![Block::Para(String::new())]
@@ -554,7 +617,7 @@ pub(crate) fn parse_spans(text: &str) -> Vec<Span> {
 }
 
 /// Style + colour for one span, derived from the caller's base style/colour.
-fn span_style(span: &Span, base_color: Color, style: TextStyle) -> (TextStyle, Color) {
+fn span_style(span: &Span, base_color: Color, style: TextStyle, ctx: &MdCtx) -> (TextStyle, Color) {
     let mut st = style;
     if span.bold {
         // `weight` is a plain pub field (tok.rs), so cloning the base style
@@ -570,10 +633,10 @@ fn span_style(span: &Span, base_color: Color, style: TextStyle) -> (TextStyle, C
     }
     let mut colr = base_color;
     if span.code {
-        colr = c(CODE_COLOR);
+        colr = ctx.accent_or(CODE_COLOR);
     }
     if span.link.is_some() {
-        colr = c(MENTION);
+        colr = ctx.accent_or(MENTION);
     }
     // @mentions: plain word spans only (the pre-existing rich_text rule).
     let trimmed = span.text.trim();
@@ -643,7 +706,7 @@ pub fn render_inline(source: &str, base_color: Color, style: TextStyle) -> El {
         &parse_spans(source),
         base_color,
         style,
-        None,
+        &MdCtx::plain("md"),
         "md-mention-0",
         false,
     )
@@ -663,7 +726,7 @@ fn render_inline_spans(
     spans: &[Span],
     base_color: Color,
     style: TextStyle,
-    bots: Option<&[Bot]>,
+    ctx: &MdCtx,
     chip_prefix: &str,
     fade: bool,
 ) -> El {
@@ -688,13 +751,14 @@ fn render_inline_spans(
         return out.child(text(" ".to_string()).font(style).color(base_color).shrink());
     }
     for (si, span) in spans.iter().enumerate() {
-        let (st, colr) = span_style(span, base_color, style);
+        let (st, colr) = span_style(span, base_color, style, ctx);
+        let plain = |t: String| ctx.select(text(t).font(st).color(base_color).shrink());
         // Mention chips (chat bodies only, when a roster is supplied):
         // a plain (unbolded, non-code/italic/link) @word span becomes
         // the same avatar chip wrap_text used to require its own path
         // for — leading/trailing spaces and trailing punctuation stay
         // as plain text elements around the chip.
-        if let Some(bots) = bots
+        if let Some(bots) = ctx.bots
             && !span.bold
             && !span.code
             && !span.italic
@@ -704,7 +768,7 @@ fn render_inline_spans(
             if trimmed.len() > 1 {
                 if let Some((mention, suffix)) = crate::split_mention_word(trimmed) {
                     if span.text.starts_with(' ') {
-                        out = out.child(text(" ".to_string()).font(st).color(base_color).shrink());
+                        out = out.child(plain(" ".to_string()));
                     }
                     out = out.child(crate::mention_chip(
                         format!("{chip_prefix}-{si}"),
@@ -712,10 +776,10 @@ fn render_inline_spans(
                         &mention,
                     ));
                     if !suffix.is_empty() {
-                        out = out.child(text(suffix).font(st).color(base_color).shrink());
+                        out = out.child(plain(suffix));
                     }
                     if span.text.ends_with(' ') {
-                        out = out.child(text(" ".to_string()).font(st).color(base_color).shrink());
+                        out = out.child(plain(" ".to_string()));
                     }
                     continue;
                 }
@@ -730,6 +794,7 @@ fn render_inline_spans(
                 }
                 None => text(piece).font(st).color(colr).shrink(),
             };
+            let word = ctx.select(word);
             out = out.child(if fade { fade_in(word) } else { word });
         }
     }
@@ -790,7 +855,7 @@ impl ParsedMd {
                         }
                     }
                 }
-                Block::Code(_) | Block::Qr(_) | Block::Rule => {}
+                Block::Code(..) | Block::Qr(_) | Block::Rule => {}
             }
         }
         Self { blocks, spans }
@@ -817,63 +882,266 @@ impl ParsedMd {
 
 #[allow(dead_code)] // kept for non-chat surfaces; chat uses the cached path
 pub fn render_markdown(source: &str) -> El {
-    render_markdown_parsed(&ParsedMd::parse(source), None, "md")
+    render_markdown_parsed(&ParsedMd::parse(source), &MdCtx::plain("md"))
 }
 
-/// Render parsed blocks. `bots` enables @mention chips in chat bodies
-/// (assistant rows pass the roster; other surfaces pass `None` and
-/// mentions stay coloured text). `key_prefix` namespaces chip keys
-/// per message (the assistant item key) so chips stay unique.
-pub(crate) fn render_markdown_parsed(
-    parsed: &ParsedMd,
-    bots: Option<&[Bot]>,
-    key_prefix: &str,
-) -> El {
-    let mut out = col().key("md").w_full().gap(8.0);
+/// Render parsed blocks for the surface `ctx` describes.
+pub(crate) fn render_markdown_parsed(parsed: &ParsedMd, ctx: &MdCtx) -> El {
+    let mut out = md_column();
     for (idx, block) in parsed.blocks.iter().enumerate() {
-        out = out.child(render_block(parsed, idx, block, bots, key_prefix, None));
+        out = out.child(render_block(parsed, idx, block, ctx, None));
     }
     out
 }
 
+/// The blocks of one message: one selection, copied as text rather than as the separate words
+/// it is drawn from.
+fn md_column() -> El {
+    one_selection(col().key("md").w_full().gap(8.0))
+}
+
+/// Where a selected word sits, read from the keys in its path.
+#[derive(Default, PartialEq)]
+struct Place<'a> {
+    /// `md-p3`, `md-table2`: paragraphs, lists and code blocks are blank lines apart.
+    block: &'a str,
+    /// The table row, whose cells are tabs apart.
+    table_row: Option<&'a str>,
+    line: &'a str,
+}
+
+fn place(path: &str) -> Place<'_> {
+    let mut at = Place::default();
+    let mut end = 0;
+    for seg in path.split('/') {
+        let start = end;
+        end = start + seg.len() + 1;
+        if !seg.starts_with("md-") || seg.starts_with("md-end") || seg.contains("-mention-") {
+            continue;
+        }
+        if at.block.is_empty() {
+            at.block = seg.split("-chunk").next().unwrap_or(seg);
+        }
+        let in_table = seg.strip_prefix("md-table").and_then(|s| s.split_once('-'));
+        if in_table.is_some_and(|(_, part)| part == "head" || part.starts_with('r')) {
+            at.table_row = Some(seg);
+        }
+        at.line = &path[..end - 1];
+    }
+    at
+}
+
+/// Selected words (path, text) as the message reads: words of a line run on, wrapped code lines
+/// are joined again, and blocks stay apart.
+fn join_selected<'a>(words: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let mut out = String::new();
+    let mut last: Option<Place> = None;
+    for (path, word) in words {
+        let here = place(path);
+        if let Some(last) = &last {
+            let wrapped = here.line.ends_with('+');
+            let sep = if here.line == last.line || (wrapped && here.block == last.block) {
+                ""
+            } else if here.block != last.block {
+                "\n\n"
+            } else if here.table_row.is_some() && here.table_row == last.table_row {
+                "\t"
+            } else {
+                "\n"
+            };
+            if !sep.is_empty() {
+                out.truncate(out.trim_end_matches(' ').len());
+            }
+            out.push_str(sep);
+        }
+        // A blank code line is drawn as one space.
+        if !(word == " " && here.line.contains("-chunk")) {
+            out.push_str(word);
+        }
+        last = Some(here);
+    }
+    out.truncate(out.trim_end_matches(' ').len());
+    out
+}
+
+/// Makes the selectable texts inside `el` (keyed as this module keys them) one selection.
+pub(crate) fn one_selection(el: El) -> El {
+    el.selection_group(true)
+        .selection_copy(|sel| {
+            let texts = sel.texts().iter().filter(|t| t.is_selected());
+            Some(join_selected(texts.map(|t| (t.path(), t.text()))))
+        })
+        // Plain text only: every word is its own element, and the HTML of the text as drawn would
+        // paste each one as a paragraph.
+        .selection_copy_html(|_| None)
+}
+
+/// What the copy button takes: the code, without the `$ ` of a pasted terminal session.
+fn code_to_copy(code: &str) -> String {
+    let lines = || code.lines().filter(|l| !l.trim().is_empty());
+    if lines().next().is_some() && lines().all(|l| l.starts_with("$ ")) {
+        let bare: Vec<&str> = code
+            .lines()
+            .map(|l| l.strip_prefix("$ ").unwrap_or(l))
+            .collect();
+        bare.join("\n")
+    } else {
+        code.to_string()
+    }
+}
+
+/// The name a code block's header shows for the language written after the fence.
+fn lang_label(lang: &str) -> String {
+    match lang.to_ascii_lowercase().as_str() {
+        "" | "text" | "txt" | "plaintext" => "Code".into(),
+        "sh" | "bash" | "zsh" | "shell" | "console" | "terminal" | "shellsession" => "Shell".into(),
+        "ps1" | "powershell" | "pwsh" => "PowerShell".into(),
+        "js" | "javascript" => "JavaScript".into(),
+        "ts" | "typescript" => "TypeScript".into(),
+        "py" | "python" => "Python".into(),
+        "rs" | "rust" => "Rust".into(),
+        "json" | "jsonc" | "html" | "css" | "sql" | "toml" | "yaml" | "yml" | "xml" => {
+            lang.to_ascii_uppercase()
+        }
+        _ => lang.chars().take(24).collect(),
+    }
+}
+
+/// Copies `code`, and says so for a moment. `id` names the block in `State::code_copied`.
+pub(crate) fn copy_button(id: &str, code: &str, ctx: &MdCtx) -> El {
+    let copied = ctx.copied == Some(id);
+    let (label, icon, color) = if copied {
+        ("Copied", icons::Icon::Check, ctx.accent_or(TEXT))
+    } else {
+        ("Copy", icons::Icon::Copy, c(TEXT2))
+    };
+    let (copy, copied_id) = (code_to_copy(code), id.to_string());
+    row()
+        .key(format!("{id}-copy"))
+        .role("button")
+        .label(if copied { "Copied" } else { "Copy code" })
+        .h(24.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(R_INNER)
+        .hover_fill(c(BORDER2))
+        .press_scale(0.97)
+        .token_press_motion(motion::INSTANT, motion::SNAP)
+        .motion(motion::SNAP)
+        .on_press(move |_st: &mut State, tx: &mut Tx| {
+            let id = copied_id.clone();
+            tx.copy_then(copy.clone(), move |st: &mut State, res, tx: &mut Tx| {
+                if res.is_ok() {
+                    st.code_copied = Some((id, st.clock_t));
+                    st.code_copied_gen = st.code_copied_gen.wrapping_add(1);
+                    tx.wake_after(std::time::Duration::from_secs_f64(COPIED_FOR));
+                }
+            });
+        })
+        .child(icons::icon("copy-icon", icon, 13.0, color))
+        .child(text(label).font(body(12.0, 500.0)).color(color))
+}
+
+/// A code block: its language, a copy button, and one text per visual row (see
+/// [`code_line_chunks`]), so a long line wraps inside the box instead of running past it.
+/// `key` is the box's element key, `id` the block's name in `State::code_copied`.
+pub(crate) fn code_block(
+    key: &str,
+    id: &str,
+    lang: &str,
+    code: &str,
+    ctx: &MdCtx,
+    fade: bool,
+) -> El {
+    let mut lines = col()
+        .key(format!("{key}-body"))
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(0.0);
+    let mut n = 0usize;
+    for line in code_line_chunks(code) {
+        for (part, chunk) in line.into_iter().enumerate() {
+            let wrapped = if part > 0 { "+" } else { "" };
+            let line = ctx.select(
+                text(chunk)
+                    .key(format!("{key}-chunk{n}{wrapped}"))
+                    .font(body(12.5, 400.0).mono())
+                    .color(c(TEXT2))
+                    .w_full(),
+            );
+            lines = lines.child(if fade { fade_in(line) } else { line });
+            n += 1;
+        }
+    }
+    col()
+        .key(key.to_string())
+        .w_full()
+        .fill(c("#101010"))
+        .border(1.0, c(BORDER2))
+        .radius(R_CARD)
+        .gap(0.0)
+        .child(
+            row()
+                .key(format!("{key}-head"))
+                .w_full()
+                .h(32.0)
+                .pl(12.0)
+                .pr(6.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(lang_label(lang))
+                        .font(body(12.0, 500.0))
+                        .color(c(TEXT3))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(copy_button(id, code, ctx)),
+        )
+        .child(
+            el().key(format!("{key}-div"))
+                .w_full()
+                .h(1.0)
+                .fill(c(BORDER)),
+        )
+        .child(lines)
+}
+
 /// Render a reply that is still arriving, with the same elements and keys as the finished one so
-/// nothing moves when it completes. Blocks well behind the growing end are memoized on
-/// `roster_gen` (mention chips); the last two are rebuilt, and their new words fade in.
+/// nothing moves when it completes. Blocks well behind the growing end are memoized on `version`
+/// (everything in `ctx`); the last two are rebuilt, and their new words fade in.
 pub(crate) fn render_live(
     live: &LiveReply,
-    bots: &[Bot],
-    roster_gen: u64,
-    appearance_gen: u64,
-    key_prefix: &str,
+    ctx: &MdCtx,
+    version: (u64, u64, u64),
     caret: El,
 ) -> El {
     let settled = live.settled.blocks.len();
     let total = settled + live.tail.blocks.len();
-    let mut out = col().key("md").w_full().gap(8.0);
+    let mut out = md_column();
     let blocks = (live.settled.blocks.iter().map(|b| (&live.settled, b)))
         .chain(live.tail.blocks.iter().map(|b| (&live.tail, b)));
     let mut caret = Some(caret);
     for (idx, (parsed, block)) in blocks.enumerate() {
         out = out.child(if idx < settled && idx + 2 < total {
             memo(
-                pane::key(format!("{key_prefix}/md{idx}")),
-                (roster_gen, appearance_gen),
+                pane::key(format!("{}/md{idx}", ctx.key_prefix)),
+                version,
                 || {
                     // Wrapped: a memo replaces its root's key.
-                    col().w_full().child(render_block(
-                        parsed,
-                        idx,
-                        block,
-                        Some(bots),
-                        key_prefix,
-                        None,
-                    ))
+                    col()
+                        .w_full()
+                        .child(render_block(parsed, idx, block, ctx, None))
                 },
             )
         } else {
             let caret = if idx + 1 == total { caret.take() } else { None };
             let growing = Some(Growing { caret });
-            render_block(parsed, idx, block, Some(bots), key_prefix, growing)
+            render_block(parsed, idx, block, ctx, growing)
         });
     }
     match caret {
@@ -892,10 +1160,10 @@ fn render_block(
     parsed: &ParsedMd,
     idx: usize,
     block: &Block,
-    bots: Option<&[Bot]>,
-    key_prefix: &str,
+    ctx: &MdCtx,
     growing: Option<Growing>,
 ) -> El {
+    let key_prefix = ctx.key_prefix;
     let fade = growing.is_some();
     let mut caret = growing.and_then(|g| g.caret);
     let block_el = {
@@ -907,7 +1175,7 @@ fn render_block(
                     parsed.spans_for(text),
                     c(TEXT),
                     body(size, 600.0),
-                    bots,
+                    ctx,
                     &format!("{key_prefix}-mention-{idx}"),
                     fade,
                 )
@@ -919,39 +1187,20 @@ fn render_block(
                 parsed.spans_for(text),
                 c(TEXT),
                 body(15.0, 400.0),
-                bots,
+                ctx,
                 &format!("{key_prefix}-mention-{idx}"),
                 fade,
             )
             .children(caret.take())
             .key(format!("md-p{idx}")),
-            Block::Code(code) => {
-                // One text per visual row (see `code_line_chunks`): a
-                // long line wraps mid-line inside the box instead of
-                // shaping to a single line wider than the window.
-                let mut code_box = col()
-                    .key(format!("md-code{idx}"))
-                    .w_full()
-                    .fill(c("#101010"))
-                    .border(1.0, c(BORDER2))
-                    .radius(R_CARD)
-                    .px(12.0)
-                    .py(10.0)
-                    .gap(0.0);
-                let mut n = 0usize;
-                for line in code_line_chunks(code) {
-                    for chunk in line {
-                        let line = text(chunk)
-                            .key(format!("md-code{idx}-chunk{n}"))
-                            .font(body(12.5, 400.0).mono())
-                            .color(c(TEXT2))
-                            .w_full();
-                        code_box = code_box.child(if fade { fade_in(line) } else { line });
-                        n += 1;
-                    }
-                }
-                code_box
-            }
+            Block::Code(lang, code) => code_block(
+                &format!("md-code{idx}"),
+                &format!("{key_prefix}/code{idx}"),
+                lang,
+                code,
+                ctx,
+                fade,
+            ),
             Block::Qr(content) => {
                 match qr::view(&format!("{key_prefix}-qr{idx}"), content, 240.0) {
                     Some(code) => col()
@@ -966,7 +1215,7 @@ fn render_block(
                                 &parse_spans(content),
                                 c(TEXT3),
                                 body(13.0, 400.0),
-                                None,
+                                ctx,
                                 &format!("{key_prefix}-mention-{idx}"),
                                 false,
                             )
@@ -996,14 +1245,14 @@ fn render_block(
                             text(marker.clone())
                                 .key("md-marker")
                                 .font(body(15.0, 400.0))
-                                .color(c(TEXT2))
+                                .color(ctx.accent_or(TEXT2))
                                 .shrink(),
                         ),
                         None => row_el.child(
                             el().key("md-dot")
                                 .size(5.0, 5.0)
                                 .radius(2.5)
-                                .fill(c(MENTION))
+                                .fill(ctx.accent_or(MENTION))
                                 .mt(6.0),
                         ),
                     };
@@ -1013,7 +1262,7 @@ fn render_block(
                                 parsed.spans_for(&item.text),
                                 c(TEXT),
                                 body(15.0, 400.0),
-                                bots,
+                                ctx,
                                 &format!("{key_prefix}-mention-{idx}-{j}"),
                                 fade,
                             )
@@ -1031,13 +1280,18 @@ fn render_block(
                 .key(format!("md-quote{idx}"))
                 .w_full()
                 .gap(10.0)
-                .child(el().key("md-qbar").w(2.0).h_full().fill(c(MENTION)))
+                .child(
+                    el().key("md-qbar")
+                        .w(2.0)
+                        .h_full()
+                        .fill(ctx.accent_or(MENTION)),
+                )
                 .child(
                     render_inline_spans(
                         parsed.spans_for(text),
                         c(TEXT2),
                         body(15.0, 400.0),
-                        bots,
+                        ctx,
                         &format!("{key_prefix}-mention-{idx}"),
                         fade,
                     )
@@ -1061,7 +1315,7 @@ fn render_block(
                         parsed.spans_for(cell_text),
                         color,
                         style,
-                        bots,
+                        ctx,
                         &mention_prefix,
                         fade,
                     );
@@ -1179,7 +1433,7 @@ mod tests {
         );
         assert_eq!(blocks.len(), 7, "{blocks:?}");
         assert_eq!(blocks[0], Block::Heading(1, "Title".into()));
-        assert_eq!(blocks[1], Block::Code("let x = 1;".into()));
+        assert_eq!(blocks[1], Block::Code("rust".into(), "let x = 1;".into()));
         let bullet = |text: &str| ListItem {
             indent: 0,
             marker: None,
@@ -1292,9 +1546,12 @@ mod tests {
         );
         assert_eq!(
             parse_blocks("```sh\nqr\n```"),
-            vec![Block::Code("qr".into())]
+            vec![Block::Code("sh".into(), "qr".into())]
         );
-        assert_eq!(parse_blocks("```qr\n```"), vec![Block::Code(String::new())]);
+        assert_eq!(
+            parse_blocks("```qr\n```"),
+            vec![Block::Code("qr".into(), String::new())]
+        );
     }
 
     #[test]
@@ -1458,5 +1715,62 @@ Intro line
         };
         assert_eq!(t.rows[0], ["only-one", ""]);
         assert_eq!(t.rows[1], ["1", "2"]);
+    }
+
+    #[test]
+    fn a_line_that_is_only_a_code_span_is_a_code_block() {
+        let code = |s: &str| Block::Code(String::new(), s.into());
+        assert_eq!(
+            parse_blocks("Run:\n\n`npm install`\n\nthen `npm start` it."),
+            [
+                Block::Para("Run:".into()),
+                code("npm install"),
+                Block::Para("then `npm start` it.".into()),
+            ]
+        );
+        assert_eq!(parse_blocks("`a b`\n`c`"), [code("a b\nc")]);
+        // Fences opened and closed on one line do not swallow the rest of the message.
+        assert_eq!(
+            parse_blocks("```npm i```\n\nDone"),
+            [code("npm i"), Block::Para("Done".into())]
+        );
+        for prose in ["`a` and `b`", "``", "`", "`open"] {
+            assert!(matches!(parse_blocks(prose)[0], Block::Para(_)), "{prose}");
+        }
+    }
+
+    #[test]
+    fn the_copy_button_takes_the_command_not_the_prompt() {
+        assert_eq!(code_to_copy("$ make\n\n$ make test"), "make\n\nmake test");
+        assert_eq!(
+            code_to_copy("$ make\nok"),
+            "$ make\nok",
+            "output is kept as is"
+        );
+        assert_eq!(code_to_copy("let x = 1;"), "let x = 1;");
+        assert_eq!(lang_label("bash"), "Shell");
+        assert_eq!(lang_label(""), "Code");
+    }
+
+    #[test]
+    fn a_selection_copies_as_it_reads() {
+        let words = [
+            ("md-p0/1", "Hello "),
+            ("md-p0/msg-mention-0-1/2", "Ada"),
+            ("md-p0/3", " there "),
+            ("m%2Fmd1/md-list1/md-li1-0/md-inline/0", "one"),
+            ("m%2Fmd1/md-list1/md-li1-1/md-inline/0", "two"),
+            ("md-code2/md-code2-body/md-code2-chunk0", "long "),
+            ("md-code2/md-code2-body/md-code2-chunk1+", "line"),
+            ("md-code2/md-code2-body/md-code2-chunk2", " "),
+            ("md-code2/md-code2-body/md-code2-chunk3", "  end"),
+            ("md-table3/md-table3-head/md-table3-h0/md-inline/0", "a"),
+            ("md-table3/md-table3-head/md-table3-h1/md-inline/0", "b"),
+            ("md-table3/md-table3-r0/md-table3-c0-0/md-inline/0", "1"),
+        ];
+        assert_eq!(
+            join_selected(words.into_iter()),
+            "Hello Ada there\n\none\ntwo\n\nlong line\n\n  end\n\na\tb\n1"
+        );
     }
 }

@@ -861,7 +861,13 @@ pub(crate) fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize) 
     step
 }
 
-fn tool_group_text_view(s: &State, item: &Item, idx: usize, first_key: &str) -> Option<El> {
+fn tool_group_text_view(
+    s: &State,
+    ses: &Session,
+    item: &Item,
+    idx: usize,
+    first_key: &str,
+) -> Option<El> {
     let Item::Assistant { key, text, .. } = item else {
         return None;
     };
@@ -869,7 +875,7 @@ fn tool_group_text_view(s: &State, item: &Item, idx: usize, first_key: &str) -> 
     let parsed = s.md_parsed(&unique, text);
     let prefix = format!("tool-group-text/{first_key}/{idx}");
     Some(col().key(prefix.clone()).w_full().mt(4.0).mb(4.0).child(
-        markdown::render_markdown_parsed(&parsed, Some(&s.bots), &prefix),
+        markdown::render_markdown_parsed(&parsed, &crate::chat_md(s, Some(ses), &prefix)),
     ))
 }
 
@@ -1562,7 +1568,9 @@ pub(crate) fn tool_group_view(
                     body_col = body_col.child(tool_step_view(s, ses, &ses.items[idx], idx));
                 }
                 Item::Assistant { .. } => {
-                    if let Some(block) = tool_group_text_view(s, &ses.items[idx], idx, first_key) {
+                    if let Some(block) =
+                        tool_group_text_view(s, ses, &ses.items[idx], idx, first_key)
+                    {
                         body_col = body_col.child(block);
                     }
                 }
@@ -1612,6 +1620,7 @@ pub(crate) fn tool_group_memo_version(
     h = fnv_mix(h, crate::ambient_animations() as u64);
     h = fnv_mix(h, s.roster_gen);
     h = fnv_mix(h, s.appearance_gen);
+    h = fnv_mix(h, s.code_copied_gen);
     h = fnv_mix(h, s.bots.len() as u64);
     h = fnv_mix(
         h,

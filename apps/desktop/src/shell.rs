@@ -1814,9 +1814,11 @@ pub(crate) fn empty_chat(s: &State) -> El {
                     .color(c(TEXT3)),
             ),
         _ => hero.child(
-            text("What can I help you with?".to_string())
+            text(s.hello.line.clone())
                 .key("empty-title")
                 .font(body(26.0, 600.0))
+                .align(Align::Center)
+                .max_w(680.0)
                 .color(c(TEXT)),
         ),
     }
