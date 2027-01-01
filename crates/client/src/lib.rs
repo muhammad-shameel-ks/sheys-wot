@@ -93,7 +93,23 @@ impl Client {
         client_name: &str,
         capabilities: Vec<String>,
     ) -> Result<Self> {
-        let (conn, token) = open(path).await?;
+        Self::greet(path, client_name, capabilities, None).await
+    }
+
+    /// Connect as a coding agent: its own token in `Hello`, which limits the connection to
+    /// `Op::WorkTool`.
+    pub async fn connect_as_agent(path: &Path, token: &str) -> Result<Self> {
+        Self::greet(path, "work-mcp", Vec::new(), Some(token.to_owned())).await
+    }
+
+    async fn greet(
+        path: &Path,
+        client_name: &str,
+        capabilities: Vec<String>,
+        agent_token: Option<String>,
+    ) -> Result<Self> {
+        let (conn, endpoint_token) = open(path).await?;
+        let token = agent_token.or(endpoint_token);
         let (rd, writer) = tokio::io::split(conn);
         let mut client = Self {
             reader: FramedRead::new(rd, LinesCodec::new_with_max_length(MAX_FRAME_BYTES)),

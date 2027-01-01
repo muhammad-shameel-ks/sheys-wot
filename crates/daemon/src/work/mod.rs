@@ -1,11 +1,13 @@
 //! Work: projects, workspaces, coding agents and terminals.
 //!
+//! - [`calls`]: the tools coding agents call.
 //! - [`runtime`]: projects, workspaces and agents; feeds `AgentEvent`s into the session log.
 //! - [`inspect`]: what the side panel shows (changes, files, media, context usage).
 //! - [`terminals`]: shells and their screens.
 //!
 //! [`handle`] answers every Work op, so `server.rs` only forwards them.
 
+pub mod calls;
 pub mod inspect;
 pub mod runtime;
 pub mod terminals;

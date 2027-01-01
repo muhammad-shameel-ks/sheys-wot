@@ -3418,6 +3418,7 @@ dependencies = [
  "tokio-util",
  "wot-client",
  "wot-core",
+ "wot-daemon",
  "wot-protocol",
 ]
 

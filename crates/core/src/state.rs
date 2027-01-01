@@ -14,11 +14,14 @@ pub fn next_status(current: SessionStatus, event: &SessionEvent) -> SessionStatu
     match event {
         E::UserMessage { .. }
         | E::Resumed
-        | E::ApprovalResolved { .. }
         | E::SecretResolved { .. }
         | E::QuestionResolved { .. } => SessionStatus::Running,
         E::ApprovalRequested { .. } | E::SecretRequested { .. } | E::QuestionRequested { .. } => {
             SessionStatus::AwaitingApproval
+        }
+        // A card withdrawn after its turn ended leaves the session as it is.
+        E::ApprovalResolved { .. } if current == SessionStatus::AwaitingApproval => {
+            SessionStatus::Running
         }
         E::Paused { .. } => SessionStatus::Paused,
         // A steer mid-run changes no status: a running session stays

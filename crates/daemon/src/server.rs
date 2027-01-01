@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
+use tokio_util::sync::CancellationToken;
 use wot_core::journal::{Committed, Journal};
 use wot_protocol::{
     CAP_CHAT_META, CAP_SESSION_TITLE, ClientMessage, ErrorCode, Op, PROTOCOL_VERSION, ReqId,
@@ -227,8 +228,11 @@ where
         access,
         title_push: None,
         work: crate::work::Conn::default(),
+        agent: None,
+        gone: CancellationToken::new(),
     };
     conn.run(frames).await;
+    conn.gone.cancel();
 
     if let Some(handle) = conn.title_push.take() {
         handle.abort();
@@ -250,6 +254,11 @@ struct Conn {
     /// Forwards opt-in title pushes into `out`; aborted when the connection ends.
     title_push: Option<JoinHandle<()>>,
     work: crate::work::Conn,
+    /// Set when `Hello` carried a coding agent's token: this connection is that agent and may
+    /// only call its tools.
+    agent: Option<Arc<str>>,
+    /// Cancelled when the connection ends.
+    gone: CancellationToken,
 }
 
 impl Conn {
@@ -321,6 +330,28 @@ impl Conn {
         let ClientMessage { req_id, op } = msg;
 
         if !self.greeted {
+            // A token that is not this endpoint's own names a coding agent. Phones never do:
+            // their key is their login.
+            if let Op::Hello {
+                token: Some(token),
+                protocol_version: PROTOCOL_VERSION,
+                ..
+            } = &op
+                && match &self.access {
+                    Access::Local => true,
+                    Access::Token(own) => token.as_bytes() != own.as_bytes(),
+                    Access::Phone => false,
+                }
+            {
+                if crate::work::calls::caller(&self.daemon, token).is_none() {
+                    self.error(Some(req_id), ErrorCode::Unauthorized, "unknown token")
+                        .await;
+                    return false;
+                }
+                self.greeted = true;
+                self.agent = Some(token.as_str().into());
+                return self.send(ServerMessage::Ack { req_id }).await;
+            }
             return match op {
                 Op::Hello { ref token, .. }
                     if matches!(&self.access, Access::Token(want)
@@ -402,6 +433,31 @@ impl Conn {
             };
         }
 
+        if let Some(token) = &self.agent {
+            let Op::WorkTool { name, args } = op else {
+                return self
+                    .error(
+                        Some(req_id),
+                        ErrorCode::Unauthorized,
+                        "a coding agent's connection can only call its tools",
+                    )
+                    .await;
+            };
+            // A call may wait for the user: never in this loop.
+            let (daemon, token) = (self.daemon.clone(), token.clone());
+            let (out, gone) = (self.out.clone(), self.gone.clone());
+            tokio::spawn(async move {
+                let result = crate::work::calls::handle(&daemon, &token, &name, args, gone).await;
+                let (ok, output) = match result {
+                    Ok(output) => (true, output),
+                    Err(output) => (false, output),
+                };
+                let reply = ServerMessage::WorkTool { req_id, ok, output };
+                let _ = out.send(reply).await;
+            });
+            return true;
+        }
+
         if matches!(self.access, Access::Phone) && !allowed_remotely(&op) {
             return self
                 .error(
@@ -414,6 +470,14 @@ impl Conn {
 
         match op {
             Op::Hello { .. } => self.send(ServerMessage::Ack { req_id }).await,
+            Op::WorkTool { .. } => {
+                self.error(
+                    Some(req_id),
+                    ErrorCode::Unauthorized,
+                    "only a coding agent can call this",
+                )
+                .await
+            }
             op if crate::work::owns(&op) => {
                 match crate::work::handle(&self.daemon, &mut self.work, &self.out, req_id, op).await
                 {
