@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ipc::{Stream as DaemonStream, socket_path};
+use shell::{close_sidebar_search, refresh_chat_order};
 
 use rune::tok::motion;
 use rune::{
@@ -52,6 +53,7 @@ mod phones_page;
 mod qr;
 mod secrets_page;
 mod settings_page;
+mod shell;
 mod tool_detail;
 mod updates;
 mod updates_page;
@@ -98,6 +100,10 @@ fn c(hex: &str) -> Color {
 
 const APP_BG: &str = "#0a0a0a";
 const SIDEBAR_BG: &str = "#0d0d0d";
+/// Behind everything: strip, rail and the margin around the inset surface.
+const WINDOW_BG: &str = "#050505";
+/// The inset surface: section panel, chat or page, and the docked rail.
+const SHELL_BG: &str = "#101010";
 const SURFACE: &str = "#141414";
 const SURFACE2: &str = "#1e1e1e";
 const BUBBLE_BOT: &str = "#2a2a2a";
@@ -828,6 +834,10 @@ struct BotPrecomp {
     activity: Option<(BotActivity, Option<String>)>,
     expr: Expr,
     settle_gen: u32,
+    /// Latest message of the wot's newest conversation (one line), and when
+    /// that conversation was last active (epoch ms, 0 = never).
+    latest: Option<String>,
+    last_ms: i64,
 }
 
 /// Precomputed transcript tool derivations for one session (F5):
@@ -1069,6 +1079,7 @@ struct State {
     scroll_pos: Arc<Mutex<rune::ScrollPos>>,
     search_open: bool,
     search: TextEdit,
+    shell: shell::ShellState,
     suppress_edit: Option<(String, String)>, // (turn, text) of a locally-applied edit
     /// Sub-agent strip fetch state (see `maybe_refresh_subagent_strip`):
     /// the session the last `list_runs` fetch was issued for, its
@@ -1203,126 +1214,12 @@ fn bump_session_activity(ses: &mut Session, at_ms: i64) {
     }
 }
 
-/// Order sidebar chats most-recently-active first. Ties (including the
-/// all-zero stamps of an older daemon/demo seed) fall back to id
-/// descending, mirroring the daemon store's
-/// `ORDER BY updated_ms DESC, id DESC` so local and relisted order agree.
-fn sort_chats_by_recency(chats: &mut Vec<&Session>) {
-    chats.sort_by(|a, b| {
-        b.updated_at_ms
-            .cmp(&a.updated_at_ms)
-            .then_with(|| b.id.cmp(&a.id))
-    });
-}
-
-/// Recompute the sidebar Chats order (`State::chat_order`): chats only,
-/// filtered by the sidebar search text, most-recently-active first.
-/// Runs in poll after the folds (and after the deferred-delete flush),
-/// so session/search changes made by handlers or folds land here even
-/// when nothing else flagged the frame changed. Bumps
-/// `chat_order_gen` — the virtual list's `virtual_rows_version` — only
-/// when the resulting order actually changed; a same-order refresh
-/// (e.g. a title edit, or search text that narrows to the same set)
-/// leaves the version alone so layout skips the key scan. Returns
-/// whether the order changed.
-/// Refresh the cached lowered sidebar-search text when the raw text
-/// changed (F11); a steady query costs one string compare per poll.
-fn ensure_search_lowered(s: &mut State) {
-    if s.search_lowered_for != s.search.text {
-        s.search_lowered_for = s.search.text.clone();
-        s.search_lowered = s.search.text.trim().to_lowercase();
-    }
-}
-
-/// The sidebar query, lowered: the poll-maintained cache when it is
-/// current, else a local lowering (a view rendered before any poll).
-fn sidebar_query(s: &State) -> String {
-    if s.search_lowered_for == s.search.text {
-        s.search_lowered.clone()
-    } else {
-        s.search.text.trim().to_lowercase()
-    }
-}
-
-/// Close the sidebar search, clear its query and drop the field's focus.
-fn close_sidebar_search(s: &mut State) {
-    s.search_open = false;
-    s.search.clear();
-    s.search.focused = false;
-}
-
-/// Sidebar-search field keys (`text_input.on_input_key`): Escape closes
-/// the search, clears the query and hands typing back to the composer.
-fn sidebar_search_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if matches!(ev.key, Key::Escape) {
-        close_sidebar_search(s);
-        s.draft.focused = true;
-        tx.focus("composer", false);
-        return true;
-    }
-    false
-}
-
-/// Fingerprint of everything the chat order can depend on (F6): per
-/// session id/kind/title + recency stamp. Titles are short; hashing
-/// them is far cheaper than the collect+sort this key gates.
-fn chat_order_fingerprint(s: &State) -> u64 {
-    let mut h: u64 = 0xa076_1d64_78bd_642f;
-    h = fnv_mix(h, s.sessions.len() as u64);
-    for ses in &s.sessions {
-        h = fnv_str(h, &ses.id);
-        h = fnv_mix(h, (ses.kind.as_deref() == Some("chat")) as u64);
-        h = fnv_mix(h, ses.updated_at_ms as u64);
-        match &ses.title {
-            Some(t) => h = fnv_str(h, t),
-            None => h = fnv_mix(h, 0),
-        }
-    }
-    h
-}
-
 #[cfg(test)]
 static CHAT_ORDER_RECOMPUTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static BOTS_APPLY_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static SESSIONS_APPLY_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn refresh_chat_order(s: &mut State) -> bool {
-    ensure_search_lowered(s);
-    // Cache hit (F6): same sessions fingerprint + same lowered query
-    // as last time — the collect+sort below would produce the same
-    // order, so skip it (and keep `chat_order_gen` put).
-    let fp = chat_order_fingerprint(s);
-    if s.chat_order_seen && fp == s.chat_order_fp && s.chat_order_query == s.search_lowered {
-        return false;
-    }
-    #[cfg(test)]
-    CHAT_ORDER_RECOMPUTES.fetch_add(1, Ordering::Relaxed);
-    let q = s.search_lowered.clone();
-    let mut chats: Vec<&Session> = s
-        .sessions
-        .iter()
-        .filter(|x| x.kind.as_deref() == Some("chat"))
-        .filter(|x| q.is_empty() || x.title.as_deref().unwrap_or("").to_lowercase().contains(&q))
-        .collect();
-    sort_chats_by_recency(&mut chats);
-    s.chat_order_fp = fp;
-    s.chat_order_seen = true;
-    s.chat_order_query = q;
-    let unchanged = chats.len() == s.chat_order.len()
-        && chats
-            .iter()
-            .zip(&s.chat_order)
-            .all(|(chat, id)| chat.id == *id);
-    if unchanged {
-        return false;
-    }
-    let order: Vec<String> = chats.iter().map(|chat| chat.id.clone()).collect();
-    s.chat_order = order;
-    s.chat_order_gen = s.chat_order_gen.wrapping_add(1);
-    true
-}
 
 fn now_ms() -> i64 {
     (nanos() / 1_000_000) as i64
@@ -2668,9 +2565,22 @@ fn ensure_bot_activity(s: &mut State) {
     for b in &s.bots {
         let empty: Vec<&Session> = Vec::new();
         let sessions = grouped.get(&b.id).unwrap_or(&empty);
+        let newest = sessions
+            .iter()
+            .filter(|x| x.kind.is_none())
+            .max_by_key(|x| x.updated_at_ms);
+        let latest = newest.and_then(|x| {
+            shell::latest_line(x).or_else(|| {
+                // History evicted from memory: keep the line it last had.
+                let old = s.bot_activity_map.get(&b.id)?;
+                x.items_evicted.then(|| old.latest.clone())?
+            })
+        });
         map.insert(
             b.id.clone(),
             BotPrecomp {
+                latest,
+                last_ms: newest.map_or(0, |x| x.updated_at_ms),
                 activity: bot_activity(&b.status, sessions),
                 expr: activity_expr(&b.status, sessions),
                 settle_gen: bot_settle_gen(sessions),
@@ -3931,6 +3841,7 @@ fn demo_state() -> State {
     demo_chat.kind = Some("chat".into());
     demo_chat.title = Some("Launch email threads".into());
     demo_chat.status = "idle".into();
+    demo_chat.updated_at_ms = now_ms();
     demo_chat.items = vec![
         Item::User {
             key: "msg/c1".into(),
@@ -4033,6 +3944,7 @@ fn demo_state() -> State {
         jump_latest_visible: false,
         earlier_auto_latched: false,
         scroll_pos: Arc::new(Mutex::new(rune::ScrollPos::default())),
+        shell: Default::default(),
         search_open: false,
         search: TextEdit::new(""),
         suppress_edit: None,
@@ -4427,9 +4339,15 @@ fn request_reconnect(s: &mut State) {
 }
 
 fn setup(s: &mut State, waker: Waker) {
-    if rune::is_headless() || std::env::var_os("WOT_DESKTOP_NO_DAEMON").is_some() {
+    if rune::is_headless() {
         return;
     }
+    // Every start is a new chat with the default wot, in Chats.
+    new_chat(s);
+    if std::env::var_os("WOT_DESKTOP_NO_DAEMON").is_some() {
+        return;
+    }
+    s.shell.collapsed = shell::load_collapsed_at(&desktop_config_path());
     load_model_favorites(s);
     s.session_models = load_session_models_at(&desktop_config_path());
     s.activity_closed = activity::Closed::load_at(&desktop_config_path());
@@ -4485,6 +4403,7 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
     #[cfg(test)]
     BOTS_APPLY_COUNT.fetch_add(1, Ordering::Relaxed);
     let mut changed = s.demo;
+    let was_demo = s.demo;
     if s.demo {
         s.demo = false;
         s.sessions.retain(|x| !x.id.starts_with("demo-"));
@@ -4543,6 +4462,11 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
         if s.selected_bot != before {
             changed = true;
         }
+    }
+    if was_demo && s.sel == Sel::Draft && !s.draft_persistent {
+        // The seed's wot stood in until now: the launch draft is the real default wot's.
+        s.selected_bot = s.default_bot();
+        s.draft_bot = s.selected_bot.clone();
     }
     s.bots_reply_fp = fp;
     s.bots_reply_seen = true;
@@ -6349,15 +6273,14 @@ fn open_bot(s: &mut State, bot_id: &str) {
     if let Sel::Session(id) = &s.sel.clone() {
         refetch_evicted_session(s, id);
     }
+    shell::follow_selection(s);
 }
 
+/// A new quick chat, always starting on the default wot.
 fn new_chat(s: &mut State) {
     s.error_note.clear();
-    s.draft_bot = if s.selected_bot.is_empty() {
-        s.default_bot()
-    } else {
-        s.selected_bot.clone()
-    };
+    s.selected_bot = s.default_bot();
+    s.draft_bot = s.selected_bot.clone();
     s.sel = Sel::Draft;
     // "+ New chat" is always a quick chat, never the persistent one.
     s.draft_persistent = false;
@@ -6369,6 +6292,7 @@ fn new_chat(s: &mut State) {
     s.popup_dismissed = None;
     s.recall_back = None;
     s.sub_strip_fetch_session = None;
+    shell::follow_selection(s);
 }
 
 /// Open any session by id (chat or a sub/job run transcript from the Jobs page),
@@ -6405,6 +6329,7 @@ fn open_session_by_id(s: &mut State, id: &str) {
             s.selected_bot = b;
         }
     }
+    shell::follow_selection(s);
 }
 
 const DEMO_REPLIES: [&str; 3] = [
@@ -8360,7 +8285,6 @@ enum NavIcon {
     Updates,
     Persona,
     Face,
-    Search,
     Plus,
     Overflow,
     /// Monitor/screen: the docked "{Bot}'s computer" rail toggle.
@@ -8380,7 +8304,6 @@ impl NavIcon {
             Self::Updates => icons::Icon::ArrowUp,
             Self::Persona => icons::Icon::UserRound,
             Self::Face => icons::Icon::CircleFilled,
-            Self::Search => icons::Icon::Search,
             Self::Plus => icons::Icon::Plus,
             Self::Overflow => icons::Icon::Ellipsis,
             Self::Monitor => icons::Icon::Monitor,
@@ -8455,22 +8378,6 @@ fn slot_glyph(key: &str, kind: &str, color: Color) -> El {
             color,
         ),
         _ => icons::icon(key, icons::Icon::ArrowUp, 20.0, color),
-    }
-}
-
-/// Empty-transcript centre identity: just the floating centre pill,
-/// centred in the empty area (the caller spaces it vertically). No
-/// hero face, name line or guide — the pill carries the bot's name.
-fn empty_bot_view(s: &State) -> El {
-    let bot_name = s.bot_label(&s.display_bot());
-    match centre_bot_pill(s) {
-        Some(pill) => row().key("empty-centre").w_full().center().child(pill),
-        None => row().key("empty-centre").w_full().center().child(
-            text(bot_name)
-                .font(body(13.0, 600.0))
-                .color(c(TEXT))
-                .shrink(),
-        ),
     }
 }
 
@@ -9995,146 +9902,6 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
         .child(row().gap(10.0).mt(14.0).child(submit).child(decline))
 }
 
-/// Uniform wot row (Sidebar winner): every wot is the same h44 row —
-/// its own 28px blob face, name + one-line preview truncating in-row,
-/// and a small dot that is this wot's own accent while running (data,
-/// not chrome). Selected = the same neutral raised fill for every wot.
-/// Wot-row highlight: only while viewing this wot's persistent
-/// (kind-less, incl. legacy peer) session. A quick chat (kind=chat)
-/// selected from the Chats section highlights its chat row only —
-/// the wot row stays unselected even though the chat is this wot's.
-fn bot_row_selected(s: &State, bot_id: &str) -> bool {
-    match &s.sel {
-        Sel::Session(id) => s.session(id).is_some_and(|x| {
-            x.bot == bot_id && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job"))
-        }),
-        Sel::Draft => false,
-    }
-}
-
-fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
-    let selected = bot_row_selected(s, &bot.id);
-    let id = bot.id.clone();
-    // F11: prettified once per row (label + name text share it).
-    let pretty = bot.label();
-    // Needs-approval row: the click goes straight to the awaiting session
-    // (a main, or a legacy peer) where the card can be answered.
-    let awaiting = awaiting_approval_session(s, &bot.id);
-    let mut row_el = el()
-        .key(format!("botrow/{}", bot.id))
-        .role("button")
-        .label(pretty.clone())
-        .w_full()
-        .h(44.0)
-        .px(10.0)
-        .radius(10.0)
-        .center_y()
-        .hover_fill(c(SURFACE))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP)
-        .transition(enter_snap())
-        .enter_delay(idx as f32 * 0.04)
-        .on_press(move |st: &mut State| match &awaiting {
-            Some(sid) => open_session_by_id(st, sid),
-            None => open_bot(st, &id),
-        });
-    if selected {
-        row_el = row_el.fill(c(SURFACE2));
-    }
-    let dot_fill = match bot.status.as_str() {
-        "running" => c(bot.look.light.as_str()),
-        "awaiting_approval" => c(AMBER),
-        "paused" => c(RED),
-        _ => c(BORDER3),
-    };
-    // Living row (design §3): activity only from real state; idle rows
-    // are exactly the static row. Read the per-bot precomputed entry
-    // (MED 5, built in poll); the on-the-fly derivation is only a
-    // fallback for a view rendered before the first poll built it.
-    let (activity, expr, settle_gen) = match s.bot_activity_map.get(&bot.id) {
-        Some(p) => (p.activity.clone(), p.expr, p.settle_gen),
-        None => {
-            let bot_sessions: Vec<&Session> = s
-                .sessions
-                .iter()
-                .filter(|x| x.bot == bot.id && feeds_wot_row(x))
-                .collect();
-            (
-                bot_activity(&bot.status, &bot_sessions),
-                activity_expr(&bot.status, &bot_sessions),
-                bot_settle_gen(&bot_sessions),
-            )
-        }
-    };
-    let accent_hex = bot.look.light.as_str();
-    // The wrapper always mounts so the face keeps one node path (and its
-    // blink/breathe loop phase) when the row turns active or idle; only
-    // the active breathe loop toggles on it.
-    let mut face = el().key("botrow-face-breathe").size(28.0, 28.0).shrink();
-    if ambient_animations()
-        && matches!(
-            activity,
-            Some((
-                BotActivity::Thinking
-                    | BotActivity::Tool
-                    | BotActivity::Editing
-                    | BotActivity::Memory,
-                _
-            ))
-        )
-    {
-        face = face.looping(LoopSpec::scale(1.6, idx as f64 * 0.2, 0.95, 1.06).fps(30.0));
-    }
-    let face = face.child(avatar_with(
-        bot,
-        28.0,
-        idx,
-        bot.status == "running",
-        expr,
-        settle_gen,
-    ));
-    let preview = match &activity {
-        Some((_, Some(verb))) => Some(
-            text(verb.clone())
-                .key(format!("bot-activity/{verb}"))
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .truncate(),
-        ),
-        _ if !bot.preview.trim().is_empty() => Some(
-            text(bot.preview.clone())
-                .key("bot-preview")
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .truncate(),
-        ),
-        _ => None,
-    };
-    let dot_fill = match activity {
-        Some((kind, _)) => activity_dot_fill(kind, accent_hex),
-        None => dot_fill,
-    };
-    let trailing = el()
-        .key("botrow-dot")
-        .size(8.0, 8.0)
-        .radius(4.0)
-        .fill(dot_fill)
-        .ml(8.0)
-        .shrink();
-    let mut name_col = col().grow(1.0).shrink().min_w(0.0).ml(10.0).child(
-        text(pretty)
-            .key("bot-name")
-            .font(body(14.0, 600.0))
-            .color(c(TEXT))
-            .truncate(),
-    );
-    if let Some(p) = preview {
-        name_col = name_col.child(p);
-    }
-    row_el.child(face).child(name_col).child(trailing)
-}
-
 fn mini_pill(key: &str, label: &str, accent: bool, on_press: impl Fn(&mut State) + 'static) -> El {
     el().key(key.to_string())
         .role("button")
@@ -10160,18 +9927,6 @@ fn mini_pill(key: &str, label: &str, accent: bool, on_press: impl Fn(&mut State)
                 .min_w(0.0)
                 .truncate(),
         )
-}
-
-/// Sidebar section label (winner): small bold plain muted text, no
-/// uppercase tint, no dot bullet.
-fn section_label(key: &str, label: &str) -> El {
-    text(label.to_string())
-        .key(key.to_string())
-        .ml(10.0)
-        .mt(16.0)
-        .mb(6.0)
-        .font(body(13.0, 600.0))
-        .color(c(TEXT3))
 }
 
 /// Rail gear (Jobs rail): Lucide `settings` at 20 px in a 28 px box.
@@ -12425,6 +12180,10 @@ fn root_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let modal_open = modal_overlay_open(s);
     if !modal_open {
+        if s.shell.filter_open {
+            shell::close_filter(s);
+            return true;
+        }
         // Sidebar search is an open field: Escape closes it and clears
         // the query. Its field handler covers the case where the composer
         // deferral below returns false first.
@@ -14097,6 +13856,26 @@ fn usage_go_unavailable_row(line: &str) -> El {
         )
 }
 
+/// The pill on the chat header's centreline, in new and started chats alike.
+/// Pinned out of flow from the stream wrap so it paints and hits above both.
+fn pill_overlay(s: &State) -> Option<El> {
+    Some(
+        row()
+            .key("centre-pill-overlay")
+            .w_full()
+            .center()
+            .pin(
+                Some(0.0),
+                Some(-(shell::HEADER_H + CENTRE_PILL_H) / 2.0),
+                Some(0.0),
+                None,
+            )
+            .child(centre_bot_pill(s)?),
+    )
+}
+
+const CENTRE_PILL_H: f32 = 32.0;
+
 /// Floating centre pill (the only bot identity in active chat): the
 /// display bot's own 20px face and name 13/600 in a SURFACE2 hairline
 /// pill (radius full, px10, subtle shadow). Only a draft is
@@ -14127,7 +13906,7 @@ fn centre_bot_pill(s: &State) -> Option<El> {
     let mut pill = el()
         .key("centre-bot-pill")
         .label(cur_pretty.clone())
-        .h(32.0)
+        .h(CENTRE_PILL_H)
         .px(10.0)
         .gap(8.0)
         .center_y()
@@ -14282,218 +14061,6 @@ fn centre_bot_pill(s: &State) -> Option<El> {
     Some(wrap)
 }
 
-/// One sidebar Chats row, built by the `virtual_rows` list in `view`
-/// for index `i` of `State::chat_order` (kept current by
-/// `refresh_chat_order` in poll). Handlers key by session id, never
-/// by index, so a row kept across a reorder still acts on its own
-/// chat. The pending-deferred-delete branch renders the Undo strip
-/// in the row's place (same 34pt height).
-fn chat_sidebar_row(s: &State, i: usize) -> El {
-    let Some(chat_id) = s.chat_order.get(i) else {
-        return el().w_full().h(34.0);
-    };
-    let Some(chat) = s.session(chat_id) else {
-        return el().key(format!("chat/{chat_id}")).w_full().h(34.0);
-    };
-    // Pending deferred delete (SB-C2): the row is hidden and an
-    // Undo strip stands in its place until the poll tick flushes
-    // the real delete. Undo drops the pending entry locally —
-    // no daemon op was sent, so the row simply comes back.
-    if s.pending_delete_chats.contains_key(&chat.id) {
-        let sid_undo = chat.id.clone();
-        return row()
-            .key(format!("chat-undo/{}", chat.id))
-            .w_full()
-            .h(34.0)
-            .px(10.0)
-            .radius(10.0)
-            .center_y()
-            .fill(c(SURFACE))
-            .transition(enter_snap())
-            .motion(motion::SNAP)
-            .child(
-                text("Chat deleted".to_string())
-                    .ml(8.0)
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT2))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(
-                el().key(format!("chat-undo-btn/{}", chat.id))
-                    .role("button")
-                    .label("Undo chat delete".to_string())
-                    .h(24.0)
-                    .px(10.0)
-                    .center()
-                    .radius(12.0)
-                    .fill(c(SURFACE2))
-                    .border(1.0, c(BORDER2))
-                    .hover_fill(c(BUBBLE_BOT))
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .on_press(move |st: &mut State| {
-                        undo_chat_delete(st, &sid_undo);
-                    })
-                    .shrink()
-                    .child(
-                        text("Undo".to_string())
-                            .font(body(13.0, 500.0))
-                            .color(c(TEXT)),
-                    ),
-            );
-    }
-    let cid = chat.id.clone();
-    let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
-    let tag = s.bot_tag(&chat.bot);
-    let selected = matches!(&s.sel, Sel::Session(id) if id == &chat.id);
-    // Lead with the chat wot's blob face at the 20px sender-cluster
-    // size (plain Idle face via `avatar`, roster index for the
-    // breathe/blink stagger); with no such wot in the roster, an
-    // 8px neutral dot centred in a 20px slot keeps the title x
-    // identical across known/unknown rows.
-    let leading = match s.bot(&chat.bot) {
-        Some(bot) => {
-            let roster_idx = s.bot_idx(&bot.id);
-            let running = chat.status == "running";
-            let expr = if running {
-                session_expr(chat)
-            } else {
-                Expr::Idle
-            };
-            avatar_with(bot, 20.0, roster_idx, running, expr, 0)
-        }
-        None => el().size(20.0, 20.0).center().shrink().child(
-            el().key("chat-dot")
-                .size(8.0, 8.0)
-                .radius(4.0)
-                .fill(c(BORDER3))
-                .shrink(),
-        ),
-    };
-    let mut r = el()
-        .key(format!("chat/{}", chat.id))
-        .role("button")
-        .label(title.clone())
-        .w_full()
-        .h(34.0)
-        .px(10.0)
-        .radius(10.0)
-        .center_y()
-        .hover_fill(c(SURFACE))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP)
-        .transition(enter_snap())
-        .on_press(move |st: &mut State| {
-            // Selecting a different chat disarms any delete confirm.
-            if st.confirm_delete.as_deref() != Some(cid.as_str()) {
-                st.confirm_delete = None;
-            }
-            st.sel = Sel::Session(cid.clone());
-            st.selected_bot = st.session(&cid).map(|x| x.bot.clone()).unwrap_or_default();
-            // Evicted history (MED 8): reopening refetches the
-            // full snapshot; badges already kept working.
-            refetch_evicted_session(st, &cid);
-        });
-    // Delete-confirm arm for this row (SB-B2), read before `r`
-    // captures anything: the armed slot widens to "Sure?".
-    let armed = s.confirm_delete.as_deref() == Some(chat.id.as_str());
-    if selected {
-        // Delete sits out of flow at the row's right edge; the
-        // row's right padding grows to absorb it (28px for the
-        // x slot, 60px for the armed "Sure?" pill) so the tag
-        // pins before it and the title truncates last.
-        r = r.fill(c(SURFACE2)).pr(if armed { 60.0 } else { 28.0 });
-    }
-    // Inner gap is 8px on selected rows too (SB-B4): the delete
-    // slot is absorbed by right padding only, never by the
-    // icon-to-label gap.
-    let inner_gap = 8.0;
-    r = r.child(leading).child(
-        text(title)
-            .ml(inner_gap)
-            .font(body(13.0, if selected { 600.0 } else { 500.0 }))
-            .color(if selected { c(TEXT) } else { c(TEXT2) })
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .truncate(),
-    );
-    // Activity: while THIS chat's turn runs (session status, not the
-    // wot's roster status) the `@wot` tag becomes an accent "Working"
-    // with pulsing dots; the tag returns when idle. Mounted only then, so
-    // the loops (and frames) exist only while work does.
-    if chat.status == "running" {
-        let hex = s
-            .bot(&chat.bot)
-            .map(|b| b.look.light.as_str())
-            .unwrap_or(TEXT);
-        r = r.child(
-            row()
-                .key(format!("chat-activity/{}", chat.id))
-                .ml(inner_gap)
-                .gap(4.0)
-                .center_y()
-                .shrink()
-                .child(
-                    text("Working".to_string())
-                        .font(body(13.0, 500.0))
-                        .color(c(hex))
-                        .shrink(),
-                )
-                .child(working_dots(hex)),
-        );
-    } else {
-        r = r.child(
-            text(tag)
-                .ml(inner_gap)
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .shrink(),
-        );
-    }
-    if selected {
-        // Two-step delete (SB-B2), deferred (SB-C2): first press
-        // arms this slot ("Sure?" pill, destructive red); only a
-        // second press while armed hides the row as a pending
-        // delete with Undo — the daemon op waits for the window.
-        let sid_del = chat.id.clone();
-        let mut del = el()
-            .key(format!("chat-del/{}", chat.id))
-            .role("button")
-            .label(if armed {
-                "Delete chat — press again to confirm".to_string()
-            } else {
-                "Delete chat".to_string()
-            })
-            .absolute(if armed { 172.0 } else { 204.0 }, 5.0)
-            .size(if armed { 56.0 } else { 24.0 }, 24.0)
-            .center()
-            .radius(12.0)
-            .hover_fill(if armed { c(RED) } else { c(BUBBLE_BOT) })
-            .press_scale(0.97)
-            .token_press_motion(motion::INSTANT, motion::SNAP)
-            .motion(motion::SNAP)
-            .on_press(move |st: &mut State| press_chat_delete(st, &sid_del))
-            .shrink();
-        del = if armed {
-            del.fill(c(RED)).child(
-                text("Sure?".to_string())
-                    .font(body(13.0, 600.0))
-                    .color(c(APP_BG)),
-            )
-        } else {
-            del.child(delete_icon(&format!("chat-del-icon/{}", chat.id), TEXT3))
-        };
-        r = r.child(del);
-    }
-    r
-}
-
 /// Full-window scrim with `card` centred on it.
 fn overlay(key: &'static str, card: El) -> El {
     el().key(key)
@@ -14505,359 +14072,8 @@ fn overlay(key: &'static str, card: El) -> El {
         .child(card)
 }
 
-fn view(s: &State, cx: &mut Cx<State>) -> El {
-    // Pause decorative loops while unfocused so Rune can enter its idle rest.
-    // Headless runs (--snap/--script) and tests stay animated.
-    set_ambient_animation(cfg!(test) || rune::is_headless() || cx.window_focused());
-    if s.onboarding.active {
-        return onboarding::view(s);
-    }
-    let (win_w, win_h) = cx.window_size();
-    // F11: lowered query from the poll cache (recomputed only on edit);
-    // bot rows iterate the roster directly below — no `Vec<&Bot>`
-    // collect per view.
-    let q = sidebar_query(s);
-    // Sidebar Chats order (search-filtered, most-recently-active first)
-    // is `s.chat_order`, refreshed by poll — the virtual rows below index
-    // it through `&State`, so the view never sorts or filters here.
-
-    // ---- sidebar: three hard zones (Sidebar winner). Fixed top, the
-    // sole scrolling middle (`min_h(0)`, no edge fade — a hard clip on a
-    // row boundary), and a pinned footer painted after the scroller with
-    // a solid fill so nothing bleeds behind its hairline.
-    let mut side = col()
-        .key("sidebar")
-        .w(260.0)
-        .h_full()
-        .shrink()
-        .fill(c(SIDEBAR_BG))
-        .pt(8.0)
-        .px(16.0)
-        .pb(0.0)
-        .gap(0.0);
-    // Draggable traffic strip (SB-C1): 32px tall from y=8, empty except
-    // for the native macOS traffic lights parked at (18,16) over it, so
-    // the sidebar's top-left quadrant drags the window like the header
-    // row does. Controls sit below the zone, aligned to the 16px edge.
-    side = side.child(el().key("traffic-space").h(32.0).w_full().window_drag());
-    // Fixed top: the shell's one `+`, drawn inside the neutral
-    // raised-inverse "New chat" pill (TEXT fill, dark label), beside the
-    // search circle with its drawn magnifier.
-    side = side.child(
-        row()
-            .key("sidebar-top")
-            .w_full()
-            .mt(8.0)
-            .gap(8.0)
-            .center_y()
-            .child(
-                el().key("new-chat-btn")
-                    .role("button")
-                    .label("New chat".to_string())
-                    .grow(1.0)
-                    .h(36.0)
-                    .center()
-                    .radius(18.0)
-                    .fill(c(TEXT))
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .on_press(|st: &mut State| new_chat(st))
-                    .child(nav_icon(NavIcon::Plus, "new-chat-plus", APP_BG))
-                    .child(
-                        text("New chat".to_string())
-                            .ml(8.0)
-                            .font(body(13.5, 600.0))
-                            .color(c(APP_BG)),
-                    ),
-            )
-            .child(
-                el().key("search-btn")
-                    .role("button")
-                    .label("Search bots and chats".to_string())
-                    .size(36.0, 36.0)
-                    .center()
-                    .radius(18.0)
-                    .fill(c(SURFACE2))
-                    .border(1.0, c(BORDER2))
-                    .hover_fill(c(BUBBLE_BOT))
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .on_press(|st: &mut State, tx: &mut Tx| {
-                        if st.search_open {
-                            close_sidebar_search(st);
-                            st.draft.focused = true;
-                            tx.focus("composer", false);
-                        } else {
-                            st.search_open = true;
-                            st.search.focused = true;
-                        }
-                    })
-                    .preserve_focus_on_press(true)
-                    .shrink()
-                    .child(nav_icon(NavIcon::Search, "search-icon", TEXT2)),
-            ),
-    );
-    if s.search_open {
-        // Focus ring mirrors the centre-menu search pill: 1.5px brightest
-        // while the field is focused, 1px hairline otherwise.
-        let (search_bw, search_bc) = if s.search.focused {
-            (1.5, TEXT)
-        } else {
-            (1.0, BORDER2)
-        };
-        let field = text_input(&s.search, body(13.0, 400.0))
-            .key("search-input")
-            .label("Search")
-            .placeholder("Search bots / chats", c(TEXT3))
-            .color(c(TEXT))
-            .align_y(Align::Center)
-            .grow(1.0)
-            .h(36.0)
-            .px(12.0)
-            .radius(18.0)
-            .fill(c(SURFACE2))
-            .border(search_bw, c(search_bc))
-            .motion(motion::SNAP)
-            .autofocus()
-            .on_edit(|st: &mut State| &mut st.search)
-            .on_input_key(sidebar_search_on_key);
-        side = side.child(
-            row()
-                .key("search-row")
-                .mt(8.0)
-                .transition(enter_snap())
-                .motion(motion::SNAP)
-                .enter_in_instant()
-                .child(field),
-        );
-    }
-    // Scrolling middle: Wots + Chats only — the one grow child.
-    let mut middle = col().key("sidebar-scroll-inner").w_full().pb(16.0).gap(2.0);
-    middle = middle.child(
-        row()
-            .key("wots-head")
-            .w_full()
-            .mt(16.0)
-            .mb(6.0)
-            .center_y()
-            .child(
-                text("Wots".to_string())
-                    .key("wots-label")
-                    .font(body(13.0, 600.0))
-                    .color(c(TEXT3))
-                    .ml(10.0),
-            )
-            .child(el().key("wots-head-grow").grow(1.0))
-            .child(
-                el().key("new-wot-btn")
-                    .role("button")
-                    .label("New wot".to_string())
-                    .h(28.0)
-                    .px(8.0)
-                    .center()
-                    .radius(8.0)
-                    .hover_fill(c(SURFACE))
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .on_press(|st: &mut State| wot_admin::open_new(st))
-                    .child(
-                        text("New wot".to_string())
-                            .font(body(13.0, 500.0))
-                            .color(c(TEXT2)),
-                    ),
-            ),
-    );
-    let mut bot_list = col().key("bot-list").w_full().gap(2.0);
-    // F11 deferred bot virtualization: rosters are wot counts (a
-    // handful in practice), so all-rows materialization is bounded by
-    // the number of wots a user creates; virtualize this list if a
-    // realistic roster exceeds ~100 wots (each row is ~30 elements).
-    // Until then the Chats list below carries the virtualization.
-    let mut bot_rows = 0usize;
-    for (i, b) in s
-        .bots
-        .iter()
-        .filter(|b| q.is_empty() || b.id.contains(&q) || b.label().to_lowercase().contains(&q))
-        .enumerate()
-    {
-        bot_list = bot_list.child(bot_row(s, b, i));
-        bot_rows += 1;
-    }
-    if bot_rows == 0 && !q.is_empty() {
-        bot_list = bot_list.child(
-            text("No wots match".to_string())
-                .key("wots-empty")
-                .ml(10.0)
-                .mt(2.0)
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3)),
-        );
-    }
-    middle = middle.child(bot_list);
-    // The "Chats" label always renders (SB-B3); with no chats a
-    // one-line guide keeps first-run users off a bare void. A non-empty
-    // search that filters every chat says so instead of claiming none
-    // exist.
-    middle = middle.child(section_label("chats-label", "Chats"));
-    if s.chat_order.is_empty() {
-        let empty_copy = if q.is_empty() {
-            "No chats yet"
-        } else {
-            "No chats match"
-        };
-        middle = middle.child(
-            text(empty_copy.to_string())
-                .key("chats-empty")
-                .ml(10.0)
-                .mt(2.0)
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3)),
-        );
-    } else {
-        // Virtualized Chats: only the viewport (plus overscan) rows
-        // are built, so thousands of chats cost what the visible
-        // screenful costs. `chat_order_gen` bumps only when poll's
-        // recompute changes the order/search result, letting layout
-        // skip the per-row key scan on steady frames. Recency bumps
-        // rekey in place — Rune anchoring keeps the reader's row
-        // put — and only a selection change reveals (below).
-        let selected_key = match &s.sel {
-            Sel::Session(id) if s.chat_order.contains(id) => Some(format!("chat/{id}")),
-            _ => None,
-        };
-        let chat_list = col()
-            .key("chat-list")
-            .w_full()
-            .gap(2.0)
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                s.chat_order.len(),
-                // Row height; the list's 2pt gap is added by the extent
-                // index on top of the estimate for unmounted rows.
-                34.0,
-                |s: &State, i| match s.chat_order.get(i) {
-                    Some(id) => Cow::Owned(format!("chat/{id}")),
-                    None => Cow::Owned(format!("chat/missing-{i}")),
-                },
-                chat_sidebar_row,
-            )
-            .virtual_rows_version(s.chat_order_gen)
-            .virtual_overscan(1.0, 0.5)
-            .reveal_selected(true)
-            .virtual_selected_row(selected_key.as_deref());
-        middle = middle.child(chat_list);
-    }
-    side = side.child(
-        col()
-            .key("sidebar-scroll")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .fill(c(SIDEBAR_BG))
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            // Hold the first visible row in place when content above it
-            // changes (a chat bump reordering the virtual list, bot rows
-            // filtering): the virtual list anchors inserts/removals on
-            // its own, and this covers the reorders it deliberately
-            // slides instead. Inert at the very top, so a bumped chat
-            // still lands visibly at the top there.
-            .scroll_anchor()
-            .child(middle),
-    );
-    // Minimal pinned footer: identity + a circular Settings button. The
-    // library pages live in the chat-header overflow menu; no daemon
-    // status strip or nav row takes up space here.
-    let mut footer = col()
-        .key("sidebar-footer")
-        .w_full()
-        .fill(c(SIDEBAR_BG))
-        .shrink()
-        .pb(10.0)
-        .child(hairline_el("footer-hairline", BORDER2));
-    let (user_name, initial_str) = if s.demo {
-        ("Armand Segall".to_string(), "AS".to_string())
-    } else {
-        cached_user_identity()
-    };
-    let mut footer_row = row()
-        .key("sidebar-footer-row")
-        .w_full()
-        .mt(8.0)
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            el().key("user-avatar")
-                .size(28.0, 28.0)
-                .radius(14.0)
-                .fill(c(SURFACE2))
-                .center()
-                .shrink()
-                .child(text(initial_str).font(body(13.0, 700.0)).color(c(TEXT2))),
-        )
-        .child(
-            text(user_name)
-                .key("user-name")
-                .font(body(13.5, 500.0))
-                .color(c(TEXT))
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        );
-    if !s.connected {
-        footer_row = footer_row.child(
-            el().key("daemon-retry")
-                .role("button")
-                .label("Retry daemon connection".to_string())
-                .h(24.0)
-                .px(8.0)
-                .center()
-                .radius(12.0)
-                .fill(c(SURFACE))
-                .border(1.0, c(BORDER3))
-                .hover_fill(c(BUBBLE_BOT))
-                .press_scale(0.97)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .on_press(|st: &mut State| request_reconnect(st))
-                .shrink()
-                .child(
-                    text("Retry".to_string())
-                        .font(body(12.0, 500.0))
-                        .color(c(TEXT2)),
-                ),
-        );
-    }
-    footer_row = footer_row.child(
-        el().key("settings-btn")
-            .role("button")
-            .label("Settings".to_string())
-            .size(30.0, 30.0)
-            .center()
-            .radius(15.0)
-            .fill(c(SURFACE2))
-            .border(1.0, c(BORDER2))
-            .hover_fill(c(BUBBLE_BOT))
-            .press_scale(0.97)
-            .token_press_motion(motion::INSTANT, motion::SNAP)
-            .motion(motion::SNAP)
-            .on_press(|st: &mut State| {
-                st.expanded.remove(HEADER_MENU_KEY);
-                settings_page::toggle(st);
-            })
-            .shrink()
-            .child(nav_icon(NavIcon::Gear, "settings-btn-icon", TEXT2)),
-    );
-    footer = footer.child(footer_row);
-    side = side.child(footer);
-
+/// The chat column: header, transcript, queue and composer.
+fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
     // ---- main
     let bot_id = s.display_bot();
     let bot = s.bot(&bot_id);
@@ -14996,13 +14212,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(header_left)
         .child(right_head);
 
-    let mut main = col()
-        .key("main")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h_full()
-        .fill(c(APP_BG));
+    let mut main = col().key("main").grow(1.0).shrink().min_w(0.0).h_full();
 
     // ---- stream
     // Transcript content column: capped at 720 pt and centred by the
@@ -15218,7 +14428,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // on the first scrolled frame (a first send leaves draft).
             .on_layout_tx(messages_viewport_layout)
             .child(el().key("empty-top-space").w_full().grow(1.0))
-            .child(empty_bot_view(s))
+            .child(shell::empty_chat(s))
             .child(el().key("empty-bottom-space").w_full().grow(1.0))
     } else {
         // Keyed per session (`messages/{id}`): Rune preserves scroll
@@ -15283,19 +14493,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .shrink()
             .min_h(0.0)
             .child(stream);
-        if let Some(pill) = centre_bot_pill(s) {
-            wrap = wrap.child(
-                row()
-                    .key("centre-pill-overlay")
-                    .w_full()
-                    .center()
-                    // Top −6 relative to the stream wrap (56px header
-                    // +10px was pin 10, centre-y 82): puts the 32px
-                    // pill's centre at 66, the same line as the
-                    // sidebar "+ New chat" row (top 48 + height 36).
-                    .pin(Some(0.0), Some(-6.0), Some(0.0), None)
-                    .child(pill),
-            );
+        if let Some(pill) = pill_overlay(s) {
+            wrap = wrap.child(pill);
         }
         // Jump-to-latest visibility is computed in `poll` (stored in
         // `jump_latest_visible`) so a flip rebuilds this view.
@@ -15334,7 +14533,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
         wrap
     } else {
-        stream
+        let wrap = col()
+            .key("stream-wrap")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(stream);
+        match pill_overlay(s) {
+            Some(pill) => wrap.child(pill),
+            None => wrap,
+        }
     };
     // Header first (SB-C1): the draggable h56 header tops the main
     // column; bot identity floats in the centre of the transcript below,
@@ -15757,33 +14966,28 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
         main = main.child(zone);
     }
+    main
+}
 
-    // Root: sidebar | divider | main | divider | docked rail (when open).
-    // The rail is an in-flow third column (300px), never an overlay: Chat
-    // transcript/composer narrow into the middle column and stay usable,
-    // the centre pill re-centres within that column, and the Jobs table
-    // squeezes beside it — its Actions are narrowed to, never covered.
-    // Closed, the row is exactly sidebar | divider | main as before.
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // Pause decorative loops while unfocused so Rune can enter its idle rest.
+    // Headless runs (--snap/--script) and tests stay animated.
+    set_ambient_animation(cfg!(test) || rune::is_headless() || cx.window_focused());
+    if s.onboarding.active {
+        return onboarding::view(s);
+    }
+    let (win_w, win_h) = cx.window_size();
+    let content = match shell::page(s) {
+        Some(_) => settings_page::view(s, shell::page_width(s, win_w)),
+        None => chat_view(s, cx, win_h),
+    };
     let mut root = row()
         .key("root")
         .w_full()
         .h_full()
         .on_key_preview(root_preview_key)
-        .fill(c(APP_BG))
-        .child(side)
-        .child(el().key("divider").w(1.0).h_full().fill(c(BORDER)))
-        .child(main);
-    if s.jobs.rail_open {
-        root = root
-            .child(
-                el().key("jobs-rail-divider")
-                    .w(1.0)
-                    .h_full()
-                    .fill(c(BORDER))
-                    .shrink(),
-            )
-            .child(jobs_page::rail_panel(s));
-    }
+        .fill(c(WINDOW_BG))
+        .child(shell::frame(s, win_w, content));
     // "Update available" popup: pinned under the header at the right, above
     // the chat but below modal scrims. Hidden whenever Settings or any
     // modal/onboarding is open. Escape (root_preview_key) and outside
@@ -15798,7 +15002,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(
             row()
                 .key("update-popup-layer")
-                .pin(None, Some(64.0), Some(24.0), None)
+                .pin(
+                    None,
+                    Some(shell::STRIP_H + 64.0),
+                    Some(shell::INSET + 24.0),
+                    None,
+                )
                 .child(card),
         );
     }
@@ -15807,10 +15016,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(win);
     }
     // Settings is a modal over Chat: the chat stays mounted underneath; the
-    // rail, pane and save bar float in a rounded card centred in the main
-    // area right of the sidebar, so the sidebar (and its gear) stays
-    // uncovered while the scrim still covers it.
-    if s.settings_open {
+    // rail, pane and save bar float in a rounded card centred right of the
+    // icon rail, so its gear stays uncovered while the scrim still covers it.
+    if s.settings_open && !s.shell.page {
         let left_offset = settings_page::modal_left_offset(win_w);
         let mut settings_overlay = el()
             .key("settings-modal-overlay")
@@ -16032,6 +15240,44 @@ fn main() {
     rune::App::new(AppSpec::<State> {
         scenes: &[
             ("launch", |_s: &mut State| {}),
+            ("shell-chats", |s: &mut State| {
+                shell::history_scene(s);
+                new_chat(s);
+            }),
+            ("shell-chat-open", |s: &mut State| {
+                shell::history_scene(s);
+                open_session_by_id(s, "demo-chat-1");
+            }),
+            ("shell-wots", |s: &mut State| {
+                shell::history_scene(s);
+                open_bot(s, "launch-bot");
+            }),
+            ("shell-wot-draft", |s: &mut State| {
+                shell::history_scene(s);
+                open_bot(s, "design-bot");
+            }),
+            ("shell-collapsed", |s: &mut State| {
+                shell::history_scene(s);
+                open_session_by_id(s, "demo-chat-1");
+                s.shell.collapsed = true;
+            }),
+            ("shell-search", |s: &mut State| {
+                shell::history_scene(s);
+                new_chat(s);
+                s.search_open = true;
+                s.search = TextEdit::new("launch");
+                s.search.focused = true;
+            }),
+            ("shell-filter", |s: &mut State| {
+                shell::history_scene(s);
+                new_chat(s);
+                s.shell.filter_open = true;
+                s.shell.chat_bot = Some("data-bot".into());
+            }),
+            ("shell-empty", |s: &mut State| {
+                s.sessions.clear();
+                new_chat(s);
+            }),
             ("tools", tools_detail_scene),
             ("turn-failed", turn_failed_scene),
             ("onboarding", |s: &mut State| onboarding::open(s)),
@@ -16674,7 +15920,7 @@ fn main() {
     .unfocused_fps(1.0)
     .chrome(rune::Chrome {
         full_size_content: true,
-        traffic_lights: Some((18.0, 16.0)),
+        traffic_lights: Some((18.0, 11.0)),
         drag_regions: true,
     })
     .run();
@@ -16683,6 +15929,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::{bot_row_selected, sort_chats_by_recency};
     use rune::{Env, Runtime};
 
     fn rt() -> Runtime<State> {
@@ -16695,9 +15942,16 @@ mod tests {
         r
     }
 
+    /// [`rt`] with the Wots section in the panel.
+    fn rt_wots() -> Runtime<State> {
+        let mut r = rt();
+        r.update(|s, _| shell::set_section(s, shell::Section::Wots));
+        r
+    }
+
     #[test]
     fn switching_bots_selects_their_conversation() {
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         let (x, y) = r.find("botrow/data-bot").expect("data bot row");
         r.pointer_down(x, y);
@@ -18563,7 +17817,7 @@ mod tests {
                         .is_some_and(|k| k.starts_with("md-code1-chunk"))
             })
             .collect();
-        // 315 chars at 72/row = 5 rows, plus the short second line = 6.
+        // 315 chars at 64/row = 5 rows, plus the short second line = 6.
         assert_eq!(chunks.len(), 6, "chunk rows: {chunks:?}");
         let joined: String = chunks.iter().filter_map(|e| e.text.clone()).collect();
         assert_eq!(
@@ -19019,7 +18273,7 @@ mod tests {
         r.frame(0.0);
         // Drive through the real button: direct state pokes do not dirty
         // the harness tree the way a press commit does.
-        let (x, y) = r.find("new-chat-btn").expect("new chat pill");
+        let (x, y) = r.find("panel-add-btn").expect("new chat button");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
@@ -19853,7 +19107,7 @@ mod tests {
 
     #[test]
     fn sidebar_footer_is_minimal_user_and_circle_settings_button() {
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         // The old five-icon nav row and daemon status strip are gone.
         assert!(r.find("library-icons").is_none());
@@ -19861,25 +19115,22 @@ mod tests {
         assert!(r.find("daemon-status-dot").is_none());
         assert!(r.find("daemon-banner").is_none());
         assert!(r.find("daemon-connected").is_none());
-        // Minimal identity row: avatar + name + circular settings button.
+        // Pinned at the foot of the rail: settings, then the user avatar.
         assert!(r.find("user-avatar").is_some());
-        assert!(r.find("user-name").is_some());
         assert!(r.find("settings-btn").is_some());
         assert!(r.find("settings-btn-icon").is_some());
         assert!(
             r.find("daemon-retry").is_some(),
-            "disconnected demo shows the tiny footer Retry"
+            "disconnected demo shows Retry in the rail"
         );
-        // Leading edges (centre minus half the element): wot avatar 28
-        // and profile avatar 28 both sit on x26.
-        let (wx, _) = r.find("avatar/launch-bot/28").expect("wot avatar");
-        let (px, _) = r.find("user-avatar").expect("profile avatar");
-        let wot_left = wx - 14.0;
-        let profile_left = px - 14.0;
-        assert!(
-            (profile_left - wot_left).abs() < 3.0,
-            "profile avatar left {profile_left} vs wot avatar left {wot_left}"
-        );
+        // Everything in the rail shares its centreline.
+        let (px, py) = r.find("user-avatar").expect("profile avatar");
+        for key in ["rail/chats", "rail/wots", "daemon-retry", "settings-btn"] {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} in the rail"));
+            assert!((x - shell::RAIL_W / 2.0).abs() < 1.0, "{key} centred: {x}");
+            assert!((x - px).abs() < 1.0, "{key} on the avatar's centreline");
+            assert!(y < py, "{key} above the avatar");
+        }
         // Pressing the circle settings button navigates to Settings.
         let (x, y) = r.find("settings-btn").expect("settings button");
         r.pointer_down(x, y);
@@ -20615,11 +19866,10 @@ mod tests {
             r.frame(1.0 / 60.0);
         }
         // Started session (demo launch): the overlay pill's centre sits
-        // on the sidebar "+ New chat" row's centreline. Pin top −6
-        // (was 10, 16px low) puts the 32px pill at y50 — 6px above the
-        // stream wrap's top (56), over the empty header strip.
+        // on the panel header buttons' centreline, over the empty
+        // header strip above the stream wrap.
         let pill = rect_of(&r, "centre-bot-pill");
-        let btn = rect_of(&r, "new-chat-btn");
+        let btn = rect_of(&r, "panel-add-btn");
         let stream = rect_of(&r, "stream-wrap");
         let pill_cy = pill[1] + pill[3] / 2.0;
         let btn_cy = btn[1] + btn[3] / 2.0;
@@ -20708,7 +19958,8 @@ mod tests {
         // grow child's rect at its measured content width, not its flex
         // allocation, so allocation is what the sibling rects prove.
         let main_left = sidebar_closed[0] + sidebar_closed[2] + 1.0;
-        let main_closed_centre = (main_left + 1280.0) / 2.0;
+        let surface_right = 1280.0 - shell::INSET;
+        let main_closed_centre = (main_left + surface_right) / 2.0;
         let composer_closed = jobs_rect_of(&r, "composer-bar");
         // Closed: the composer centres on the (full) main pane.
         assert!(
@@ -20726,12 +19977,12 @@ mod tests {
         let composer_open = jobs_rect_of(&r, "composer-bar");
         let pill_open = jobs_rect_of(&r, "centre-bot-pill");
         let stream_open = jobs_rect_of(&r, "stream-wrap");
-        // Docked third column: 300px, right edge on the window edge, a 1px
+        // Docked third column: 300px, right edge on the surface edge, a 1px
         // divider between main and rail; sidebar untouched.
         assert!((rail[2] - 300.0).abs() < 1.0, "rail width 300: {rail:?}");
         assert!(
-            (rail[0] + rail[2] - 1280.0).abs() < 1.0,
-            "rail right edge on window edge: {rail:?}"
+            (rail[0] + rail[2] - surface_right).abs() < 1.5,
+            "rail right edge on the surface edge: {rail:?}"
         );
         assert!(
             (rail[0] - main_open_right - 1.0).abs() < 1.5,
@@ -20810,17 +20061,12 @@ mod tests {
             settings_page::RailDest::Jobs
         );
         let rail = jobs_rect_of(&r, "jobs-rail");
-        let sidebar = jobs_rect_of(&r, "sidebar");
-        // The Settings card centres in the main area left of the docked
-        // rail; the Jobs table and its Actions stay inside it, never
-        // covered by the rail.
-        let main_left = sidebar[0] + sidebar[2] + 1.0;
+        // The Jobs page fills the surface left of the docked rail, without
+        // a panel; the table and its Actions are never covered by the rail.
+        assert!(r.find("sidebar").is_none(), "a page has no panel");
+        let main_left = shell::RAIL_W;
         let main_right = rail[0] - 1.0;
-        let card = jobs_rect_of(&r, "settings-modal-card");
-        assert!(
-            card[0] >= main_left - 0.5 && card[0] + card[2] <= main_right + 0.5,
-            "settings card inside main column {main_left}..{main_right}: {card:?}"
-        );
+        assert!(r.find("settings-modal-card").is_none(), "a page, no modal");
         let table = jobs_rect_of(&r, "jobs-table");
         let actions = jobs_rect_of(&r, "jobs-row-actions/j1");
         let actions2 = jobs_rect_of(&r, "jobs-row-actions/j2");
@@ -20847,23 +20093,19 @@ mod tests {
             table[0] + table[2] <= main_right + 0.5,
             "table inside main pane: {table:?} main right {main_right}"
         );
-        // Close Settings, close the rail with its X, then reopen Settings:
-        // the card reclaims the rail space and widens.
-        jobs_click(&mut r, "settings-close");
-        assert!(!r.state.settings_open, "close X closes Settings");
+        // Closing the rail gives its width to the page.
         jobs_click(&mut r, "jobs-rail-close");
         assert!(!r.state.jobs.rail_open, "X closes the rail");
         assert!(r.find("jobs-rail").is_none(), "rail unmounted when closed");
-        jobs_click(&mut r, "settings-btn");
+        let table_wide = jobs_rect_of(&r, "jobs-table");
         assert!(
-            r.state.settings_open,
-            "Settings reopens on its last rail destination"
+            table_wide[2] > table[2] + 200.0,
+            "page reclaims the rail space: {table:?} -> {table_wide:?}"
         );
-        let card_wide = jobs_rect_of(&r, "settings-modal-card");
-        assert!(
-            card_wide[2] > card[2] + 200.0,
-            "settings card reclaims the rail space: {card:?} -> {card_wide:?}"
-        );
+        // Back returns to the chat.
+        jobs_click(&mut r, "settings-back");
+        assert!(!r.state.settings_open, "back leaves the page");
+        assert!(r.find("composer").is_some(), "chat is back");
     }
 
     #[test]
@@ -20877,21 +20119,18 @@ mod tests {
         jobs_click(&mut r, "jobs-rail-toggle");
         assert!(r.state.jobs.rail_open, "monitor opens the rail");
         assert!(r.find("jobs-rail-gear").is_some(), "gear in rail header");
-        // Gear press opens Settings on Jobs; the rail stays open behind it.
+        // Gear press opens the Jobs page; the rail stays docked beside it.
         jobs_click(&mut r, "jobs-rail-gear");
-        assert!(r.state.settings_open, "gear opens Settings");
+        assert!(r.state.settings_open, "gear opens the page");
         assert_eq!(
             settings_page::selected_dest(&r.state),
             settings_page::RailDest::Jobs,
-            "Settings opens on Jobs"
+            "on Jobs"
         );
-        assert!(r.state.jobs.rail_open, "rail stays open beside Settings");
-        assert!(
-            r.find("jobs-page").is_some(),
-            "Jobs pane mounted in Settings"
-        );
-        // Close Settings, then rail X closes the rail; monitor reopens it.
-        jobs_click(&mut r, "settings-close");
+        assert!(r.state.jobs.rail_open, "rail stays open beside the page");
+        assert!(r.find("jobs-page").is_some(), "Jobs page mounted");
+        // Back to the chat, then rail X closes the rail; monitor reopens it.
+        jobs_click(&mut r, "settings-back");
         assert!(!r.state.settings_open);
         jobs_click(&mut r, "jobs-rail-close");
         assert!(!r.state.jobs.rail_open, "X closes the rail");
@@ -20996,7 +20235,7 @@ mod tests {
 
     #[test]
     fn bot_switch_resets_rail_selection() {
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
@@ -21023,10 +20262,9 @@ mod tests {
 
     #[test]
     fn jobs_table_actions_stay_in_main_at_900px_with_rail_open() {
-        // Minimum window (900x600) with the docked rail open: the Settings
-        // modal expands to the full window (responsive sizing) so its pane
-        // and table stay usable, while every row's Actions (Run/Pause/Delete
-        // pills) must stay inside the modal card/window — columns
+        // Minimum window (900x600) with the docked rail open: every row's
+        // Actions (Run/Pause/Delete pills) must stay inside the Jobs page,
+        // between the icon rail and the docked rail — columns
         // squeeze/truncate, Actions are never covered or hidden.
         let env = Env {
             system_dark: true,
@@ -21041,21 +20279,13 @@ mod tests {
             r.frame(1.0 / 60.0);
         }
         let rail = jobs_rect_of(&r, "jobs-rail");
-        let sidebar = jobs_rect_of(&r, "sidebar");
-        let main_left = sidebar[0] + sidebar[2] + 1.0;
+        let main_left = shell::RAIL_W;
         let main_right = rail[0] - 1.0;
         assert!((rail[2] - 300.0).abs() < 1.0, "rail stays 300px: {rail:?}");
         assert!(
-            (rail[0] + rail[2] - 900.0).abs() < 1.0,
-            "rail right edge on 900px window edge: {rail:?}"
+            (rail[0] + rail[2] - (900.0 - shell::INSET)).abs() < 1.5,
+            "rail right edge on the surface edge: {rail:?}"
         );
-        let card = jobs_rect_of(&r, "settings-modal-card");
-        assert!(
-            card[0] >= -0.5 && card[0] + card[2] <= 900.5 && card[2] >= 800.0,
-            "settings modal card expands to the full window at 900: {card:?}"
-        );
-        let card_left = card[0];
-        let card_right = card[0] + card[2];
         for jid in ["j1", "j2", "j3", "j4"] {
             for key in [
                 format!("jobs-row-actions/{jid}"),
@@ -21065,20 +20295,16 @@ mod tests {
             ] {
                 let a = jobs_rect_of(&r, &key);
                 assert!(
-                    a[0] >= card_left - 0.5 && a[0] + a[2] <= card_right + 0.5,
-                    "{key} inside modal card {card_left}..{card_right}: {a:?}"
+                    a[0] >= main_left - 0.5 && a[0] + a[2] <= main_right + 0.5,
+                    "{key} inside the page {main_left}..{main_right}: {a:?}"
                 );
             }
             let table = jobs_rect_of(&r, "jobs-table");
             assert!(
-                table[0] >= card_left - 0.5 && table[0] + table[2] <= card_right + 0.5,
-                "table inside modal card {card_left}..{card_right}: {table:?}"
+                table[0] >= main_left - 0.5 && table[0] + table[2] <= main_right + 0.5,
+                "table inside the page {main_left}..{main_right}: {table:?}"
             );
         }
-        assert!(
-            main_left < main_right,
-            "main column still exists behind modal"
-        );
     }
 
     #[test]
@@ -21290,14 +20516,14 @@ mod tests {
         );
 
         // Settle the entrance: the card sits pinned under the button —
-        // top at 64 (56 header + 8 gap), right edge on the button's.
+        // top 8 below the 56 header, under the strip, right edge on the button's.
         for _ in 0..90 {
             r.frame(1.0 / 60.0);
         }
         let card = rect_of(&r, "header-menu");
         assert!(
-            (card[1] - 64.0).abs() < 1.0,
-            "card top pinned at 64: {card:?}"
+            (card[1] - (shell::STRIP_H + 64.0)).abs() < 1.5,
+            "card top pinned under the header: {card:?}"
         );
         let btn_right = btn_before[0] + btn_before[2];
         let card_right = card[0] + card[2];
@@ -21324,19 +20550,19 @@ mod tests {
             "menu paints above the transcript"
         );
 
-        // Pressing Memory closes the menu and opens Settings on that rail
-        // destination (the Memory pane swaps inside the modal).
+        // Pressing Memory closes the menu and opens the Memory page in the
+        // surface, with its rail item selected.
         let (x, y) = r.find("header-menu-Memory").expect("Memory menu item");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         for _ in 0..4 {
             r.frame(1.0 / 60.0);
         }
-        assert!(r.state.settings_open, "Memory item opens Settings");
+        assert!(r.state.settings_open, "Memory item opens its page");
         assert_eq!(
             settings_page::selected_dest(&r.state),
             settings_page::RailDest::Memory,
-            "Settings opens on the Memory destination"
+            "on the Memory destination"
         );
         assert!(
             !r.state.expanded.contains("header-menu-open"),
@@ -21345,16 +20571,17 @@ mod tests {
         assert!(r.find("header-menu").is_none(), "menu card gone");
         assert!(r.find("header-menu-row").is_none(), "pinned row gone");
         assert!(
-            r.find("settings-modal-card").is_some(),
-            "Settings modal card mounted"
+            r.find("settings-modal-card").is_none(),
+            "a page, not the Settings modal"
         );
-        assert!(r.find("memory-page").is_some(), "Memory pane in the modal");
-        assert!(
-            r.find("composer").is_some(),
-            "Chat still mounted underneath"
+        assert!(r.find("memory-page").is_some(), "Memory page mounted");
+        assert_eq!(
+            shell::active_section(&r.state),
+            Some(shell::Section::Memory),
+            "rail follows the page"
         );
 
-        // Close Settings, reopen the overflow and press Settings itself.
+        // Close the page, reopen the overflow and press Settings itself.
         r.update(|s, _| settings_page::close(s));
         for _ in 0..4 {
             r.frame(1.0 / 60.0);
@@ -21445,17 +20672,16 @@ mod tests {
         for _ in 0..4 {
             r.frame(1.0 / 60.0);
         }
-        assert!(r.state.settings_open, "Skills opens Settings from a draft");
+        assert!(r.state.settings_open, "Skills opens its page from a draft");
         assert_eq!(
             settings_page::selected_dest(&r.state),
             settings_page::RailDest::Skills,
             "Skills opens on the Skills destination"
         );
-        assert!(r.find("skills-page").is_some(), "Skills pane mounted");
-        assert!(
-            r.find("composer").is_some(),
-            "Chat stays mounted underneath"
-        );
+        assert!(r.find("skills-page").is_some(), "Skills page mounted");
+        tap_key(&mut r, "settings-back");
+        assert!(r.state.cur().is_none(), "back on the same draft");
+        assert!(r.find("composer").is_some(), "back returns to the chat");
     }
 
     /// Each Pages rail link swaps only the right pane inside the still-open
@@ -21622,13 +20848,13 @@ mod tests {
             card[0] + card[2] < 1280.0 && card[1] + card[3] < 800.0,
             "card leaves a visible backdrop margin: {card:?}"
         );
-        // Card sits in the main area right of the sidebar: the sidebar and
+        // Card sits in the main area right of the icon rail: the rail and
         // its gear stay uncovered (the scrim still covers them).
-        let sidebar = rect_of_key(&r, "sidebar");
+        let rail = rect_of_key(&r, "rail");
         let gear = rect_of_key(&r, "settings-btn");
         assert!(
-            card[0] >= sidebar[0] + sidebar[2] + 1.0,
-            "card starts right of the sidebar: card {card:?} sidebar {sidebar:?}"
+            card[0] >= rail[0] + rail[2] + 1.0,
+            "card starts right of the rail: card {card:?} rail {rail:?}"
         );
         assert!(
             card[0] > gear[0] + gear[2],
@@ -21713,10 +20939,10 @@ mod tests {
             );
             let card = rect_of_key(&r, "settings-modal-card");
             let gear = rect_of_key(&r, "settings-btn");
-            let sidebar = rect_of_key(&r, "sidebar");
+            let rail = rect_of_key(&r, "rail");
             assert!(
-                card[0] >= sidebar[0] + sidebar[2] + 1.0,
-                "{w}x{h}: card stays right of the sidebar: card {card:?} sidebar {sidebar:?}"
+                card[0] >= rail[0] + rail[2] + 1.0,
+                "{w}x{h}: card stays right of the rail: card {card:?} rail {rail:?}"
             );
             assert!(
                 card[0] > gear[0] + gear[2],
@@ -21905,7 +21131,7 @@ mod tests {
             r.pointer_up(x, y);
             r.frame(1.0 / 60.0);
         }
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         tap(&mut r, "overflow-btn");
         assert!(
@@ -22055,7 +21281,7 @@ mod tests {
             r.pointer_up(x, y);
             r.frame(1.0 / 60.0);
         }
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         r.update(|s, _| {
             s.settings_open = true;
@@ -22172,7 +21398,7 @@ mod tests {
                 r.frame(1.0 / 60.0);
             }
         }
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         r.update(|s, _| {
             s.draft_model = Some("kimi-k3".to_string());
@@ -26675,9 +25901,9 @@ mod tests {
         let mut r = rt();
         seed_chats(&mut r, 500);
         settle_frames(&mut r, 60);
-        r.update(|_, tx| tx.scroll_to_instant("sidebar-scroll", 0.0, 6_000.0));
+        r.update(|_, tx| tx.scroll_to_instant("panel-scroll/chats", 0.0, 6_000.0));
         settle_frames(&mut r, 60);
-        let scroller = keyed_rect(&r, "sidebar-scroll").expect("sidebar scroller");
+        let scroller = keyed_rect(&r, "panel-scroll/chats").expect("sidebar scroller");
         let mut rows: Vec<(String, [f32; 4])> = r
             .elements()
             .into_iter()
@@ -26741,7 +25967,7 @@ mod tests {
             r.frame(1.0 / 60.0);
             if let (Some(rect), Some(sc)) = (
                 keyed_rect(&r, "chat/seed-chat-01500"),
-                keyed_rect(&r, "sidebar-scroll"),
+                keyed_rect(&r, "panel-scroll/chats"),
             ) && rect[1] >= sc[1] - 0.5
                 && rect[1] + rect[3] <= sc[1] + sc[3] + 0.5
             {
@@ -26816,11 +26042,6 @@ mod tests {
         assert_eq!(r.state.search.text, "data", "typing reaches the search");
         assert_eq!(r.state.draft.text, "", "typing does not hit the composer");
         settle_frames(&mut r, 20);
-        assert!(has_key(&r, "botrow/data-bot"), "matching wot stays");
-        assert!(
-            !has_key(&r, "botrow/launch-bot"),
-            "non-matching wot filtered out"
-        );
         assert!(
             r.state.chat_order.is_empty(),
             "no chat title matches the query"
@@ -26851,6 +26072,24 @@ mod tests {
             r.frame(1.0 / 60.0);
         }
         assert_eq!(r.state.draft.text, "hi", "typing returns to composer");
+
+        // The same button searches the wots while their section shows.
+        let mut r = rt_wots();
+        r.frame(0.0);
+        tap_key(&mut r, "search-btn");
+        for ch in "data".chars() {
+            r.key(rune::KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: rune::Mods::default(),
+            });
+            r.frame(1.0 / 60.0);
+        }
+        settle_frames(&mut r, 20);
+        assert!(has_key(&r, "botrow/data-bot"), "matching wot stays");
+        assert!(
+            !has_key(&r, "botrow/launch-bot"),
+            "non-matching wot filtered out"
+        );
     }
 
     #[test]
@@ -26873,10 +26112,6 @@ mod tests {
             Some("No chats yet"),
             "empty query keeps the first-run copy"
         );
-        assert!(
-            !has_key(&r, "wots-empty"),
-            "no wot empty line with empty query"
-        );
         for ch in "zzz".chars() {
             r.key(rune::KeyEvent {
                 key: Key::Text(ch.to_string()),
@@ -26890,10 +26125,21 @@ mod tests {
             Some("No chats match"),
             "non-empty query changes the chat copy"
         );
+        r.update(|s, _| {
+            // Straight to the field: switching section would clear the query.
+            s.shell.section = shell::Section::Wots;
+        });
+        settle_frames(&mut r, 20);
         assert_eq!(
             copy(&r, "wots-empty").as_deref(),
             Some("No wots match"),
             "empty wot list names the search"
+        );
+        r.update(|s, _| s.search.clear());
+        settle_frames(&mut r, 20);
+        assert!(
+            !has_key(&r, "wots-empty"),
+            "no wot empty line with empty query"
         );
     }
 
@@ -26963,7 +26209,7 @@ mod tests {
         });
         settle_frames(&mut r, 30);
         assert!(r.state.chat_order.is_empty());
-        assert!(has_key(&r, "chats-label"), "Chats header always renders");
+        assert!(has_key(&r, "panel-title"), "Chats header always renders");
         assert!(has_key(&r, "chats-empty"), "empty guide renders");
         assert_eq!(mounted_chat_rows(&r), 0, "no chat rows mount");
     }
@@ -27690,7 +26936,7 @@ mod tests {
 
     #[test]
     fn sidebar_and_chat_faces_act_out_activity() {
-        let mut r = rt();
+        let mut r = rt_wots();
         expressions_scene(&mut r.state, None);
         r.frame(0.0);
         r.frame(0.5);
@@ -27770,7 +27016,7 @@ mod tests {
     #[test]
     fn blob_loops_advance_and_wake_while_streaming() {
         use serde_json::json;
-        let mut r = rt();
+        let mut r = rt_wots();
         start_running(&mut r);
         r.frame(0.0);
         let sid = r.state.cur().unwrap().id.clone();
@@ -27842,7 +27088,7 @@ mod tests {
     /// sleep); running mounts the blink on the same element path.
     #[test]
     fn row_face_keeps_phase_when_activity_starts() {
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         r.frame(0.5);
         // Genuinely idle (the demo seed's launch session starts running):
@@ -27962,7 +27208,7 @@ mod tests {
     /// spinners) are gone, and the row dot is static in the wot's accent.
     #[test]
     fn working_state_mounts_no_ornament_loops() {
-        let mut r = rt();
+        let mut r = rt_wots();
         start_running(&mut r);
         r.frame(0.0);
         r.frame(1.0);
@@ -28278,6 +27524,8 @@ mod tests {
     #[test]
     fn idle_settles_neutral_with_one_shot_burst() {
         let mut r = chat_running(Some("memory {\"action\":\"recall\"}"), false);
+        r.update(|s, _| shell::set_section(s, shell::Section::Wots));
+        r.frame(1.0 / 30.0);
         assert!(latest_face_el(&r, "avatar-halo/launch-bot").is_some());
         finish_live_run(&mut r);
         assert_eq!(r.state.cur().unwrap().settle_gen, 1);

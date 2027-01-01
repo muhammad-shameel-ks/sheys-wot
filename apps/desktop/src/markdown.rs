@@ -629,10 +629,10 @@ pub(crate) fn code_line_chunks(code: &str) -> Vec<Vec<String>> {
 }
 
 /// Chars per visual code row. At the 12.5pt mono size a char advances
-/// ~7.7pt (probe: a 315-char line shaped to 2434pt), so 72 chars ≈ 556pt
-/// — inside the 567pt inner width of the narrowest (900px window) code
-/// box and the 616pt inner width at 1280px.
-pub(crate) const CODE_CHUNK_CHARS: usize = 72;
+/// ~7.7pt (probe: a 315-char line shaped to 2434pt), so 64 chars ≈ 495pt
+/// — inside the 503pt inner width of the narrowest code box (900px
+/// window with the section panel open).
+pub(crate) const CODE_CHUNK_CHARS: usize = 64;
 
 #[allow(dead_code)] // kept for non-chat surfaces; chat uses the cached path
 pub fn render_inline(source: &str, base_color: Color, style: TextStyle) -> El {
@@ -1336,7 +1336,7 @@ mod tests {
         let indented = format!("    {}", "x".repeat(80));
         let code = format!("{long}\n\n{indented}\nshort");
         let lines = code_line_chunks(&code);
-        // 315 chars -> 5 rows of <=72; blank line -> the " " placeholder;
+        // 315 chars -> 5 rows of <=64; blank line -> the " " placeholder;
         // indented 84 chars -> 2 rows (leading spaces ride chunk 0);
         // short line -> 1 row.
         assert_eq!(lines.len(), 4, "{lines:?}");

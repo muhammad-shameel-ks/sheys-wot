@@ -186,9 +186,16 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
 ## UI contract
 
 App start = quick chat: read `is_default` from `list_bots`, empty composer with wot dropdown
-(default preselected, "make default" → `set_default_bot`), `start_chat` on send. List
-`kind = chat` sessions in their own "Chats" section (title + wot tag, `delete_chat`); wot
-sessions (`kind` absent) under their wot. Do not remember the last-used wot for new chats.
+(default preselected, "make default" → `set_default_bot`), `start_chat` on send. It greets like a
+general assistant, not a DM to a bot. Do not remember the last-used wot for new chats.
+
+Desktop shell (`apps/desktop/src/shell.rs`): icon rail, section panel and content in one inset
+rounded surface. Sections are rows of `SECTIONS`; a new one is one row, plus one list function if it
+has a panel. **Chats** (default) lists only `kind = chat` sessions, grouped by recency (wot tag only
+when not the default wot, `delete_chat`); **Wots** lists the wots and opens their own session (`kind`
+absent). Jobs, Memory, Skills, MCP and Secrets open as pages in the surface; Settings is a modal. A
+section the panel isn't showing gets a rail badge while something in it waits for approval. The panel's
+collapsed state is `desktop.json` `panel_collapsed`.
 
 Durable events (arrive as `SessionEvent`s, and as `SessionSnapshot.notices` for late joiners):
 
