@@ -394,9 +394,9 @@ impl Screen {
         }
         // The unbroken text around the cell, each character with where it is.
         let (mut word, mut at, mut hit) = (String::new(), Vec::new(), None);
-        'text: for r in first..=last {
+        'text: for (r, line) in self.lines.iter().enumerate().take(last + 1).skip(first) {
             let mut next = 0;
-            for g in self.lines[r].glyphs() {
+            for g in line.glyphs() {
                 if breaks_link(g.text) || g.col != next {
                     if hit.is_some() {
                         break 'text;
