@@ -10,8 +10,6 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ## [Unreleased]
 
-## [0.1.0-beta.6] - 2027-01-01
-
 ### Added
 
 - Work (WIP): wots can start, follow and stop coding agents in your projects (new `work` tool), and coding agents can start
@@ -21,6 +19,21 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
   and "Open in system viewer" for the usual one. Other files open as before.
 - Desktop: a resizable right side panel toggled from the chat header beside the context ring, with tabs for Review (diffs), Browser (local servers opened in your system browser), Terminal, Open file, Media, Context usage and Routines; its tabs have shortcuts (⌃⌘R/B/T/P/M/K on macOS, Ctrl+Shift+R/B/T/P/M/K elsewhere).
 - Desktop: Work workspaces get split panes with tabs for agents, terminals, files and changes; layouts, dividers and open tabs are saved per workspace.
+
+### Changed
+
+- Desktop: the Wots item in the rail shows a wot's face (one waiting for you, else the default wot).
+- Desktop: squarer corners on buttons, inputs, cards, menus and modals, to match the app shell.
+- Desktop: QR codes in chat sit centred on their own, without a card.
+
+### Fixed
+
+- Desktop: switches that are on no longer show a light line sticking out above them.
+
+## [0.1.0-beta.6] - 2027-01-01
+
+### Added
+
 - Desktop: tooltips on icon-only buttons and unlabelled status dots (short, theme-aware and following text size), such as new chat, filters, send, stop and run status.
 - Desktop: each chat row has a three-dot menu (Pin/Unpin, Mark as unread/read, inline Rename, Delete with Undo); pinned chats group at the top, unread chats show a dot until opened, and the state is shared live across clients.
 - Quick chats get short, meaningful automatic titles in the background (cheap model, one retry, cleaned in code),
@@ -49,9 +62,6 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Changed
 
-- Desktop: the Wots item in the rail shows a wot's face (one waiting for you, else the default wot).
-- Desktop: squarer corners on buttons, inputs, cards, menus and modals, to match the app shell.
-- Desktop: QR codes in chat sit centred on their own, without a card.
 - Desktop: grouped tool calls now show a natural-language summary ("Ran 67 commands, read 11 files, and searched 4 times") with a sweeping highlight while running, rolling live counts, type icons and one-line steps with between-step text inside an expanded rail; a single tool uses the same step line.
 - Desktop: new app shell. An icon rail switches between Chats, Wots and the other pages, chats are grouped by date
   with search and filters, the side panel can be hidden, and the app always opens on a new chat.
@@ -75,7 +85,6 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Fixed
 
-- Desktop: switches that are on no longer show a light line sticking out above them.
 - Installed agents (Claude Code, OpenCode, Oh My Pi) showed as "Not installed" when the daemon was
   started by the desktop app: it now uses the login shell's `PATH`, also for `bash` and MCP servers.
 - OpenCode turns no longer leave sessions in your own OpenCode history (when the installed version
