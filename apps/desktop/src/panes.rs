@@ -1969,9 +1969,11 @@ fn placeholder_with_action(
     action: impl Fn(&mut State) + 'static,
 ) -> El {
     placeholder(tab, icon, title, detail).child(
-        side_panel::text_button(&format!("tab-placeholder-action/{}", tab.id.0), label, move |st, _| {
-            action(st)
-        })
+        side_panel::text_button(
+            &format!("tab-placeholder-action/{}", tab.id.0),
+            label,
+            move |st, _| action(st),
+        )
         .mt(4.0),
     )
 }

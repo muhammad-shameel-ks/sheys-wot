@@ -504,13 +504,16 @@ fn menu_card(key: &str, w: f32) -> El {
         .enter_in_instant()
 }
 
-fn menu_item(key: String, label: &str, icon: Option<(Icon, &str)>, colour: &str) -> El {
-    let mut r = row()
-        .key(key.clone())
+const MENU_ROW: f32 = 32.0;
+const PICKER_LIST_MAX_H: f32 = 260.0;
+
+/// A menu entry's frame; the caller gives it a height and contents.
+fn menu_row(key: &str, label: &str) -> El {
+    row()
+        .key(key.to_string())
         .role("menuitem")
         .label(label.to_string())
         .w_full()
-        .h(32.0 * theme::text_scale())
         .px(8.0)
         .gap(8.0)
         .radius(8.0)
@@ -522,7 +525,11 @@ fn menu_item(key: String, label: &str, icon: Option<(Icon, &str)>, colour: &str)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
         .focus_ring(1.5, 2.0, c(TEXT))
-        .preserve_focus_on_press(true);
+        .preserve_focus_on_press(true)
+}
+
+fn menu_item(key: String, label: &str, icon: Option<(Icon, &str)>, colour: &str) -> El {
+    let mut r = menu_row(&key, label).h(MENU_ROW * theme::text_scale());
     if let Some((icon, tint)) = icon {
         r = r.child(icons::icon(&format!("{key}-icon"), icon, 16.0, c(tint)));
     }
@@ -903,6 +910,43 @@ pub(crate) fn above_composer(s: &State) -> Option<El> {
     Some(out.child(line))
 }
 
+/// An approval mode: its name, what it does under it, and the tick.
+fn mode_row(wire: &str, label: &str, about: &str, on: bool) -> El {
+    let key = format!("work-pick/{wire}");
+    let words = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .px(8.0)
+        .gap(2.0)
+        .child(
+            text(label.to_string())
+                .key(format!("{key}/name"))
+                .font(body(13.0, 500.0))
+                .color(c(if on { TEXT } else { TEXT2 })),
+        )
+        .child(
+            text(about.to_string())
+                .key(format!("{key}/about"))
+                .font(body(12.0, 400.0))
+                .color(c(TEXT3)),
+        );
+    let mut r = menu_row(&key, label)
+        .role("menuitemradio")
+        .py(7.0)
+        .shrink_by(0.0)
+        .child(words);
+    if on {
+        r = r.child(icons::icon(
+            &format!("{key}-check"),
+            Icon::Check,
+            14.0,
+            c(TEXT),
+        ));
+    }
+    r
+}
+
 /// Approval mode in the composer's toolbar; only coding agents have their own.
 pub(crate) fn mode_pill(s: &State) -> Option<El> {
     if !in_view(s) {
@@ -944,14 +988,18 @@ fn picker_view(s: &State) -> Option<El> {
     let mut list = col()
         .key("work-picker-list")
         .w_full()
-        .max_h(260.0)
+        .max_h(PICKER_LIST_MAX_H)
         .shrink()
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
+    // Rows of a list that can outgrow the card. It needs its height said: with only a maximum,
+    // the card is measured by the whole content.
+    let mut rows = None;
     match which {
         Picker::Project => {
+            rows = Some(s.work.projects.iter().filter(|p| fits(&p.name)).count());
             for p in s.work.projects.iter().filter(|p| fits(&p.name)) {
                 let id = p.id.clone();
                 let on = form.project.as_deref() == Some(id.as_str());
@@ -1002,7 +1050,9 @@ fn picker_view(s: &State) -> Option<El> {
                 Place::Branch(b) => b.clone(),
                 _ => base_of(s),
             };
-            for b in known.into_iter().flatten().filter(|b| fits(b)) {
+            let shown = known.into_iter().flatten().filter(|b| fits(b));
+            rows = Some(shown.clone().count());
+            for b in shown {
                 let name = b.clone();
                 let on = now.as_ref() == Some(b);
                 list = list.child(pick_row(format!("work-pick/{b}"), b, on, None).on_press(
@@ -1026,23 +1076,19 @@ fn picker_view(s: &State) -> Option<El> {
         Picker::Mode => {
             for (wire, label, about) in MODES {
                 let on = mode(s) == wire;
-                list = list.child(
-                    pick_row(format!("work-pick/{wire}"), label, on, None)
-                        .h(50.0 * theme::text_scale())
-                        .child(
-                            // Under the label, inside the same row.
-                            text(about)
-                                .pin(Some(8.0), None, None, Some(6.0))
-                                .font(body(13.0, 400.0))
-                                .color(c(TEXT3)),
-                        )
-                        .on_press(move |st: &mut State| {
-                            st.work.mode_pick = Some(wire.to_string());
-                            close_picker(st);
-                        }),
-                );
+                list = list.child(mode_row(wire, label, about, on).on_press(
+                    move |st: &mut State| {
+                        st.work.mode_pick = Some(wire.to_string());
+                        close_picker(st);
+                    },
+                ));
             }
         }
+    }
+    if let Some(n) = rows {
+        // At least one line, for the "looking" and "no branches" notes.
+        let h = n.max(1) as f32 * MENU_ROW * theme::text_scale();
+        list = list.h(h.min(PICKER_LIST_MAX_H));
     }
     let long = match which {
         Picker::Project => s.work.projects.len() > 8,
@@ -1501,6 +1547,14 @@ mod tests {
         settle(r);
     }
 
+    fn rect(r: &Runtime<State>, key: &str) -> [f32; 4] {
+        r.elements()
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} shown"))
+            .rect
+    }
+
     fn has(r: &Runtime<State>, key: &str) -> bool {
         r.elements()
             .iter()
@@ -1899,6 +1953,33 @@ mod tests {
         });
         settle(&mut r);
         assert!(!has(&r, "work-menu"));
+    }
+
+    #[test]
+    fn a_long_picker_list_does_not_stretch_its_card() {
+        let mut r = rt(900.0, 900.0, new_scene);
+        tap(&mut r, "work-pick-base");
+        r.update(|s, _| {
+            let many = (0..40).map(|i| format!("work/b{i}")).collect();
+            s.work.branches.insert("shop".into(), many);
+        });
+        settle(&mut r);
+        let card = rect(&r, "work-picker");
+        assert!(card[3] < 320.0, "card fits its capped list: {card:?}");
+    }
+
+    #[test]
+    fn mode_descriptions_sit_under_their_names() {
+        let mut r = rt(900.0, 600.0, new_scene);
+        tap(&mut r, "work-pick-mode");
+        for (wire, ..) in MODES {
+            let row = rect(&r, &format!("work-pick/{wire}"));
+            let name = rect(&r, &format!("work-pick/{wire}/name"));
+            let about = rect(&r, &format!("work-pick/{wire}/about"));
+            assert!(name[1] + name[3] <= about[1] + 0.5, "{wire}: no overlap");
+            assert!(about[0] + about[2] <= row[0] + row[2], "{wire}: inside");
+            assert!(about[1] + about[3] <= row[1] + row[3], "{wire}: inside");
+        }
     }
 
     #[test]

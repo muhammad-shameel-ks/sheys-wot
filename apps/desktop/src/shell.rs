@@ -115,6 +115,28 @@ struct SectionDef {
 
 static SECTIONS: [SectionDef; 8] = [
     SectionDef {
+        id: Section::Wots,
+        slug: "wots",
+        label: "Wots",
+        icon: icons::Icon::Bot,
+        body: Body::Panel(Panel {
+            list: wots_panel,
+            search_hint: "Search wots",
+            add_label: "New wot",
+            add: wot_admin::open_new,
+            filter: Some(Filter {
+                menu: wots_filter_menu,
+                active: |s| s.shell.wot_status != StatusFilter::All,
+            }),
+            waiting: |s| {
+                s.bots
+                    .iter()
+                    .filter(|b| wot_matches_status(s, b, StatusFilter::NeedsApproval))
+                    .count()
+            },
+        }),
+    },
+    SectionDef {
         id: Section::Chats,
         slug: "chats",
         label: "Chats",
@@ -153,28 +175,6 @@ static SECTIONS: [SectionDef; 8] = [
                 active: |s| s.work.status != StatusFilter::All,
             }),
             waiting: work::waiting,
-        }),
-    },
-    SectionDef {
-        id: Section::Wots,
-        slug: "wots",
-        label: "Wots",
-        icon: icons::Icon::Bot,
-        body: Body::Panel(Panel {
-            list: wots_panel,
-            search_hint: "Search wots",
-            add_label: "New wot",
-            add: wot_admin::open_new,
-            filter: Some(Filter {
-                menu: wots_filter_menu,
-                active: |s| s.shell.wot_status != StatusFilter::All,
-            }),
-            waiting: |s| {
-                s.bots
-                    .iter()
-                    .filter(|b| wot_matches_status(s, b, StatusFilter::NeedsApproval))
-                    .count()
-            },
         }),
     },
     SectionDef {
@@ -488,13 +488,16 @@ fn rail(s: &State, win_w: f32) -> El {
             Body::Panel(p) if listed != Some(def.id) => (p.waiting)(s),
             _ => 0,
         };
+        let key = format!("rail/{}", def.slug);
+        let face = (def.id == Section::Wots).then(|| rail_face(s)).flatten();
+        let glyph = face.unwrap_or_else(|| rail_icon(&key, def.icon, active == Some(def.id)));
         rail = rail.child(rail_item(
-            &format!("rail/{}", def.slug),
+            &key,
             &match waiting {
                 0 => def.label.to_string(),
                 n => format!("{} \u{b7} {n} waiting for you", def.label),
             },
-            def.icon,
+            glyph,
             active == Some(def.id),
             waiting > 0,
             move |st| press_section(st, def, win_w),
@@ -505,7 +508,7 @@ fn rail(s: &State, win_w: f32) -> El {
         rail = rail.child(rail_item(
             "daemon-retry",
             "Daemon not reachable \u{b7} Retry",
-            icons::Icon::RefreshCw,
+            rail_icon("daemon-retry", icons::Icon::RefreshCw, false),
             false,
             true,
             request_reconnect,
@@ -514,7 +517,11 @@ fn rail(s: &State, win_w: f32) -> El {
     rail = rail.child(rail_item(
         "settings-btn",
         "Settings",
-        icons::Icon::Settings,
+        rail_icon(
+            "settings-btn",
+            icons::Icon::Settings,
+            s.settings_open && !s.shell.page,
+        ),
         s.settings_open && !s.shell.page,
         false,
         |st| {
@@ -546,11 +553,35 @@ fn rail(s: &State, win_w: f32) -> El {
 }
 
 const RAIL_ITEM: f32 = 40.0;
+/// Not a size any other face is drawn at, so its accessory keys stay its own.
+const RAIL_FACE: f32 = 23.0;
+
+fn rail_icon(key: &str, icon: icons::Icon, selected: bool) -> El {
+    let tint = c(if selected { TEXT } else { TEXT2 });
+    icons::icon(&format!("{key}-icon"), icon, 19.0, tint)
+}
+
+/// The Wots item wears a face: a wot that waits for you, else the default one. `None` until the
+/// wots are listed.
+fn rail_face(s: &State) -> Option<El> {
+    let waiting = |b: &Bot| wot_matches_status(s, b, StatusFilter::NeedsApproval);
+    let (idx, bot) = s
+        .bots
+        .iter()
+        .enumerate()
+        .find(|(_, b)| waiting(b))
+        .or_else(|| s.bots.iter().enumerate().find(|(_, b)| b.is_default))?;
+    Some(
+        el().key(format!("rail-face/{}", bot.id))
+            .size(RAIL_FACE, RAIL_FACE)
+            .child(avatar(bot, RAIL_FACE, idx, false)),
+    )
+}
 
 fn rail_item(
     key: &str,
     label: &str,
-    icon: icons::Icon,
+    glyph: El,
     selected: bool,
     badge: bool,
     on_press: impl Fn(&mut State) + 'static,
@@ -577,12 +608,7 @@ fn rail_item(
         .motion(motion::SNAP)
         .focus_ring(1.5, 2.0, c(TEXT))
         .on_press(on_press)
-        .child(icons::icon(
-            &format!("{key}-icon"),
-            icon,
-            19.0,
-            c(if selected { TEXT } else { TEXT2 }),
-        ));
+        .child(glyph);
     if selected {
         item = item.fill(c(lit)).a11y_selected(true);
     }
@@ -1910,8 +1936,8 @@ mod tests {
                     assert!(!has(&r, "settings-modal-card"), "{}: no modal", def.slug);
                     tap(&mut r, "settings-back");
                     assert_eq!(page(&r.state), None, "{}: back leaves it", def.slug);
-                    assert_eq!(active_section(&r.state), Some(Section::Wots));
-                    assert!(has(&r, "composer"));
+                    assert_eq!(active_section(&r.state), Some(Section::Work));
+                    assert!(has(&r, "work-add-first"));
                 }
             }
         }
@@ -1932,7 +1958,7 @@ mod tests {
         assert_eq!(chats, keys.map(|k| rect(&r, k)));
         // The rail's first item and the chat header's controls line up with it.
         let cy = |b: [f32; 4]| b[1] + b[3] / 2.0;
-        for key in ["rail/chats", "overflow-btn", "centre-bot-pill"] {
+        for key in ["rail/wots", "overflow-btn", "centre-bot-pill"] {
             let off = cy(rect(&r, key)) - cy(chats[1]);
             assert!(off.abs() <= 1.0, "{key} off the header line by {off}");
         }
@@ -2041,6 +2067,25 @@ mod tests {
         // With the panel hidden nothing lists them: both badge.
         tap(&mut r, "panel-toggle");
         assert!(has(&r, "rail/chats-badge") && has(&r, "rail/wots-badge"));
+    }
+
+    #[test]
+    fn wots_item_wears_the_default_face_or_the_one_that_waits() {
+        let mut r = rt_at(1280.0, 800.0);
+        let default = r.state.default_bot();
+        assert!(has(&r, &format!("rail-face/{default}")));
+        assert!(rect(&r, "rail/wots")[1] < rect(&r, "rail/chats")[1]);
+        assert!(rect(&r, "rail/chats")[1] < rect(&r, "rail/work")[1]);
+        r.update(|s, _| history_scene(s));
+        settle(&mut r);
+        let s = &r.state;
+        let waits = s
+            .bots
+            .iter()
+            .find(|b| wot_matches_status(s, b, StatusFilter::NeedsApproval))
+            .map(|b| b.id.clone())
+            .expect("the scene has a wot waiting");
+        assert!(has(&r, &format!("rail-face/{waits}")));
     }
 
     #[test]

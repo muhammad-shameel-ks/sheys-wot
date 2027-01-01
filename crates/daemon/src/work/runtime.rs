@@ -489,10 +489,13 @@ impl Daemon {
         };
         let sent = async {
             store.add_work_agent(&row)?;
-            let dir = self.work_attachments_dir(&session);
             let copies = match spec.attachments.is_empty() {
                 true => Vec::new(),
-                false => self.ingest_attachments(spec.attachments, dir).await?,
+                // `session_dir` makes the folder: nothing else has, for a new agent.
+                false => {
+                    let dir = self.session_dir(&session)?;
+                    self.ingest_attachments(spec.attachments, dir).await?
+                }
             };
             self.work_message(
                 &session,

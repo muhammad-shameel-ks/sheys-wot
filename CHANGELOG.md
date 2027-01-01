@@ -12,9 +12,9 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Added
 
-- Work: wots can start, follow and stop coding agents in your projects (new `work` tool), and coding agents can start
+- Work (WIP): wots can start, follow and stop coding agents in your projects (new `work` tool), and coding agents can start
   other agents (`wot` MCP tools). Starting one follows the chat's approval mode.
-- Desktop: Work section for coding agents — projects and workspaces in the panel (search, filter, row menus, archive warnings), a New workspace flow on the normal composer with project/worktree/base pickers, agent transcripts with approval cards, queue, steer, todos and question cards, and a lineage view of agents started by chats or other agents (breadcrumb, sibling steps, child strip, family tree, shortcuts, waiting marks on ancestors).
+- Desktop: Work section (WIP) for coding agents — projects and workspaces in the panel (search, filter, row menus, archive warnings), a New workspace flow on the normal composer with project/worktree/base pickers, agent transcripts with approval cards, queue, steer, todos and question cards, and a lineage view of agents started by chats or other agents (breadcrumb, sibling steps, child strip, family tree, shortcuts, waiting marks on ancestors).
 - Desktop: clicking a picture opens it inside the app, fitted to the window, with arrow keys through a message's pictures
   and "Open in system viewer" for the usual one. Other files open as before.
 - Desktop: a resizable right side panel toggled from the chat header beside the context ring, with tabs for Review (diffs), Browser (local servers opened in your system browser), Terminal, Open file, Media, Context usage and Routines; its tabs have shortcuts (⌃⌘R/B/T/P/M/K on macOS, Ctrl+Shift+R/B/T/P/M/K elsewhere).
@@ -47,6 +47,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Changed
 
+- Desktop: the Wots item in the rail shows a wot's face (one waiting for you, else the default wot).
 - Desktop: squarer corners on buttons, inputs, cards, menus and modals, to match the app shell.
 - Desktop: QR codes in chat sit centred on their own, without a card.
 - Desktop: grouped tool calls now show a natural-language summary ("Ran 67 commands, read 11 files, and searched 4 times") with a sweeping highlight while running, rolling live counts, type icons and one-line steps with between-step text inside an expanded rail; a single tool uses the same step line.

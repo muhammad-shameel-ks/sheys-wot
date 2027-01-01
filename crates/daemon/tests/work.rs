@@ -593,6 +593,21 @@ async fn projects_and_workspaces() {
 }
 
 #[tokio::test]
+async fn a_new_agent_can_start_with_attachments() {
+    let env = start_env(vec![]).await;
+    let mut c = env.connect().await;
+    let project = env.project(&mut c).await;
+    let file = env.repo.join("shot.png");
+    std::fs::write(&file, "png").unwrap();
+    let mut with_file = spec("look");
+    with_file.attachments = vec![AttachmentInput {
+        path: file.to_str().unwrap().into(),
+    }];
+    let started = start(&mut c, &project, WorkPlacement::Local, Some(with_file)).await;
+    assert!(started.is_ok(), "{started:?}");
+}
+
+#[tokio::test]
 async fn a_turn_is_logged_like_any_chat() {
     let env = start_env(vec![]).await;
     env.daemon
