@@ -16,6 +16,7 @@
 //! Panels cap at [`PANEL_MAX_LINES`] visual rows; a "Show all" row toggles
 //! `s.expanded` under `{item key}-all`. Pure parsers below are unit tested.
 
+use crate::R_CHIP;
 use rune::{Color, El, col, row, text};
 use serde_json::Value;
 
@@ -255,7 +256,7 @@ fn panel(
         .w_full()
         .fill(c(PANEL_BG))
         .border(1.0, c(BORDER2))
-        .radius(8.0)
+        .radius(R_CHIP)
         .py(6.0)
         .gap(0.0);
     let mut shown = 0usize;

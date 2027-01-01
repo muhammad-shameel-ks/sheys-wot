@@ -42,6 +42,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Changed
 
+- Desktop: squarer corners on buttons, inputs, cards, menus and modals, to match the app shell.
 - Desktop: QR codes in chat sit centred on their own, without a card.
 - Desktop: grouped tool calls now show a natural-language summary ("Ran 67 commands, read 11 files, and searched 4 times") with a sweeping highlight while running, rolling live counts, type icons and one-line steps with between-step text inside an expanded rail; a single tool uses the same step line.
 - Desktop: new app shell. An icon rail switches between Chats, Wots and the other pages, chats are grouped by date

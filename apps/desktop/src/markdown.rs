@@ -18,6 +18,7 @@
 //! `rich_text` split, which is what makes the flex-wrap row wrap at word
 //! boundaries. `@mentions` are recognised at render time, like `rich_text`.
 
+use crate::R_CARD;
 use crate::live_md::LiveReply;
 use crate::{BORDER, BORDER2, Bot, MENTION, State, TEXT, TEXT2, TEXT3, body, c, links, qr};
 use rune::{Color, Curve, Easing, El, TextStyle, Transition, Tx, col, el, memo, row, text};
@@ -931,7 +932,7 @@ fn render_block(
                     .w_full()
                     .fill(c("#101010"))
                     .border(1.0, c(BORDER2))
-                    .radius(12.0)
+                    .radius(R_CARD)
                     .px(12.0)
                     .py(10.0)
                     .gap(0.0);
@@ -1104,7 +1105,7 @@ fn render_block(
                     .w_full()
                     .fill(c("#101010"))
                     .border(1.0, c(BORDER2))
-                    .radius(12.0)
+                    .radius(R_CARD)
                     .gap(0.0)
                     .child(head)
                     .child(

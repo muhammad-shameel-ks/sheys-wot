@@ -8,7 +8,7 @@ use crate::*;
 pub(crate) const MAX_LINES: usize = 6;
 #[cfg(test)]
 pub(crate) const LINE_H: f32 = 22.5;
-pub(crate) const RADIUS: f32 = 20.0;
+pub(crate) const RADIUS: f32 = crate::R_MODAL;
 /// Height of everything in the toolbar.
 const CONTROL: f32 = 32.0;
 const PAD: f32 = 10.0;
@@ -69,7 +69,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         .help_above()
         .size(CONTROL, CONTROL)
         .center()
-        .radius(CONTROL / 2.0)
+        .radius(crate::R_CHIP)
         .shrink()
         .motion(motion::MORPH)
         .transition(
@@ -169,7 +169,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
                 .bg(c(BUBBLE_BOT))
                 .fg(c(TEXT))
                 .ring(c(BORDER3), 1.0)
-                .radius(999.0)
+                .radius(crate::R_CHIP)
                 .pad_x(8.0)
                 .margin_x(4.0)
         })
@@ -273,7 +273,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         .pr(6.0)
         .center_y()
         .gap(6.0)
-        .radius(CONTROL / 2.0)
+        .radius(crate::R_CHIP)
         .fill(if open {
             c(BUBBLE_BOT)
         } else {
@@ -322,7 +322,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         .size(CONTROL, CONTROL)
         .shrink_by(0.0)
         .center()
-        .radius(CONTROL / 2.0)
+        .radius(crate::R_CHIP)
         .fill(c(BUBBLE_BOT))
         .border(1.0, c(BORDER3))
         .hover_fill(c(BORDER3))

@@ -5,6 +5,7 @@
 //! [`Section`] id, its row, and for a panel one function that builds the list.
 
 use super::*;
+use crate::{R_CHIP, R_CONTROL, R_INNER, R_MENU};
 use settings_page::RailDest;
 
 /// Icon rail width.
@@ -19,7 +20,7 @@ pub(crate) const INSET: f32 = 8.0;
 /// `SURFACE_RADIUS - PANEL_PAD`.
 pub(crate) const SURFACE_RADIUS: f32 = 18.0;
 const PANEL_PAD: f32 = 8.0;
-const ROW_RADIUS: f32 = SURFACE_RADIUS - PANEL_PAD;
+const ROW_RADIUS: f32 = SURFACE_RADIUS - PANEL_PAD; // = R_CONTROL
 /// Panel header height; equal to the chat header's, so both rows of controls share a centreline.
 pub(crate) const HEADER_H: f32 = 56.0;
 /// Below this width the chat column is unusable, so the panel makes room for it.
@@ -412,7 +413,7 @@ fn strip(s: &State, win_w: f32) -> El {
                 .help(label)
                 .size(28.0, 28.0)
                 .center()
-                .radius(8.0)
+                .radius(R_CHIP)
                 .hover_fill(c(SURFACE2))
                 .press_scale(0.97)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -698,7 +699,7 @@ fn panel(s: &State) -> El {
                         .grow(1.0)
                         .h(36.0)
                         .px(12.0)
-                        .radius(18.0)
+                        .radius(R_CONTROL)
                         .fill(c(SURFACE2))
                         .border(bw, c(bc))
                         .motion(motion::SNAP)
@@ -781,7 +782,7 @@ fn head_button(
         .size(32.0, 32.0)
         .center()
         .shrink_by(0.0)
-        .radius(16.0)
+        .radius(R_CONTROL)
         .fill(c(if on { SURFACE2 } else { SURFACE }))
         .border(1.0, c(if on { BORDER3 } else { BORDER2 }))
         .hover_fill(c(SURFACE2))
@@ -819,7 +820,7 @@ fn filter_menu() -> El {
         .max_h(360.0)
         .px(6.0)
         .py(6.0)
-        .radius(12.0)
+        .radius(R_MENU)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .shadow(2.0, 8.0, c("#00000055"))
@@ -843,7 +844,7 @@ fn filter_row(
         .h(32.0)
         .px(8.0)
         .gap(8.0)
-        .radius(6.0)
+        .radius(R_CHIP)
         .center_y()
         .shrink_by(0.0)
         .hover_fill(c(BUBBLE_BOT))
@@ -1242,7 +1243,7 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
                     .h(24.0)
                     .px(10.0)
                     .center()
-                    .radius(12.0)
+                    .radius(R_CHIP)
                     .fill(c(SURFACE2))
                     .border(1.0, c(BORDER2))
                     .hover_fill(c(BUBBLE_BOT))
@@ -1363,7 +1364,7 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
             .min_w(0.0)
             .h(26.0 * theme::text_scale())
             .px(6.0)
-            .radius(6.0)
+            .radius(R_INNER)
             .fill(c(SURFACE2))
             .border(1.0, c(BORDER3))
             .selection_style(rune::SelectionStyle::new(c(if dark {
@@ -1460,7 +1461,7 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
             .help(if menu_open { "" } else { "More actions" })
             .size(24.0, 24.0)
             .center()
-            .radius(12.0)
+            .radius(R_CHIP)
             .hover_fill(c(BUBBLE_BOT))
             .press_scale(0.97)
             .token_press_motion(motion::INSTANT, motion::SNAP)
