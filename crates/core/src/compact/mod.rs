@@ -181,7 +181,15 @@ pub fn message_tokens(m: &ChatMessage) -> u64 {
             n += estimate_tokens(c.function.name.len() + c.function.arguments.len());
         }
     }
-    n + 4 + m.images.len() as u64 * FRAME_TOKENS
+    let media: u64 = m
+        .media
+        .iter()
+        .map(|x| match x.kind() {
+            Some(kind) => crate::llm::media::media_tokens(kind, x.bytes(), FRAME_TOKENS),
+            None => FRAME_TOKENS,
+        })
+        .sum();
+    n + 4 + media
 }
 
 pub fn messages_tokens(ms: &[ChatMessage]) -> u64 {
@@ -222,6 +230,12 @@ impl<'a> View<'a> {
 
 pub(crate) fn event_tokens(ev: &SessionEvent, shaken: &HashSet<String>) -> u64 {
     match ev {
+        SessionEvent::UserMessage {
+            text, attachments, ..
+        } if !attachments.is_empty() => {
+            estimate_tokens(crate::attachments::with_note(text, attachments).len())
+                + crate::attachments::media_tokens_estimate(attachments)
+        }
         SessionEvent::UserMessage { text, .. }
         | SessionEvent::MemoryRecalled { text, .. }
         | SessionEvent::SkillsChanged { text, .. }
@@ -330,12 +344,17 @@ fn built_messages_tokens(system: &str, events: &Events) -> u64 {
             continue;
         }
         match ev {
-            SessionEvent::UserMessage { text, .. } => {
+            SessionEvent::UserMessage {
+                text, attachments, ..
+            } => {
                 flush_pending!();
                 close_unresolved!();
                 emit_steers!();
-                total += estimate_tokens(text.len()) + 4;
-                last_user_len = Some(text.len());
+                let len = crate::attachments::with_note(text, attachments).len();
+                total += estimate_tokens(len)
+                    + 4
+                    + crate::attachments::media_tokens_estimate(attachments);
+                last_user_len = Some(len);
             }
             SessionEvent::SteerReceived { text, from_bot, .. } => {
                 let len = history::steer_text(from_bot, text).len();
@@ -833,6 +852,7 @@ mod tests {
         SessionEvent::UserMessage {
             turn: t.clone(),
             text: text.into(),
+            attachments: Vec::new(),
         }
     }
     fn reply(t: &TurnId, text: &str) -> Vec<SessionEvent> {
@@ -1102,7 +1122,7 @@ mod tests {
         let mut all = big.clone();
         all.push((all.len() as u64 + 1, out.events[0].clone()));
         let m = history::build_messages("sys", &all);
-        assert_eq!(m[1].images.len(), frames.len());
+        assert_eq!(m[1].media.len(), frames.len());
         let wire = serde_json::to_value(&m[1]).unwrap();
         assert_eq!(wire["content"][1]["type"], "image_url");
     }

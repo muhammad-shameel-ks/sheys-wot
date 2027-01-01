@@ -48,6 +48,7 @@ async fn main() -> Result<(), AnyError> {
                     text: text.into(),
                     idempotency_key: format!("phone-{}", std::process::id()),
                     options: TurnOptions::default(),
+                    attachments: Vec::new(),
                 })
                 .await?;
             let ServerMessage::SessionCreated { session, .. } = started else {

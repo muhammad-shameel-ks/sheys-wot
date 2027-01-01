@@ -209,6 +209,11 @@ pub struct ModelInfo {
     /// `None` from older daemons means the daemon's active configured provider.
     #[serde(default)]
     pub provider: Option<String>,
+    /// Input types the model accepts (`text`, `image/png`, `video/mp4`, `application/pdf`, ...),
+    /// as the provider lists them. Empty when the provider lists none (the client should then
+    /// not assume anything beyond text).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_types: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -613,6 +618,27 @@ pub struct PairingRequest {
 pub struct QueuedMessage {
     pub id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+}
+
+/// A file attached to a user message. `path` is the daemon's own copy, inside the session's
+/// workspace (`attachments/`), so the wot's file tools can open it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct Attachment {
+    pub name: String,
+    pub mime: String,
+    #[ts(type = "number")]
+    pub size: u64,
+    pub path: String,
+}
+
+/// A file a client asks to attach: a local absolute path. The daemon copies it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/web/src/generated/")]
+pub struct AttachmentInput {
+    pub path: String,
 }
 
 /// A non-message moment in the conversation, positioned after `at_message` messages.
@@ -620,7 +646,7 @@ pub struct QueuedMessage {
 #[ts(export, export_to = "../../../apps/web/src/generated/")]
 pub struct Notice {
     pub at_message: u32,
-    /// `compacted` | `skill_learned` | `pairing`.
+    /// `compacted` | `skill_learned` | `pairing` | `media_dropped`.
     pub kind: String,
     pub title: String,
     pub detail: String,
@@ -658,6 +684,9 @@ pub struct Message {
     /// messages.
     #[serde(default)]
     pub reactions: Vec<String>,
+    /// Files attached to a user message (the daemon's own copies).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -828,6 +857,8 @@ pub enum SessionEvent {
     UserMessage {
         turn: TurnId,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
     },
     /// Memories the daemon looked up for this turn's user message. Not shown as a chat bubble;
     /// it is attached to that user message whenever the prompt is rebuilt, so the prefix stays
@@ -904,6 +935,18 @@ pub enum SessionEvent {
     MessageQueued {
         id: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
+    },
+    /// A provider refused a request that carried inline video, audio or PDFs, so the request
+    /// was retried without them (the prompt note names the files, so the wot can open them by
+    /// path). Recorded so every later prompt for this model leaves them out too, byte for byte.
+    /// `kinds` are `video`, `audio` and `pdf`.
+    MediaDropped {
+        turn: TurnId,
+        model: String,
+        kinds: Vec<String>,
+        reason: String,
     },
     /// A queued message left the queue: it started running (`sent`) or the user removed it.
     MessageDequeued {
@@ -1056,6 +1099,7 @@ mod tests {
             text: "hello".into(),
             ts_ms: 1_700_000_000_000,
             reactions: vec!["👍".into()],
+            attachments: vec![],
         };
         let json = serde_json::to_string(&stamped).unwrap();
         assert!(json.contains(r#""ts_ms":1700000000000"#), "json: {json}");

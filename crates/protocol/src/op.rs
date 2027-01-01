@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::{
-    ApprovalId, BotAppearance, BotId, McpScope, McpServerSpec, ReqId, SecretValue, SessionId,
-    TurnId,
+    ApprovalId, AttachmentInput, BotAppearance, BotId, McpScope, McpServerSpec, ReqId, SecretValue,
+    SessionId, TurnId,
 };
 
 /// Everything a client sends to the daemon.
@@ -97,10 +97,15 @@ pub enum Op {
     StartChat {
         #[serde(default)]
         bot: Option<BotId>,
+        #[serde(default)]
         text: String,
         idempotency_key: String,
         #[serde(default)]
         options: TurnOptions,
+        /// Local files to attach (absolute paths on the daemon's machine). `text` may be empty
+        /// when there are attachments. Refused from paired phones.
+        #[serde(default)]
+        attachments: Vec<AttachmentInput>,
     },
     /// Delete a quick chat (and its scratch directory). Other sessions cannot be deleted; a
     /// running chat is refused.
@@ -196,10 +201,14 @@ pub enum Op {
     /// is queued (see `MessageQueued`) and runs when the turn ends.
     SendMessage {
         session: SessionId,
+        #[serde(default)]
         text: String,
         idempotency_key: String,
         #[serde(default)]
         options: TurnOptions,
+        /// Local files to attach (absolute paths on the daemon's machine); see `StartChat`.
+        #[serde(default)]
+        attachments: Vec<AttachmentInput>,
     },
     /// "Send immediately": take a queued message out of the queue and run it now, stopping the
     /// running turn first. The rest of the queue follows after it.

@@ -12,6 +12,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Added
 
+- Attach files to messages (`attachments` on `start_chat`/`send_message`): the daemon keeps a copy in the workspace, tells the wot where it is, and sends images, video, audio and PDFs to models that accept them natively. Not available from paired phones.
 - Remote access for phones through your own tunnel (`wot remote on wss://wot.example.com`), end-to-end encrypted so
   the tunnel provider cannot read it. `wot pair` shows a one-time QR code; `wot devices list|revoke` manages paired
   phones. Off by default. The mobile app itself does not exist yet.

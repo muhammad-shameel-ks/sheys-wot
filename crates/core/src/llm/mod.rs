@@ -1,11 +1,13 @@
 //! Streaming LLM clients. Provider-neutral request/event types live here.
 
 pub mod agents;
+pub mod chat_completions;
 pub mod claude_code;
 pub(crate) mod cli_process;
 pub mod dsml;
 pub mod embeddings;
 pub mod live;
+pub mod media;
 pub mod omp_cli;
 pub mod openai;
 pub mod opencode;
@@ -18,6 +20,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+pub use media::{Media, MediaKind};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {
@@ -65,14 +69,14 @@ pub struct ChatMessage {
     pub content: Option<String>,
     pub tool_calls: Option<Vec<ToolCallMsg>>,
     pub tool_call_id: Option<String>,
-    /// Base64 PNGs sent after the text as `image_url` parts (user messages only).
-    /// Shared: cloning a message (failover retry, recorded requests) must
-    /// not deep-clone megabytes of frames.
-    pub images: Arc<Vec<String>>,
+    /// Files sent inline after the text (user messages only): compaction frames and attached
+    /// images, video, audio and PDFs. Shared: cloning a message (failover retry, recorded
+    /// requests) must not deep-clone megabytes of base64.
+    pub media: Arc<Vec<Media>>,
 }
 
-fn empty_images() -> Arc<Vec<String>> {
-    static EMPTY: std::sync::LazyLock<Arc<Vec<String>>> =
+fn empty_media() -> Arc<Vec<Media>> {
+    static EMPTY: std::sync::LazyLock<Arc<Vec<Media>>> =
         std::sync::LazyLock::new(|| Arc::new(Vec::new()));
     EMPTY.clone()
 }
@@ -83,69 +87,9 @@ fn empty_tool_specs() -> Arc<Vec<ToolSpec>> {
     EMPTY.clone()
 }
 
-/// `content` parts for a message with images, serialized straight from the
-/// shared frames (no intermediate `Value` copies of each base64 payload).
-struct ImageParts<'a> {
-    text: &'a str,
-    images: &'a [String],
-}
-
-impl Serialize for ImageParts<'_> {
-    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut seq = ser.serialize_seq(Some(self.images.len() + 1))?;
-        seq.serialize_element(&serde_json::json!({"type": "text", "text": self.text}))?;
-        for img in self.images {
-            struct ImageUrl<'a>(&'a str);
-            impl Serialize for ImageUrl<'_> {
-                fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-                    use serde::ser::SerializeMap;
-                    let mut m = ser.serialize_map(Some(1))?;
-                    m.serialize_entry("url", &format!("data:image/png;base64,{}", self.0))?;
-                    m.end()
-                }
-            }
-            struct ImagePart<'a>(ImageUrl<'a>);
-            impl Serialize for ImagePart<'_> {
-                fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-                    use serde::ser::SerializeMap;
-                    let mut m = ser.serialize_map(Some(2))?;
-                    m.serialize_entry("type", "image_url")?;
-                    m.serialize_entry("image_url", &self.0)?;
-                    m.end()
-                }
-            }
-            seq.serialize_element(&ImagePart(ImageUrl(img)))?;
-        }
-        seq.end()
-    }
-}
-
 impl Serialize for ChatMessage {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut m = ser.serialize_map(None)?;
-        m.serialize_entry("role", self.role)?;
-        if self.images.is_empty() {
-            if let Some(c) = &self.content {
-                m.serialize_entry("content", c)?;
-            }
-        } else {
-            m.serialize_entry(
-                "content",
-                &ImageParts {
-                    text: self.content.as_deref().unwrap_or(""),
-                    images: &self.images,
-                },
-            )?;
-        }
-        if let Some(t) = &self.tool_calls {
-            m.serialize_entry("tool_calls", t)?;
-        }
-        if let Some(t) = &self.tool_call_id {
-            m.serialize_entry("tool_call_id", t)?;
-        }
-        m.end()
+        chat_completions::serialize_message(self, chat_completions::Style::default(), ser)
     }
 }
 
@@ -156,12 +100,12 @@ impl ChatMessage {
             content,
             tool_calls: None,
             tool_call_id: None,
-            images: empty_images(),
+            media: empty_media(),
         }
     }
-    pub fn user_with_images(text: impl Into<String>, images: Arc<Vec<String>>) -> Self {
+    pub fn user_with_media(text: impl Into<String>, media: Arc<Vec<Media>>) -> Self {
         Self {
-            images,
+            media,
             ..Self::new("user", Some(text.into()))
         }
     }
@@ -389,6 +333,12 @@ pub trait LlmBackend: Send + Sync {
         req: &'a ChatRequest,
         session_id: Option<&'a str>,
     ) -> futures_util::future::BoxFuture<'a, Result<LlmStream, LlmError>>;
+
+    /// What this connection can carry inline. Defaults to everything chat-completions takes;
+    /// the agent CLIs override it to images only.
+    fn media_support(&self) -> media::MediaSupport {
+        media::MediaSupport::Full
+    }
 
     /// Provider-native compaction (e.g. a subscription provider that compacts server-side).
     /// `Ok(None)` = this backend has none, so the local tiers run. The OpenCode Go backend has

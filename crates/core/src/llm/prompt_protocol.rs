@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use super::{ChatMessage, LlmError, LlmEvent, TokenUsage, ToolSpec};
+use super::{ChatMessage, LlmError, LlmEvent, Media, MediaKind, TokenUsage, ToolSpec};
 
 pub(crate) fn system_prompt(messages: &[ChatMessage]) -> String {
     messages
@@ -18,8 +18,10 @@ pub(crate) fn system_prompt(messages: &[ChatMessage]) -> String {
 }
 
 /// Render the neutral conversation as plain text. Returns the transcript and
-/// the latest user message's images (attached via the CLI's file flag).
-pub(crate) fn format_transcript(messages: &[ChatMessage]) -> (String, Vec<String>) {
+/// the latest user message's images (attached via the CLI's file flag). Only images: the
+/// agent CLIs are not known to take video, audio or PDFs this way, so those reach the model
+/// by path (the history builder's note says so).
+pub(crate) fn format_transcript(messages: &[ChatMessage]) -> (String, Vec<Media>) {
     let mut out = String::new();
     let mut images = Vec::new();
     for (idx, msg) in messages.iter().enumerate() {
@@ -28,16 +30,14 @@ pub(crate) fn format_transcript(messages: &[ChatMessage]) -> (String, Vec<String
             "user" => {
                 let is_last_user = !messages[idx + 1..].iter().any(|m| m.role == "user");
                 if is_last_user {
-                    images = msg.images.as_ref().clone();
+                    images = image_media(&msg.media);
                 }
                 out.push_str("USER:\n");
                 if let Some(text) = &msg.content {
                     out.push_str(text);
                 }
-                if !msg.images.is_empty() {
-                    for _ in 0..msg.images.len() {
-                        out.push_str("\n[image attached]");
-                    }
+                for _ in 0..image_media(&msg.media).len() {
+                    out.push_str("\n[image attached]");
                 }
                 out.push_str("\n\n");
             }
@@ -71,6 +71,26 @@ pub(crate) fn format_transcript(messages: &[ChatMessage]) -> (String, Vec<String
         }
     }
     (out.trim_end().to_owned(), images)
+}
+
+/// The images among `media`.
+pub(crate) fn image_media(media: &[Media]) -> Vec<Media> {
+    media
+        .iter()
+        .filter(|m| m.kind() == Some(MediaKind::Image))
+        .cloned()
+        .collect()
+}
+
+/// File extension for an image type (`png` when unknown).
+pub(crate) fn image_extension(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        _ => "png",
+    }
 }
 
 pub(crate) fn agent_prompt(system: &str, tools: &[ToolSpec]) -> String {

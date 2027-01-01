@@ -288,6 +288,7 @@ mod tests {
         let mut v = vec![SessionEvent::UserMessage {
             turn: TurnId::new(),
             text: "go".into(),
+            attachments: Vec::new(),
         }];
         v.extend(calls.into_iter().flatten());
         v.into_iter().zip(1u64..).map(|(e, s)| (s, e)).collect()
@@ -378,6 +379,7 @@ mod tests {
                 SessionEvent::UserMessage {
                     turn: turn.clone(),
                     text: "fix it".into(),
+                    attachments: Vec::new(),
                 },
             ),
             (
@@ -419,6 +421,7 @@ mod tests {
                 SessionEvent::UserMessage {
                     turn: turn.clone(),
                     text: format!("q{i}"),
+                    attachments: Vec::new(),
                 },
             ));
             seq += 1;

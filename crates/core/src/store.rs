@@ -563,6 +563,17 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(session.clone()))
     }
 
+    /// Whether an event was already appended under this idempotency key (a message that was
+    /// accepted, whether it ran or is still queued).
+    pub fn has_idempotency_key(&self, session: &SessionId, key: &str) -> Result<bool> {
+        Ok(self
+            .conn()
+            .prepare_cached("SELECT 1 FROM events WHERE session_id = ?1 AND idem = ?2")?
+            .query_row(params![session.0, key], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
     /// Append one event. Returns the assigned `seq` (or the original one for a duplicate key).
     pub fn append(
         &self,
@@ -844,7 +855,15 @@ impl Store {
         let mut queue: Vec<QueuedMessage> = Vec::new();
         for payload in &payloads {
             match serde_json::from_str::<SessionEvent>(payload)? {
-                SessionEvent::MessageQueued { id, text } => queue.push(QueuedMessage { id, text }),
+                SessionEvent::MessageQueued {
+                    id,
+                    text,
+                    attachments,
+                } => queue.push(QueuedMessage {
+                    id,
+                    text,
+                    attachments,
+                }),
                 SessionEvent::MessageDequeued { id, .. } => queue.retain(|q| q.id != id),
                 _ => {}
             }
@@ -1119,7 +1138,9 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT s.id, s.bot, s.status, s.workspace, s.updated_ms, o.bot, s.kind,
                     CASE WHEN s.kind = 'chat' THEN
-                      (SELECT json_extract(e.payload, '$.text') FROM events e
+                      (SELECT COALESCE(NULLIF(TRIM(json_extract(e.payload, '$.text')), ''),
+                                       json_extract(e.payload, '$.attachments[0].name'))
+                         FROM events e
                         WHERE e.session_id = s.id AND e.kind = 'user_message'
                         ORDER BY e.seq LIMIT 1) END
              FROM sessions s LEFT JOIN sessions o ON o.id = s.origin
@@ -1156,7 +1177,9 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT s.id, s.status, s.kind, s.created_ms, s.updated_ms,
-                    (SELECT json_extract(e.payload, '$.text') FROM events e
+                    (SELECT COALESCE(NULLIF(TRIM(json_extract(e.payload, '$.text')), ''),
+                                     json_extract(e.payload, '$.attachments[0].name'))
+                       FROM events e
                       WHERE e.session_id = s.id AND e.kind = 'user_message'
                       ORDER BY e.seq LIMIT 1),
                     (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id),
@@ -1214,6 +1237,7 @@ mod tests {
             &SessionEvent::UserMessage {
                 turn: TurnId::new(),
                 text: "\n  plan my week\nsecond line".into(),
+                attachments: Vec::new(),
             },
             None,
         )
@@ -1305,6 +1329,7 @@ mod tests {
             &SessionEvent::UserMessage {
                 turn: TurnId::new(),
                 text: "  plan the migration\nsecond line".into(),
+                attachments: Vec::new(),
             },
             None,
         )
@@ -1315,6 +1340,7 @@ mod tests {
             &SessionEvent::UserMessage {
                 turn: TurnId::new(),
                 text: "bob only".into(),
+                attachments: Vec::new(),
             },
             None,
         )
@@ -1347,6 +1373,7 @@ mod tests {
                 &SessionEvent::UserMessage {
                     turn: t.clone(),
                     text: "a".into(),
+                    attachments: Vec::new(),
                 },
                 Some("k1"),
             )
@@ -1357,6 +1384,7 @@ mod tests {
                 &SessionEvent::UserMessage {
                     turn: t.clone(),
                     text: "a".into(),
+                    attachments: Vec::new(),
                 },
                 Some("k1"),
             )
@@ -1388,6 +1416,7 @@ mod tests {
             &SessionEvent::UserMessage {
                 turn: t.clone(),
                 text: "hi".into(),
+                attachments: Vec::new(),
             },
             None,
         )
@@ -1422,6 +1451,7 @@ mod tests {
             &SessionEvent::UserMessage {
                 turn: t.clone(),
                 text: "hi".into(),
+                attachments: Vec::new(),
             },
             None,
         )
@@ -1542,6 +1572,7 @@ mod tests {
             &SessionEvent::UserMessage {
                 turn: t.clone(),
                 text: "hi".into(),
+                attachments: Vec::new(),
             },
             None,
         )
@@ -1579,6 +1610,7 @@ mod tests {
             &SessionEvent::UserMessage {
                 turn: t.clone(),
                 text: "hi".into(),
+                attachments: Vec::new(),
             },
             None,
         )
@@ -1642,6 +1674,7 @@ mod tests {
             &SessionEvent::UserMessage {
                 turn: t1.clone(),
                 text: "hi".into(),
+                attachments: Vec::new(),
             },
             None,
         )
@@ -1653,6 +1686,7 @@ mod tests {
             &SessionEvent::MessageQueued {
                 id: "q1".into(),
                 text: "later".into(),
+                attachments: Vec::new(),
             },
             None,
         )
@@ -1668,6 +1702,7 @@ mod tests {
             &SessionEvent::UserMessage {
                 turn: t2.clone(),
                 text: "again".into(),
+                attachments: Vec::new(),
             },
             None,
         )
@@ -1749,6 +1784,7 @@ mod tests {
         let queued = |id_: &str, text: &str| SessionEvent::MessageQueued {
             id: id_.into(),
             text: text.into(),
+            attachments: Vec::new(),
         };
         s.append(&id, &queued("q1", "one"), None).unwrap(); // 1
         s.append(&id, &queued("q2", "two"), None).unwrap(); // 2
@@ -1803,6 +1839,7 @@ mod tests {
         let user = |turn: &TurnId, text: &str| SessionEvent::UserMessage {
             turn: turn.clone(),
             text: text.into(),
+            attachments: Vec::new(),
         };
         let secret_req = |id_: &str, turn: &TurnId| SessionEvent::SecretRequested {
             request: SecretRequest {
@@ -1962,6 +1999,7 @@ mod tests {
             &SessionEvent::UserMessage {
                 turn: TurnId::new(),
                 text: "x".into(),
+                attachments: Vec::new(),
             },
             None,
         )

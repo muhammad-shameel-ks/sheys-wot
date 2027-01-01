@@ -105,6 +105,20 @@ pub enum AgentError {
     Store(#[from] StoreError),
 }
 
+/// Kinds of inline media other than images in a built prompt, in a stable order.
+fn non_image_kinds(messages: &[crate::llm::ChatMessage]) -> Vec<crate::llm::MediaKind> {
+    use crate::llm::MediaKind as K;
+    let present = |k: K| {
+        messages
+            .iter()
+            .any(|m| m.media.iter().any(|x| x.kind() == Some(k)))
+    };
+    [K::Video, K::Audio, K::Pdf]
+        .into_iter()
+        .filter(|k| present(*k))
+        .collect()
+}
+
 /// The approval policy is the wire-level mode: `Ask`, `Auto` or `Yolo`.
 pub type ApprovalPolicy = wot_protocol::ApprovalMode;
 
@@ -157,6 +171,12 @@ pub struct AgentConfig {
     /// Web-search setup; adds the `websearch` tool when set. The daemon sets
     /// this fresh per turn from settings (`None` = provider off).
     pub web_search: Option<crate::tools::websearch::WebSearchConfig>,
+    /// Looks up the current model's accepted input types; `None` = no metadata (the model's
+    /// name decides whether images are sent).
+    pub media_meta: Option<crate::attachments::MediaMetaFn>,
+    /// The user's explicit image setting (`wot compaction vision on|off`); `None` = decide from
+    /// the model. `Some(false)` wins over everything.
+    pub vision: Option<bool>,
 }
 
 /// What the agent needs to offer a wot its MCP tools.
@@ -198,6 +218,8 @@ impl AgentConfig {
             allowed_tools: None,
             mcp: None,
             web_search: None,
+            media_meta: None,
+            vision: None,
         }
     }
 }
@@ -649,12 +671,17 @@ impl RunLog {
                 continue;
             }
             match ev {
-                SessionEvent::UserMessage { text, .. } => {
+                SessionEvent::UserMessage {
+                    text, attachments, ..
+                } => {
                     flush_pending!();
                     close_unresolved!();
                     emit_steers!();
-                    total += estimate_tokens(text.len()) + 4;
-                    last_user_len = Some(text.len());
+                    let len = crate::attachments::with_note(text, attachments).len();
+                    total += estimate_tokens(len)
+                        + 4
+                        + crate::attachments::media_tokens_estimate(attachments);
+                    last_user_len = Some(len);
                 }
                 SessionEvent::SteerReceived { text, from_bot, .. } => {
                     let len = crate::history::steer_text(from_bot, text).len();
@@ -887,12 +914,17 @@ impl RunLog {
             _ => {}
         }
         match ev {
-            SessionEvent::UserMessage { text, .. } => {
+            SessionEvent::UserMessage {
+                text, attachments, ..
+            } => {
                 self.tok_flush();
                 self.tok_close();
                 self.tok_emit_steers();
-                self.tok_total += estimate_tokens(text.len()) + 4;
-                self.tok_last_user_len = Some(text.len());
+                let len = crate::attachments::with_note(text, attachments).len();
+                self.tok_total += estimate_tokens(len)
+                    + 4
+                    + crate::attachments::media_tokens_estimate(attachments);
+                self.tok_last_user_len = Some(len);
             }
             SessionEvent::SteerReceived { text, from_bot, .. } => {
                 let len = crate::history::steer_text(from_bot, text).len();
@@ -1454,19 +1486,36 @@ impl Agent {
         idempotency_key: &str,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
+        self.run_turn_with(session, text, &[], idempotency_key, cancel)
+            .await
+    }
+
+    /// [`Self::run_turn`] for a message with attached files (already copied into the workspace;
+    /// see `attachments::ingest`). `text` may be empty when there are attachments.
+    pub async fn run_turn_with(
+        &self,
+        session: &SessionId,
+        text: &str,
+        attachments: &[wot_protocol::Attachment],
+        idempotency_key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<TurnOutcome, AgentError> {
         let turn = TurnId::new();
         let appended = self.journal.append(
             session,
             &SessionEvent::UserMessage {
                 turn: turn.clone(),
                 text: text.to_owned(),
+                attachments: attachments.to_vec(),
             },
             Some(idempotency_key),
         )?;
         if appended.duplicate {
             return Ok(TurnOutcome::Duplicate);
         }
-        if let Some(mem) = &self.cfg.memory {
+        if let Some(mem) = &self.cfg.memory
+            && !text.trim().is_empty()
+        {
             match crate::memory::recall::proactive(
                 &mem.store,
                 &mem.bot,
@@ -1704,6 +1753,65 @@ impl Agent {
         Ok(StepResult::Done(TurnOutcome::Cancelled))
     }
 
+    /// The prompt for the next model request. With attachments in the log it resolves what the
+    /// current model takes inline (its input types, the user's vision setting, the backend),
+    /// loads those files off the executor (each is read once per process; see
+    /// `attachments::load_media`) and lets the history builder attach them. `also_rejected`
+    /// are kinds to leave out on top of what the log already records.
+    async fn build_prompt(
+        &self,
+        log: &[(u64, SessionEvent)],
+        also_rejected: &[crate::llm::MediaKind],
+    ) -> Vec<crate::llm::ChatMessage> {
+        use crate::attachments as att;
+        let has_attachments = log
+            .iter()
+            .any(|(_, e)| matches!(e, SessionEvent::UserMessage { attachments, .. } if !attachments.is_empty()));
+        if !has_attachments {
+            return history::build_messages(&self.cfg.system_prompt, log);
+        }
+        let model = self.cfg.models.first().cloned().unwrap_or_default();
+        let meta = match &self.cfg.media_meta {
+            Some(lookup) => (lookup.0)(model.clone()).await,
+            None => None,
+        };
+        let mut rejected: Vec<crate::llm::MediaKind> = log
+            .iter()
+            .filter_map(|(_, e)| match e {
+                SessionEvent::MediaDropped {
+                    model: m, kinds, ..
+                } if *m == model => Some(kinds),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|k| crate::llm::MediaKind::from_slug(k))
+            .collect();
+        rejected.extend_from_slice(also_rejected);
+        let policy = att::MediaPolicy::for_model(
+            &model,
+            meta.as_ref(),
+            self.cfg.vision,
+            self.llm.media_support(),
+        )
+        .with_rejected(&rejected);
+        let wanted = att::inline_candidates(log, &policy);
+        let loaded = if wanted.is_empty() {
+            Default::default()
+        } else {
+            tokio::task::spawn_blocking(move || att::load_media(&wanted))
+                .await
+                .unwrap_or_default()
+        };
+        history::build_messages_with_media(
+            &self.cfg.system_prompt,
+            log,
+            Some(&history::MediaCtx {
+                policy: &policy,
+                loaded: &loaded,
+            }),
+        )
+    }
+
     async fn step(
         &self,
         session: &SessionId,
@@ -1723,13 +1831,44 @@ impl Agent {
                 Err(e) => tracing::warn!(%session, error = %e, "automatic compaction failed"),
             }
         }
-        let messages = history::build_messages(&self.cfg.system_prompt, log);
+        let messages = self.build_prompt(log, &[]).await;
+        let sent_kinds = non_image_kinds(&messages);
 
         let mut opened = tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
             r = self.open_stream(session, messages) => Some(r),
         };
+        // The provider refused the inline video/audio/PDFs: retry once without them (the note
+        // names the files, so the wot can open them by path) and record it, visibly, so every
+        // later prompt leaves them out the same way. Recorded only once the retry was accepted,
+        // so an unrelated 400 does not make the files vanish for good.
+        if let Some(Err(e)) = &opened
+            && !sent_kinds.is_empty()
+            && crate::llm::media::is_media_rejection(e)
+        {
+            let reason = format!("the provider refused the request: {e}");
+            tracing::warn!(%session, error = %e, "media refused; retrying without video/audio/PDF");
+            let messages = self.build_prompt(log, &sent_kinds).await;
+            let retry = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                r = self.open_stream(session, messages) => Some(r),
+            };
+            if let Some(Ok(_)) = &retry {
+                self.append_logged(
+                    session,
+                    log,
+                    SessionEvent::MediaDropped {
+                        turn: turn.clone(),
+                        model: self.cfg.models.first().cloned().unwrap_or_default(),
+                        kinds: sent_kinds.iter().map(|k| k.slug().to_owned()).collect(),
+                        reason: reason.chars().take(300).collect(),
+                    },
+                )?;
+            }
+            opened = retry;
+        }
         // The provider says the prompt is too long (our window estimate was off): compact for real
         // and retry once.
         if let Some(Err(e)) = &opened
@@ -1742,7 +1881,7 @@ impl Agent {
                 .await
             {
                 Ok(true) => {
-                    let messages = history::build_messages(&self.cfg.system_prompt, log);
+                    let messages = self.build_prompt(log, &[]).await;
                     opened = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => None,
@@ -4008,6 +4147,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t.clone(),
                 text: "first task".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::MemoryRecalled {
                 turn: t.clone(),
@@ -4081,6 +4221,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t2.clone(),
                 text: "again".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::AssistantTextDelta {
                 turn: t2.clone(),
@@ -4191,6 +4332,7 @@ mod tests {
                     } else {
                         format!("step {i}")
                     },
+                    attachments: Vec::new(),
                 },
             );
             check(&mut log);
@@ -4264,15 +4406,15 @@ mod tests {
         let img0 = reqs[0]
             .messages
             .iter()
-            .find(|m| !m.images.is_empty())
+            .find(|m| !m.media.is_empty())
             .expect("first attempt carries frames");
         let img1 = reqs[1]
             .messages
             .iter()
-            .find(|m| !m.images.is_empty())
+            .find(|m| !m.media.is_empty())
             .expect("retry carries frames");
         assert!(
-            Arc::ptr_eq(&img0.images, &img1.images),
+            Arc::ptr_eq(&img0.media, &img1.media),
             "failover retry must share the frame Arc, not deep-clone it"
         );
         // Wire format unchanged.
@@ -4425,6 +4567,7 @@ mod tests {
                 SessionEvent::UserMessage {
                     turn: t.clone(),
                     text: format!("task {i}"),
+                    attachments: Vec::new(),
                 },
                 SessionEvent::ToolCallStarted {
                     turn: t.clone(),
@@ -5270,5 +5413,362 @@ mod tests {
             .collect();
         assert!(names.contains(&"mcp__fake__echo".to_owned()));
         assert!(!names.contains(&"mcp".to_owned()));
+    }
+
+    // ---- attachments -------------------------------------------------------------------
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    const MP4: &[u8] = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom";
+
+    fn media_meta(types: &[&str], apis: &[&str]) -> crate::attachments::MediaMetaFn {
+        let meta = crate::attachments::ModelMedia {
+            input_types: types.iter().map(|s| (*s).to_owned()).collect(),
+            apis: apis.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        crate::attachments::MediaMetaFn(Arc::new(move |_model| {
+            let meta = meta.clone();
+            Box::pin(async move { Some(meta) })
+        }))
+    }
+
+    /// Copies a png and an mp4 into the harness workspace, as the daemon would.
+    fn attach(h: &Harness, tag: &str) -> Vec<wot_protocol::Attachment> {
+        let src = h.dir.path().join(format!("src-{tag}"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("p.png"), PNG).unwrap();
+        std::fs::write(src.join("c.mp4"), MP4).unwrap();
+        let input = |n: &str| wot_protocol::AttachmentInput {
+            path: src.join(n).to_string_lossy().into_owned(),
+        };
+        crate::attachments::ingest(&[input("p.png"), input("c.mp4")], h.dir.path(), &[]).unwrap()
+    }
+
+    fn vision_harness(
+        scripts: Vec<Result<Vec<LlmEvent>, LlmError>>,
+        types: &[&str],
+        apis: &[&str],
+    ) -> Harness {
+        let meta = media_meta(types, apis);
+        harness(
+            scripts,
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |cfg| cfg.media_meta = Some(meta),
+        )
+    }
+
+    async fn send_files(h: &Harness, text: &str, key: &str, files: &[wot_protocol::Attachment]) {
+        let out = h
+            .agent
+            .run_turn_with(&h.session, text, files, key, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out, TurnOutcome::Completed);
+    }
+
+    fn last_user(req: &crate::llm::ChatRequest) -> &crate::llm::ChatMessage {
+        req.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .unwrap()
+    }
+
+    fn kinds_of(m: &crate::llm::ChatMessage) -> Vec<&'static str> {
+        m.media
+            .iter()
+            .map(|x| x.kind().map_or("?", |k| k.slug()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn attachments_reach_the_model_as_media_and_a_note_not_in_the_log() {
+        let h = vision_harness(
+            vec![say("seen")],
+            &["text", "image/png", "video/mp4"],
+            &["chat-completions"],
+        );
+        let files = attach(&h, "a");
+        send_files(&h, "", "k1", &files).await;
+        let reqs = h.llm.requests();
+        let user = last_user(&reqs[0]);
+        assert_eq!(kinds_of(user), ["image", "video"]);
+        let text = user.content.as_deref().unwrap();
+        assert!(
+            text.starts_with("[Attached files:"),
+            "empty text: note only"
+        );
+        assert!(text.contains(&files[1].path) && text.contains("video/mp4"));
+        assert!(!text.contains("not shown"), "everything was shown: {text}");
+        // The log holds metadata only: no bytes, no base64.
+        let events = h.journal.store().events_since(&h.session, 0).unwrap();
+        let log = serde_json::to_string(&events).unwrap();
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, PNG);
+        assert!(!log.contains(&b64), "image bytes must not be logged");
+        assert!(log.contains(r#""attachments":[{"name":"p.png""#));
+    }
+
+    #[tokio::test]
+    async fn media_is_read_once_and_the_prefix_survives_the_wot_editing_its_copy() {
+        let h = vision_harness(
+            vec![say("one"), say("two")],
+            &["text", "image/png", "video/mp4"],
+            &["chat-completions"],
+        );
+        let files = attach(&h, "b");
+        send_files(&h, "look", "k1", &files).await;
+        // The wot rewrites one copy and deletes the other between turns.
+        std::fs::write(&files[0].path, b"scribble").unwrap();
+        std::fs::remove_file(&files[1].path).unwrap();
+        assert_eq!(h.run("and now?", "k2").await, TurnOutcome::Completed);
+        let reqs = h.llm.requests();
+        assert_eq!(reqs.len(), 2);
+        // Byte-identical prompt for the earlier message: same text, same media.
+        let first = serde_json::to_string(&reqs[0].messages[1]).unwrap();
+        let again = serde_json::to_string(&reqs[1].messages[1]).unwrap();
+        assert_eq!(first, again);
+        // And the base64 is the very same allocation: nothing was re-read or re-encoded.
+        assert!(Arc::ptr_eq(
+            &reqs[0].messages[1].media[0].data,
+            &reqs[1].messages[1].media[0].data
+        ));
+        assert_eq!(kinds_of(&reqs[1].messages[1]), ["image", "video"]);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_gone_before_it_was_ever_read_is_named_not_fatal() {
+        let h = vision_harness(
+            vec![say("ok")],
+            &["text", "image/png", "video/mp4"],
+            &["chat-completions"],
+        );
+        let files = attach(&h, "c");
+        std::fs::remove_file(&files[0].path).unwrap();
+        std::fs::remove_file(&files[1].path).unwrap();
+        send_files(&h, "hi", "k1", &files).await;
+        let reqs = h.llm.requests();
+        let user = last_user(&reqs[0]);
+        assert!(user.media.is_empty());
+        let text = user.content.as_deref().unwrap();
+        assert_eq!(text.matches("could not be read").count(), 2, "{text}");
+    }
+
+    #[tokio::test]
+    async fn vision_off_keeps_the_note_and_drops_only_images() {
+        let meta = media_meta(&["text", "image/png", "video/mp4"], &["chat-completions"]);
+        let h = harness(
+            vec![say("ok")],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |cfg| {
+                cfg.media_meta = Some(meta);
+                cfg.vision = Some(false);
+            },
+        );
+        let files = attach(&h, "d");
+        send_files(&h, "hi", "k1", &files).await;
+        let reqs = h.llm.requests();
+        let user = last_user(&reqs[0]);
+        assert_eq!(kinds_of(user), ["video"]);
+        assert!(
+            user.content
+                .as_deref()
+                .unwrap()
+                .contains("image input is turned off in settings")
+        );
+    }
+
+    #[tokio::test]
+    async fn without_model_metadata_a_vision_name_gets_images_only() {
+        let h = harness(
+            vec![say("ok")],
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            |cfg| cfg.models = vec!["deepseek-v4.1-flash".into()],
+        );
+        let files = attach(&h, "e");
+        send_files(&h, "hi", "k1", &files).await;
+        let reqs = h.llm.requests();
+        let user = last_user(&reqs[0]);
+        assert_eq!(kinds_of(user), ["image"]);
+        assert!(
+            user.content
+                .as_deref()
+                .unwrap()
+                .contains("does not accept video/mp4 input")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_native_to_another_api_gets_images_and_a_path_for_video() {
+        let h = vision_harness(
+            vec![say("ok")],
+            &["text", "image/png", "video/mp4"],
+            &["messages"],
+        );
+        let files = attach(&h, "f");
+        send_files(&h, "hi", "k1", &files).await;
+        let reqs = h.llm.requests();
+        let user = last_user(&reqs[0]);
+        assert_eq!(kinds_of(user), ["image"]);
+        assert!(
+            user.content
+                .as_deref()
+                .unwrap()
+                .contains("API this client does not use yet")
+        );
+    }
+
+    fn not_portable() -> Result<Vec<LlmEvent>, LlmError> {
+        // Verbatim from OpenCode Go (muse-ember-1.1 over chat-completions).
+        Err(LlmError::Status {
+            status: 400,
+            body: r#"{"error":{"type":"invalid_request_error","message":"messages[0].content[1].type: content type video_url is not portable"}}"#.into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_media_refusal_retries_without_video_and_is_recorded_for_later_prompts() {
+        let h = vision_harness(
+            vec![not_portable(), say("done"), say("again")],
+            &["text", "image/png", "video/mp4"],
+            &["chat-completions"],
+        );
+        let files = attach(&h, "g");
+        send_files(&h, "look", "k1", &files).await;
+        let reqs = h.llm.requests();
+        assert_eq!(reqs.len(), 2, "one retry");
+        assert_eq!(kinds_of(last_user(&reqs[0])), ["image", "video"]);
+        assert_eq!(kinds_of(last_user(&reqs[1])), ["image"], "images stay");
+        let retry_text = last_user(&reqs[1]).content.clone().unwrap();
+        assert!(
+            retry_text.contains("the provider rejected it"),
+            "{retry_text}"
+        );
+        // Visible: a durable event and a snapshot notice.
+        assert!(h.kinds().contains(&"media_dropped".to_owned()));
+        let snap = h.journal.store().snapshot(&h.session).unwrap().0;
+        assert!(snap.notices.iter().any(|n| n.kind == "media_dropped"));
+        // The next prompt leaves the video out without asking the provider again.
+        assert_eq!(h.run("more", "k2").await, TurnOutcome::Completed);
+        let reqs = h.llm.requests();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(kinds_of(&reqs[2].messages[1]), ["image"]);
+        assert_eq!(reqs[2].messages[1].content, Some(retry_text));
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_bad_request_is_not_taken_for_a_media_refusal() {
+        let h = vision_harness(
+            vec![Err(LlmError::Status {
+                status: 400,
+                body: "bad tool schema".into(),
+            })],
+            &["text", "image/png", "video/mp4"],
+            &["chat-completions"],
+        );
+        let files = attach(&h, "h");
+        let out = h
+            .agent
+            .run_turn_with(&h.session, "x", &files, "k1", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out, TurnOutcome::Failed);
+        assert_eq!(h.llm.requests().len(), 1, "no retry");
+        assert!(!h.kinds().contains(&"media_dropped".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn switching_models_between_turns_rebuilds_the_prompt_for_the_new_model() {
+        let h = vision_harness(
+            vec![say("one"), say("two")],
+            &["text", "image/png", "video/mp4"],
+            &["chat-completions"],
+        );
+        let files = attach(&h, "i");
+        send_files(&h, "look", "k1", &files).await;
+        // Same session, another model that only reads text.
+        let mut cfg = AgentConfig::new(vec!["m2".into()], h.dir.path());
+        cfg.media_meta = Some(media_meta(&["text"], &["chat-completions"]));
+        let second = Agent::new(
+            h.journal.clone(),
+            h.llm.clone(),
+            Arc::new(AutoApprover(ApprovalDecision::ApproveOnce)),
+            cfg,
+        );
+        let out = second
+            .run_turn(&h.session, "next", "k2", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out, TurnOutcome::Completed);
+        let reqs = h.llm.requests();
+        assert_eq!(reqs[1].model, "m2");
+        assert!(reqs[1].messages[1].media.is_empty());
+        assert!(
+            reqs[1].messages[1]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("does not accept image/png input")
+        );
+    }
+
+    #[test]
+    fn the_estimate_matches_the_built_prompt_with_attachments() {
+        use crate::attachments::{MediaPolicy, ModelMedia};
+        let t = TurnId::new();
+        let atts = vec![
+            wot_protocol::Attachment {
+                name: "p.png".into(),
+                mime: "image/png".into(),
+                size: 8,
+                path: "/w/attachments/p.png".into(),
+            },
+            wot_protocol::Attachment {
+                name: "n.txt".into(),
+                mime: "text/plain".into(),
+                size: 5,
+                path: "/w/attachments/n.txt".into(),
+            },
+        ];
+        let events = crate::history::numbered(vec![SessionEvent::UserMessage {
+            turn: t,
+            text: "see this".into(),
+            attachments: atts.clone(),
+        }]);
+        let policy = MediaPolicy::for_model(
+            "m",
+            Some(&ModelMedia {
+                input_types: vec!["text".into(), "image/png".into()],
+                apis: vec![],
+            }),
+            None,
+            crate::llm::media::MediaSupport::Full,
+        );
+        let mut loaded = std::collections::HashMap::new();
+        loaded.insert(
+            crate::attachments::media_key(&atts[0]),
+            Arc::new("AAAAAAAAAAA=".to_owned()),
+        );
+        let built = crate::history::build_messages_with_media(
+            "sys",
+            &events,
+            Some(&crate::history::MediaCtx {
+                policy: &policy,
+                loaded: &loaded,
+            }),
+        );
+        assert_eq!(built[1].media.len(), 1);
+        assert_eq!(
+            crate::compact::messages_tokens(&built),
+            crate::compact::context_tokens("sys", &events),
+            "event walk and built prompt agree, and base64 is not counted as text"
+        );
+        // The incremental digest agrees too.
+        let mut log = RunLog::new(vec![], "sys");
+        for (seq, ev) in events {
+            log.push_logged(seq, ev);
+        }
+        assert_eq!(
+            log.context_tokens(),
+            crate::compact::messages_tokens(&built)
+        );
     }
 }

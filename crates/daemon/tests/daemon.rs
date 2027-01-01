@@ -147,6 +147,7 @@ async fn send(
         text: text.into(),
         idempotency_key: key.into(),
         options,
+        attachments: Vec::new(),
     })
     .await
     .map(|_| ())
@@ -4286,6 +4287,7 @@ async fn start_chat(
             text: text.into(),
             idempotency_key: TurnId::new().0,
             options,
+            attachments: Vec::new(),
         })
         .await?
     {
@@ -4884,6 +4886,7 @@ async fn wipe_all_data_deletes_everything_and_the_daemon_stays_responsive() {
             text: "hi ada".into(),
             idempotency_key: "chat1".into(),
             options: TurnOptions::default(),
+            attachments: Vec::new(),
         })
         .await
         .unwrap()
@@ -5344,4 +5347,341 @@ async fn onboarding_sequence_checks_key_configures_default_wot_and_resets_on_wip
         }
         other => panic!("unexpected {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------- attachments
+
+const PNG: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R', 0, 0, 0,
+    1, 0, 0, 0, 1, 8, 6, 0, 0, 0,
+];
+
+fn vision_on() -> Settings {
+    Settings {
+        compaction: Some(wot_core::settings::CompactionSettings {
+            vision: Some(true),
+            ..Default::default()
+        }),
+        ..Settings::default()
+    }
+}
+
+fn source(env: &Env, name: &str, bytes: &[u8]) -> PathBuf {
+    let dir = env._dir.0.join("src");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+fn inputs(paths: &[&PathBuf]) -> Vec<AttachmentInput> {
+    paths
+        .iter()
+        .map(|p| AttachmentInput {
+            path: p.to_string_lossy().into(),
+        })
+        .collect()
+}
+
+async fn send_files(
+    c: &mut Client,
+    s: &SessionId,
+    text: &str,
+    key: &str,
+    files: Vec<AttachmentInput>,
+) -> Result<ServerMessage, ClientError> {
+    c.request(Op::SendMessage {
+        session: s.clone(),
+        text: text.into(),
+        idempotency_key: key.into(),
+        options: TurnOptions::default(),
+        attachments: files,
+    })
+    .await
+}
+
+fn copies(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir.join("attachments"))
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+fn user_attachments(env: &Env, s: &SessionId) -> Vec<Attachment> {
+    let (snap, _) = env.daemon.journal().store().snapshot(s).unwrap();
+    snap.messages
+        .into_iter()
+        .filter(|m| m.role == Role::User)
+        .flat_map(|m| m.attachments)
+        .collect()
+}
+
+#[tokio::test]
+async fn an_attachment_is_copied_logged_and_reaches_the_model_as_media_and_a_note() {
+    let env = start_with(vec![say("nice picture")], vision_on(), None).await;
+    let shot = source(&env, "shot.png", PNG);
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send_files(&mut c, &s, "what is this?", "k1", inputs(&[&shot]))
+        .await
+        .unwrap();
+    let events = drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    assert_eq!(kind(&events.last().unwrap().1), "turn_completed");
+
+    assert_eq!(copies(&env.ws), ["shot.png"]);
+    assert_eq!(
+        std::fs::read(env.ws.join("attachments/shot.png")).unwrap(),
+        PNG
+    );
+    let atts = user_attachments(&env, &s);
+    assert_eq!(atts.len(), 1);
+    assert_eq!(atts[0].name, "shot.png");
+    assert_eq!(atts[0].mime, "image/png");
+    assert_eq!(atts[0].size, PNG.len() as u64);
+    assert!(atts[0].path.ends_with("attachments/shot.png"));
+
+    // The log holds metadata only, never the bytes.
+    let log =
+        serde_json::to_string(&env.daemon.journal().store().events_since(&s, 0).unwrap()).unwrap();
+    assert!(!log.contains("iVBOR"), "no base64 in the log");
+
+    let req = env.llm.requests().remove(0);
+    let last = serde_json::to_string(req.messages.last().unwrap()).unwrap();
+    assert!(
+        last.contains("what is this?") && last.contains("shot.png"),
+        "{last}"
+    );
+    assert!(last.contains("image_url") && last.contains("data:image/png;base64,"));
+}
+
+#[tokio::test]
+async fn vision_off_keeps_the_path_note_and_drops_the_image() {
+    let off = Settings {
+        compaction: Some(wot_core::settings::CompactionSettings {
+            vision: Some(false),
+            ..Default::default()
+        }),
+        ..Settings::default()
+    };
+    let env = start_with(vec![say("ok")], off, None).await;
+    let shot = source(&env, "shot.png", PNG);
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send_files(&mut c, &s, "", "k1", inputs(&[&shot]))
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    let last = serde_json::to_string(env.llm.requests()[0].messages.last().unwrap()).unwrap();
+    assert!(!last.contains("image_url"), "{last}");
+    assert!(last.contains("shot.png") && last.contains("attachments/shot.png"));
+}
+
+#[tokio::test]
+async fn bad_attachments_are_refused_with_nothing_left_behind() {
+    let env = start(vec![]).await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    let good = source(&env, "a.txt", b"hi");
+    let dir = env._dir.0.join("src");
+    let vault = env._dir.0.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let secret = vault.join("vault.key");
+    std::fs::write(&secret, b"k").unwrap();
+    let many: Vec<PathBuf> = (0..11).map(|_| good.clone()).collect();
+    let cases: Vec<(&str, Vec<AttachmentInput>)> = vec![
+        (
+            "relative",
+            vec![AttachmentInput {
+                path: "a.txt".into(),
+            }],
+        ),
+        (
+            "missing",
+            vec![AttachmentInput {
+                path: dir.join("nope").to_string_lossy().into(),
+            }],
+        ),
+        ("directory", inputs(&[&dir])),
+        ("vault", inputs(&[&secret])),
+        ("too many", inputs(&many.iter().collect::<Vec<_>>())),
+        (
+            "one bad among good",
+            vec![
+                inputs(&[&good]).remove(0),
+                AttachmentInput {
+                    path: dir.join("nope").to_string_lossy().into(),
+                },
+            ],
+        ),
+    ];
+    for (what, files) in cases {
+        let r = send_files(&mut c, &s, "x", &format!("k-{what}"), files).await;
+        assert!(r.is_err(), "{what} must be refused: {r:?}");
+        assert!(copies(&env.ws).is_empty(), "{what} left copies");
+    }
+    assert!(user_attachments(&env, &s).is_empty());
+    assert!(texts(&env, &s).is_empty(), "nothing was logged");
+
+    // A refused StartChat leaves no chat behind.
+    let r = c
+        .request(Op::StartChat {
+            bot: None,
+            text: "x".into(),
+            idempotency_key: "kc".into(),
+            options: TurnOptions::default(),
+            attachments: vec![AttachmentInput { path: "rel".into() }],
+        })
+        .await;
+    assert!(r.is_err());
+    let chats: Vec<_> = list_sessions(&mut c)
+        .await
+        .into_iter()
+        .filter(|s| s.kind.as_deref() == Some("chat"))
+        .collect();
+    assert!(chats.is_empty(), "no empty chat: {chats:?}");
+    let chats_dir = env._dir.0.join("chats");
+    assert!(
+        std::fs::read_dir(&chats_dir)
+            .map(|d| d.count())
+            .unwrap_or(0)
+            == 0,
+        "no stray directory"
+    );
+}
+
+#[tokio::test]
+async fn same_names_get_suffixes_and_a_retry_does_not_duplicate() {
+    let env = start(vec![say("one"), say("two")]).await;
+    let a = source(&env, "a.txt", b"first");
+    let other = env._dir.0.join("src2");
+    std::fs::create_dir_all(&other).unwrap();
+    let a2 = other.join("a.txt");
+    std::fs::write(&a2, b"second").unwrap();
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send_files(&mut c, &s, "x", "k1", inputs(&[&a, &a2]))
+        .await
+        .unwrap();
+    drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    assert_eq!(copies(&env.ws), ["a-1.txt", "a.txt"]);
+
+    // Same key again: one message, no stray copies.
+    send_files(&mut c, &s, "x", "k1", inputs(&[&a, &a2]))
+        .await
+        .unwrap();
+    assert_eq!(copies(&env.ws), ["a-1.txt", "a.txt"]);
+    assert_eq!(
+        texts(&env, &s)
+            .iter()
+            .filter(|(r, _)| *r == Role::User)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn queued_attachments_survive_until_they_run_and_removal_deletes_them() {
+    let env = start(vec![
+        call("c1", "bash", json!({"command": "touch hi"})),
+        say("first done"),
+        say("second done"),
+    ])
+    .await;
+    let a = source(&env, "keep.txt", b"keep");
+    let b = source(&env, "drop.txt", b"drop");
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    subscribe(&mut c, &s, None).await;
+    send(&mut c, &s, "one", "k1", TurnOptions::default())
+        .await
+        .unwrap();
+    let approval = wait_for_approval(&mut c).await;
+    send_files(&mut c, &s, "two", "k2", inputs(&[&a]))
+        .await
+        .unwrap();
+    send_files(&mut c, &s, "three", "k3", inputs(&[&b]))
+        .await
+        .unwrap();
+    let (snap, _) = env.daemon.journal().store().snapshot(&s).unwrap();
+    assert_eq!(snap.queue.len(), 2);
+    assert_eq!(snap.queue[0].attachments[0].name, "keep.txt");
+    assert_eq!(copies(&env.ws), ["drop.txt", "keep.txt"]);
+
+    c.request(Op::RemoveQueued {
+        session: s.clone(),
+        id: "k3".into(),
+    })
+    .await
+    .unwrap();
+    eventually("removal to delete its copies", || {
+        copies(&env.ws) == ["keep.txt"]
+    })
+    .await;
+
+    c.request(Op::Approve {
+        approval,
+        decision: ApprovalDecision::ApproveOnce,
+    })
+    .await
+    .unwrap();
+    eventually("the queued message to run", || {
+        texts(&env, &s).iter().any(|(_, t)| t == "second done")
+    })
+    .await;
+    let atts = user_attachments(&env, &s);
+    assert_eq!(atts.len(), 1);
+    assert_eq!(atts[0].name, "keep.txt");
+    assert_eq!(copies(&env.ws), ["keep.txt"]);
+}
+
+#[tokio::test]
+async fn a_quick_chat_with_only_a_file_is_titled_by_it_and_deleting_it_removes_the_copies() {
+    let env = start(vec![say("seen")]).await;
+    let f = source(&env, "report.csv", b"a,b\n1,2\n");
+    let mut c = connect(&env).await;
+    let s = match c
+        .request(Op::StartChat {
+            bot: None,
+            text: String::new(),
+            idempotency_key: "k".into(),
+            options: TurnOptions::default(),
+            attachments: inputs(&[&f]),
+        })
+        .await
+        .unwrap()
+    {
+        ServerMessage::SessionCreated { session, .. } => session,
+        other => panic!("{other:?}"),
+    };
+    subscribe(&mut c, &s, Some(0)).await;
+    drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    let chat = list_sessions(&mut c).await.remove(0);
+    assert_eq!(chat.title.as_deref(), Some("report.csv"));
+    let dir = env._dir.0.join("chats").join(&s.0);
+    assert_eq!(copies(&dir), ["report.csv"]);
+    c.request(Op::DeleteChat { session: s.clone() })
+        .await
+        .unwrap();
+    assert!(!dir.exists(), "chat dir and copies are gone");
+}
+
+#[tokio::test]
+async fn old_logs_without_an_attachments_key_still_fold() {
+    let env = start(vec![]).await;
+    let mut c = connect(&env).await;
+    let s = new_session(&mut c, &env.ws).await;
+    let old = json!({"type": "user_message", "turn": "t1", "text": "hello"});
+    let ev: SessionEvent = serde_json::from_value(old).unwrap();
+    env.daemon.journal().append(&s, &ev, None).unwrap();
+    let (snap, _) = env.daemon.journal().store().snapshot(&s).unwrap();
+    assert_eq!(snap.messages[0].text, "hello");
+    assert!(snap.messages[0].attachments.is_empty());
 }

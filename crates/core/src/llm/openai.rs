@@ -7,7 +7,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::{ChatRequest, LlmError, LlmEvent, TokenUsage, sse::SseParser};
+use super::{ChatRequest, LlmError, LlmEvent, TokenUsage, chat_completions, sse::SseParser};
 
 pub const OPENCODE_GO_CHAT_URL: &str =
     "https://opencode.ai/inference/go/openai/v1/chat/completions";
@@ -46,24 +46,36 @@ impl OpenAiCompat {
         req: &ChatRequest,
         session_header: Option<&str>,
     ) -> Result<mpsc::Receiver<Result<LlmEvent, LlmError>>, LlmError> {
-        let mut body = json!({
-            "model": req.model,
-            "messages": req.messages,
-            "stream": true,
-            "stream_options": { "include_usage": true },
-        });
-        if !req.tools.is_empty() {
-            body["tools"] = Value::Array(req.tools.iter().map(|t| t.to_wire()).collect());
+        // A struct, not `json!`: the messages serialize straight from their shared base64
+        // instead of being copied into a `Value` first (a 20 MB video is ~27 MB of base64).
+        #[derive(serde::Serialize)]
+        struct Body<'a> {
+            model: &'a str,
+            messages: chat_completions::Messages<'a>,
+            stream: bool,
+            stream_options: Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tools: Option<Vec<Value>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            max_tokens: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            temperature: Option<f32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reasoning_effort: Option<&'static str>,
         }
-        if let Some(n) = req.max_tokens {
-            body["max_tokens"] = n.into();
-        }
-        if let Some(t) = req.temperature {
-            body["temperature"] = t.into();
-        }
-        if let Some(e) = req.reasoning_effort {
-            body["reasoning_effort"] = e.as_str().into();
-        }
+        let body = Body {
+            model: &req.model,
+            messages: chat_completions::Messages {
+                messages: &req.messages,
+                style: chat_completions::Style::for_model(&req.model),
+            },
+            stream: true,
+            stream_options: json!({ "include_usage": true }),
+            tools: (!req.tools.is_empty()).then(|| req.tools.iter().map(|t| t.to_wire()).collect()),
+            max_tokens: req.max_tokens,
+            temperature: req.temperature,
+            reasoning_effort: req.reasoning_effort.map(|e| e.as_str()),
+        };
 
         let mut rb = self
             .http

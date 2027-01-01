@@ -39,8 +39,11 @@ pub fn serialize(events: &Events, tool_cap: usize) -> String {
     };
     for (_, e) in events {
         match e {
-            SessionEvent::UserMessage { text, .. } => {
+            SessionEvent::UserMessage {
+                text, attachments, ..
+            } => {
                 flush(&mut assistant, &mut out);
+                let text = crate::attachments::brief(text, attachments);
                 out.push_str(&format!("[User]: {text}\n\n"));
             }
             SessionEvent::SteerReceived { text, from_bot, .. } => {
@@ -79,11 +82,16 @@ pub fn excerpts(events: &Events) -> Vec<(String, String)> {
     let mut assistant = String::new();
     for (_, e) in events {
         match e {
-            SessionEvent::UserMessage { text, .. } => {
+            SessionEvent::UserMessage {
+                text, attachments, ..
+            } => {
                 if !assistant.trim().is_empty() {
                     out.push(("assistant".into(), std::mem::take(&mut assistant)));
                 }
-                out.push(("user".into(), text.clone()));
+                out.push((
+                    "user".into(),
+                    crate::attachments::brief(text, attachments).into_owned(),
+                ));
             }
             SessionEvent::SteerReceived { text, from_bot, .. } => {
                 if !assistant.trim().is_empty() {

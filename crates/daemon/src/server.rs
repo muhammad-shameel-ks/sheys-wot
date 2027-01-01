@@ -96,6 +96,11 @@ pub enum Access {
     Phone,
 }
 
+/// Whether a message op names files to attach.
+fn has_attachments(op: &Op) -> bool {
+    matches!(op, Op::StartChat { attachments, .. } | Op::SendMessage { attachments, .. } if !attachments.is_empty())
+}
+
 /// Whether a paired phone may send `op`. Things that could lock the owner out, destroy data for
 /// good or run code with no approval card stay on the computer. No wildcard on purpose: a new op
 /// does not compile until someone decides. This is not a sandbox: a phone can chat with wots and
@@ -115,7 +120,6 @@ fn allowed_remotely(op: &Op) -> bool {
         | Op::SetGlobalPrompt { .. }
         | Op::ListSessions
         | Op::SetDefaultBot { .. }
-        | Op::StartChat { .. }
         | Op::DeleteChat { .. }
         | Op::ListMemory { .. }
         | Op::ForgetMemory { .. }
@@ -132,7 +136,6 @@ fn allowed_remotely(op: &Op) -> bool {
         | Op::CreateSession { .. }
         | Op::Subscribe { .. }
         | Op::Unsubscribe { .. }
-        | Op::SendMessage { .. }
         | Op::SendQueuedNow { .. }
         | Op::RemoveQueued { .. }
         | Op::ListSecrets { .. }
@@ -148,6 +151,12 @@ fn allowed_remotely(op: &Op) -> bool {
         | Op::Resume { .. }
         | Op::Undo { .. }
         | Op::EditMessage { .. } => true,
+        // A phone cannot name paths on this computer: attachments would let it copy any file the
+        // daemon can read into a workspace the wot (and so the phone) can then read. It can still
+        // chat with text.
+        Op::StartChat { attachments, .. } | Op::SendMessage { attachments, .. } => {
+            attachments.is_empty()
+        }
         // Declining is fine; handing over a value is not.
         Op::SubmitSecret { value, .. } => value.is_none(),
         // A script runs unattended as the user, with no card.
@@ -440,6 +449,16 @@ impl Conn {
                     handle.abort();
                 }
                 self.send(ServerMessage::Ack { req_id }).await
+            }
+            op @ (Op::StartChat { .. } | Op::SendMessage { .. }) if has_attachments(&op) => {
+                match self.daemon.send_with_attachments(op).await {
+                    Ok(Reply::SessionCreated(session)) => {
+                        self.send(ServerMessage::SessionCreated { req_id, session })
+                            .await
+                    }
+                    Ok(_) => self.send(ServerMessage::Ack { req_id }).await,
+                    Err(e) => self.error(Some(req_id), e.code, e.message).await,
+                }
             }
             other => match self.daemon.handle(other) {
                 Ok(Reply::Ack) => self.send(ServerMessage::Ack { req_id }).await,

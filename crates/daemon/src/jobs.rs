@@ -1038,6 +1038,7 @@ mod tests {
             text: "hello?".into(),
             idempotency_key: "zombie-1".into(),
             options: TurnOptions::default(),
+            attachments: Vec::new(),
         }) {
             Ok(_) => panic!("chat to a running run session must be rejected"),
             Err(e) => e,
@@ -1159,6 +1160,7 @@ mod tests {
             text: "anyone there?".into(),
             idempotency_key: "zombie-2".into(),
             options: TurnOptions::default(),
+            attachments: Vec::new(),
         }) {
             Ok(_) => panic!("chat to a finished run session must be rejected"),
             Err(e) => e,

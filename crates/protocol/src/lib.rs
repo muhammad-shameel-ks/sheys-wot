@@ -46,8 +46,50 @@ mod tests {
                 text: "hello".into(),
                 idempotency_key: "k1".into(),
                 options: TurnOptions::default(),
+                attachments: vec![AttachmentInput {
+                    path: "/tmp/a.png".into(),
+                }],
             },
         });
+    }
+
+    #[test]
+    fn attachments_are_optional_on_the_wire() {
+        // Old clients omit `attachments`; an attachment-only message may omit `text`.
+        let op: Op = serde_json::from_str(
+            r#"{"type":"send_message","session":"s","text":"hi","idempotency_key":"k"}"#,
+        )
+        .unwrap();
+        assert!(matches!(op, Op::SendMessage { attachments, .. } if attachments.is_empty()));
+        let op: Op = serde_json::from_str(
+            r#"{"type":"start_chat","idempotency_key":"k","attachments":[{"path":"/x/y.png"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(op, Op::StartChat { text, attachments, .. }
+            if text.is_empty() && attachments[0].path == "/x/y.png"));
+        // Old logs: events without `attachments` parse; empty ones are not written back.
+        let ev: SessionEvent =
+            serde_json::from_str(r#"{"type":"user_message","turn":"t","text":"hi"}"#).unwrap();
+        assert!(
+            matches!(&ev, SessionEvent::UserMessage { attachments, .. } if attachments.is_empty())
+        );
+        assert!(!serde_json::to_string(&ev).unwrap().contains("attachments"));
+        let ev: SessionEvent =
+            serde_json::from_str(r#"{"type":"message_queued","id":"k","text":"hi"}"#).unwrap();
+        assert!(!serde_json::to_string(&ev).unwrap().contains("attachments"));
+        let ev = SessionEvent::UserMessage {
+            turn: TurnId::new(),
+            text: String::new(),
+            attachments: vec![Attachment {
+                name: "a.png".into(),
+                mime: "image/png".into(),
+                size: 3,
+                path: "/w/attachments/a.png".into(),
+            }],
+        };
+        roundtrip(&ev);
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains(r#""attachments":[{"name":"a.png","mime":"image/png","size":3,"path":"/w/attachments/a.png"}]"#));
     }
 
     #[test]
