@@ -544,11 +544,18 @@ pub(crate) fn summarize_labels(labels: &[&str], failed: usize) -> GroupSummary {
 }
 
 /// Previous rendered summary for one group (for live increase detection).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SummaryShown {
     pub seq: u64,
     pub parts: Vec<SummaryPart>,
+    /// The count roll in progress: the parts it started from and its start on
+    /// the poll clock. A fast tool finishes (and re-renders the row) within a
+    /// few ms, so the roll must outlive the render that started it.
+    pub roll: Option<(Vec<SummaryPart>, f64)>,
 }
+
+/// How long a render keeps the rolling digits mounted: the slide plus a few frames.
+const ROLL_HOLD_SECS: f64 = motion::SNAP.duration as f64 + 0.05;
 
 // ------------------------------------------------------------- grouping
 
@@ -1330,7 +1337,7 @@ pub(crate) fn tool_group_view(
     ses: &Session,
     info: &GroupInfo,
     accent_hex: &str,
-    animate: bool,
+    motion_allowed: bool,
 ) -> El {
     let first_key = &info.first_key;
     let _ = accent_hex;
@@ -1363,6 +1370,7 @@ pub(crate) fn tool_group_view(
                 SummaryShown {
                     seq: live_seq,
                     parts: info.summary.parts.clone(),
+                    roll: None,
                 },
             );
         }
@@ -1385,28 +1393,33 @@ pub(crate) fn tool_group_view(
     } else {
         0
     };
-    let prev_current = s
-        .tool_summary_seen
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&seen_key).cloned());
-    let prev_snap: Option<SummaryShown> =
-        (*rune::memo::snapshot(&format!("summary-seen/{seen_key}"), &prev_current)).clone();
-    let animate_live =
-        animate && live_seq > 0 && prev_snap.as_ref().is_some_and(|p| live_seq > p.seq);
+    let mut roll = None;
     if let Ok(mut seen) = s.tool_summary_seen.lock() {
+        // One short slide on a row that is redrawn anyway, so it also plays in an unfocused
+        // window (unlike the endless sweep below).
+        if let Some(prev) = seen
+            .remove(&seen_key)
+            .filter(|_| motion_allowed && live_seq > 0)
+        {
+            roll = if live_seq > prev.seq {
+                Some((prev.parts, s.clock_t))
+            } else {
+                prev.roll.filter(|(_, at)| s.clock_t - at < ROLL_HOLD_SECS)
+            };
+        }
         seen.insert(
             seen_key,
             SummaryShown {
                 seq: live_seq,
                 parts: info.summary.parts.clone(),
+                roll: roll.clone(),
             },
         );
     }
 
     let any_running =
         cached_executing_tool_index(ses).is_some_and(|i| i >= info.full_start && i < info.end);
-    let show_sweep = animate && any_running;
+    let show_sweep = motion_allowed && crate::ambient_animations() && any_running;
     let summary_font = body(15.0, 500.0);
     let base_color = if expanded { TEXT } else { TEXT2 };
     let base_opacity = if expanded && show_sweep { 0.72 } else { 1.0 };
@@ -1419,8 +1432,8 @@ pub(crate) fn tool_group_view(
         &summary_font,
         c(base_color),
         base_opacity,
-        animate_live,
-        prev_snap.as_ref().map(|p| p.parts.as_slice()),
+        roll.is_some(),
+        roll.as_ref().map(|(from, _)| from.as_slice()),
         false,
         anim_seq,
     );
@@ -1583,7 +1596,7 @@ pub(crate) fn tool_group_memo_version(
     ses: &Session,
     info: &GroupInfo,
     accent_hex: &str,
-    animate: bool,
+    motion_allowed: bool,
 ) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     h = fnv_str(h, &ses.id);
@@ -1594,7 +1607,8 @@ pub(crate) fn tool_group_memo_version(
     h = fnv_mix(h, window_rel_idx(ses, info.render_start) as u64);
     h = fnv_str(h, accent_hex);
     h = fnv_str(h, &ses.status);
-    h = fnv_mix(h, animate as u64);
+    h = fnv_mix(h, motion_allowed as u64);
+    h = fnv_mix(h, crate::ambient_animations() as u64);
     h = fnv_mix(h, s.roster_gen);
     h = fnv_mix(h, s.appearance_gen);
     h = fnv_mix(h, s.bots.len() as u64);
@@ -1665,11 +1679,11 @@ pub(crate) fn memo_tool_group(
     ses: &Session,
     info: &GroupInfo,
     accent_hex: &str,
-    animate: bool,
+    motion_allowed: bool,
 ) -> El {
-    let version = tool_group_memo_version(s, ses, info, accent_hex, animate);
+    let version = tool_group_memo_version(s, ses, info, accent_hex, motion_allowed);
     let id = format!("tool-group-row/{}", info.first_key);
     memo(id, version, || {
-        tool_group_view(s, ses, info, accent_hex, animate)
+        tool_group_view(s, ses, info, accent_hex, motion_allowed)
     })
 }

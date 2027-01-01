@@ -14558,7 +14558,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
         .map(|b| b.look.light.as_str())
         // No bot in context: neutral themed muted, never the global teal ACCENTS[0].
         .unwrap_or("");
-    let animate_tool_chrome = ambient_animations() && !cx.is_reduced_motion();
+    let motion_allowed = !cx.is_reduced_motion();
     let ses = s.cur();
 
     // Chat header (Sidebar/Messages winners, centre-only identity):
@@ -14791,7 +14791,7 @@ fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
                     x,
                     info,
                     accent_hex,
-                    animate_tool_chrome,
+                    motion_allowed,
                 ));
                 rel = info.end - vis;
                 continue;
@@ -15245,12 +15245,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     // One sub-agent's live transcript: floats over the chat, below modals.
-    if let Some(win) = activity::window(
-        s,
-        win_w,
-        win_h,
-        ambient_animations() && !cx.is_reduced_motion(),
-    ) {
+    if let Some(win) = activity::window(s, win_w, win_h, !cx.is_reduced_motion()) {
         root = root.child(win);
     }
     // Settings is a modal over Chat: the chat stays mounted underneath; the
@@ -29782,6 +29777,48 @@ mod tests {
             tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
             Some("Ran 67 commands")
         );
+    }
+
+    /// A fast tool finishes within a few ms of starting; the re-render that causes must
+    /// not cut the roll short.
+    #[test]
+    fn tool_group_count_roll_survives_a_tool_that_finishes_at_once() {
+        let mut r = tg_commands_runtime(2);
+        tg_push_delta(
+            &r,
+            6051,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c3", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 120.0);
+        tg_push_delta(
+            &r,
+            6052,
+            serde_json::json!({"type": "tool_call_finished", "turn": "t", "call": "c3", "ok": true, "output": "done"}),
+        );
+        let ones = "tool-group-line/tool/c1/p-commands/n/d0";
+        r.frame(1.0 / 120.0);
+        let finished = r
+            .state
+            .session("demo-launch")
+            .unwrap()
+            .items
+            .iter()
+            .any(|it| matches!(it, Item::Tool { call, ok: Some(true), .. } if call == "c3"));
+        assert!(finished, "the finish event was folded");
+        assert!(
+            tg_digit(&r, &format!("{ones}/in-1-3")).is_some_and(|d| d.moving),
+            "new digit is still rolling in"
+        );
+        assert!(tg_digit(&r, &format!("{ones}/out-1-2")).is_some());
+        // A render after the roll is over is plain again.
+        for _ in 0..120 {
+            r.frame(1.0 / 120.0);
+        }
+        let (x, y) = r.find("tool-group-summary/tool/c1").expect("summary row");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 120.0);
+        assert!(tg_digit(&r, &format!("{ones}/v-3")).is_some());
     }
 
     #[test]
