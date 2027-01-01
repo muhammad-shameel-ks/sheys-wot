@@ -1,0 +1,7 @@
+> "subtype":"initialize"
+{"type":"control_response","response":{"subtype":"success","request_id":"init","response":{}}}
+> "type":"user"
+{"type":"system","subtype":"init","session_id":"sess-1","cwd":"/work"}
+{"type":"assistant","message":{"id":"msg-working","content":[{"type":"text","text":"working"}]},"parent_tool_use_id":null}
+{"type":"assistant","message":{"id":"msg-2","content":[{"type":"tool_use","id":"toolu-1","name":"Bash","input":{"command":"make"}}]},"parent_tool_use_id":null}
+!exit boom: out of memory

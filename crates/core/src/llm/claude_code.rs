@@ -413,7 +413,7 @@ fn mcp_reply(request: &Value, rpc: &Value, result: Value) -> Value {
 }
 
 /// Keep the last couple of KB the CLI wrote to stderr, for error messages.
-async fn keep_tail(pipe: ChildStderr, tail: Arc<Mutex<String>>) {
+pub(crate) async fn keep_tail(pipe: ChildStderr, tail: Arc<Mutex<String>>) {
     let mut lines = BufReader::new(pipe).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let mut buf = tail.lock().unwrap_or_else(PoisonError::into_inner);
