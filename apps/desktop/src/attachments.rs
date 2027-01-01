@@ -19,8 +19,12 @@ const CHIP_W: f32 = 220.0;
 /// With the "Opens with tools" hint beside the type and size.
 const CHIP_W_HINT: f32 = 312.0;
 const CHIP_THUMB: f32 = 40.0;
+/// Two rows of chips and a sliver of the third, so it is plain that there are more.
+const CHIPS_MAX_H: f32 = 2.0 * CHIP_H + 32.0;
 /// A sent picture's square preview.
 const TILE: f32 = 112.0;
+/// The drop panel sits this far inside the window's rounded surface, its corners concentric.
+const OVERLAY_INSET: f32 = 8.0;
 
 /// One file: in the composer `path` is the user's own file, in a message the daemon's copy.
 #[derive(Clone, Debug, Default)]
@@ -817,7 +821,7 @@ pub(crate) fn strip_height(s: &State) -> f32 {
     let chips = match s.attach.files.len() {
         0 => 0.0,
         1..=2 => CHIP_H + 8.0,
-        _ => 2.0 * CHIP_H + 16.0,
+        _ => CHIPS_MAX_H + 8.0,
     };
     chips + if s.attach.note.is_some() { 28.0 } else { 0.0 }
 }
@@ -848,7 +852,7 @@ pub(crate) fn strip(s: &State) -> Option<El> {
             col()
                 .key("attach-scroll")
                 .w_full()
-                .max_h(2.0 * CHIP_H + 8.0)
+                .max_h(CHIPS_MAX_H)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -968,8 +972,8 @@ pub(crate) fn drop_target(s: &State, main: El) -> El {
     main.child(
         el().key("drop-overlay")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .px(12.0)
-            .py(12.0)
+            .px(OVERLAY_INSET)
+            .py(OVERLAY_INSET)
             .fill(c("#0a0a0acc"))
             .transition(Transition::opacity().springs(motion::pair::SNAP))
             .enter_in_instant()
@@ -980,7 +984,7 @@ pub(crate) fn drop_target(s: &State, main: El) -> El {
                     .h_full()
                     .center()
                     .gap(12.0)
-                    .radius(20.0)
+                    .radius(shell::SURFACE_RADIUS - OVERLAY_INSET)
                     .fill(c("#1e1e1ecc"))
                     .border(1.5, c(TEXT3))
                     .child(glyph(&PAPERCLIP, "drop-overlay-icon", 28.0, TEXT))

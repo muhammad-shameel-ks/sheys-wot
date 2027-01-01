@@ -6080,100 +6080,107 @@ mod tests {
 
     #[test]
     fn memory_panes_stack_inside_settings_modal_at_900() {
-        let mut s = crate::demo_state();
-        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Memory);
-        let mut r = rune::Runtime::new(
-            s,
-            crate::view,
-            (900.0, 600.0),
-            rune::Env {
-                system_dark: true,
-                scale: 2.0,
-            },
-        );
-        r.poll = Some(crate::poll);
-        r.frame(0.0);
-        for _ in 0..40 {
-            r.frame(1.0 / 60.0);
-        }
-        assert!(r.state.settings_open);
-        assert!(r.find("memory-page").is_some(), "Memory pane mounted");
-        let card = test_rect_of(&r, "settings-modal-card");
-        let list = test_rect_of(&r, "memory-list-pane");
-        let detail = test_rect_of(&r, "memory-detail-pane");
-        assert!(list[2] >= 240.0, "list meaningful width: {:?}", list);
-        assert!(detail[2] >= 240.0, "detail meaningful width: {:?}", detail);
-        assert!(
-            test_inside_h(list, card),
-            "list horizontally inside modal: {list:?} {card:?}"
-        );
-        assert!(
-            test_inside_h(detail, card),
-            "detail horizontally inside modal: {detail:?} {card:?}"
-        );
-        assert!(
-            list[1] >= card[1] && detail[1] >= card[1],
-            "panes begin inside the modal scroll: list {list:?} detail {detail:?} card {card:?}"
-        );
-        assert!(
-            detail[1] >= list[1] + list[3] - 1.0,
-            "narrow panes stack vertically: list {list:?} detail {detail:?}"
-        );
-        assert!(r.find("memrow/12").is_some(), "fact rows visible");
-        assert!(
-            r.find("memdetail-text/12").is_some(),
-            "detail content visible"
-        );
-        assert!(
-            r.find("memory-bots").is_some(),
-            "memory wot chips visible in modal"
-        );
-        test_check_memory_head(&r, card, "900x600 modal");
-        let overflow = test_horizontal_overflow(&r, "memory-page", card);
-        assert!(
-            overflow.is_empty(),
-            "memory page overflows modal horizontally: {overflow:?}"
-        );
+        // In the Settings modal, and as a page inside the shell surface.
+        for (modal, container) in [(true, "settings-modal-card"), (false, "surface")] {
+            let mut s = crate::demo_state();
+            s.settings_open = modal;
+            crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Memory);
+            let mut r = rune::Runtime::new(
+                s,
+                crate::view,
+                (900.0, 600.0),
+                rune::Env {
+                    system_dark: true,
+                    scale: 2.0,
+                },
+            );
+            r.poll = Some(crate::poll);
+            r.frame(0.0);
+            for _ in 0..40 {
+                r.frame(1.0 / 60.0);
+            }
+            assert!(r.state.settings_open);
+            assert!(r.find("memory-page").is_some(), "Memory pane mounted");
+            let card = test_rect_of(&r, container);
+            let list = test_rect_of(&r, "memory-list-pane");
+            let detail = test_rect_of(&r, "memory-detail-pane");
+            assert!(list[2] >= 240.0, "list meaningful width: {:?}", list);
+            assert!(detail[2] >= 240.0, "detail meaningful width: {:?}", detail);
+            assert!(
+                test_inside_h(list, card),
+                "list horizontally inside modal: {list:?} {card:?}"
+            );
+            assert!(
+                test_inside_h(detail, card),
+                "detail horizontally inside modal: {detail:?} {card:?}"
+            );
+            assert!(
+                list[1] >= card[1] && detail[1] >= card[1],
+                "panes begin inside the modal scroll: list {list:?} detail {detail:?} card {card:?}"
+            );
+            // The page is wider than the modal's pane: both fit side by side.
+            let stacked = detail[1] >= list[1] + list[3] - 1.0;
+            assert_eq!(
+                stacked, modal,
+                "only the modal stacks the panes: list {list:?} detail {detail:?}"
+            );
+            assert!(r.find("memrow/12").is_some(), "fact rows visible");
+            assert!(
+                r.find("memdetail-text/12").is_some(),
+                "detail content visible"
+            );
+            assert!(
+                r.find("memory-bots").is_some(),
+                "memory wot chips visible in modal"
+            );
+            test_check_memory_head(&r, card, "900x600 modal");
+            let overflow = test_horizontal_overflow(&r, "memory-page", card);
+            assert!(
+                overflow.is_empty(),
+                "memory page overflows modal horizontally: {overflow:?}"
+            );
 
-        // Wide modal (1280x800): master-detail stays side-by-side with a
-        // usable detail pane and no horizontal overflow.
-        let mut s = crate::demo_state();
-        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Memory);
-        let mut wide = rune::Runtime::new(
-            s,
-            crate::view,
-            (1280.0, 800.0),
-            rune::Env {
-                system_dark: true,
-                scale: 2.0,
-            },
-        );
-        wide.poll = Some(crate::poll);
-        wide.frame(0.0);
-        for _ in 0..40 {
-            wide.frame(1.0 / 60.0);
+            // Wide modal (1280x800): master-detail stays side-by-side with a
+            // usable detail pane and no horizontal overflow.
+            let mut s = crate::demo_state();
+            s.settings_open = modal;
+            crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Memory);
+            let mut wide = rune::Runtime::new(
+                s,
+                crate::view,
+                (1280.0, 800.0),
+                rune::Env {
+                    system_dark: true,
+                    scale: 2.0,
+                },
+            );
+            wide.poll = Some(crate::poll);
+            wide.frame(0.0);
+            for _ in 0..40 {
+                wide.frame(1.0 / 60.0);
+            }
+            let wide_card = test_rect_of(&wide, container);
+            let wide_list = test_rect_of(&wide, "memory-list-pane");
+            let wide_detail = test_rect_of(&wide, "memory-detail-pane");
+            assert!(
+                wide_list[2] >= 300.0 && wide_detail[2] >= 300.0,
+                "wide panes both usable: list {wide_list:?} detail {wide_detail:?}"
+            );
+            assert!(
+                (wide_detail[1] - wide_list[1]).abs() <= 1.0,
+                "wide panes sit side-by-side: list {wide_list:?} detail {wide_detail:?}"
+            );
+            assert!(
+                test_inside_h(wide_list, wide_card) && test_inside_h(wide_detail, wide_card),
+                "wide panes horizontally inside modal"
+            );
+            test_check_memory_head(&wide, wide_card, "1280x800 modal");
+            let overflow = test_horizontal_overflow(&wide, "memory-page", wide_card);
+            assert!(
+                overflow.is_empty(),
+                "wide memory page overflows modal horizontally: {overflow:?}"
+            );
         }
-        let wide_card = test_rect_of(&wide, "settings-modal-card");
-        let wide_list = test_rect_of(&wide, "memory-list-pane");
-        let wide_detail = test_rect_of(&wide, "memory-detail-pane");
-        assert!(
-            wide_list[2] >= 300.0 && wide_detail[2] >= 300.0,
-            "wide panes both usable: list {wide_list:?} detail {wide_detail:?}"
-        );
-        assert!(
-            (wide_detail[1] - wide_list[1]).abs() <= 1.0,
-            "wide panes sit side-by-side: list {wide_list:?} detail {wide_detail:?}"
-        );
-        assert!(
-            test_inside_h(wide_list, wide_card) && test_inside_h(wide_detail, wide_card),
-            "wide panes horizontally inside modal"
-        );
-        test_check_memory_head(&wide, wide_card, "1280x800 modal");
-        let overflow = test_horizontal_overflow(&wide, "memory-page", wide_card);
-        assert!(
-            overflow.is_empty(),
-            "wide memory page overflows modal horizontally: {overflow:?}"
-        );
     }
 
     #[test]
@@ -6212,128 +6219,139 @@ mod tests {
 
     #[test]
     fn skills_table_compact_rows_fit_inside_settings_modal_at_900() {
-        let mut s = crate::demo_state();
-        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Skills);
-        let mut r = rune::Runtime::new(
-            s,
-            crate::view,
-            (900.0, 600.0),
-            rune::Env {
-                system_dark: true,
-                scale: 2.0,
-            },
-        );
-        r.poll = Some(crate::poll);
-        r.frame(0.0);
-        for _ in 0..40 {
-            r.frame(1.0 / 60.0);
-        }
-        assert!(r.state.settings_open);
-        assert!(r.find("skills-page").is_some(), "Skills pane mounted");
-        let card = test_rect_of(&r, "settings-modal-card");
-        let table = test_rect_of(&r, "skills-table");
-        assert!(
-            test_inside_h(table, card),
-            "table horizontally inside modal: {table:?} {card:?}"
-        );
-        for name in ["launch-email", "weekly-digest"] {
-            let name_rect = test_rect_of(&r, &format!("skill-name/{name}"));
-            assert!(
-                name_rect[2] >= 180.0,
-                "{name} Name cell has meaningful width: {name_rect:?}"
+        // In the Settings modal, and as a page inside the shell surface.
+        for (modal, container) in [(true, "settings-modal-card"), (false, "surface")] {
+            let mut s = crate::demo_state();
+            s.settings_open = modal;
+            crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Skills);
+            let mut r = rune::Runtime::new(
+                s,
+                crate::view,
+                (900.0, 600.0),
+                rune::Env {
+                    system_dark: true,
+                    scale: 2.0,
+                },
             );
-            assert!(
-                test_inside(name_rect, table),
-                "{name} Name inside table: {name_rect:?}"
-            );
-            for action in [
-                format!("skill-view/{name}"),
-                format!("skill-pin/{name}"),
-                format!("skill-share/{name}"),
-                format!("skill-delete/{name}"),
-            ] {
-                let rct = test_rect_of(&r, &action);
-                assert!(rct[2] >= 24.0, "{action} not collapsed: {rct:?}");
-                assert!(
-                    test_inside(rct, table),
-                    "{action} stays inside the table: {rct:?} {table:?}"
-                );
-                assert!(
-                    test_inside_h(rct, card),
-                    "{action} stays horizontally inside the modal: {rct:?} {card:?}"
-                );
+            r.poll = Some(crate::poll);
+            r.frame(0.0);
+            for _ in 0..40 {
+                r.frame(1.0 / 60.0);
             }
-        }
-        assert!(
-            r.find("skills-th-name").is_some(),
-            "Name header stays visible"
-        );
-        let head_a = test_rect_of(&r, "skill-head/launch-email");
-        let head_b = test_rect_of(&r, "skill-head/weekly-digest");
-        assert!(
-            head_a[3] >= 70.0 && head_b[3] >= 70.0,
-            "compact rows keep their stacked height: {head_a:?} {head_b:?}"
-        );
-        assert!(
-            head_b[1] >= head_a[1] + head_a[3] - 1.0,
-            "compact rows do not overlap: {head_a:?} {head_b:?}"
-        );
-        let overflow = test_horizontal_overflow(&r, "skills-page", card);
-        assert!(
-            overflow.is_empty(),
-            "skills page overflows modal horizontally: {overflow:?}"
-        );
-
-        // Wide modal (1280x800) keeps the four-column row layout with a
-        // usable Name column and actions inside the table card.
-        let mut s = crate::demo_state();
-        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Skills);
-        let mut wide = rune::Runtime::new(
-            s,
-            crate::view,
-            (1280.0, 800.0),
-            rune::Env {
-                system_dark: true,
-                scale: 2.0,
-            },
-        );
-        wide.poll = Some(crate::poll);
-        wide.frame(0.0);
-        for _ in 0..40 {
-            wide.frame(1.0 / 60.0);
-        }
-        let wide_card = test_rect_of(&wide, "settings-modal-card");
-        let wide_table = test_rect_of(&wide, "skills-table");
-        let wide_name = test_rect_of(&wide, "skill-name/launch-email");
-        assert!(
-            wide_name[2] >= 80.0,
-            "wide Name column shows the full skill name: {wide_name:?}"
-        );
-        let wide_name_el = wide
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("skill-name/launch-email") && !e.exiting)
-            .expect("wide name element");
-        assert!(!wide_name_el.text_cut, "wide Name not truncated");
-        assert!(test_inside(wide_name, wide_table));
-        assert!(test_inside_h(wide_table, wide_card));
-        for action in [
-            "skill-view/launch-email",
-            "skill-pin/launch-email",
-            "skill-share/launch-email",
-            "skill-delete/launch-email",
-        ] {
-            let rct = test_rect_of(&wide, action);
+            assert!(r.state.settings_open);
+            assert!(r.find("skills-page").is_some(), "Skills pane mounted");
+            let card = test_rect_of(&r, container);
+            let table = test_rect_of(&r, "skills-table");
             assert!(
-                test_inside(rct, wide_table),
-                "{action} inside wide table: {rct:?} {wide_table:?}"
+                test_inside_h(table, card),
+                "table horizontally inside modal: {table:?} {card:?}"
             );
-            assert!(test_inside_h(rct, wide_card));
+            for name in ["launch-email", "weekly-digest"] {
+                let name_rect = test_rect_of(&r, &format!("skill-name/{name}"));
+                // Stacked rows in the modal; the wider page fits the columns.
+                let cut = r.elements().into_iter().any(|e| {
+                    !e.exiting
+                        && e.text_cut
+                        && e.key.as_deref() == Some(format!("skill-name/{name}").as_str())
+                });
+                assert!(
+                    name_rect[2] >= if modal { 180.0 } else { 80.0 } && !cut,
+                    "{name} Name cell has meaningful width: {name_rect:?} cut {cut}"
+                );
+                assert!(
+                    test_inside(name_rect, table),
+                    "{name} Name inside table: {name_rect:?}"
+                );
+                for action in [
+                    format!("skill-view/{name}"),
+                    format!("skill-pin/{name}"),
+                    format!("skill-share/{name}"),
+                    format!("skill-delete/{name}"),
+                ] {
+                    let rct = test_rect_of(&r, &action);
+                    assert!(rct[2] >= 24.0, "{action} not collapsed: {rct:?}");
+                    assert!(
+                        test_inside(rct, table),
+                        "{action} stays inside the table: {rct:?} {table:?}"
+                    );
+                    assert!(
+                        test_inside_h(rct, card),
+                        "{action} stays horizontally inside the modal: {rct:?} {card:?}"
+                    );
+                }
+            }
+            assert!(
+                r.find("skills-th-name").is_some(),
+                "Name header stays visible"
+            );
+            let head_a = test_rect_of(&r, "skill-head/launch-email");
+            let head_b = test_rect_of(&r, "skill-head/weekly-digest");
+            assert!(
+                !modal || (head_a[3] >= 70.0 && head_b[3] >= 70.0),
+                "compact rows keep their stacked height: {head_a:?} {head_b:?}"
+            );
+            assert!(
+                head_b[1] >= head_a[1] + head_a[3] - 1.0,
+                "compact rows do not overlap: {head_a:?} {head_b:?}"
+            );
+            let overflow = test_horizontal_overflow(&r, "skills-page", card);
+            assert!(
+                overflow.is_empty(),
+                "skills page overflows modal horizontally: {overflow:?}"
+            );
+
+            // Wide modal (1280x800) keeps the four-column row layout with a
+            // usable Name column and actions inside the table card.
+            let mut s = crate::demo_state();
+            s.settings_open = modal;
+            crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Skills);
+            let mut wide = rune::Runtime::new(
+                s,
+                crate::view,
+                (1280.0, 800.0),
+                rune::Env {
+                    system_dark: true,
+                    scale: 2.0,
+                },
+            );
+            wide.poll = Some(crate::poll);
+            wide.frame(0.0);
+            for _ in 0..40 {
+                wide.frame(1.0 / 60.0);
+            }
+            let wide_card = test_rect_of(&wide, container);
+            let wide_table = test_rect_of(&wide, "skills-table");
+            let wide_name = test_rect_of(&wide, "skill-name/launch-email");
+            assert!(
+                wide_name[2] >= 80.0,
+                "wide Name column shows the full skill name: {wide_name:?}"
+            );
+            let wide_name_el = wide
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("skill-name/launch-email") && !e.exiting)
+                .expect("wide name element");
+            assert!(!wide_name_el.text_cut, "wide Name not truncated");
+            assert!(test_inside(wide_name, wide_table));
+            assert!(test_inside_h(wide_table, wide_card));
+            for action in [
+                "skill-view/launch-email",
+                "skill-pin/launch-email",
+                "skill-share/launch-email",
+                "skill-delete/launch-email",
+            ] {
+                let rct = test_rect_of(&wide, action);
+                assert!(
+                    test_inside(rct, wide_table),
+                    "{action} inside wide table: {rct:?} {wide_table:?}"
+                );
+                assert!(test_inside_h(rct, wide_card));
+            }
+            let overflow = test_horizontal_overflow(&wide, "skills-page", wide_card);
+            assert!(
+                overflow.is_empty(),
+                "wide skills page overflows modal horizontally: {overflow:?}"
+            );
         }
-        let overflow = test_horizontal_overflow(&wide, "skills-page", wide_card);
-        assert!(
-            overflow.is_empty(),
-            "wide skills page overflows modal horizontally: {overflow:?}"
-        );
     }
 }

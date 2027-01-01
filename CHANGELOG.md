@@ -32,6 +32,8 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Changed
 
+- Desktop: new app shell. An icon rail switches between Chats, Wots and the other pages, chats are grouped by date
+  with search and filters, the side panel can be hidden, and the app always opens on a new chat.
 - Settings > General: Providers is now one list (API and every agent) with a clear default, a "Make default" button
   and an on/off switch per agent. Every enabled agent's models show in the model picker, not only the
   default's. Rescan really re-checks what is installed.

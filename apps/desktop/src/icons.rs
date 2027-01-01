@@ -11,6 +11,7 @@ pub(crate) enum Icon {
     ArrowUp,
     Asterisk,
     BookOpen,
+    Bot,
     Brain,
     Check,
     ChevronDown,
@@ -25,13 +26,17 @@ pub(crate) enum Icon {
     Grid2x2,
     KeyRound,
     Layers,
+    ListFilter,
     LoaderCircle,
     Maximize2,
+    MessageCircle,
     Monitor,
+    PanelLeft,
     Pencil,
     Plug,
     Plus,
     QrCode,
+    RefreshCw,
     Search,
     Send,
     Settings,
@@ -55,6 +60,11 @@ impl Icon {
             Self::ArrowUp => &ARROW_UP,
             Self::Asterisk => &ASTERISK,
             Self::BookOpen => &BOOK_OPEN,
+            Self::Bot => &BOT,
+            Self::ListFilter => &LIST_FILTER,
+            Self::MessageCircle => &MESSAGE_CIRCLE,
+            Self::PanelLeft => &PANEL_LEFT,
+            Self::RefreshCw => &REFRESH_CW,
             Self::Brain => &BRAIN,
             Self::Check => &CHECK,
             Self::ChevronDown => &CHEVRON_DOWN,
@@ -97,6 +107,36 @@ impl Icon {
 
 // Lucide ISC. Bodies are the published 24-unit geometry; the outer `<g>`
 // restates the attributes the `<svg>` root normally supplies.
+
+static BOT: rune::Icon = rune::Icon {
+    name: "lucide-bot",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8" /><rect width="16" height="12" x="4" y="8" rx="2" /><path d="M2 14h2" /><path d="M20 14h2" /><path d="M15 13v2" /><path d="M9 13v2" /></g>"##,
+};
+
+static LIST_FILTER: rune::Icon = rune::Icon {
+    name: "lucide-list-filter",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20" /><path d="M6 12h12" /><path d="M9 19h6" /></g>"##,
+};
+
+static MESSAGE_CIRCLE: rune::Icon = rune::Icon {
+    name: "lucide-message-circle",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719" /></g>"##,
+};
+
+static PANEL_LEFT: rune::Icon = rune::Icon {
+    name: "lucide-panel-left",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M9 3v18" /></g>"##,
+};
+
+static REFRESH_CW: rune::Icon = rune::Icon {
+    name: "lucide-refresh-cw",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" /></g>"##,
+};
 
 static QR_CODE: rune::Icon = rune::Icon {
     name: "lucide-qr-code",

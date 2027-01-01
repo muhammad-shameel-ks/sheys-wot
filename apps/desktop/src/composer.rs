@@ -31,7 +31,8 @@ pub(crate) fn on_bar(p: &PointerEvent) -> bool {
 /// The toolbar's right part under a panel card, where the model label sits: its own press
 /// toggles the panel, so the outside-press must not close it first.
 pub(crate) fn on_toolbar(p: &PointerEvent, win_h: f32) -> bool {
-    on_bar(p) && p.window_y >= win_h - ZONE_BOTTOM - PAD - CONTROL && p.x >= p.w * 0.35
+    let toolbar = win_h - shell::INSET - ZONE_BOTTOM - PAD - CONTROL;
+    on_bar(p) && p.window_y >= toolbar && p.x >= p.w * 0.35
 }
 
 /// The composer with its popups, pinned under the transcript.
@@ -87,15 +88,15 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
             .on_press(|st: &mut State, tx: &mut Tx| send_current(st, tx)),
         SlotKind::Stop => {
             let sid = ses.map(|x| x.id.clone()).unwrap_or_default();
-            slot.fill(c(SURFACE2))
-                .border(1.0, c(BORDER2))
-                .hover_fill(c(BUBBLE_BOT))
+            slot.fill(c(BUBBLE_BOT))
+                .border(1.0, c(BORDER3))
+                .hover_fill(c(BORDER3))
                 .on_press(move |st: &mut State| stop_turn(st, &sid))
         }
         // Disabled Send (empty draft, M-C1): raised fill + hairline with
         // the dimmed arrow from `slot_glyph_color` — visibly present,
         // responding to nothing.
-        SlotKind::Send => slot.fill(c(SURFACE2)).border(1.0, c(BORDER2)),
+        SlotKind::Send => slot.fill(c(BUBBLE_BOT)).border(1.0, c(BORDER3)),
     };
     let slot = slot.child(slot_glyph(
         &format!("{slot_key}-glyph"),
@@ -140,7 +141,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
     let field = text_input(&s.draft, body(15.0, 400.0))
         .key("composer")
         .label(placeholder.clone())
-        .placeholder(placeholder_drawn, c(MUTED))
+        .placeholder(placeholder_drawn, c(TEXT3))
         .color(c(TEXT))
         .align_y(Align::Center)
         .w_full()
@@ -158,7 +159,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         .px(6.0)
         .pill_style(|_id| {
             PillStyle::new()
-                .bg(c(SURFACE2))
+                .bg(c(BUBBLE_BOT))
                 .fg(c(TEXT))
                 .ring(c(BORDER3), 1.0)
                 .radius(999.0)
@@ -218,8 +219,8 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         .px(PAD)
         .gap(ROW_GAP)
         .radius(RADIUS)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER3))
         // The cards that open from the bar sit on its top edge, so that
         // edge stays put while the rest pose shrinks.
         .origin(0.5, 0.0)
@@ -271,7 +272,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         } else {
             Color::TRANSPARENT
         })
-        .hover_fill(c(SURFACE2))
+        .hover_fill(c(BUBBLE_BOT))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .focus_ring(1.5, 2.0, c(TEXT))
@@ -314,9 +315,9 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         .shrink_by(0.0)
         .center()
         .radius(CONTROL / 2.0)
-        .fill(c(SURFACE2))
-        .border(1.0, c(BORDER2))
-        .hover_fill(c(BUBBLE_BOT))
+        .fill(c(BUBBLE_BOT))
+        .border(1.0, c(BORDER3))
+        .hover_fill(c(BORDER3))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .focus_ring(1.5, 2.0, c(TEXT))
