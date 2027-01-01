@@ -154,7 +154,11 @@ fn allowed_remotely(op: &Op) -> bool {
         | Op::Cancel { .. }
         | Op::Resume { .. }
         | Op::Undo { .. }
-        | Op::EditMessage { .. } => true,
+        | Op::EditMessage { .. }
+        // Following and answering a coding agent is like answering an approval card.
+        | Op::ListWork
+        | Op::AnswerQuestion { .. }
+        | Op::GetContextUsage { .. } => true,
         // A phone cannot name paths on this computer: attachments would let it copy any file the
         // daemon can read into a workspace the wot (and so the phone) can then read. It can still
         // chat with text.
@@ -182,6 +186,26 @@ fn allowed_remotely(op: &Op) -> bool {
         | Op::PairDevice { .. }
         | Op::RevokeDevice { .. }
         | Op::WipeAllData => false,
+        // Starting agents and shells runs code on this computer; folders and diffs stay on it.
+        Op::AddProject { .. }
+        | Op::RemoveProject { .. }
+        | Op::ListBranches { .. }
+        | Op::StartWork { .. }
+        | Op::RenameWorkspace { .. }
+        | Op::ArchiveWorkspace { .. }
+        | Op::ArchiveWorkAgent { .. }
+        | Op::GetWorkChanges { .. }
+        | Op::ListFiles { .. }
+        | Op::ReadFile { .. }
+        | Op::ListMedia { .. }
+        | Op::OpenTerminal { .. }
+        | Op::WatchTerminal { .. }
+        | Op::UnwatchTerminal { .. }
+        | Op::TerminalInput { .. }
+        | Op::ResizeTerminal { .. }
+        | Op::ScrollTerminal { .. }
+        | Op::CloseTerminal { .. }
+        | Op::WorkTool { .. } => false,
     }
 }
 
@@ -202,6 +226,7 @@ where
         greeted: false,
         access,
         title_push: None,
+        work: crate::work::Conn::default(),
     };
     conn.run(frames).await;
 
@@ -224,6 +249,7 @@ struct Conn {
     access: Access,
     /// Forwards opt-in title pushes into `out`; aborted when the connection ends.
     title_push: Option<JoinHandle<()>>,
+    work: crate::work::Conn,
 }
 
 impl Conn {
@@ -388,6 +414,13 @@ impl Conn {
 
         match op {
             Op::Hello { .. } => self.send(ServerMessage::Ack { req_id }).await,
+            op if crate::work::owns(&op) => {
+                match crate::work::handle(&self.daemon, &mut self.work, &self.out, req_id, op).await
+                {
+                    Some(reply) => self.send(reply).await,
+                    None => true,
+                }
+            }
             op @ (Op::GetRemote | Op::SetRemote { .. } | Op::RevokeDevice { .. }) => {
                 match crate::remote::handle(&self.daemon, op).await {
                     Ok(remote) => self.send(ServerMessage::Remote { req_id, remote }).await,

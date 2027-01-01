@@ -13,6 +13,7 @@ mod mcp;
 mod op;
 mod remote;
 mod secret;
+mod work;
 
 pub use event::*;
 pub use ids::*;
@@ -20,6 +21,7 @@ pub use mcp::*;
 pub use op::*;
 pub use remote::*;
 pub use secret::*;
+pub use work::*;
 
 /// Bumped on any breaking wire change. Checked during the `Hello` handshake.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -30,6 +32,9 @@ pub const CAP_SESSION_TITLE: &str = "session_title";
 /// `Op::Hello` capability: the client folds unsolicited `ServerMessage::SessionMeta` pushes
 /// (a quick chat's title, pin and read state changing live).
 pub const CAP_CHAT_META: &str = "chat_meta";
+/// `Op::Hello` capability: the client understands unsolicited `ServerMessage::WorkChanged` and
+/// `ServerMessage::TerminalOutput` pushes.
+pub const CAP_WORK: &str = "work";
 
 #[cfg(test)]
 mod tests {

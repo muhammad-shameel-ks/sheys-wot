@@ -429,6 +429,115 @@ pub enum Op {
     /// and config-dir settings (global MCP config, models) are kept so
     /// the user does not sign in again. Replies `Ack`.
     WipeAllData,
+    /// Everything in Work. Replies `Work`; `WorkChanged` says when to ask again.
+    ListWork,
+    /// Add a folder to Work (the same folder twice is the same project). Replies `Work`.
+    AddProject {
+        path: String,
+    },
+    /// Take a project out of Work. Its folder stays; refused while it has workspaces. Replies `Work`.
+    RemoveProject {
+        project: String,
+    },
+    /// Branches a worktree can start from, most recent first. Replies `Branches`.
+    ListBranches {
+        project: String,
+    },
+    /// Make (or reuse) a workspace and optionally start a coding agent in it. Replies `WorkStarted`.
+    /// A repeated `idempotency_key` replies with the first result.
+    StartWork {
+        project: String,
+        placement: crate::WorkPlacement,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        agent: Option<crate::WorkAgentSpec>,
+        idempotency_key: String,
+    },
+    RenameWorkspace {
+        workspace: String,
+        title: String,
+    },
+    /// Stop everything in a workspace and remove it (a worktree's directory too; its branch
+    /// stays). Without `force` nothing happens when work would be lost. Replies `WorkArchive`.
+    ArchiveWorkspace {
+        workspace: String,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Stop a coding agent and take it out of its workspace. Replies `Ack`.
+    ArchiveWorkAgent {
+        session: SessionId,
+    },
+    /// Answer a `question_requested`: for each prompt the chosen labels or free text.
+    /// `None` declines. Replies `Ack`.
+    AnswerQuestion {
+        session: SessionId,
+        question: String,
+        #[serde(default)]
+        answers: Option<Vec<Vec<String>>>,
+    },
+    /// What changed in a workspace. Replies `WorkChanges`.
+    GetWorkChanges {
+        target: crate::WorkTarget,
+    },
+    /// Files whose path matches `query` (all when empty), best match first. Replies `WorkFiles`.
+    ListFiles {
+        target: crate::WorkTarget,
+        #[serde(default)]
+        query: String,
+    },
+    /// Read one file, by its path relative to the target. Replies `WorkFile`.
+    ReadFile {
+        target: crate::WorkTarget,
+        path: String,
+    },
+    /// Images, video, audio and PDFs attached to or made in a session, newest first. Replies `Media`.
+    ListMedia {
+        session: SessionId,
+    },
+    /// What fills a session's context. Replies `ContextUsage`.
+    GetContextUsage {
+        session: SessionId,
+    },
+    /// Start a shell in a workspace. Replies `Terminal`.
+    OpenTerminal {
+        target: crate::WorkTarget,
+        cols: u16,
+        rows: u16,
+    },
+    /// Send `TerminalOutput` for this terminal to this connection, starting with a full frame.
+    WatchTerminal {
+        terminal: String,
+    },
+    UnwatchTerminal {
+        terminal: String,
+    },
+    /// Bytes typed into a terminal, base64. No reply unless it fails.
+    TerminalInput {
+        terminal: String,
+        data: String,
+    },
+    ResizeTerminal {
+        terminal: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Look `lines` above the live screen (0 = live) on this connection.
+    ScrollTerminal {
+        terminal: String,
+        lines: u32,
+    },
+    CloseTerminal {
+        terminal: String,
+    },
+    /// A coding agent calls one of its wot tools. Only on a connection that said `Hello` with the
+    /// agent's own token; who is calling comes from that token. Replies `WorkTool`.
+    WorkTool {
+        name: String,
+        #[ts(type = "unknown")]
+        args: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

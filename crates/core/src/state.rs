@@ -15,8 +15,11 @@ pub fn next_status(current: SessionStatus, event: &SessionEvent) -> SessionStatu
         E::UserMessage { .. }
         | E::Resumed
         | E::ApprovalResolved { .. }
-        | E::SecretResolved { .. } => SessionStatus::Running,
-        E::ApprovalRequested { .. } | E::SecretRequested { .. } => SessionStatus::AwaitingApproval,
+        | E::SecretResolved { .. }
+        | E::QuestionResolved { .. } => SessionStatus::Running,
+        E::ApprovalRequested { .. } | E::SecretRequested { .. } | E::QuestionRequested { .. } => {
+            SessionStatus::AwaitingApproval
+        }
         E::Paused { .. } => SessionStatus::Paused,
         // A steer mid-run changes no status: a running session stays
         // running, a paused one stays paused (steers are only appended
@@ -30,9 +33,14 @@ pub fn next_status(current: SessionStatus, event: &SessionEvent) -> SessionStatu
 /// Whether a user-role message is an automatic report (background task, sub-agent, phone pairing),
 /// not the user.
 fn is_delivery(text: &str) -> bool {
-    ["[Background task", "[Sub-agent", "[Phone pairing"]
-        .iter()
-        .any(|p| text.starts_with(p))
+    [
+        "[Background task",
+        "[Sub-agent",
+        "[Phone pairing",
+        "[Coding agent",
+    ]
+    .iter()
+    .any(|p| text.starts_with(p))
 }
 
 /// Filter out events superseded by `SessionEvent::Rewound` entries, keeping chronological order.
@@ -104,6 +112,7 @@ pub fn fold_numbered_timed<'a>(
         pending_secrets: Vec::new(),
         pending_pairing: None,
         todos: Vec::new(),
+        pending_questions: Vec::new(),
     };
 
     let mut active: Vec<(u64, i64, &'a SessionEvent)> = Vec::new();
@@ -246,6 +255,12 @@ pub fn fold_numbered_timed<'a>(
             }),
             SessionEvent::SecretRequested { request } => snap.pending_secrets.push(request.clone()),
             SessionEvent::SecretResolved { id, .. } => snap.pending_secrets.retain(|r| &r.id != id),
+            SessionEvent::QuestionRequested { question } => {
+                snap.pending_questions.push(question.clone());
+            }
+            SessionEvent::QuestionResolved { id, .. } => {
+                snap.pending_questions.retain(|q| &q.id != id);
+            }
             SessionEvent::PairingRequested { request } => {
                 snap.pending_pairing = Some(request.clone());
             }

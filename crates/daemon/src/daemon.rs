@@ -1442,6 +1442,28 @@ impl Daemon {
             | Op::CheckRemote
             | Op::PairDevice { .. }
             | Op::RevokeDevice { .. }
+            | Op::ListWork
+            | Op::AddProject { .. }
+            | Op::RemoveProject { .. }
+            | Op::ListBranches { .. }
+            | Op::StartWork { .. }
+            | Op::RenameWorkspace { .. }
+            | Op::ArchiveWorkspace { .. }
+            | Op::ArchiveWorkAgent { .. }
+            | Op::AnswerQuestion { .. }
+            | Op::GetWorkChanges { .. }
+            | Op::ListFiles { .. }
+            | Op::ReadFile { .. }
+            | Op::ListMedia { .. }
+            | Op::GetContextUsage { .. }
+            | Op::OpenTerminal { .. }
+            | Op::WatchTerminal { .. }
+            | Op::UnwatchTerminal { .. }
+            | Op::TerminalInput { .. }
+            | Op::ResizeTerminal { .. }
+            | Op::ScrollTerminal { .. }
+            | Op::CloseTerminal { .. }
+            | Op::WorkTool { .. }
             | Op::Dream { .. } => Err(OpError::new(ErrorCode::BadRequest, "not valid here")),
         }
     }

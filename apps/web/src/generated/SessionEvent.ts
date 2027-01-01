@@ -10,6 +10,7 @@ import type { Spend } from "./Spend";
 import type { TodoItem } from "./TodoItem";
 import type { ToolCallId } from "./ToolCallId";
 import type { TurnId } from "./TurnId";
+import type { WorkQuestion } from "./WorkQuestion";
 
 /**
  * The append-only event log entry. The log is the single source of truth;
@@ -69,4 +70,4 @@ output: string,
  * `@@ -a,n +b,m @@` hunks of ` `/`-`/`+` lines, bounded and
  * secret-scrubbed. Never sent to the model; empty for other tools.
  */
-diff?: string, } | { "type": "approval_requested", approval: PendingApproval, } | { "type": "approval_resolved", approval: ApprovalId, approved: boolean, } | { "type": "usage", turn: TurnId, spend: Spend, } | { "type": "paused", reason: PauseReason, } | { "type": "resumed" } | { "type": "turn_completed", turn: TurnId, } | { "type": "turn_failed", turn: TurnId, message: string, } | { "type": "rewound", to_seq: number, };
+diff?: string, } | { "type": "approval_requested", approval: PendingApproval, } | { "type": "approval_resolved", approval: ApprovalId, approved: boolean, } | { "type": "question_requested", question: WorkQuestion, } | { "type": "question_resolved", id: string, answers: Array<Array<string>> | null, } | { "type": "usage", turn: TurnId, spend: Spend, } | { "type": "paused", reason: PauseReason, } | { "type": "resumed" } | { "type": "turn_completed", turn: TurnId, } | { "type": "turn_failed", turn: TurnId, message: string, } | { "type": "rewound", to_seq: number, };
