@@ -208,9 +208,17 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   (`core/src/title.rs`: low effort, 64 tokens, 8s timeout, one retry, message truncated and labelled
   untrusted, attachments by name/type only, secret input skipped) stores a cleaned 3–6-word title;
   pending generations resume at startup, it never touches the event log, prompt, status or
-  recency, and `ServerMessage::SessionTitle` is pushed live only to clients that advertise
-  `CAP_SESSION_TITLE` in `Op::Hello` (old clients keep polling). `Store::set_user_title` is the
-  rename store path; automatic titles never overwrite a user title. `Op::DeleteChat` removes an
+  recency. Chat metadata (`pinned`, `unread` columns on `sessions`, like the title columns;
+  optional `SessionSummary` fields omitted when false) is shared by `Op::SetChatPinned`,
+  `Op::SetChatUnread` and `Op::RenameChat` (only `kind = chat`; rename uses `Store::set_user_title`
+  after trim/single-line/control-strip/cap/`looks_secret` checks, empty clears to fallback;
+  sending marks read; none change recency, status, log or prompt). Live metadata changes push one
+  general `ServerMessage::SessionMeta` (title, title_source, pinned, unread) to clients that
+  advertise `CAP_CHAT_META` in `Op::Hello`; legacy `SessionTitle` still goes only to
+  `CAP_SESSION_TITLE` clients on title changes (old clients never receive an unknown message).
+  Desktop row menu: Pin/Unpin, Mark as unread/read, Rename inline, Delete (deferred Undo, no
+  Sure? step; running chats refused); pinned chats sit in a Pinned group above Today and unread
+  shows a neutral dot + brighter title until opened or sent in. `Op::DeleteChat` removes an
   idle chat + directory (memory stays); crash-left empty chats swept at startup. Only `sub`/`job`
   are unattended runs (`is_run_kind`).
 

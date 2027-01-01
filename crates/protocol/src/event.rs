@@ -167,13 +167,29 @@ pub enum ServerMessage {
     },
     /// A quick chat's title changed (generated in the background or renamed). Unsolicited:
     /// sent only to connections that advertised [`crate::CAP_SESSION_TITLE`] in `Op::Hello`;
-    /// old clients never receive it and keep polling `Op::ListSessions`.
+    /// old clients never receive it and keep polling `Op::ListSessions`. Clients advertising
+    /// [`crate::CAP_CHAT_META`] receive `SessionMeta` instead.
     SessionTitle {
         session: SessionId,
         #[serde(default)]
         title: Option<String>,
         #[serde(default)]
         title_source: Option<String>,
+    },
+    /// A quick chat's metadata changed live: its title (`title_changed` in the store), pin or
+    /// read state. Unsolicited: sent only to connections that advertised
+    /// [`crate::CAP_CHAT_META`] in `Op::Hello`, so old clients never receive a message they
+    /// cannot parse.
+    SessionMeta {
+        session: SessionId,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        title_source: Option<String>,
+        #[serde(default)]
+        pinned: bool,
+        #[serde(default)]
+        unread: bool,
     },
     Error {
         req_id: Option<ReqId>,
@@ -228,6 +244,10 @@ pub struct ModelInfo {
 
 fn yes() -> bool {
     true
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// One provider row in the Providers panel: the API flow or an installed
@@ -570,6 +590,12 @@ pub struct SessionSummary {
     /// is still the opening-message fallback or the session is not a quick chat.
     #[serde(default)]
     pub title_source: Option<String>,
+    /// Quick chats (`kind = chat`): pinned to the Pinned group at the top of the chat list.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    /// Quick chats (`kind = chat`): marked unread until opened (or a message is sent in it).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unread: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

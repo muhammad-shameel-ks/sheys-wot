@@ -79,7 +79,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     kind       TEXT,
     title      TEXT,
     title_source TEXT,
-    title_state  TEXT
+    title_state  TEXT,
+    pinned     INTEGER NOT NULL DEFAULT 0,
+    unread     INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS runs (
     id             TEXT PRIMARY KEY,
@@ -155,6 +157,14 @@ fn migrate(conn: &Connection) -> Result<()> {
         (
             "title_state",
             "ALTER TABLE sessions ADD COLUMN title_state TEXT;",
+        ),
+        (
+            "pinned",
+            "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "unread",
+            "ALTER TABLE sessions ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;",
         ),
     ] {
         let has_column = conn
@@ -1181,40 +1191,60 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    fn session_summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+        let kind: Option<String> = r.get(6)?;
+        let stored: Option<String> = r.get(7)?;
+        let source: Option<String> = r.get(8)?;
+        let opening: Option<String> = r.get(9)?;
+        let is_chat = kind.as_deref() == Some("chat");
+        let title = resolve_title(stored, opening, is_chat);
+        let title_source = title.as_ref().and(source);
+        Ok(SessionSummary {
+            id: SessionId(r.get(0)?),
+            bot: BotId(r.get(1)?),
+            status: status_from_str(&r.get::<_, String>(2)?),
+            workspace: r.get(3)?,
+            peer: r.get::<_, Option<String>>(5)?.map(BotId),
+            updated_at_ms: r.get(4)?,
+            kind,
+            title,
+            title_source,
+            pinned: r.get::<_, i64>(10)? != 0,
+            unread: r.get::<_, i64>(11)? != 0,
+        })
+    }
+
+    const SESSION_SUMMARY_SELECT: &'static str =
+        "SELECT s.id, s.bot, s.status, s.workspace, s.updated_ms, o.bot, s.kind,
+                s.title, s.title_source,
+                (SELECT COALESCE(NULLIF(TRIM(json_extract(e.payload, '$.text')), ''),
+                                 json_extract(e.payload, '$.attachments[0].name'))
+                   FROM events e
+                  WHERE e.session_id = s.id AND e.kind = 'user_message'
+                  ORDER BY e.seq LIMIT 1),
+                s.pinned, s.unread
+         FROM sessions s LEFT JOIN sessions o ON o.id = s.origin ";
+
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT s.id, s.bot, s.status, s.workspace, s.updated_ms, o.bot, s.kind,
-                    s.title, s.title_source,
-                    (SELECT COALESCE(NULLIF(TRIM(json_extract(e.payload, '$.text')), ''),
-                                     json_extract(e.payload, '$.attachments[0].name'))
-                       FROM events e
-                      WHERE e.session_id = s.id AND e.kind = 'user_message'
-                      ORDER BY e.seq LIMIT 1)
-             FROM sessions s LEFT JOIN sessions o ON o.id = s.origin
-             ORDER BY s.updated_ms DESC, s.id DESC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let kind: Option<String> = r.get(6)?;
-            let stored: Option<String> = r.get(7)?;
-            let source: Option<String> = r.get(8)?;
-            let opening: Option<String> = r.get(9)?;
-            let is_chat = kind.as_deref() == Some("chat");
-            let title = resolve_title(stored, opening, is_chat);
-            let title_source = title.as_ref().and(source);
-            Ok(SessionSummary {
-                id: SessionId(r.get(0)?),
-                bot: BotId(r.get(1)?),
-                status: status_from_str(&r.get::<_, String>(2)?),
-                workspace: r.get(3)?,
-                peer: r.get::<_, Option<String>>(5)?.map(BotId),
-                updated_at_ms: r.get(4)?,
-                kind,
-                title,
-                title_source,
-            })
-        })?;
+        let sql = format!(
+            "{}{}",
+            Self::SESSION_SUMMARY_SELECT,
+            "ORDER BY s.updated_ms DESC, s.id DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], Self::session_summary_from_row)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// One session's summary (`SessionSummary`), or `None` when the session does not exist.
+    pub fn session_summary(&self, session: &SessionId) -> Result<Option<SessionSummary>> {
+        let conn = self.conn();
+        let sql = format!("{}WHERE s.id = ?1", Self::SESSION_SUMMARY_SELECT);
+        let row = conn
+            .query_row(&sql, params![session.0], Self::session_summary_from_row)
+            .optional()?;
+        Ok(row)
     }
 
     /// Mark a quick chat's automatic title generation pending. Returns `false` if it already
@@ -1270,6 +1300,28 @@ impl Store {
                 params![session.0],
             )?,
         };
+        Ok(n > 0)
+    }
+
+    /// Pin or unpin a quick chat. Returns whether the stored value changed; never touches
+    /// recency or status.
+    pub fn set_chat_pinned(&self, session: &SessionId, pinned: bool) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE sessions SET pinned = ?2
+             WHERE id = ?1 AND kind = 'chat' AND pinned != ?2",
+            params![session.0, i64::from(pinned)],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Mark a quick chat unread or read. Returns whether the stored value changed; never
+    /// touches recency or status.
+    pub fn set_chat_unread(&self, session: &SessionId, unread: bool) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE sessions SET unread = ?2
+             WHERE id = ?1 AND kind = 'chat' AND unread != ?2",
+            params![session.0, i64::from(unread)],
+        )?;
         Ok(n > 0)
     }
 
@@ -2478,5 +2530,65 @@ mod tests {
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
         }
+    }
+    #[test]
+    fn pinned_and_unread_migrate_persist_and_only_change_for_chats() {
+        let dir = std::env::temp_dir().join(format!("wot-pin-{}", SessionId::new().0));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wot.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                     id TEXT PRIMARY KEY, bot TEXT NOT NULL, status TEXT NOT NULL,
+                     created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+                     workspace TEXT, origin TEXT, kind TEXT,
+                     title TEXT, title_source TEXT, title_state TEXT
+                 );
+                 INSERT INTO sessions (id, bot, status, created_ms, updated_ms, kind, title)
+                     VALUES ('old', 'default', 'idle', 1, 2, 'chat', 'Old');",
+            )
+            .unwrap();
+        }
+        let old = SessionId("old".into());
+        let plain;
+        let chat;
+        {
+            let s = Store::open(&path).unwrap();
+            let got = s.list_sessions().unwrap();
+            assert_eq!(got[0].id, old);
+            assert!(!got[0].pinned && !got[0].unread, "migration defaults false");
+            plain = s.create_session(&bot(), None).unwrap();
+            chat = s
+                .create_chat_session(&bot(), Path::new("/data/chats"))
+                .unwrap();
+            let before = s.session_summary(&chat).unwrap().unwrap();
+            assert!(s.set_chat_pinned(&chat, true).unwrap());
+            assert!(!s.set_chat_pinned(&chat, true).unwrap(), "idempotent");
+            assert!(s.set_chat_unread(&chat, true).unwrap());
+            assert!(!s.set_chat_pinned(&plain, true).unwrap(), "chats only");
+            assert!(!s.set_chat_unread(&plain, true).unwrap(), "chats only");
+            let after = s.session_summary(&chat).unwrap().unwrap();
+            assert!(after.pinned && after.unread);
+            assert_eq!(after.updated_at_ms, before.updated_at_ms, "no recency bump");
+            assert_eq!(after.status, before.status, "no status change");
+            assert!(!s.session_summary(&plain).unwrap().unwrap().pinned);
+            assert!(
+                s.session_summary(&SessionId("missing".into()))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        {
+            let s = Store::open(&path).unwrap();
+            let got = s.session_summary(&chat).unwrap().unwrap();
+            assert!(got.pinned && got.unread, "persist across reopen");
+            assert!(s.set_chat_unread(&chat, false).unwrap());
+            assert!(s.set_chat_pinned(&chat, false).unwrap());
+            let got = s.session_summary(&chat).unwrap().unwrap();
+            assert!(!got.pinned && !got.unread);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

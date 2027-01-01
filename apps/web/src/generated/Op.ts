@@ -20,15 +20,16 @@ export type Op = { "type": "hello", client: string, protocol_version: number,
  */
 token: string | null, 
 /**
- * Additive client features such as `"session_title"` (see `CAP_SESSION_TITLE`). Old
- * clients omit it; the daemon only pushes opt-in messages to clients that name them here.
+ * Additive client features such as `"session_title"` / `"chat_meta"` (see
+ * `CAP_SESSION_TITLE` and `CAP_CHAT_META`). Old clients omit it; the daemon only pushes
+ * opt-in messages to clients that name them here.
  */
 capabilities: Array<string>, } | { "type": "list_bots" } | { "type": "list_models" } | { "type": "list_providers", refresh: boolean, } | { "type": "get_go_usage" } | { "type": "check_api_key", key: string, } | { "type": "create_bot", name: string, agents_md: string, } | { "type": "update_bot", bot: BotId, agents_md: string, } | { "type": "set_bot_appearance", bot: BotId, appearance: BotAppearance | null, } | { "type": "set_bot_name", bot: BotId, name: string | null, } | { "type": "delete_bot", bot: BotId, } | { "type": "get_global_prompt" } | { "type": "set_global_prompt", prompt: string, } | { "type": "list_sessions" } | { "type": "set_default_bot", bot: BotId | null, } | { "type": "start_chat", bot: BotId | null, text: string, idempotency_key: string, options: TurnOptions, 
 /**
  * Local files to attach (absolute paths on the daemon's machine). `text` may be empty
  * when there are attachments. Refused from paired phones.
  */
-attachments: Array<AttachmentInput>, } | { "type": "delete_chat", session: SessionId, } | { "type": "list_memory", bot: BotId, query: string | null, } | { "type": "forget_memory", bot: BotId, id: number, } | { "type": "set_memory_block", bot: BotId, block: string, text: string, } | { "type": "list_skills", bot: BotId, } | { "type": "revert_skill_change", bot: BotId, id: number, } | { "type": "move_skill", bot: BotId, name: string, shared: boolean, } | { "type": "move_memory", bot: BotId, id: number, shared: boolean, } | { "type": "pin_skill", bot: BotId, name: string, pinned: boolean, } | { "type": "tidy_skills", bot: BotId, } | { "type": "delete_skill", bot: BotId, name: string, } | { "type": "compact", session: SessionId, focus: string | null, } | { "type": "dream", bot: BotId, } | { "type": "create_session", bot: BotId, workspace: string | null, } | { "type": "subscribe", session: SessionId, since_seq: bigint | null, } | { "type": "unsubscribe", session: SessionId, } | { "type": "send_message", session: SessionId, text: string, idempotency_key: string, options: TurnOptions, 
+attachments: Array<AttachmentInput>, } | { "type": "delete_chat", session: SessionId, } | { "type": "set_chat_pinned", session: SessionId, pinned: boolean, } | { "type": "set_chat_unread", session: SessionId, unread: boolean, } | { "type": "rename_chat", session: SessionId, title: string | null, } | { "type": "list_memory", bot: BotId, query: string | null, } | { "type": "forget_memory", bot: BotId, id: number, } | { "type": "set_memory_block", bot: BotId, block: string, text: string, } | { "type": "list_skills", bot: BotId, } | { "type": "revert_skill_change", bot: BotId, id: number, } | { "type": "move_skill", bot: BotId, name: string, shared: boolean, } | { "type": "move_memory", bot: BotId, id: number, shared: boolean, } | { "type": "pin_skill", bot: BotId, name: string, pinned: boolean, } | { "type": "tidy_skills", bot: BotId, } | { "type": "delete_skill", bot: BotId, name: string, } | { "type": "compact", session: SessionId, focus: string | null, } | { "type": "dream", bot: BotId, } | { "type": "create_session", bot: BotId, workspace: string | null, } | { "type": "subscribe", session: SessionId, since_seq: bigint | null, } | { "type": "unsubscribe", session: SessionId, } | { "type": "send_message", session: SessionId, text: string, idempotency_key: string, options: TurnOptions, 
 /**
  * Local files to attach (absolute paths on the daemon's machine); see `StartChat`.
  */

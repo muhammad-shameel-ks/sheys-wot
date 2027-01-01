@@ -211,6 +211,50 @@ async fn a_phone_pairs_chats_and_comes_back_without_a_code() {
 }
 
 #[tokio::test]
+async fn a_paired_phone_can_pin_mark_unread_and_rename_a_chat() {
+    let mut env = start().await;
+    let (.., mut phone) = env.paired().await;
+    let started = phone
+        .request(Op::StartChat {
+            bot: None,
+            text: "ping".into(),
+            idempotency_key: "k".into(),
+            options: TurnOptions::default(),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let ServerMessage::SessionCreated { session, .. } = started else {
+        panic!("unexpected {started:?}");
+    };
+    for op in [
+        Op::SetChatPinned {
+            session: session.clone(),
+            pinned: true,
+        },
+        Op::SetChatUnread {
+            session: session.clone(),
+            unread: true,
+        },
+        Op::RenameChat {
+            session: session.clone(),
+            title: Some("Phone title".into()),
+        },
+    ] {
+        let reply = phone.request(op).await.unwrap();
+        assert!(matches!(reply, ServerMessage::Ack { .. }), "{reply:?}");
+    }
+    let ServerMessage::Sessions { sessions, .. } =
+        env.local.request(Op::ListSessions).await.unwrap()
+    else {
+        panic!("expected sessions");
+    };
+    let chat = sessions.iter().find(|x| x.id == session).unwrap();
+    assert!(chat.pinned && chat.unread);
+    assert_eq!(chat.title.as_deref(), Some("Phone title"));
+}
+
+#[tokio::test]
 async fn messages_larger_than_one_record_pass_both_ways() {
     let mut env = start().await;
     let (.., mut phone) = env.paired().await;

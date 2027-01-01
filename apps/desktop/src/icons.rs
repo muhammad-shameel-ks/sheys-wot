@@ -30,9 +30,13 @@ pub(crate) enum Icon {
     LoaderCircle,
     Maximize2,
     MessageCircle,
+    Mail,
+    MailOpen,
     Monitor,
     PanelLeft,
     Pencil,
+    Pin,
+    PinOff,
     Plug,
     Plus,
     QrCode,
@@ -49,6 +53,7 @@ pub(crate) enum Icon {
     StarFilled,
     ThumbsDown,
     ThumbsUp,
+    Trash2,
     Undo2,
     UserRound,
     X,
@@ -81,7 +86,12 @@ impl Icon {
             Self::Layers => &LAYERS,
             Self::LoaderCircle => &LOADER_CIRCLE,
             Self::Maximize2 => &MAXIMIZE_2,
+            Self::Mail => &MAIL,
+            Self::MailOpen => &MAIL_OPEN,
             Self::Monitor => &MONITOR,
+            Self::Pencil => &PENCIL,
+            Self::Pin => &PIN,
+            Self::PinOff => &PIN_OFF,
             Self::Plug => &PLUG,
             Self::Plus => &PLUS,
             Self::QrCode => &QR_CODE,
@@ -97,7 +107,7 @@ impl Icon {
             Self::StarFilled => &STAR_FILLED,
             Self::ThumbsDown => &THUMBS_DOWN,
             Self::ThumbsUp => &THUMBS_UP,
-            Self::Pencil => &PENCIL,
+            Self::Trash2 => &TRASH_2,
             Self::Undo2 => &UNDO_2,
             Self::UserRound => &USER_ROUND,
             Self::X => &X,
@@ -412,6 +422,36 @@ static USER_ROUND: rune::Icon = rune::Icon {
     view: 24.0,
     body: r##"<circle fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" cx="12" cy="8" r="5" />
   <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M20 21a8 8 0 0 0-16 0" />"##,
+};
+
+static MAIL: rune::Icon = rune::Icon {
+    name: "lucide-mail",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2" /><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" /></g>"##,
+};
+
+static MAIL_OPEN: rune::Icon = rune::Icon {
+    name: "lucide-mail-open",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.2 8.4c.5.38.8.97.8 1.6v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V10a2 2 0 0 1 .8-1.6l8-6a2 2 0 0 1 2.4 0l8 6Z" /><path d="m22 10-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 10" /></g>"##,
+};
+
+static PIN: rune::Icon = rune::Icon {
+    name: "lucide-pin",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5" /><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" /></g>"##,
+};
+
+static PIN_OFF: rune::Icon = rune::Icon {
+    name: "lucide-pin-off",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5" /><path d="M15 9.34V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89" /><path d="m2 2 20 20" /><path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11" /></g>"##,
+};
+
+static TRASH_2: rune::Icon = rune::Icon {
+    name: "lucide-trash-2",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18" /><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /><line x1="10" x2="10" y1="11" y2="17" /><line x1="14" x2="14" y1="11" y2="17" /></g>"##,
 };
 
 static X: rune::Icon = rune::Icon {

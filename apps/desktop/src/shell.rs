@@ -273,6 +273,7 @@ pub(crate) fn set_section(s: &mut State, section: Section) {
         s.shell.section = section;
         close_sidebar_search(s);
         close_filter(s);
+        close_chat_menu(s);
     }
 }
 
@@ -302,7 +303,10 @@ fn press_section(s: &mut State, def: &'static SectionDef, win_w: f32) {
             set_section(s, def.id);
             show_panel(s, win_w);
         }
-        Body::Page(dest) => settings_page::open_at(s, dest),
+        Body::Page(dest) => {
+            close_chat_menu(s);
+            settings_page::open_at(s, dest);
+        }
     }
 }
 
@@ -473,6 +477,7 @@ fn rail(s: &State, win_w: f32) -> El {
         false,
         |st| {
             st.expanded.remove(HEADER_MENU_KEY);
+            close_chat_menu(st);
             settings_page::toggle(st);
         },
     ));
@@ -691,6 +696,18 @@ fn panel(s: &State) -> El {
             // instead. Inert at the very top, so a bumped chat still
             // lands visibly at the top there.
             .scroll_anchor()
+            .on_scroll_offset({
+                let cell = s.chat_scroll_pos.clone();
+                let moved = s.chat_scroll_moved.clone();
+                move |pos| {
+                    if let Ok(mut g) = cell.lock()
+                        && (g[0] != pos.offset[0] || g[1] != pos.offset[1])
+                    {
+                        *g = pos.offset;
+                        moved.store(true, Ordering::Relaxed);
+                    }
+                }
+            })
             .child(
                 col()
                     .key("sidebar-scroll-inner")
@@ -1048,6 +1065,8 @@ fn chat_order_fingerprint(s: &State, today: i64) -> u64 {
             Some(t) => h = fnv_str(h, t),
             None => h = fnv_mix(h, 0),
         }
+        h = fnv_mix(h, ses.pinned as u64);
+        h = fnv_mix(h, ses.unread as u64);
         if s.shell.chat_status != StatusFilter::All {
             h = fnv_mix(h, chat_matches_status(ses, s.shell.chat_status) as u64);
         }
@@ -1082,6 +1101,11 @@ pub(crate) fn refresh_chat_order(s: &mut State) -> bool {
     let now = now_ms();
     let offset = i64::from(rune::LocalTime::at(now).offset);
     let today = local_day(now, offset);
+    // Inline rename freezes the list: it must not reorder or drop the row being renamed
+    // while the user is typing.
+    if s.chat_rename.is_some() {
+        return false;
+    }
     // Cache hit (F6): same fingerprint + same lowered query as last
     // time — the collect+sort below would produce the same rows, so
     // skip it (and keep `chat_order_gen` put).
@@ -1093,7 +1117,7 @@ pub(crate) fn refresh_chat_order(s: &mut State) -> bool {
     CHAT_ORDER_RECOMPUTES.fetch_add(1, Ordering::Relaxed);
     let q = s.search_lowered.clone();
     let bot = chat_bot_filter(s);
-    let mut chats: Vec<&Session> = s
+    let chats: Vec<&Session> = s
         .sessions
         .iter()
         .filter(|x| x.kind.as_deref() == Some("chat"))
@@ -1101,30 +1125,42 @@ pub(crate) fn refresh_chat_order(s: &mut State) -> bool {
         .filter(|x| bot.is_none_or(|b| x.bot == b))
         .filter(|x| chat_matches_status(x, s.shell.chat_status))
         .collect();
-    sort_chats_by_recency(&mut chats);
-    let mut rows = Vec::with_capacity(chats.len() + 4);
+    let mut pinned: Vec<&Session> = chats.iter().copied().filter(|x| x.pinned).collect();
+    let mut rest: Vec<&Session> = chats.into_iter().filter(|x| !x.pinned).collect();
+    sort_chats_by_recency(&mut pinned);
+    sort_chats_by_recency(&mut rest);
+    let mut rows = Vec::with_capacity(pinned.len() + rest.len() + 5);
+    let mut ordered: Vec<&Session> = Vec::with_capacity(pinned.len() + rest.len());
+    if !pinned.is_empty() {
+        rows.push(ChatRow::Group("Pinned"));
+        for chat in pinned {
+            rows.push(ChatRow::Chat(ordered.len()));
+            ordered.push(chat);
+        }
+    }
     let mut group = "";
-    for (i, chat) in chats.iter().enumerate() {
+    for chat in rest {
         let g = recency_group(local_day(chat.updated_at_ms, offset), today);
         if g != group {
             group = g;
             rows.push(ChatRow::Group(g));
         }
-        rows.push(ChatRow::Chat(i));
+        rows.push(ChatRow::Chat(ordered.len()));
+        ordered.push(chat);
     }
     s.chat_order_fp = fp;
     s.chat_order_seen = true;
     s.chat_order_query = q;
     let unchanged = rows == s.shell.chat_rows
-        && chats.len() == s.chat_order.len()
-        && chats
+        && ordered.len() == s.chat_order.len()
+        && ordered
             .iter()
             .zip(&s.chat_order)
             .all(|(chat, id)| chat.id == *id);
     if unchanged {
         return false;
     }
-    let order: Vec<String> = chats.iter().map(|chat| chat.id.clone()).collect();
+    let order: Vec<String> = ordered.iter().map(|chat| chat.id.clone()).collect();
     s.chat_order = order;
     s.shell.chat_rows = rows;
     s.chat_order_gen = s.chat_order_gen.wrapping_add(1);
@@ -1201,6 +1237,13 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
     let tag = (chat.bot != s.default_bot()).then(|| s.bot_tag(&chat.bot));
     let waiting = session_needs_approval(chat);
     let selected = matches!(&s.sel, Sel::Session(id) if id == &chat.id);
+    let menu_open = s.chat_menu.as_ref().is_some_and(|m| m.session == chat.id);
+    let renaming = s.chat_rename.as_ref().is_some_and(|r| r.session == chat.id);
+    let unread = chat.unread;
+    let working_hex = s
+        .bot(&chat.bot)
+        .map(|b| b.look.light.as_str())
+        .unwrap_or(TEXT);
     // Lead with the chat wot's blob face at the 20px sender-cluster
     // size (plain Idle face via `avatar`, roster index for the
     // breathe/blink stagger); with no such wot in the roster, an
@@ -1235,125 +1278,174 @@ fn chat_sidebar_row(s: &State, i: usize) -> El {
         .radius(ROW_RADIUS)
         .center_y()
         .hover_fill(c(SURFACE))
+        .hover_group()
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::SNAP)
-        .transition(enter_snap())
-        .on_press(move |st: &mut State| {
-            // Selecting a different chat disarms any delete confirm.
-            if st.confirm_delete.as_deref() != Some(cid.as_str()) {
-                st.confirm_delete = None;
+        .transition(enter_snap());
+    let cid_press = cid.clone();
+    r = r.on_press(move |st: &mut State| {
+        // While a row is being renamed the list must not open a chat on a row press.
+        if st.chat_rename.is_some() {
+            return;
+        }
+        let was_selected = matches!(&st.sel, Sel::Session(cur) if cur == &cid_press);
+        if !was_selected && st.session(&cid_press).is_some_and(|x| x.unread) {
+            set_chat_unread_optimistic(st, &cid_press, false);
+        }
+        st.sel = Sel::Session(cid_press.clone());
+        st.selected_bot = st
+            .session(&cid_press)
+            .map(|x| x.bot.clone())
+            .unwrap_or_default();
+        // Evicted history (MED 8): reopening refetches the
+        // full snapshot; badges already kept working.
+        refetch_evicted_session(st, &cid_press);
+    });
+    let sid_sec = cid.clone();
+    r = r.on_secondary_press(
+        move |st: &mut State, _press: rune::PointerPress, tx: &mut Tx| {
+            if st.chat_rename.is_some() {
+                return;
             }
-            st.sel = Sel::Session(cid.clone());
-            st.selected_bot = st.session(&cid).map(|x| x.bot.clone()).unwrap_or_default();
-            // Evicted history (MED 8): reopening refetches the
-            // full snapshot; badges already kept working.
-            refetch_evicted_session(st, &cid);
-        });
-    // Delete-confirm arm for this row (SB-B2), read before `r`
-    // captures anything: the armed slot widens to "Sure?".
-    let armed = s.confirm_delete.as_deref() == Some(chat.id.as_str());
+            open_chat_menu(st, &sid_sec, tx);
+        },
+    );
     if selected {
-        // Delete sits out of flow at the row's right edge; the
-        // row's right padding grows to absorb it (28px for the
-        // x slot, 60px for the armed "Sure?" pill) so the tag
-        // pins before it and the title truncates last.
-        r = r.fill(c(SURFACE2)).pr(if armed { 60.0 } else { 28.0 });
+        r = r.fill(c(SURFACE2));
     }
-    // Inner gap is 8px on selected rows too (SB-B4): the delete
-    // slot is absorbed by right padding only, never by the
+    // Inner gap is 8px on selected rows too (SB-B4): the trailing
+    // menu is absorbed by the trailing slot only, never by the
     // icon-to-label gap.
     let inner_gap = 8.0;
-    r = r.child(leading).child(
-        text(title)
+    r = r.child(leading);
+    if renaming {
+        let field = text_input(&s.rename_draft, body(13.0, 500.0))
+            .key(format!("chat-rename-input/{}", chat.id))
+            .label("Rename chat")
+            .color(c(TEXT))
+            .align_y(Align::Center)
             .ml(inner_gap)
-            .font(body(13.0, if selected { 600.0 } else { 500.0 }))
-            .color(if selected { c(TEXT) } else { c(TEXT2) })
             .grow(1.0)
             .shrink()
             .min_w(0.0)
-            .truncate(),
-    );
-    // Activity: while THIS chat's turn runs (session status, not the
-    // wot's roster status) the `@wot` tag becomes an accent "Working"
-    // with pulsing dots; the tag returns when idle. Mounted only then, so
-    // the loops (and frames) exist only while work does.
-    if chat.status == "running" && !waiting {
-        let hex = s
-            .bot(&chat.bot)
-            .map(|b| b.look.light.as_str())
-            .unwrap_or(TEXT);
+            .h(26.0)
+            .px(6.0)
+            .radius(6.0)
+            .fill(c(SURFACE2))
+            .border(1.0, c(BORDER3))
+            .selection_style(rune::SelectionStyle::new(c(BORDER3)))
+            .motion(motion::SNAP)
+            .autofocus()
+            .on_edit(|st: &mut State| &mut st.rename_draft)
+            .on_input_key(chat_rename_on_key)
+            .on_submit(|st: &mut State, tx: &mut Tx| {
+                commit_chat_rename(st, tx);
+            })
+            .on_focus_change(|st: &mut State, focused: bool, _tx: &mut Tx| {
+                if !focused && st.chat_rename.is_some() {
+                    st.chat_rename_blur_pending = true;
+                }
+            });
+        r = r.child(field);
+    } else {
+        let strong = selected || unread;
         r = r.child(
+            text(title.clone())
+                .ml(inner_gap)
+                .font(body(13.0, if strong { 600.0 } else { 500.0 }))
+                .color(if strong { c(TEXT) } else { c(TEXT2) })
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    // Trailing slot: the three-dot button takes the place of the tag/dot (same slot width, so
+    // the title never shifts). It shows on hover, keyboard focus, the selected row and while the
+    // menu is open. The amber needs-approval dot and "Working" win over the unread dot.
+    let indicator: Option<El> = if renaming {
+        None
+    } else if chat.status == "running" && !waiting {
+        Some(
             row()
                 .key(format!("chat-activity/{}", chat.id))
-                .ml(inner_gap)
                 .gap(4.0)
                 .center_y()
                 .shrink()
                 .child(
                     text("Working".to_string())
                         .font(body(13.0, 500.0))
-                        .color(c(hex))
+                        .color(c(working_hex))
                         .shrink(),
                 )
-                .child(working_dots(hex)),
-        );
+                .child(working_dots(working_hex)),
+        )
     } else if waiting {
-        r = r.child(
+        Some(
             el().key(format!("chat-waiting/{}", chat.id))
                 .label("Needs approval")
                 .help("Needs approval")
                 .size(8.0, 8.0)
                 .radius(4.0)
                 .fill(c(AMBER))
-                .ml(inner_gap)
-                .mr(4.0)
                 .shrink_by(0.0),
-        );
-    } else if let Some(tag) = tag {
-        r = r.child(
-            text(tag)
-                .ml(inner_gap)
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .shrink(),
-        );
+        )
+    } else if unread {
+        Some(
+            el().key(format!("chat-unread/{}", chat.id))
+                .label("Unread")
+                .help("Unread")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(c(TEXT2))
+                .shrink_by(0.0),
+        )
+    } else {
+        tag.map(|t| text(t).font(body(13.0, 400.0)).color(c(TEXT3)).shrink())
+    };
+    let mut trail = row()
+        .key(format!("chat-trail/{}", chat.id))
+        .h_full()
+        .min_w(24.0)
+        .shrink()
+        .justify_end()
+        .center_y();
+    if let Some(mut ind) = indicator {
+        ind = ind.group_opacity(if selected || menu_open { 0.0 } else { 1.0 }, 0.0);
+        trail = trail.child(ind);
     }
-    if selected {
-        // Two-step delete (SB-B2), deferred (SB-C2): first press
-        // arms this slot ("Sure?" pill, destructive red); only a
-        // second press while armed hides the row as a pending
-        // delete with Undo — the daemon op waits for the window.
-        let sid_del = chat.id.clone();
-        let mut del = el()
-            .key(format!("chat-del/{}", chat.id))
+    if !renaming {
+        let sid_btn = cid.clone();
+        let btn = el()
+            .key(format!("chat-menu-btn/{}", chat.id))
             .role("button")
-            .label(if armed {
-                "Delete chat — press again to confirm".to_string()
-            } else {
-                "Delete chat".to_string()
-            })
-            .pin(None, Some(5.0), Some(4.0), None)
-            .size(if armed { 56.0 } else { 24.0 }, 24.0)
+            .label(format!("Chat actions for {title}"))
+            .help("Chat actions")
+            .size(24.0, 24.0)
             .center()
             .radius(12.0)
-            .hover_fill(if armed { c(RED) } else { c(BUBBLE_BOT) })
+            .hover_fill(c(BUBBLE_BOT))
             .press_scale(0.97)
             .token_press_motion(motion::INSTANT, motion::SNAP)
             .motion(motion::SNAP)
-            .on_press(move |st: &mut State| press_chat_delete(st, &sid_del))
-            .shrink();
-        del = if armed {
-            del.fill(c(RED)).child(
-                text("Sure?".to_string())
-                    .font(body(13.0, 600.0))
-                    .color(c(APP_BG)),
-            )
-        } else {
-            del.child(delete_icon(&format!("chat-del-icon/{}", chat.id), TEXT3))
-        };
-        r = r.child(del);
+            .focus_ring(1.5, 2.0, c(TEXT))
+            .preserve_focus_on_press(true)
+            .group_opacity(if selected || menu_open { 1.0 } else { 0.0 }, 1.0)
+            .pin(None, Some(5.0), Some(0.0), None)
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                toggle_chat_menu(st, &sid_btn, tx);
+            })
+            .shrink()
+            .child(icons::icon(
+                &format!("chat-menu-icon/{}", chat.id),
+                icons::Icon::Ellipsis,
+                16.0,
+                c(if menu_open || selected { TEXT2 } else { TEXT3 }),
+            ));
+        trail = trail.child(btn);
     }
+    r = r.child(trail);
     r
 }
 

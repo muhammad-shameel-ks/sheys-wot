@@ -16,8 +16,8 @@ use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use wot_core::journal::{Committed, Journal};
 use wot_protocol::{
-    CAP_SESSION_TITLE, ClientMessage, ErrorCode, Op, PROTOCOL_VERSION, ReqId, ServerMessage,
-    SessionEvent, SessionId,
+    CAP_CHAT_META, CAP_SESSION_TITLE, ClientMessage, ErrorCode, Op, PROTOCOL_VERSION, ReqId,
+    ServerMessage, SessionEvent, SessionId,
 };
 
 use crate::daemon::{Daemon, Reply};
@@ -122,6 +122,9 @@ fn allowed_remotely(op: &Op) -> bool {
         | Op::ListSessions
         | Op::SetDefaultBot { .. }
         | Op::DeleteChat { .. }
+        | Op::SetChatPinned { .. }
+        | Op::SetChatUnread { .. }
+        | Op::RenameChat { .. }
         | Op::ListMemory { .. }
         | Op::ForgetMemory { .. }
         | Op::SetMemoryBlock { .. }
@@ -311,8 +314,11 @@ impl Conn {
                     ..
                 } if protocol_version == PROTOCOL_VERSION => {
                     self.greeted = true;
-                    if capabilities.iter().any(|c| c == CAP_SESSION_TITLE) {
-                        let mut rx = self.daemon.subscribe_titles();
+                    let wants_meta = capabilities.iter().any(|c| c == CAP_CHAT_META);
+                    let wants_title =
+                        !wants_meta && capabilities.iter().any(|c| c == CAP_SESSION_TITLE);
+                    if wants_meta || wants_title {
+                        let mut rx = self.daemon.subscribe_meta();
                         let out = self.out.clone();
                         let shutdown = self.daemon.shutdown_token();
                         self.title_push = Some(tokio::spawn(async move {
@@ -321,10 +327,22 @@ impl Conn {
                                     _ = shutdown.cancelled() => return,
                                     update = rx.recv() => match update {
                                         Ok(u) => {
-                                            let msg = ServerMessage::SessionTitle {
-                                                session: u.session,
-                                                title: u.title,
-                                                title_source: u.title_source,
+                                            let msg = if wants_meta {
+                                                ServerMessage::SessionMeta {
+                                                    session: u.session,
+                                                    title: u.title,
+                                                    title_source: u.title_source,
+                                                    pinned: u.pinned,
+                                                    unread: u.unread,
+                                                }
+                                            } else if u.title_changed {
+                                                ServerMessage::SessionTitle {
+                                                    session: u.session,
+                                                    title: u.title,
+                                                    title_source: u.title_source,
+                                                }
+                                            } else {
+                                                continue;
                                             };
                                             if out.send(msg).await.is_err() {
                                                 return;

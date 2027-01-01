@@ -6467,3 +6467,516 @@ async fn old_logs_without_an_attachments_key_still_fold() {
     assert_eq!(snap.messages[0].text, "hello");
     assert!(snap.messages[0].attachments.is_empty());
 }
+// ---------------------------------------------------------------- chat metadata (pin / unread / rename)
+
+#[tokio::test]
+async fn chat_meta_ops_pin_unread_and_rename_only_for_chats() {
+    let env = start(vec![say("one"), say("two")]).await;
+    let mut c = connect(&env).await;
+    let plain = new_session(&mut c, &env.ws).await;
+    let chat = start_chat(
+        &mut c,
+        None,
+        "First chat opening line",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    subscribe(&mut c, &chat, Some(0)).await;
+    drain(&mut c, ApprovalDecision::ApproveOnce).await;
+
+    // Refusals: non-chat sessions and missing sessions are clear errors.
+    for op in [
+        Op::SetChatPinned {
+            session: plain.clone(),
+            pinned: true,
+        },
+        Op::SetChatUnread {
+            session: plain.clone(),
+            unread: true,
+        },
+        Op::RenameChat {
+            session: plain.clone(),
+            title: Some("Nope".into()),
+        },
+    ] {
+        let e = c.request(op).await.unwrap_err();
+        assert!(
+            matches!(
+                e,
+                ClientError::Server {
+                    code: ErrorCode::BadRequest,
+                    ref message
+                } if message.contains("quick chats")
+            ),
+            "unexpected refusal: {e:?}"
+        );
+    }
+    let missing = SessionId("does-not-exist".into());
+    for op in [
+        Op::SetChatPinned {
+            session: missing.clone(),
+            pinned: true,
+        },
+        Op::SetChatUnread {
+            session: missing.clone(),
+            unread: true,
+        },
+        Op::RenameChat {
+            session: missing.clone(),
+            title: Some("Nope".into()),
+        },
+    ] {
+        let e = c.request(op).await.unwrap_err();
+        assert!(
+            matches!(
+                e,
+                ClientError::Server {
+                    code: ErrorCode::NotFound,
+                    ..
+                }
+            ),
+            "unexpected refusal: {e:?}"
+        );
+    }
+
+    // Pin and unread round-trip in the session summary and are idempotent.
+    c.request(Op::SetChatPinned {
+        session: chat.clone(),
+        pinned: true,
+    })
+    .await
+    .unwrap();
+    c.request(Op::SetChatUnread {
+        session: chat.clone(),
+        unread: true,
+    })
+    .await
+    .unwrap();
+    c.request(Op::SetChatPinned {
+        session: chat.clone(),
+        pinned: true,
+    })
+    .await
+    .unwrap();
+    let got = list_sessions(&mut c)
+        .await
+        .into_iter()
+        .find(|x| x.id == chat)
+        .unwrap();
+    assert!(got.pinned && got.unread);
+
+    // Rename trims, makes one line and strips control characters.
+    c.request(Op::RenameChat {
+        session: chat.clone(),
+        title: Some("  Fix\n\tlogin   bug  ".into()),
+    })
+    .await
+    .unwrap();
+    let got = list_sessions(&mut c)
+        .await
+        .into_iter()
+        .find(|x| x.id == chat)
+        .unwrap();
+    assert_eq!(got.title.as_deref(), Some("Fix login bug"));
+    assert_eq!(got.title_source.as_deref(), Some("user"));
+
+    // Caps the length like automatic titles.
+    let long = "word ".repeat(30);
+    c.request(Op::RenameChat {
+        session: chat.clone(),
+        title: Some(long),
+    })
+    .await
+    .unwrap();
+    let got = list_sessions(&mut c)
+        .await
+        .into_iter()
+        .find(|x| x.id == chat)
+        .unwrap();
+    let title = got.title.unwrap();
+    assert_eq!(title.chars().count(), wot_core::title::MAX_TITLE_CHARS);
+    assert!(title.ends_with('…'));
+
+    // Secret-looking names are refused and the title stays.
+    let e = c
+        .request(Op::RenameChat {
+            session: chat.clone(),
+            title: Some("api_key=sk-abcdefghijklmnopqrstuvwx".into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            ClientError::Server {
+                code: ErrorCode::BadRequest,
+                ..
+            }
+        ),
+        "unexpected refusal: {e:?}"
+    );
+    let got = list_sessions(&mut c)
+        .await
+        .into_iter()
+        .find(|x| x.id == chat)
+        .unwrap();
+    assert!(
+        got.title.as_deref().unwrap().starts_with("word word"),
+        "refused rename left the previous title"
+    );
+
+    // An empty name returns to the opening-message fallback.
+    c.request(Op::RenameChat {
+        session: chat.clone(),
+        title: Some("   \n\t ".into()),
+    })
+    .await
+    .unwrap();
+    let got = list_sessions(&mut c)
+        .await
+        .into_iter()
+        .find(|x| x.id == chat)
+        .unwrap();
+    assert_eq!(got.title.as_deref(), Some("First chat opening line"));
+    assert_eq!(got.title_source, None);
+
+    // Unpin and mark read again.
+    c.request(Op::SetChatPinned {
+        session: chat.clone(),
+        pinned: false,
+    })
+    .await
+    .unwrap();
+    c.request(Op::SetChatUnread {
+        session: chat.clone(),
+        unread: false,
+    })
+    .await
+    .unwrap();
+    let got = list_sessions(&mut c)
+        .await
+        .into_iter()
+        .find(|x| x.id == chat)
+        .unwrap();
+    assert!(!got.pinned && !got.unread);
+}
+
+#[tokio::test]
+async fn chat_meta_ops_push_live_only_to_opted_in_clients() {
+    let env = start(vec![say("ok")]).await;
+    let mut c = connect(&env).await;
+    let mut meta =
+        Client::connect_with_capabilities(&env.socket, "meta", vec![CAP_CHAT_META.to_owned()])
+            .await
+            .unwrap();
+    // Advertises only the older title capability: gets SessionTitle on title changes, never
+    // SessionMeta (which it cannot parse).
+    let mut old_title = Client::connect_with_capabilities(
+        &env.socket,
+        "old-title",
+        vec![CAP_SESSION_TITLE.to_owned()],
+    )
+    .await
+    .unwrap();
+    // Old clients with no capabilities get neither.
+    let mut old = Client::connect_with_capabilities(&env.socket, "old", vec![])
+        .await
+        .unwrap();
+
+    let chat = start_chat(&mut c, None, "live meta", TurnOptions::default())
+        .await
+        .unwrap();
+    subscribe(&mut c, &chat, Some(0)).await;
+    drain(&mut c, ApprovalDecision::ApproveOnce).await;
+
+    c.request(Op::SetChatPinned {
+        session: chat.clone(),
+        pinned: true,
+    })
+    .await
+    .unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(2), meta.recv())
+        .await
+        .expect("meta push timed out")
+        .unwrap();
+    let ServerMessage::SessionMeta {
+        session,
+        pinned,
+        unread,
+        ..
+    } = msg
+    else {
+        panic!("expected session_meta, got {msg:?}");
+    };
+    assert_eq!(session, chat);
+    assert!(pinned && !unread);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), old_title.recv())
+            .await
+            .is_err(),
+        "title-only client must not receive pin-only pushes"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), old.recv())
+            .await
+            .is_err(),
+        "old client must not receive meta pushes"
+    );
+
+    c.request(Op::SetChatUnread {
+        session: chat.clone(),
+        unread: true,
+    })
+    .await
+    .unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(2), meta.recv())
+        .await
+        .expect("meta push timed out")
+        .unwrap();
+    assert!(matches!(
+        msg,
+        ServerMessage::SessionMeta {
+            unread: true,
+            pinned: true,
+            ..
+        }
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), old_title.recv())
+            .await
+            .is_err(),
+        "title-only client must not receive unread pushes"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), old.recv())
+            .await
+            .is_err(),
+        "old client must not receive unread pushes"
+    );
+
+    c.request(Op::RenameChat {
+        session: chat.clone(),
+        title: Some("Renamed live".into()),
+    })
+    .await
+    .unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(2), meta.recv())
+        .await
+        .expect("meta push timed out")
+        .unwrap();
+    assert!(matches!(
+        msg,
+        ServerMessage::SessionMeta {
+            title: Some(ref t),
+            title_source: Some(ref s),
+            unread: true,
+            pinned: true,
+            ..
+        } if t == "Renamed live" && s == "user"
+    ));
+    // Old title-capable clients still receive the same change in the old message shape.
+    let msg = tokio::time::timeout(Duration::from_secs(2), old_title.recv())
+        .await
+        .expect("title push timed out")
+        .unwrap();
+    assert!(matches!(
+        msg,
+        ServerMessage::SessionTitle { title: Some(ref t), title_source: Some(ref s), .. }
+            if t == "Renamed live" && s == "user"
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), old.recv())
+            .await
+            .is_err(),
+        "old client must not receive rename pushes"
+    );
+}
+
+#[tokio::test]
+async fn chat_meta_ops_leave_recency_status_log_and_prompt_unchanged_and_send_marks_read() {
+    let env = start(vec![say("first reply"), say("second reply")]).await;
+    let mut c = connect(&env).await;
+    let chat = start_chat(&mut c, None, "explain ownership", TurnOptions::default())
+        .await
+        .unwrap();
+    subscribe(&mut c, &chat, Some(0)).await;
+    drain(&mut c, ApprovalDecision::ApproveOnce).await;
+
+    let before = list_sessions(&mut c)
+        .await
+        .into_iter()
+        .find(|x| x.id == chat)
+        .unwrap();
+    let seq_before = env.daemon.journal().store().last_seq(&chat).unwrap();
+    let (snap_before, _) = env.daemon.journal().store().snapshot(&chat).unwrap();
+
+    c.request(Op::SetChatPinned {
+        session: chat.clone(),
+        pinned: true,
+    })
+    .await
+    .unwrap();
+    c.request(Op::SetChatUnread {
+        session: chat.clone(),
+        unread: true,
+    })
+    .await
+    .unwrap();
+    c.request(Op::RenameChat {
+        session: chat.clone(),
+        title: Some("My notes".into()),
+    })
+    .await
+    .unwrap();
+
+    let after = list_sessions(&mut c)
+        .await
+        .into_iter()
+        .find(|x| x.id == chat)
+        .unwrap();
+    assert!(after.pinned && after.unread);
+    assert_eq!(after.title.as_deref(), Some("My notes"));
+    assert_eq!(after.updated_at_ms, before.updated_at_ms, "no recency bump");
+    assert_eq!(after.status, before.status, "status unchanged");
+    assert_eq!(
+        env.daemon.journal().store().last_seq(&chat).unwrap(),
+        seq_before,
+        "no event logged"
+    );
+    let (snap_after, _) = env.daemon.journal().store().snapshot(&chat).unwrap();
+    assert_eq!(snap_before.messages.len(), snap_after.messages.len());
+
+    // Sending in the chat marks it read; the prompt is byte-identical to before.
+    send(
+        &mut c,
+        &chat,
+        "what about lifetimes?",
+        "k2",
+        TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    let sent = list_sessions(&mut c)
+        .await
+        .into_iter()
+        .find(|x| x.id == chat)
+        .unwrap();
+    assert!(!sent.unread, "sending marks the chat read");
+    assert!(sent.pinned, "sending keeps the pin");
+    let reqs = env.llm.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        reqs[0].messages[0].content, reqs[1].messages[0].content,
+        "chat metadata never changes the system prompt"
+    );
+    assert_eq!(
+        reqs[1]
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>(),
+        vec![
+            reqs[1].messages[0].content.as_deref().unwrap(),
+            "explain ownership",
+            "first reply",
+            "what about lifetimes?",
+        ]
+    );
+    assert!(
+        !reqs[1]
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .any(|t| t.contains("My notes")),
+        "the renamed title never leaks into the prompt"
+    );
+}
+
+#[tokio::test]
+async fn rename_wins_over_a_late_automatic_title_and_clear_restores_the_fallback() {
+    let gate = GateTitleBackend::new("Auto generated");
+    let env = start_with_gate(vec![say("ok")], gate.clone(), Settings::default()).await;
+    let mut c = connect(&env).await;
+    let chat = start_chat(&mut c, None, "original question", TurnOptions::default())
+        .await
+        .unwrap();
+    subscribe(&mut c, &chat, Some(0)).await;
+    drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+        .await
+        .expect("title request started");
+    c.request(Op::RenameChat {
+        session: chat.clone(),
+        title: Some("My own title".into()),
+    })
+    .await
+    .unwrap();
+    gate.release.notify_one();
+    eventually("title task finished", || {
+        env.daemon
+            .journal()
+            .store()
+            .pending_title_chats()
+            .unwrap()
+            .is_empty()
+            && !gate.requests.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (title, source) = chat_title_of(&env, &chat).unwrap();
+    assert_eq!(title.as_deref(), Some("My own title"));
+    assert_eq!(source.as_deref(), Some("user"));
+
+    c.request(Op::RenameChat {
+        session: chat.clone(),
+        title: None,
+    })
+    .await
+    .unwrap();
+    let (title, source) = chat_title_of(&env, &chat).unwrap();
+    assert_eq!(title.as_deref(), Some("original question"));
+    assert_eq!(source, None);
+}
+
+#[tokio::test]
+async fn automatic_title_push_reaches_chat_meta_clients() {
+    let env = start_with_titles(
+        vec![say("hello")],
+        vec![say("Auto meta title")],
+        Settings::default(),
+    )
+    .await;
+    let mut meta =
+        Client::connect_with_capabilities(&env.socket, "meta", vec![CAP_CHAT_META.to_owned()])
+            .await
+            .unwrap();
+    let mut c = connect(&env).await;
+    let chat = start_chat(&mut c, None, "hello there", TurnOptions::default())
+        .await
+        .unwrap();
+    subscribe(&mut c, &chat, Some(0)).await;
+    drain(&mut c, ApprovalDecision::ApproveOnce).await;
+    let mut seen = false;
+    for _ in 0..40 {
+        let msg = tokio::time::timeout(Duration::from_secs(5), meta.recv())
+            .await
+            .expect("meta push timed out")
+            .unwrap();
+        if let ServerMessage::SessionMeta {
+            session,
+            title,
+            title_source,
+            ..
+        } = msg
+            && session == chat
+            && title.as_deref() == Some("Auto meta title")
+        {
+            assert_eq!(title_source.as_deref(), Some("auto"));
+            seen = true;
+            break;
+        }
+    }
+    assert!(seen, "automatic title arrives as session_meta");
+}

@@ -27,4 +27,12 @@ title: string | null,
  * Where `title` came from: `auto` (generated) or `user` (renamed). Absent when the title
  * is still the opening-message fallback or the session is not a quick chat.
  */
-title_source: string | null, };
+title_source: string | null, 
+/**
+ * Quick chats (`kind = chat`): pinned to the Pinned group at the top of the chat list.
+ */
+pinned?: boolean, 
+/**
+ * Quick chats (`kind = chat`): marked unread until opened (or a message is sent in it).
+ */
+unread?: boolean, };

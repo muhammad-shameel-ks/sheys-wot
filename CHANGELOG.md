@@ -12,6 +12,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Added
 
+- Desktop: each chat row has a three-dot menu (Pin/Unpin, Mark as unread/read, inline Rename, Delete with Undo); pinned chats group at the top, unread chats show a dot until opened, and the state is shared live across clients.
 - Quick chats get short, meaningful automatic titles in the background (cheap model, one retry, cleaned in code),
   shown live in the sidebar and kept across restarts; a failed or secret-looking chat keeps its first-line title.
 - Desktop: attach files to a message with the new + button, by dropping them on the chat or by pasting, in a roomier
