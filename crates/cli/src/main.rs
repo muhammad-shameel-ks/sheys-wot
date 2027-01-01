@@ -15,6 +15,7 @@ mod sessions;
 mod setup;
 mod skills;
 mod web;
+mod work_mcp;
 mod wots;
 
 use std::process::ExitCode;
@@ -91,6 +92,9 @@ enum Cmd {
     Sessions,
     /// Manage the background daemon (status, start, stop, restart)
     Daemon(daemon_ctl::DaemonArgs),
+    /// The stdio MCP server wot gives its coding agents
+    #[command(name = wot_core::work::tools::MCP_COMMAND, hide = true)]
+    WorkMcp,
 }
 
 #[tokio::main]
@@ -132,6 +136,7 @@ async fn main() -> ExitCode {
         Cmd::Run(a) => run::run(a).await,
         Cmd::Sessions => sessions::sessions().await.map(|_| ExitCode::SUCCESS),
         Cmd::Daemon(a) => daemon_ctl::daemon(a).await.map(|_| ExitCode::SUCCESS),
+        Cmd::WorkMcp => work_mcp::serve().await.map(|_| ExitCode::SUCCESS),
     };
     match result {
         Ok(code) => code,

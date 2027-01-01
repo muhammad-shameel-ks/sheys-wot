@@ -16,11 +16,15 @@ cliclack = "0.5.7"
 futures-util = "0.3.34"
 qrcodegen = "1.8.0"
 serde_json = "1.0.157"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "io-util", "process"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "io-util", "io-std", "process"] }
 tokio-util = "0.7.20"
 wot-client = { path = "../client" }
 wot-core = { path = "../core" }
 wot-protocol = { path = "../protocol" }
+
+[dev-dependencies]
+wot-core = { path = "../core", features = ["testing"] }
+wot-daemon = { path = "../daemon" }
 
 [lints]
 workspace = true

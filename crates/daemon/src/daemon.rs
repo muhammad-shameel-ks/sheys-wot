@@ -449,7 +449,9 @@ pub struct Daemon {
     dreaming: Mutex<std::collections::HashSet<String>>,
     /// Consecutive wot-to-wot hops that led to each session (reset by human messages).
     pub(crate) hops: Mutex<HashMap<SessionId, u32>>,
-    approvals: Arc<ApprovalHub>,
+    pub(crate) approvals: Arc<ApprovalHub>,
+    /// What wots and coding agents reach Work through ([`Daemon::set_work_door`]).
+    pub(crate) work_door: std::sync::OnceLock<Arc<dyn wot_core::work::tools::WorkDoor>>,
     /// Recurring jobs (`<data>/jobs.json`).
     pub(crate) jobs: Arc<wot_core::jobs::Jobs>,
     /// The jobs file, for the parsed-list cache in `jobs.rs`.
@@ -840,6 +842,7 @@ impl Daemon {
             dreaming: Mutex::new(std::collections::HashSet::new()),
             hops: Mutex::new(HashMap::new()),
             approvals: Arc::new(ApprovalHub::default()),
+            work_door: std::sync::OnceLock::new(),
             jobs: Arc::new(wot_core::jobs::Jobs::open(jobs_path.clone())),
             jobs_path,
             jobs_cache: Mutex::new(None),
@@ -888,6 +891,12 @@ impl Daemon {
         daemon.set_settings_store(SettingsStore::default_location());
         daemon
     }
+    /// Connect the Work runtime to the wot `work` tool and the agents' MCP tools. Once, at
+    /// startup; attended turns get the tool from then on.
+    pub fn set_work_door(&self, door: Arc<dyn wot_core::work::tools::WorkDoor>) {
+        let _ = self.work_door.set(door);
+    }
+
     pub fn journal(&self) -> &Arc<Journal> {
         &self.journal
     }
@@ -3341,6 +3350,13 @@ impl Daemon {
                 }),
             });
         }
+        if !cfg.unattended {
+            cfg.work = crate::work::calls::door(self).map(|host| wot_core::tools::work::WorkCtx {
+                host,
+                session: session.clone(),
+                bot: bot.clone(),
+            });
+        }
         cfg.vault = Some(wot_core::vault::VaultCtx {
             vault: self.vault.clone(),
             bot: bot.0.clone(),
@@ -4956,6 +4972,26 @@ mod perf_tests {
             !bob_info.exists && bob_info.workspace.is_none(),
             "orphan wot: {bob_info:?}"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn only_attended_turns_get_work() {
+        let root = temp_root("work-door");
+        let (daemon, _journal) = test_daemon(&root, Settings::default());
+        let store = daemon.journal.store();
+        let bot = BotId("default".into());
+        let chat = store.create_session(&bot, None).unwrap();
+        let sub = store.create_session(&bot, None).unwrap();
+        store.set_session_kind(&sub, "sub").unwrap();
+        let has_work = |sid| {
+            let cfg = daemon.turn_config(sid, &TurnOptions::default()).unwrap();
+            (cfg.work.is_some(), cfg.unattended)
+        };
+        assert_eq!(has_work(&chat), (false, false));
+        daemon.set_work_door(Arc::new(wot_core::work::tools::fake::FakeHost::new()));
+        assert_eq!(has_work(&chat), (true, false));
+        assert_eq!(has_work(&sub), (false, true));
         let _ = std::fs::remove_dir_all(root);
     }
 
