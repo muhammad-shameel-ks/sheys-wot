@@ -57,6 +57,7 @@ mod qr;
 mod secrets_page;
 mod settings_page;
 mod shell;
+mod terminal_view;
 mod theme;
 mod tool_detail;
 mod tool_group;
@@ -1225,6 +1226,7 @@ struct State {
     attach: attachments::AttachState,
     onboarding: onboarding::OnboardState,
     updates: updates_page::UpdatesState,
+    terminals: terminal_view::Terminals,
 }
 
 impl State {
@@ -4103,6 +4105,7 @@ fn demo_state() -> State {
         attach: Default::default(),
         onboarding: onboarding::OnboardState::default(),
         updates: updates_page::UpdatesState::default(),
+        terminals: terminal_view::Terminals::default(),
     };
     // Perf-UI1: seed the per-item scans + fold indexes for the demo
     // transcript so its first rebuild doesn't fall back to full scans.
@@ -5772,6 +5775,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     // clearing it here would strand the selection on demo-launch.
                     s.conn_label = format!("Connected · wotd {}", get_str(msg, "version"));
                     s.subscribed.clear();
+                    terminal_view::reconnected(s);
                     reset_chat_transients_on_reconnect(s);
                     // F6: a reconnect must re-run the full relist
                     // applies (resubscription), never hash-skip.
@@ -6078,6 +6082,9 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                 } else if kind.starts_with("phones_") {
                     let why = std::mem::take(&mut s.error_note);
                     phones_page::failed(s, &kind, why);
+                } else if kind.starts_with("term_") {
+                    let why = std::mem::take(&mut s.error_note);
+                    terminal_view::failed(s, &kind, &arg, &why);
                 } else if kind == "check_api_key" {
                     let code = get_str(msg, "code");
                     let why = s.error_note.clone();
@@ -6113,6 +6120,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
         "runs" => jobs_page::handle_runs(s, msg),
         "secrets" => secrets_page::handle_secrets(s, msg),
         "remote" | "remote_check" | "pairing" => phones_page::handle(s, msg),
+        "terminal" | "terminal_output" => terminal_view::handle(s, msg),
         "global_prompt" => {
             let a = wot_admin::handle_global(s, msg);
             let b = onboarding::handle_global(s, msg);
@@ -6321,6 +6329,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if attachments::tick(s, t, tx) {
         changed = true;
     }
+    terminal_view::tick(s, t, tx);
     // Jump-to-latest button press (set by `on_press`, consumed on the
     // first poll after it): glide to the bottom. Landing at the max
     // re-attaches stick-bottom follow.
@@ -12596,6 +12605,9 @@ fn root_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if global_key(s, ev, tx) {
         return true;
     }
+    if terminal_view::has_focus(s) {
+        return false;
+    }
     let modal_open = modal_overlay_open(s);
     // Sidebar chat too menu: arrows move, Enter activates, Esc closes.
     if let Some(menu) = s.chat_menu.clone()
@@ -15207,6 +15219,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let (win_w, win_h) = cx.window_size();
     let content = match shell::page(s) {
+        _ if s.terminals.scene.is_some() => {
+            let id = s.terminals.scene.as_deref().unwrap_or_default();
+            terminal_view::view(s, id, "scene")
+        }
         Some(_) => settings_page::view(s, shell::page_width(s, win_w)),
         None => chat_view(s, cx, win_h),
     };
@@ -15936,6 +15952,9 @@ fn main() {
     rune::App::new(AppSpec::<State> {
         scenes: &[
             ("launch", |_s: &mut State| {}),
+            ("terminal", terminal_view::scenes::shell),
+            ("terminal-tui", terminal_view::scenes::tui),
+            ("terminal-ended", terminal_view::scenes::ended),
             ("shell-chats", |s: &mut State| {
                 shell::history_scene(s);
                 new_chat(s);
@@ -16679,6 +16698,7 @@ fn main() {
     })
     .color_scheme(startup.color_scheme())
     .on_rest(on_rest)
+    .on_ime(terminal_view::on_ime)
     // Focused: only unsteered motion is paced (our loops already run at 30 fps).
     // Unfocused: any unsteered animation/stream commit is capped at 1 Hz;
     // decorative loops are paused in `view` so the window can actually rest.
