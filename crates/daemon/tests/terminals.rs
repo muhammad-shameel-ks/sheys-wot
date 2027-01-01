@@ -272,6 +272,12 @@ impl Conn {
         .await;
         let frame = self.next_output(Duration::from_secs(5)).await;
         assert!(frame.full, "the first frame must be full");
+        // Input typed before the shell's prompt is echoed ahead of it, and the output then shares
+        // a line with the prompt (dash does this).
+        self.wait("the shell's prompt", Duration::from_secs(5), |s| {
+            !s.text().trim().is_empty()
+        })
+        .await;
         frame
     }
 
@@ -283,6 +289,17 @@ impl Conn {
             })
             .await
             .unwrap();
+    }
+
+    /// Ctrl-C, then wait for the new prompt: input typed before it shares the prompt's line.
+    async fn interrupt(&mut self, id: &str) {
+        self.input(id, "\u{3}").await;
+        self.wait("a prompt after Ctrl-C", Duration::from_secs(10), |s| {
+            let text = s.text();
+            let last = text.lines().rev().find(|l| !l.trim().is_empty());
+            last.is_some_and(|l| l.trim_end().ends_with(['$', '#']))
+        })
+        .await;
     }
 
     async fn next_output(&mut self, timeout: Duration) -> TerminalFrame {
@@ -900,9 +917,9 @@ async fn flood_is_coalesced_to_sixty_fps_and_scrollback_is_bounded() {
     let mut c = Conn::new(&env).await;
     let info = c.open(WorkTarget::Workspace { id: short() }, 80, 24).await;
     c.watch(&info.id).await;
-    c.input(&info.id, "yes FLOOD\n").await;
+    c.input(&info.id, "yes FLOOD | cat -n\n").await;
     c.wait("flood on screen", Duration::from_secs(10), |s| {
-        s.text().lines().filter(|l| *l == "FLOOD").count() >= 10
+        s.text().lines().filter(|l| l.ends_with("FLOOD")).count() >= 10
     })
     .await;
 
@@ -935,7 +952,7 @@ async fn flood_is_coalesced_to_sixty_fps_and_scrollback_is_bounded() {
     );
 
     // Interrupt `yes` and get a working prompt back.
-    c.input(&info.id, "\u{3}").await;
+    c.interrupt(&info.id).await;
     c.input(&info.id, "printf 'AFTER%s\\n' _YES\n").await;
     c.wait_line("AFTER_", Duration::from_secs(10))
         .await
@@ -952,7 +969,7 @@ async fn flood_is_coalesced_to_sixty_fps_and_scrollback_is_bounded() {
         s.scroll == 2000 && s.scrollback == 2000 && s.last_full && s.scroll == s.scrollback
     })
     .await;
-    assert!(c.screen.text().lines().all(|l| l == "FLOOD"));
+    assert!(c.screen.text().lines().all(|l| l.ends_with("FLOOD")));
     c.ack(Op::ScrollTerminal {
         terminal: info.id.clone(),
         lines: 0,
@@ -1059,7 +1076,7 @@ async fn a_slow_watcher_gets_the_latest_state_not_a_growing_backlog() {
     // Stop the flood; B resumes and drains. Without backpressure, 2 s at ~60 fps would queue
     // ~120 frames. The kernel socket buffer holds a fixed handful of frames (~100 KB) and the
     // daemon keeps at most a few more, then jumps straight to the newest screen.
-    a.input(&info.id, "\u{3}").await;
+    a.interrupt(&info.id).await;
     a.input(&info.id, "printf 'STOP%s\\n' _YES\n").await;
     a.wait_line("STOP_", Duration::from_secs(10)).await;
     let received = b.drain_for(Duration::from_millis(250)).await;

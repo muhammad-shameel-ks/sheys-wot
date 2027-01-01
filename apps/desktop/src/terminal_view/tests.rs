@@ -390,10 +390,12 @@ fn keys_reach_the_shell_and_cmd_stays_with_the_app() {
     rig.show(&["$ "], json!({"app_cursor": true}));
     rig.key(Key::Up, NONE);
     assert_eq!(rig.typed(), [b64("\x1bOA")]);
-    // A command shortcut is left for the app.
-    rig.key(Key::Command('k'), CMD);
-    assert!(rig.typed().is_empty());
-    if !cfg!(target_os = "macos") {
+    // A command shortcut is left for the app. Off macOS, `cmd` is just how Ctrl arrives, so the
+    // app's shortcuts there are the ones with Shift.
+    if cfg!(target_os = "macos") {
+        rig.key(Key::Command('k'), CMD);
+        assert!(rig.typed().is_empty());
+    } else {
         let chord = Mods {
             ctrl: true,
             cmd: true,

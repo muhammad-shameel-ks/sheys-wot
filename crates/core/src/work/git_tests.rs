@@ -1,5 +1,6 @@
 use super::*;
 use crate::tools::testutil::TempDir;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command as StdCommand, Stdio};
 
@@ -545,6 +546,7 @@ async fn add_worktree_validation_and_branch_collisions() {
     assert!(missing.contains("does not exist"), "{missing}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn add_worktree_runs_checkout_filters_but_not_hooks() {
     let temp = TempDir::new();
@@ -579,6 +581,7 @@ async fn add_worktree_runs_checkout_filters_but_not_hooks() {
     assert!(!sentinel.exists(), "post-checkout hook should not run");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn read_commands_do_not_run_configured_programs() {
     let temp = TempDir::new();
@@ -800,6 +803,7 @@ async fn at_risk_checks_dirty_submodules_and_ignores_uninitialized_ones() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn remove_worktree_refuses_wrong_directories_outside_root_symlinks_and_missing_marker() {
     let (temp, repo) = temp_repo();
