@@ -52,8 +52,8 @@ mod live_md;
 mod markdown;
 mod mcp_page;
 mod onboarding;
-#[cfg_attr(not(test), expect(dead_code, reason = "tabs arrive with panes.rs"))]
 mod pane;
+mod panes;
 mod phones_page;
 mod qr;
 mod secrets_page;
@@ -950,6 +950,8 @@ enum ChatMetaRollback {
 struct State {
     /// The chat views; `State` derefs to the one at hand (see `pane.rs`).
     panes: pane::Panes,
+    /// Work workspace layouts and tabs (see `panes.rs`).
+    ws: panes::Workspaces,
     /// Decoded previews of attached pictures.
     images: Option<rune::ImageCache>,
     bots: Vec<Bot>,
@@ -3861,6 +3863,7 @@ fn demo_state() -> State {
         .collect();
     let mut state = State {
         panes: pane::Panes::new("launch-bot"),
+        ws: Default::default(),
         images: None,
         bots,
         bot_index,
@@ -3966,6 +3969,7 @@ fn init() -> State {
         s.appearance = theme::startup_appearance().clone();
         theme::apply_startup(&s.appearance);
     }
+    panes::load_startup(&mut s);
     s
 }
 
@@ -4477,6 +4481,13 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
     SESSIONS_APPLY_COUNT.fetch_add(1, Ordering::Relaxed);
     let mut changed = false;
     let keep_ids: HashSet<String> = arr.iter().map(|x| get_str(x, "id")).collect();
+    let first_sessions_reply = !s.sessions_reply_seen;
+    let gone: HashSet<String> = s
+        .sessions
+        .iter()
+        .filter(|x| !keep_ids.contains(&x.id))
+        .map(|x| x.id.clone())
+        .collect();
     let before_len = s.sessions.len();
     s.sessions.retain(|x| keep_ids.contains(&x.id));
     if s.sessions.len() != before_len {
@@ -4631,6 +4642,9 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
     }
     s.sessions_reply_fp = fp;
     s.sessions_reply_seen = true;
+    if panes::prune_sessions(s, &gone, first_sessions_reply) {
+        changed = true;
+    }
     changed
 }
 
@@ -5541,6 +5555,7 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.settings.wipe_busy = false;
     s.settings.status = "Everything deleted. Fresh start.".to_string();
     s.settings.status_error = false;
+    panes::clear(s);
     s.panes.close_tabs();
     s.sessions.clear();
     s.subscribed.clear();
@@ -6233,6 +6248,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if step_live_replies(s, t, tx) {
         changed = true;
     }
+    changed |= panes::poll(s, t);
     // Backfill drafts for any pending secret that has none (see
     // ensure_secret_drafts), before the view renders this frame.
     changed |= s.each_pane(false, ensure_secret_drafts);
@@ -12484,24 +12500,24 @@ fn update_popup_visible(s: &State) -> bool {
 fn global_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Key::Command(ch) = ev.key {
         if !ev.mods.ctrl && !ev.mods.alt {
-            return match ch {
+            match ch {
                 '+' | '=' => {
                     appearance_page::zoom_step(s, tx, 1);
-                    true
+                    return true;
                 }
                 '-' => {
                     appearance_page::zoom_step(s, tx, -1);
-                    true
+                    return true;
                 }
                 '0' => {
                     appearance_page::zoom_reset(s, tx);
-                    true
+                    return true;
                 }
-                _ => false,
-            };
+                _ => {}
+            }
         }
     }
-    false
+    panes::key(s, ev, tx)
 }
 
 /// App-root Esc fallback (kit `on_key_preview` on the root ancestor;
@@ -15146,7 +15162,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (win_w, win_h) = cx.window_size();
     let content = match shell::page(s) {
         Some(_) => settings_page::view(s, shell::page_width(s, win_w)),
-        None => chat_view(s, cx, pane::Room::window(win_h)),
+        None => match panes::scene_preview(s) {
+            Some(ws) => panes::view(s, cx, ws),
+            None => chat_view(s, cx, pane::Room::window(win_h)),
+        },
     };
     let mut root = row()
         .key("root")
@@ -16377,6 +16396,10 @@ fn main() {
             }),
             ("face-editor", face_editor::snap_scene),
             ("face-gallery", face_editor::gallery_scene),
+            ("panes-one", panes::scene_one),
+            ("panes-two-chats", panes::scene_two_chats),
+            ("panes-grid", panes::scene_grid),
+            ("panes-drag", panes::scene_drag),
             // Header overflow menu open over the launch transcript
             // (docs/built8/overflow-popup.png): pinned popup proof.
             ("overflow-popup", |s: &mut State| {

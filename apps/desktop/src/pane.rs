@@ -268,14 +268,66 @@ impl Panes {
         id
     }
 
+    /// A new pane showing `session`.
+    pub fn open_session(&mut self, bot: &str, session: &str) -> PaneId {
+        let id = self.open(bot);
+        if let Some(i) = self.index(id) {
+            self.list[i].sel = Sel::Session(session.to_string());
+        }
+        id
+    }
+
+    /// Drop a pane and its draft/scroll state; its session keeps running. Never the main pane.
+    pub fn remove(&mut self, id: PaneId) {
+        if id == MAIN {
+            return;
+        }
+        let Some(i) = self.index(id) else {
+            return;
+        };
+        let was_focused = self.focused == i;
+        self.list.remove(i);
+        if self.focused > i {
+            self.focused -= 1;
+        } else if was_focused {
+            self.focused = i.min(self.list.len() - 1);
+        }
+    }
+
     pub fn focus(&mut self, id: PaneId) {
         self.focused = self.index(id).unwrap_or(self.focused);
     }
 
-    /// Put exactly `ids` on screen.
+    #[cfg(test)]
+    pub fn contains(&self, id: PaneId) -> bool {
+        self.index(id).is_some()
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.list.len()
+    }
+
+    /// The focused pane's id (`MAIN` for the chat section).
+    #[cfg(test)]
+    pub fn focused_id(&self) -> PaneId {
+        self.list[self.focused].id
+    }
+
+    /// Put exactly `ids` on screen (tests).
+    #[cfg(test)]
     pub fn show(&mut self, ids: &[PaneId]) {
         for pane in &mut self.list {
             pane.shown = ids.contains(&pane.id);
+        }
+    }
+
+    /// Show or hide one pane (visibility managed one pane at a time).
+    pub fn set_shown(&mut self, id: PaneId, shown: bool) {
+        if let Some(i) = self.index(id)
+            && self.list[i].shown != shown
+        {
+            self.list[i].shown = shown;
         }
     }
 
