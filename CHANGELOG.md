@@ -10,6 +10,8 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ## [Unreleased]
 
+## [0.1.0-beta.6] - 2027-01-01
+
 ### Added
 
 - Desktop: tooltips on icon-only buttons and unlabelled status dots (short, theme-aware and following text size), such as new chat, filters, send, stop and run status.
@@ -182,7 +184,8 @@ First tagged release. Everything built so far:
 - Desktop: frees its markdown cache when the window goes idle and no longer keeps a multi-MB read
   buffer after a large session snapshot.
 
-[Unreleased]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.5...HEAD
+[Unreleased]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.6...HEAD
+[0.1.0-beta.6]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.5...v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.4...v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.3...v0.1.0-beta.4
 [0.1.0-beta.3]: https://github.com/muhammad-shameel-ks/sheys-wot/compare/v0.1.0-beta.2...v0.1.0-beta.3
