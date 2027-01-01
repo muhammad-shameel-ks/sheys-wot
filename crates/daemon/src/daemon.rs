@@ -352,7 +352,35 @@ impl SnapshotCache {
 /// What a session's system prompt was built with, kept so it never changes mid-session.
 struct Frozen {
     text: String,
+    /// The three core-note sections `text` is made of, for read-only breakdowns.
+    workspace: String,
+    skills: String,
+    memory: String,
     /// The skill index inside `text`; the agent attaches later changes to user messages.
+    known_skills: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+/// A prompt assembled from its parts (used for `GetContextUsage`).
+pub(crate) struct PromptSections {
+    pub full: String,
+    /// Built-in instructions, user global prompt and the role/work rules.
+    pub system: String,
+    /// Display name and the wot's AGENTS.md.
+    pub persona: String,
+    /// Workspace AGENTS.md instructions from the core notes.
+    pub workspace: String,
+    /// Skills index section.
+    pub skills: String,
+    /// Core memory notes.
+    pub memory: String,
+}
+
+/// Core notes plus their source sections; never inserted into the freeze map unless asked.
+struct CoreNotes {
+    text: String,
+    workspace: String,
+    skills: String,
+    memory: String,
     known_skills: Arc<Mutex<Vec<(String, String)>>>,
 }
 
@@ -2243,15 +2271,8 @@ impl Daemon {
         }
     }
 
-    /// Core-note text for a session, read once and then frozen for the session's lifetime.
-    pub(crate) fn core_notes(&self, session: &SessionId, bot: &BotId) -> String {
-        let mut frozen = self.frozen_notes.lock().expect("frozen notes poisoned");
-        if let Some(f) = frozen.get(session) {
-            return f.text.clone();
-        }
-        if frozen.len() > 512 {
-            frozen.clear();
-        }
+    /// Build the core notes from the current files/memory, without freezing them.
+    fn build_core_notes(&self, session: &SessionId, bot: &BotId) -> CoreNotes {
         let skills = self.skills(bot);
         let hidden = skills::stale_names(&self.memory, &bot.0, &skills, memory::now_ms());
         let cascade = self
@@ -2264,23 +2285,72 @@ impl Daemon {
                 let bot_agents = self.bots.dir(&bot.0).join("AGENTS.md");
                 wot_core::instructions::load_cascade(std::path::Path::new(&w), Some(&bot_agents))
             });
-        let mut text = String::new();
-        if let Some(c) = cascade {
-            text.push_str("# Workspace instructions\n\n");
-            text.push_str(&c);
-            text.push_str("\n\n");
+        let workspace = match cascade {
+            Some(c) => format!("# Workspace instructions\n\n{c}\n\n"),
+            None => String::new(),
+        };
+        let skills_text = skills.prompt_section_hiding(&hidden);
+        let memory_text = self.blocks(bot).prompt_section();
+        let text = format!("{workspace}{skills_text}\n\n{memory_text}");
+        CoreNotes {
+            text,
+            workspace,
+            skills: skills_text,
+            memory: memory_text,
+            known_skills: Arc::new(Mutex::new(skills.index_entries(&hidden))),
         }
-        text.push_str(&skills.prompt_section_hiding(&hidden));
-        text.push_str("\n\n");
-        text.push_str(&self.blocks(bot).prompt_section());
+    }
+
+    fn freeze_core_notes(&self, session: &SessionId, bot: &BotId) -> CoreNotes {
+        let mut frozen = self.frozen_notes.lock().expect("frozen notes poisoned");
+        if let Some(f) = frozen.get(session) {
+            return CoreNotes {
+                text: f.text.clone(),
+                workspace: f.workspace.clone(),
+                skills: f.skills.clone(),
+                memory: f.memory.clone(),
+                known_skills: f.known_skills.clone(),
+            };
+        }
+        if frozen.len() > 512 {
+            frozen.clear();
+        }
+        let notes = self.build_core_notes(session, bot);
         frozen.insert(
             session.clone(),
             Frozen {
-                text: text.clone(),
-                known_skills: Arc::new(Mutex::new(skills.index_entries(&hidden))),
+                text: notes.text.clone(),
+                workspace: notes.workspace.clone(),
+                skills: notes.skills.clone(),
+                memory: notes.memory.clone(),
+                known_skills: notes.known_skills.clone(),
             },
         );
-        text
+        notes
+    }
+
+    /// Core notes without changing the freeze map: returns the frozen copy when there is one.
+    fn read_core_notes(&self, session: &SessionId, bot: &BotId) -> CoreNotes {
+        if let Some(f) = self
+            .frozen_notes
+            .lock()
+            .expect("frozen notes poisoned")
+            .get(session)
+        {
+            return CoreNotes {
+                text: f.text.clone(),
+                workspace: f.workspace.clone(),
+                skills: f.skills.clone(),
+                memory: f.memory.clone(),
+                known_skills: f.known_skills.clone(),
+            };
+        }
+        self.build_core_notes(session, bot)
+    }
+
+    /// Current settings for read-only inspection.
+    pub(crate) fn settings_snapshot(&self) -> Settings {
+        (self.settings)()
     }
 
     pub(crate) fn subscribe_meta(&self) -> tokio::sync::broadcast::Receiver<MetaUpdate> {
@@ -3942,6 +4012,46 @@ impl Daemon {
 
     /// Assemble the 3-layer system prompt: built-in global + user global + bot persona +
     /// mode-specific sections + frozen core notes.
+    fn assemble_prompt(
+        &self,
+        bot: &BotId,
+        role_heading: &str,
+        body_sections: &str,
+        notes: CoreNotes,
+    ) -> PromptSections {
+        let mut head = String::from(DEFAULT_SYSTEM_PROMPT);
+        if let Some(global) = self.effective_global_prompt() {
+            head.push_str("\n\n# Shared instructions\n\n");
+            head.push_str(&global);
+        }
+        head.push_str(&format!("\n\n{role_heading}\n\n"));
+        let mut persona = String::new();
+        if let Some(name) = self.bots.display_name(&bot.0) {
+            persona.push_str(&format!("Your name is {name}.\n\n"));
+        }
+        let agents = self.bots.agents_md(&bot.0);
+        let agents = agents.trim();
+        if !agents.is_empty() {
+            persona.push_str(agents);
+            persona.push_str("\n\n");
+        }
+        let mut full = String::new();
+        full.push_str(&head);
+        full.push_str(&persona);
+        full.push_str(body_sections);
+        full.push_str("\n\n");
+        full.push_str(&notes.text);
+        let system = format!("{head}{body_sections}\n\n");
+        PromptSections {
+            full,
+            system,
+            persona,
+            workspace: notes.workspace,
+            skills: notes.skills,
+            memory: notes.memory,
+        }
+    }
+
     pub(crate) fn compose_prompt(
         &self,
         bot: &BotId,
@@ -3949,33 +4059,32 @@ impl Daemon {
         role_heading: &str,
         body_sections: &str,
     ) -> String {
-        let mut prompt = String::from(DEFAULT_SYSTEM_PROMPT);
-        if let Some(global) = self.effective_global_prompt() {
-            prompt.push_str("\n\n# Shared instructions\n\n");
-            prompt.push_str(&global);
-        }
-        prompt.push_str(&format!("\n\n{role_heading}\n\n"));
-        if let Some(name) = self.bots.display_name(&bot.0) {
-            prompt.push_str(&format!("Your name is {name}.\n\n"));
-        }
-        let persona = self.bots.agents_md(&bot.0);
-        let persona = persona.trim();
-        if !persona.is_empty() {
-            prompt.push_str(persona);
-            prompt.push_str("\n\n");
-        }
-        prompt.push_str(body_sections);
-        prompt.push_str("\n\n");
-        prompt.push_str(&self.core_notes(session, bot));
-        prompt
+        let notes = self.freeze_core_notes(session, bot);
+        self.assemble_prompt(bot, role_heading, body_sections, notes)
+            .full
     }
 
     /// System prompt = built-in global + user global + bot persona + memory/teammates + core notes.
     /// Kept byte-stable between turns so provider prompt caching keeps working.
     pub(crate) fn system_prompt(&self, bot: &BotId, session: &SessionId) -> String {
+        let (role, body) = self.prompt_role_and_body(bot, session);
+        self.compose_prompt(bot, session, &role, &body)
+    }
+
+    /// The system prompt split into its parts, without freezing or changing anything.
+    pub(crate) fn prompt_sections(&self, bot: &BotId, session: &SessionId) -> PromptSections {
+        let (role, body) = self.prompt_role_and_body(bot, session);
+        let notes = self.read_core_notes(session, bot);
+        self.assemble_prompt(bot, &role, &body, notes)
+    }
+
+    fn prompt_role_and_body(&self, bot: &BotId, session: &SessionId) -> (String, String) {
         let kind = self.journal.store().session_kind(session).ok().flatten();
         if is_run_kind(kind.as_deref()) {
-            return self.sub_agent_prompt(bot, session);
+            return (
+                format!("# You are a sub-agent of @{bot}"),
+                crate::jobs::sub_agent_body(bot),
+            );
         }
         let mut body = String::from(
             "# Memory\n\nYou have persistent memory through the `memory` tool.\n\
@@ -4047,7 +4156,7 @@ impl Daemon {
                  what you learn here is available there and the other way round.",
             );
         }
-        self.compose_prompt(bot, session, &format!("# You are @{bot}"), &body)
+        (format!("# You are @{bot}"), body)
     }
 
     /// Queue a bot-to-bot delivery behind the target's current turn, keeping its hop
