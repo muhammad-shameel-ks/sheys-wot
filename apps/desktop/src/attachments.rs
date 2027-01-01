@@ -965,7 +965,7 @@ pub(crate) fn above_bubble(
                 .help(format!("Open {}", a.name))
                 .press_scale(0.97)
                 .token_press_motion(motion::INSTANT, motion::SNAP)
-        .on_press(pane::press_tx(opener(files, a)))
+                .on_press(pane::press_tx(opener(files, a)))
         } else {
             chip(s, files, a, &id, None)
         });

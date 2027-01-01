@@ -100,12 +100,13 @@ pub(crate) fn zone(s: &State, room: pane::Room, reduced_motion: bool) -> El {
     // chat/draft; neutral TEXT when no wot is in context.
     let send_fill = bot.map(|b| fixed(b.look.light.as_str())).unwrap_or(c(TEXT));
     slot = match slot_kind {
-        SlotKind::Send if can_send => slot
-            .fill(send_fill)
-            .hover_fill(send_fill)
-            .on_press(pane::press_tx(|st: &mut State, tx: &mut Tx| {
-                send_current(st, tx)
-            })),
+        SlotKind::Send if can_send => {
+            slot.fill(send_fill)
+                .hover_fill(send_fill)
+                .on_press(pane::press_tx(|st: &mut State, tx: &mut Tx| {
+                    send_current(st, tx)
+                }))
+        }
         SlotKind::Stop => {
             let sid = ses.map(|x| x.id.clone()).unwrap_or_default();
             slot.fill(c(BUBBLE_BOT))

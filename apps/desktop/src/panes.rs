@@ -79,7 +79,11 @@ enum DropTarget {
     /// Move into this leaf, appended as its active tab.
     Move { leaf: LeafId },
     /// Split this leaf and put the tab on `before` (left/top) or after (right/bottom) side.
-    Split { leaf: LeafId, dir: Dir, before: bool },
+    Split {
+        leaf: LeafId,
+        dir: Dir,
+        before: bool,
+    },
 }
 
 struct TabDrag {
@@ -179,18 +183,14 @@ impl Node {
     fn leaf(&self, id: LeafId) -> Option<&Leaf> {
         match self {
             Node::Leaf(l) => (l.id == id).then_some(l),
-            Node::Split { first, second, .. } => {
-                first.leaf(id).or_else(|| second.leaf(id))
-            }
+            Node::Split { first, second, .. } => first.leaf(id).or_else(|| second.leaf(id)),
         }
     }
 
     fn leaf_mut(&mut self, id: LeafId) -> Option<&mut Leaf> {
         match self {
             Node::Leaf(l) => (l.id == id).then_some(l),
-            Node::Split { first, second, .. } => {
-                first.leaf_mut(id).or_else(|| second.leaf_mut(id))
-            }
+            Node::Split { first, second, .. } => first.leaf_mut(id).or_else(|| second.leaf_mut(id)),
         }
     }
 
@@ -283,11 +283,7 @@ impl Node {
             Node::Leaf(l) if l.id == target => {
                 let old = std::mem::replace(self, nil_leaf());
                 let new = Node::Leaf(new_leaf);
-                let (first, second) = if before {
-                    (new, old)
-                } else {
-                    (old, new)
-                };
+                let (first, second) = if before { (new, old) } else { (old, new) };
                 *self = Node::Split {
                     id: split_id,
                     dir,
@@ -330,14 +326,10 @@ impl Node {
 
     fn find_tab(&self, tab: TabId) -> Option<(LeafId, usize)> {
         match self {
-            Node::Leaf(l) => l
-                .tabs
-                .iter()
-                .position(|t| t.id == tab)
-                .map(|i| (l.id, i)),
-            Node::Split { first, second, .. } => first
-                .find_tab(tab)
-                .or_else(|| second.find_tab(tab)),
+            Node::Leaf(l) => l.tabs.iter().position(|t| t.id == tab).map(|i| (l.id, i)),
+            Node::Split { first, second, .. } => {
+                first.find_tab(tab).or_else(|| second.find_tab(tab))
+            }
         }
     }
 
@@ -617,11 +609,10 @@ impl Node {
 
 /// Focus the focused leaf's active tab pane (or the main pane for placeholders).
 fn focus_active_leaf(s: &mut State, ws: &str) {
-    let pane = s
-        .ws
-        .workspace(ws)
-        .and_then(|w| w.root.active_tab(w.focused))
-        .and_then(|t| t.pane);
+    let pane =
+        s.ws.workspace(ws)
+            .and_then(|w| w.root.active_tab(w.focused))
+            .and_then(|t| t.pane);
     s.panes.focus(pane.unwrap_or(pane::MAIN));
 }
 
@@ -631,11 +622,7 @@ fn sync_visibility(s: &mut State) {
     }
     let mut visible = Vec::new();
     if canvas_visible(s)
-        && let Some(w) = s
-            .ws
-            .shown
-            .as_deref()
-            .and_then(|ws| s.ws.workspace(ws))
+        && let Some(w) = s.ws.shown.as_deref().and_then(|ws| s.ws.workspace(ws))
     {
         if let Some(max) = w.maximized {
             if let Some(t) = w.root.active_tab(max)
@@ -653,13 +640,12 @@ fn sync_visibility(s: &mut State) {
             }
         }
     }
-    let work_panes: Vec<pane::PaneId> = s
-        .ws
-        .map
-        .values()
-        .flat_map(|w| w.root.leaves())
-        .flat_map(|l| l.tabs.iter().filter_map(|t| t.pane))
-        .collect();
+    let work_panes: Vec<pane::PaneId> =
+        s.ws.map
+            .values()
+            .flat_map(|w| w.root.leaves())
+            .flat_map(|l| l.tabs.iter().filter_map(|t| t.pane))
+            .collect();
     for p in work_panes {
         s.panes.set_shown(p, visible.contains(&p));
     }
@@ -671,21 +657,20 @@ fn sync_visibility(s: &mut State) {
 /// A terminal tab waiting for its shell's id asks the daemon for one in this workspace.
 fn ensure_workspace_terminals(s: &mut State, ws: &str) {
     let target = serde_json::json!({"type": "workspace", "id": ws});
-    let waiting = s
-        .ws
-        .workspace(ws)
-        .map(|w| {
-            w.root
-                .leaves()
-                .into_iter()
-                .flat_map(|l| l.tabs.iter())
-                .filter_map(|t| match &t.kind {
-                    TabKind::Terminal { id: None } => Some(t.id.0.to_string()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let waiting =
+        s.ws.workspace(ws)
+            .map(|w| {
+                w.root
+                    .leaves()
+                    .into_iter()
+                    .flat_map(|l| l.tabs.iter())
+                    .filter_map(|t| match &t.kind {
+                        TabKind::Terminal { id: None } => Some(t.id.0.to_string()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
     for tab in waiting {
         let already = s
             .pending
@@ -744,13 +729,12 @@ pub(crate) fn show(s: &mut State, ws: &str) {
 /// Leave the pane canvas (back to the chat section).
 #[allow(dead_code)]
 pub(crate) fn hide(s: &mut State) {
-    let work_panes: Vec<pane::PaneId> = s
-        .ws
-        .map
-        .values()
-        .flat_map(|w| w.root.leaves())
-        .flat_map(|l| l.tabs.iter().filter_map(|t| t.pane))
-        .collect();
+    let work_panes: Vec<pane::PaneId> =
+        s.ws.map
+            .values()
+            .flat_map(|w| w.root.leaves())
+            .flat_map(|l| l.tabs.iter().filter_map(|t| t.pane))
+            .collect();
     for p in work_panes {
         s.panes.set_shown(p, false);
     }
@@ -776,24 +760,16 @@ pub(crate) fn scene_preview(s: &State) -> Option<&str> {
 #[allow(dead_code)]
 pub(crate) fn open_agent(s: &mut State, ws: &str, session: &str) {
     ensure(s, ws);
-    let existing = s
-        .ws
-        .workspace(ws)
-        .and_then(|w| w.root.find_agent(session));
+    let existing = s.ws.workspace(ws).and_then(|w| w.root.find_agent(session));
     if let Some((leaf, tab)) = existing {
         select_tab(s, ws, leaf, tab);
         return;
     }
-    let leaf = s
-        .ws
-        .workspace(ws)
-        .map(|w| w.focused)
-        .unwrap_or_else(|| LeafId(0));
-    if s.ws
-        .workspace(ws)
-        .and_then(|w| w.root.leaf(leaf))
-        .is_none()
-    {
+    let leaf =
+        s.ws.workspace(ws)
+            .map(|w| w.focused)
+            .unwrap_or_else(|| LeafId(0));
+    if s.ws.workspace(ws).and_then(|w| w.root.leaf(leaf)).is_none() {
         return;
     }
     push_tab(
@@ -890,10 +866,7 @@ fn close_tab(s: &mut State, ws: &str, tab: TabId) {
     let Some((removed, src_leaf, _)) = w.root.take_tab(tab) else {
         return;
     };
-    let left_empty = w
-        .root
-        .leaf(src_leaf)
-        .is_some_and(|l| l.tabs.is_empty());
+    let left_empty = w.root.leaf(src_leaf).is_some_and(|l| l.tabs.is_empty());
     if let Some(p) = removed.pane {
         s.panes.remove(p);
     }
@@ -917,9 +890,7 @@ fn close_tab(s: &mut State, ws: &str, tab: TabId) {
         }
         // A maximised empty root leaf still exists; drop the flag if the leaf has no tabs.
         if let Some(max) = w.maximized
-            && w.root
-                .leaf(max)
-                .is_some_and(|l| l.tabs.is_empty())
+            && w.root.leaf(max).is_some_and(|l| l.tabs.is_empty())
         {
             w.maximized = None;
         }
@@ -989,7 +960,10 @@ fn split_leaf(s: &mut State, ws: &str, leaf: LeafId, dir: Dir, with_kind: Option
         active: 0,
     };
     let w = s.ws.workspace_mut(ws).expect("workspace");
-    if w.root.split_leaf(leaf, split_id, dir, 0.5, new_leaf, false).is_err() {
+    if w.root
+        .split_leaf(leaf, split_id, dir, 0.5, new_leaf, false)
+        .is_err()
+    {
         return false;
     }
     w.focused = new_leaf_id;
@@ -1030,11 +1004,7 @@ fn focus_leaf_order(s: &mut State, ws: &str, forward: bool) {
     if ids.len() < 2 {
         return;
     }
-    let cur = s
-        .ws
-        .workspace(ws)
-        .map(|w| w.focused)
-        .unwrap_or(ids[0]);
+    let cur = s.ws.workspace(ws).map(|w| w.focused).unwrap_or(ids[0]);
     let pos = ids.iter().position(|&id| id == cur).unwrap_or(0);
     let next = if forward {
         (pos + 1) % ids.len()
@@ -1098,11 +1068,7 @@ fn drop_target_at(
     let w = s.ws.workspace(ws)?;
     let canvas = Rect::from4(s.ws.canvas?);
     let geom = layout_geometry(w, canvas);
-    let (leaf, rect) = geom
-        .leaves
-        .iter()
-        .find(|(_, r)| r.contains(p))
-        .copied()?;
+    let (leaf, rect) = geom.leaves.iter().find(|(_, r)| r.contains(p)).copied()?;
     let in_strip = p[1] <= rect.y + TAB_H;
     if in_strip {
         let tabs = &w.root.leaf(leaf)?.tabs;
@@ -1174,10 +1140,7 @@ fn finish_drag(s: &mut State, ws: &str) {
     let Some((tab, src_leaf, src_idx)) = w.root.take_tab(d.tab) else {
         return;
     };
-    let src_empty = w
-        .root
-        .leaf(src_leaf)
-        .is_some_and(|l| l.tabs.is_empty());
+    let src_empty = w.root.leaf(src_leaf).is_some_and(|l| l.tabs.is_empty());
     let focus_leaf_id: LeafId;
     match target {
         DropTarget::Tab { leaf, index } => {
@@ -1208,8 +1171,7 @@ fn finish_drag(s: &mut State, ws: &str) {
             focus_leaf_id = w.focused;
         }
         DropTarget::Split { leaf, dir, before } => {
-            let target_empty =
-                w.root.leaf(leaf).is_some_and(|l| l.tabs.is_empty());
+            let target_empty = w.root.leaf(leaf).is_some_and(|l| l.tabs.is_empty());
             let depth = w.root.depth_of(leaf).unwrap_or(0);
             if leaf == src_leaf && target_empty {
                 w.root.insert_tab(src_leaf, tab, 0);
@@ -1221,7 +1183,9 @@ fn finish_drag(s: &mut State, ws: &str) {
                     tabs: vec![tab],
                     active: 0,
                 };
-                let _ = w.root.split_leaf(leaf, split_id, dir, 0.5, new_leaf, before);
+                let _ = w
+                    .root
+                    .split_leaf(leaf, split_id, dir, 0.5, new_leaf, before);
                 w.focused = new_leaf_id;
                 focus_leaf_id = new_leaf_id;
                 w.maximized = None;
@@ -1239,10 +1203,7 @@ fn finish_drag(s: &mut State, ws: &str) {
     }
     // Source leaf emptied by a real move: collapse it (unless it is the root leaf).
     let src_is_root = matches!(&w.root, Node::Leaf(l) if l.id == src_leaf);
-    let src_still_empty = src_empty
-        && w.root
-            .leaf(src_leaf)
-            .is_some_and(|l| l.tabs.is_empty());
+    let src_still_empty = src_empty && w.root.leaf(src_leaf).is_some_and(|l| l.tabs.is_empty());
     if src_still_empty && !src_is_root && focus_leaf_id != src_leaf {
         w.root.remove_leaf(src_leaf);
         if w.maximized == Some(src_leaf) {
@@ -1272,7 +1233,9 @@ pub(crate) fn key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
     // Escape closes a tab menu first.
     if matches!(ev.key, Key::Escape) {
-        let had_menu = s.ws.workspace(ws.as_str()).is_some_and(|w| w.menu.is_some());
+        let had_menu =
+            s.ws.workspace(ws.as_str())
+                .is_some_and(|w| w.menu.is_some());
         if had_menu {
             if let Some(w) = s.ws.workspace_mut(&ws) {
                 w.menu = None;
@@ -1287,11 +1250,10 @@ pub(crate) fn key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         match ch.to_ascii_lowercase() {
             't' if shift && !alt => return reopen_closed(s, &ws),
             'w' if shift && !alt => {
-                let tab = s
-                    .ws
-                    .workspace(&ws)
-                    .and_then(|w| w.root.active_tab(w.focused))
-                    .map(|t| t.id);
+                let tab =
+                    s.ws.workspace(&ws)
+                        .and_then(|w| w.root.active_tab(w.focused))
+                        .map(|t| t.id);
                 if let Some(tab) = tab {
                     close_tab(s, &ws, tab);
                     return true;
@@ -1356,9 +1318,7 @@ pub(crate) fn poll(s: &mut State, t: f64) -> bool {
 // ---------------------------------------------------------------- persistence
 
 fn persist_allowed() -> bool {
-    !cfg!(test)
-        && !rune::is_headless()
-        && std::env::var_os("WOT_DESKTOP_NO_DAEMON").is_none()
+    !cfg!(test) && !rune::is_headless() && std::env::var_os("WOT_DESKTOP_NO_DAEMON").is_none()
 }
 
 fn kind_to_json(k: &TabKind) -> serde_json::Value {
@@ -1681,7 +1641,11 @@ fn prune_node(
                 }
             }
         }
-        Node::Split { first: a, second: b, .. } => {
+        Node::Split {
+            first: a,
+            second: b,
+            ..
+        } => {
             prune_node(a, valid, gone, first, removed_panes, removed_tabs, changed);
             prune_node(b, valid, gone, first, removed_panes, removed_tabs, changed);
             // Empty child leaf collapses into its sibling.
@@ -1797,7 +1761,8 @@ fn strip_button(
     enabled: bool,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    let mut b = el().key(key)
+    let mut b = el()
+        .key(key)
         .role("button")
         .label(label.to_string())
         .help(label)
@@ -1829,7 +1794,8 @@ fn menu_item(
     shortcut: Option<&str>,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    let mut row_el = el().key(key)
+    let mut row_el = el()
+        .key(key)
         .role("menuitem")
         .label(label.to_string())
         .focusable(true)
@@ -1993,7 +1959,24 @@ fn terminal_tab(s: &State, tab: &Tab) -> El {
     }
 }
 
-/// A workspace file (placeholder until the file viewer lands).
+/// A placeholder with one action that opens the working view in the side panel.
+fn placeholder_with_action(
+    tab: &Tab,
+    icon: icons::Icon,
+    title: String,
+    detail: String,
+    label: &str,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    placeholder(tab, icon, title, detail).child(
+        side_panel::text_button(&format!("tab-placeholder-action/{}", tab.id.0), label, move |st, _| {
+            action(st)
+        })
+        .mt(4.0),
+    )
+}
+
+/// A workspace file: the file tools live in the side panel's Open file tab.
 fn file_tab(tab: &Tab) -> El {
     let TabKind::File { path } = &tab.kind else {
         return new_agent_tab(tab, None);
@@ -2006,17 +1989,26 @@ fn file_tab(tab: &Tab) -> El {
         .to_string();
     let detail = path
         .clone()
-        .unwrap_or_else(|| "A file from the workspace will open here.".to_string());
-    placeholder(tab, icons::Icon::FileText, title, detail)
+        .unwrap_or_else(|| "Search and read workspace files in the side panel.".to_string());
+    placeholder_with_action(
+        tab,
+        icons::Icon::FileText,
+        title,
+        detail,
+        "Open files in side panel",
+        |st| side_panel::open_tab(st, side_panel::Tab::File),
+    )
 }
 
-/// The workspace's changes view (placeholder until the changes pane lands).
+/// Changes: the diff review lives in the side panel's Review tab.
 fn changes_tab(tab: &Tab) -> El {
-    placeholder(
+    placeholder_with_action(
         tab,
         icons::Icon::Grid2x2,
         "Changes".to_string(),
-        "Edits made in this workspace will be listed here.".to_string(),
+        "Review the workspace's diffs in the side panel.".to_string(),
+        "Open review in side panel",
+        |st| side_panel::open_tab(st, side_panel::Tab::Review),
     )
 }
 
@@ -2032,14 +2024,7 @@ fn tab_content(s: &State, cx: &mut Cx<State>, ws: &str, tab: &Tab, room: pane::R
     }
 }
 
-fn draw_tab(
-    s: &State,
-    ws: &str,
-    leaf: LeafId,
-    tab: &Tab,
-    active: bool,
-    focused: bool,
-) -> El {
+fn draw_tab(s: &State, ws: &str, leaf: LeafId, tab: &Tab, active: bool, focused: bool) -> El {
     let id = tab.id;
     let ws_s = ws.to_string();
     let title = tab_title(s, &tab.kind);
@@ -2189,8 +2174,16 @@ fn splitter_view(cx: &mut Cx<State>, ws: &str, sg: &SplitGeom) -> El {
     el().key(format!("pane-splitter/{}", split_id.0))
         .role("separator")
         .label("Resize panes")
-        .w(if dir == Dir::Horizontal { SPLITTER_W } else { sg.rect.w })
-        .h(if dir == Dir::Horizontal { sg.rect.h } else { SPLITTER_W })
+        .w(if dir == Dir::Horizontal {
+            SPLITTER_W
+        } else {
+            sg.rect.w
+        })
+        .h(if dir == Dir::Horizontal {
+            sg.rect.h
+        } else {
+            SPLITTER_W
+        })
         .shrink_by(0.0)
         .cursor(if dir == Dir::Horizontal {
             Cursor::ResizeColumn
@@ -2198,7 +2191,10 @@ fn splitter_view(cx: &mut Cx<State>, ws: &str, sg: &SplitGeom) -> El {
             Cursor::ResizeRow
         })
         .on_drag(move |st: &mut State, d: &mut Drag, _tx: &mut Tx| {
-            let current = st.ws.workspace(&ws_id).and_then(|w| w.root.split_ratio(split_id));
+            let current = st
+                .ws
+                .workspace(&ws_id)
+                .and_then(|w| w.root.split_ratio(split_id));
             match d.phase {
                 Phase::Down => {
                     if let Some(r) = current {
@@ -2272,22 +2268,22 @@ fn leaf_view(
     for (idx, tab) in leaf.tabs.iter().enumerate() {
         strip = strip.child(draw_tab(s, ws, leaf.id, tab, idx == leaf.active, focused));
     }
-    strip = strip.child(el().key(format!("pane-tab-spacer/{}", leaf.id.0)).grow(1.0).shrink().min_w(0.0));
+    strip = strip.child(
+        el().key(format!("pane-tab-spacer/{}", leaf.id.0))
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+    );
 
-    let depth = s
-        .ws
-        .workspace(ws)
-        .and_then(|w| w.root.depth_of(leaf.id))
-        .unwrap_or(0);
+    let depth =
+        s.ws.workspace(ws)
+            .and_then(|w| w.root.depth_of(leaf.id))
+            .unwrap_or(0);
     let can_split = depth < MAX_SPLIT_DEPTH;
-    let menu_open = s
-        .ws
-        .workspace(ws)
-        .is_some_and(|w| w.menu == Some(leaf.id));
-    let maximized = s
-        .ws
-        .workspace(ws)
-        .is_some_and(|w| w.maximized == Some(leaf.id));
+    let menu_open = s.ws.workspace(ws).is_some_and(|w| w.menu == Some(leaf.id));
+    let maximized =
+        s.ws.workspace(ws)
+            .is_some_and(|w| w.maximized == Some(leaf.id));
 
     let plus_key = format!("pane-new-tab/{}", leaf.id.0);
     strip = strip.child(strip_button(
@@ -2355,7 +2351,11 @@ fn leaf_view(
     ));
     strip = strip.child(strip_button(
         format!("pane-maximize/{}", leaf.id.0),
-        if maximized { "Restore panes" } else { "Maximise pane" },
+        if maximized {
+            "Restore panes"
+        } else {
+            "Maximise pane"
+        },
         if maximized {
             restore_icon(&format!("pane-restore-icon/{}", leaf.id.0), c(TEXT2))
         } else {
@@ -2426,7 +2426,8 @@ fn leaf_view(
         })
         .child(strip)
         .child(
-            col().key(format!("pane-content/{}", leaf.id.0))
+            col()
+                .key(format!("pane-content/{}", leaf.id.0))
                 .w_full()
                 .grow(1.0)
                 .shrink()
@@ -2454,7 +2455,11 @@ fn tree_view(s: &State, cx: &mut Cx<State>, ws: &str, node: &Node, geom: &Geomet
             leaf_view(s, cx, ws, l, rect, focused)
         }
         Node::Split {
-            id, dir, ratio, first, second
+            id,
+            dir,
+            ratio,
+            first,
+            second,
         } => {
             let sg = geom
                 .splits
@@ -2465,7 +2470,12 @@ fn tree_view(s: &State, cx: &mut Cx<State>, ws: &str, node: &Node, geom: &Geomet
                     id: *id,
                     dir: *dir,
                     avail: 1.0,
-                    rect: Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 1.0,
+                        h: 1.0,
+                    },
                 });
             let a = tree_view(s, cx, ws, first, geom);
             let b = tree_view(s, cx, ws, second, geom);
@@ -2556,7 +2566,11 @@ fn menu_view(s: &State, ws: &str, leaf: LeafId) -> Option<El> {
         .enter_in_instant();
     let items: [(&str, icons::Icon, TabKind); 4] = [
         ("New agent", icons::Icon::Bot, TabKind::NewAgent),
-        ("Terminal", icons::Icon::Terminal, TabKind::Terminal { id: None }),
+        (
+            "Terminal",
+            icons::Icon::Terminal,
+            TabKind::Terminal { id: None },
+        ),
         ("File", icons::Icon::FileText, TabKind::File { path: None }),
         ("Changes", icons::Icon::Grid2x2, TabKind::Changes),
     ];
@@ -2566,7 +2580,10 @@ fn menu_view(s: &State, ws: &str, leaf: LeafId) -> Option<El> {
             format!("pane-tab-menu-{}", label.to_lowercase().replace(' ', "-")),
             label,
             icons::icon(
-                &format!("pane-tab-menu-icon-{}", label.to_lowercase().replace(' ', "-")),
+                &format!(
+                    "pane-tab-menu-icon-{}",
+                    label.to_lowercase().replace(' ', "-")
+                ),
                 icon,
                 16.0,
                 c(TEXT3),
@@ -2604,24 +2621,23 @@ fn menu_view(s: &State, ws: &str, leaf: LeafId) -> Option<El> {
             .opacity(if has_closed { 1.0 } else { 0.55 }),
         );
     // Exempt this leaf's tab strip so + toggles and tab clicks select instead of close-then-reopen.
-    let leaf_rect = s
-        .ws
-        .canvas
-        .map(Rect::from4)
-        .and_then(|c| {
-            let w = s.ws.workspace(ws)?;
-            layout_geometry(w, c)
-                .leaves
-                .into_iter()
-                .find(|(id, _)| *id == leaf)
-                .map(|(_, r)| r)
-        })
-        .unwrap_or(Rect {
-            x: 0.0,
-            y: 0.0,
-            w: 0.0,
-            h: 0.0,
-        });
+    let leaf_rect =
+        s.ws.canvas
+            .map(Rect::from4)
+            .and_then(|c| {
+                let w = s.ws.workspace(ws)?;
+                layout_geometry(w, c)
+                    .leaves
+                    .into_iter()
+                    .find(|(id, _)| *id == leaf)
+                    .map(|(_, r)| r)
+            })
+            .unwrap_or(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            });
     let exempt = move |p: PointerEvent| {
         p.window_x >= leaf_rect.x
             && p.window_x <= leaf_rect.x + leaf_rect.w
@@ -2629,16 +2645,17 @@ fn menu_view(s: &State, ws: &str, leaf: LeafId) -> Option<El> {
             && p.window_y <= leaf_rect.y + TAB_H
     };
     let ws_close = ws_id.clone();
-    let card = dismiss_outside(
-        card,
-        exempt,
-        move |st: &mut State| {
-            if let Some(w) = st.ws.workspace_mut(&ws_close) {
-                w.menu = None;
-            }
-        },
-    );
-    Some(card.anchored(format!("pane-new-tab/{}", leaf.0), Side::Bottom, Align::End, 4.0))
+    let card = dismiss_outside(card, exempt, move |st: &mut State| {
+        if let Some(w) = st.ws.workspace_mut(&ws_close) {
+            w.menu = None;
+        }
+    });
+    Some(card.anchored(
+        format!("pane-new-tab/{}", leaf.0),
+        Side::Bottom,
+        Align::End,
+        4.0,
+    ))
 }
 
 fn overlay_view(s: &State, ws: &str, canvas: Rect) -> Option<El> {
@@ -2715,7 +2732,12 @@ fn overlay_view(s: &State, ws: &str, canvas: Rect) -> Option<El> {
                             .unwrap_or(r.x + 8.0);
                         root = root.child(
                             el().key("panes-drop-line")
-                                .pin(Some(x - canvas.x - 1.0), Some(r.y - canvas.y + 6.0), None, None)
+                                .pin(
+                                    Some(x - canvas.x - 1.0),
+                                    Some(r.y - canvas.y + 6.0),
+                                    None,
+                                    None,
+                                )
                                 .size(2.0, TAB_H - 12.0)
                                 .radius(1.0)
                                 .fill(c(TEXT2)),
@@ -2769,7 +2791,8 @@ fn overlay_view(s: &State, ws: &str, canvas: Rect) -> Option<El> {
     }
 
     let notice = w.notice.as_ref().map(|(msg, _)| {
-        row().key("panes-notice")
+        row()
+            .key("panes-notice")
             .pin(Some(0.0), None, Some(0.0), Some(16.0))
             .justify_center()
             .child(
@@ -2788,11 +2811,7 @@ fn overlay_view(s: &State, ws: &str, canvas: Rect) -> Option<El> {
                         14.0,
                         c(TEXT3),
                     ))
-                    .child(
-                        text(msg.clone())
-                            .font(body(13.0, 500.0))
-                            .color(c(TEXT2)),
-                    ),
+                    .child(text(msg.clone()).font(body(13.0, 500.0)).color(c(TEXT2))),
             )
     });
     if let Some(notice) = notice {
@@ -2805,11 +2824,10 @@ fn overlay_view(s: &State, ws: &str, canvas: Rect) -> Option<El> {
 pub(crate) fn view(s: &State, cx: &mut Cx<State>, ws: &str) -> El {
     let (win_w, win_h) = cx.window_size();
     let fallback = [0.0, 0.0, win_w, win_h];
-    let canvas = s
-        .ws
-        .canvas
-        .or_else(|| cx.layout(CANVAS_KEY))
-        .unwrap_or(fallback);
+    let canvas =
+        s.ws.canvas
+            .or_else(|| cx.layout(CANVAS_KEY))
+            .unwrap_or(fallback);
     let canvas_rect = Rect::from4(canvas);
     let mut root = col()
         .key(CANVAS_KEY)
@@ -2841,7 +2859,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>, ws: &str) -> El {
         tree_view(s, cx, ws, &w.root, &geom)
     };
     root = root.child(
-        row().key("panes-tree-slot")
+        row()
+            .key("panes-tree-slot")
             .w_full()
             .grow(1.0)
             .shrink()
@@ -2964,13 +2983,7 @@ pub(crate) fn scene_two_chats(s: &mut State) {
         0,
     );
     w.focused = a.id;
-    w.root = scene_split(
-        s,
-        Dir::Horizontal,
-        0.5,
-        Node::Leaf(a),
-        Node::Leaf(b),
-    );
+    w.root = scene_split(s, Dir::Horizontal, 0.5, Node::Leaf(a), Node::Leaf(b));
     scene_finish(s, ws, w);
 }
 
@@ -2991,16 +3004,8 @@ pub(crate) fn scene_grid(s: &mut State) {
         }],
         0,
     );
-    let c = scene_leaf(
-        s,
-        vec![TabKind::Terminal { id: None }, TabKind::Changes],
-        0,
-    );
-    let d = scene_leaf(
-        s,
-        vec![TabKind::File { path: None }],
-        0,
-    );
+    let c = scene_leaf(s, vec![TabKind::Terminal { id: None }, TabKind::Changes], 0);
+    let d = scene_leaf(s, vec![TabKind::File { path: None }], 0);
     let top = scene_split(s, Dir::Horizontal, 0.5, Node::Leaf(a), Node::Leaf(b));
     let bottom = scene_split(s, Dir::Horizontal, 0.5, Node::Leaf(c), Node::Leaf(d));
     w.focused = top.first_leaf();
@@ -3035,13 +3040,7 @@ pub(crate) fn scene_drag(s: &mut State) {
     let from = a.id;
     let target_leaf = b.id;
     w.focused = a.id;
-    w.root = scene_split(
-        s,
-        Dir::Horizontal,
-        0.5,
-        Node::Leaf(a),
-        Node::Leaf(b),
-    );
+    w.root = scene_split(s, Dir::Horizontal, 0.5, Node::Leaf(a), Node::Leaf(b));
     w.drag = Some(TabDrag {
         tab,
         from,
@@ -3085,7 +3084,8 @@ mod tests {
     }
 
     fn center(r: &Runtime<State>, key: &str) -> (f32, f32) {
-        r.find(key).unwrap_or_else(|| panic!("missing element {key}"))
+        r.find(key)
+            .unwrap_or_else(|| panic!("missing element {key}"))
     }
 
     fn rect(r: &Runtime<State>, key: &str) -> [f32; 4] {
@@ -3103,11 +3103,7 @@ mod tests {
         frames(r, 4);
     }
 
-    fn drag(
-        r: &mut Runtime<State>,
-        from: (f32, f32),
-        to: (f32, f32),
-    ) {
+    fn drag(r: &mut Runtime<State>, from: (f32, f32), to: (f32, f32)) {
         r.pointer_down(from.0, from.1);
         frames(r, 1);
         for i in 1..=6 {
@@ -3183,9 +3179,12 @@ mod tests {
         assert!(!s.panes.contains(agent_pane));
         assert!(ws(&s).notice.is_some());
         assert!(s.ws.told_keep_running);
-        assert_eq!(ws(&s).closed.last(), Some(&TabKind::Agent {
-            session: "demo-launch".into()
-        }));
+        assert_eq!(
+            ws(&s).closed.last(),
+            Some(&TabKind::Agent {
+                session: "demo-launch".into()
+            })
+        );
     }
 
     #[test]
@@ -3235,9 +3234,29 @@ mod tests {
         assert!(r.find("pane-tab-menu").is_some());
         click_key(&mut r, "pane-tab-menu-terminal");
         assert_eq!(ws(&r.state).menu, None);
-        assert_eq!(ws(&r.state).root.leaf(leaf).unwrap().tabs.last().unwrap().kind, TabKind::Terminal { id: None });
-        let terminal_tab = ws(&r.state).root.leaf(leaf).unwrap().tabs.last().unwrap().id;
-        assert!(r.find(&format!("tab-placeholder-title/{}", terminal_tab.0)).is_some());
+        assert_eq!(
+            ws(&r.state)
+                .root
+                .leaf(leaf)
+                .unwrap()
+                .tabs
+                .last()
+                .unwrap()
+                .kind,
+            TabKind::Terminal { id: None }
+        );
+        let terminal_tab = ws(&r.state)
+            .root
+            .leaf(leaf)
+            .unwrap()
+            .tabs
+            .last()
+            .unwrap()
+            .id;
+        assert!(
+            r.find(&format!("tab-placeholder-title/{}", terminal_tab.0))
+                .is_some()
+        );
 
         // Menu covers the other kinds too.
         for (item, want) in [
@@ -3248,7 +3267,14 @@ mod tests {
             click_key(&mut r, &plus);
             click_key(&mut r, item);
             assert_eq!(
-                ws(&r.state).root.leaf(leaf).unwrap().tabs.last().unwrap().kind,
+                ws(&r.state)
+                    .root
+                    .leaf(leaf)
+                    .unwrap()
+                    .tabs
+                    .last()
+                    .unwrap()
+                    .kind,
                 want
             );
         }
@@ -3260,7 +3286,14 @@ mod tests {
         cmd(&mut r, 't', true, false);
         assert_eq!(ws(&r.state).closed.len(), 0);
         assert_eq!(
-            ws(&r.state).root.leaf(leaf).unwrap().tabs.last().unwrap().kind,
+            ws(&r.state)
+                .root
+                .leaf(leaf)
+                .unwrap()
+                .tabs
+                .last()
+                .unwrap()
+                .kind,
             TabKind::NewAgent
         );
         let _ = terminal_tab;
@@ -3312,19 +3345,25 @@ mod tests {
         let has_pane = |r: &Runtime<State>| {
             r.elements().iter().any(|e| {
                 !e.exiting
-                    && e.key.as_deref().is_some_and(|k| {
-                        k == root || k.starts_with(&format!("{root}/"))
-                    })
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k == root || k.starts_with(&format!("{root}/")))
             })
         };
         assert!(has_pane(&r), "active agent pane is built");
-        assert!(r.find(&format!("tab-placeholder-title/{}", term_tab.0)).is_none());
+        assert!(
+            r.find(&format!("tab-placeholder-title/{}", term_tab.0))
+                .is_none()
+        );
 
         let term_key = tab_key(leaf, term_tab);
         click_key(&mut r, &term_key);
         assert_eq!(ws(&r.state).root.leaf(leaf).unwrap().active, 1);
         assert!(!has_pane(&r), "hidden agent tab is not built");
-        assert!(r.find(&format!("tab-placeholder-title/{}", term_tab.0)).is_some());
+        assert!(
+            r.find(&format!("tab-placeholder-title/{}", term_tab.0))
+                .is_some()
+        );
         let _ = agent_tab;
 
         // Second pane: clicking focuses it, and only its active tab is built.
@@ -3342,7 +3381,14 @@ mod tests {
         assert_eq!(ws(&r.state).focused, b);
         let b_pane = ws(&r.state).root.leaf(b).unwrap().tabs[0].pane.unwrap();
         assert_eq!(r.state.panes.focused_id(), b_pane);
-        let (ax, ay) = center(&r, &format!("pane-tab/{}/{}", a.0, ws(&r.state).root.leaf(a).unwrap().tabs[0].id.0));
+        let (ax, ay) = center(
+            &r,
+            &format!(
+                "pane-tab/{}/{}",
+                a.0,
+                ws(&r.state).root.leaf(a).unwrap().tabs[0].id.0
+            ),
+        );
         r.pointer_down(ax, ay);
         r.pointer_up(ax, ay);
         frames(&mut r, 4);
@@ -3366,7 +3412,12 @@ mod tests {
         drag(&mut r, (cx, cy), (ax - 20.0, ay));
         let kinds = tabs_of(&r.state, leaf);
         assert_eq!(kinds[0], TabKind::Changes, "reordered: {kinds:?}");
-        assert_eq!(kinds[1], TabKind::Agent { session: "demo-launch".into() });
+        assert_eq!(
+            kinds[1],
+            TabKind::Agent {
+                session: "demo-launch".into()
+            }
+        );
         assert_eq!(kinds[2], TabKind::Terminal { id: None });
 
         // Drag Terminal from the first pane into the second pane's body.
@@ -3382,14 +3433,14 @@ mod tests {
         drag(
             &mut r,
             (tx, ty),
-            (
-                b_rect[0] + b_rect[2] / 2.0,
-                b_rect[1] + b_rect[3] * 0.6,
-            ),
+            (b_rect[0] + b_rect[2] / 2.0, b_rect[1] + b_rect[3] * 0.6),
         );
-        assert_eq!(tabs_of(&r.state, a), vec![TabKind::Agent {
-            session: "demo-launch".into()
-        }]);
+        assert_eq!(
+            tabs_of(&r.state, a),
+            vec![TabKind::Agent {
+                session: "demo-launch".into()
+            }]
+        );
         let moved = tabs_of(&r.state, b);
         assert_eq!(moved.len(), 3);
         assert_eq!(moved.last(), Some(&TabKind::Terminal { id: None }));
@@ -3406,10 +3457,16 @@ mod tests {
         );
         assert_eq!(leaf_ids(&r.state).len(), 3);
         let order = leaf_ids(&r.state);
-        assert_eq!(tabs_of(&r.state, order[0]), vec![TabKind::Terminal { id: None }]);
-        assert_eq!(tabs_of(&r.state, order[1]), vec![TabKind::Agent {
-            session: "demo-launch".into()
-        }]);
+        assert_eq!(
+            tabs_of(&r.state, order[0]),
+            vec![TabKind::Terminal { id: None }]
+        );
+        assert_eq!(
+            tabs_of(&r.state, order[1]),
+            vec![TabKind::Agent {
+                session: "demo-launch".into()
+            }]
+        );
         assert_eq!(tabs_of(&r.state, order[2]).len(), 2);
     }
 
@@ -3441,7 +3498,10 @@ mod tests {
         let focused = ws(&r.state).focused;
         cmd(&mut r, 'm', false, true);
         assert_eq!(ws(&r.state).maximized, Some(focused));
-        let others: Vec<LeafId> = leaf_ids(&r.state).into_iter().filter(|id| *id != focused).collect();
+        let others: Vec<LeafId> = leaf_ids(&r.state)
+            .into_iter()
+            .filter(|id| *id != focused)
+            .collect();
         for id in others {
             assert!(r.find(&format!("pane-leaf/{}", id.0)).is_none());
         }
@@ -3482,12 +3542,18 @@ mod tests {
         let w = loaded.workspace(WS).expect("loaded workspace");
         let leaves = w.root.leaves();
         assert_eq!(leaves.len(), 4);
-        assert_eq!(leaves[0].tabs[0].kind, TabKind::Agent {
-            session: "demo-launch".into()
-        });
-        assert_eq!(leaves[1].tabs[0].kind, TabKind::Agent {
-            session: "demo-chat-1".into()
-        });
+        assert_eq!(
+            leaves[0].tabs[0].kind,
+            TabKind::Agent {
+                session: "demo-launch".into()
+            }
+        );
+        assert_eq!(
+            leaves[1].tabs[0].kind,
+            TabKind::Agent {
+                session: "demo-chat-1".into()
+            }
+        );
         assert_eq!(leaves[2].tabs.len(), 2);
         assert_eq!(leaves[3].tabs[0].kind, TabKind::File { path: None });
 
@@ -3539,7 +3605,11 @@ mod tests {
         let dw = dl.workspace("w").unwrap();
         let leaves = dw.root.leaves();
         assert!(leaves.len() <= 5, "split levels capped: {}", leaves.len());
-        assert!(dw.root.leaves().iter().any(|l| l.tabs.iter().any(|t| t.kind == TabKind::Terminal { id: None })));
+        assert!(dw.root.leaves().iter().any(|l| {
+            l.tabs
+                .iter()
+                .any(|t| t.kind == TabKind::Terminal { id: None })
+        }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3595,7 +3665,10 @@ mod tests {
         frames(&mut r, 60);
         assert!(r.find("panes-drop-hint").is_none());
         // Four leaves built, plus the two agent pane roots and no hidden Changes tab.
-        assert!(r.find(&format!("tab-placeholder-title/{}", hidden_id.0)).is_none());
+        assert!(
+            r.find(&format!("tab-placeholder-title/{}", hidden_id.0))
+                .is_none()
+        );
         let agent_panes: Vec<pane::PaneId> = leaf_ids(&r.state)
             .into_iter()
             .filter_map(|l| {
