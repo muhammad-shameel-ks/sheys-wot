@@ -438,8 +438,7 @@ pub struct MediaPolicy {
     /// `supports_images` (or the user's setting) says it is a vision model.
     fallback_images: bool,
     images_off: bool,
-    /// The model's native APIs, when listed. Non-image media is sent only over chat-completions
-    /// (the API this client speaks); the others are translated by the provider, unverified.
+    /// The model's native APIs, when listed (see [`api_carries`]).
     apis: Vec<String>,
     support: Option<MediaSupport>,
     /// Kinds the provider rejected earlier in this session, for this model.
@@ -473,22 +472,49 @@ pub struct ModelMedia {
     pub apis: Vec<String>,
 }
 
-/// Whether video, audio and PDFs can be sent to a model with these native APIs. The one place
-/// that rule lives: relax it here when another API's serializer exists. Unknown APIs (no
-/// metadata, custom endpoints) are chat-completions, which this client speaks.
-pub fn api_carries_non_image(apis: &[String]) -> bool {
-    apis.is_empty() || apis.iter().any(|a| a == "chat-completions")
+/// The wire API a model is spoken to over. Chosen per model from its catalog `api` map, never
+/// per message, so a conversation does not flip between shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Api {
+    ChatCompletions,
+    Responses,
+}
+
+/// The API for a model with these native APIs: `responses` only when it lists responses and
+/// not chat-completions. Everything else (no metadata, custom endpoints, or an API this client
+/// does not speak such as `messages`) stays on chat-completions, which every Go model is also
+/// served through.
+pub fn api_for(apis: &[String]) -> Api {
+    let has = |n: &str| apis.iter().any(|a| a == n);
+    if has("responses") && !has("chat-completions") {
+        Api::Responses
+    } else {
+        Api::ChatCompletions
+    }
+}
+
+/// Whether this kind of media can be sent inline to a model with these native APIs. The one
+/// place that rule lives. Images always go (every API takes them). Video, audio and PDFs need
+/// an API whose serializer exists here and that the model is native to: chat-completions
+/// (everything), or responses (image, video, PDF: the audio part is not verified there).
+/// A model native only to an API we do not speak (`messages`, `generate-content`) gets a path
+/// note instead.
+pub fn api_carries(apis: &[String], kind: MediaKind) -> bool {
+    if kind == MediaKind::Image || apis.is_empty() {
+        return true;
+    }
+    let has = |n: &str| apis.iter().any(|a| a == n);
+    has("chat-completions") || (has("responses") && kind != MediaKind::Audio)
 }
 
 /// The input types this client will really send to a model, out of what its catalog entry
 /// lists (what the UI may promise). `vision` is the user's explicit image setting.
 pub fn sendable_input_types(meta: &ModelMedia, vision: Option<bool>) -> Vec<String> {
-    let non_image = api_carries_non_image(&meta.apis);
     meta.input_types
         .iter()
         .filter(|t| match MediaKind::of(t) {
             Some(MediaKind::Image) => vision != Some(false),
-            Some(_) => non_image,
+            Some(kind) => api_carries(&meta.apis, kind),
             None => true, // `text`
         })
         .cloned()
@@ -569,7 +595,7 @@ impl MediaPolicy {
             if !self.accepted.contains(&mime) {
                 return Err(Skip::Unsupported);
             }
-            if !api_carries_non_image(&self.apis) {
+            if !api_carries(&self.apis, kind) {
                 return Err(Skip::Api);
             }
         }
@@ -1213,6 +1239,48 @@ mod tests {
             sendable_input_types(&meta(&["text", "video/mp4"], &[]), None),
             ["text", "video/mp4"]
         );
+    }
+
+    #[test]
+    fn the_api_is_responses_only_when_it_is_the_models_only_native_one() {
+        let v = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(api_for(&v(&["responses"])), Api::Responses);
+        assert_eq!(
+            api_for(&v(&["responses", "chat-completions"])),
+            Api::ChatCompletions
+        );
+        assert_eq!(api_for(&v(&["chat-completions"])), Api::ChatCompletions);
+        assert_eq!(api_for(&v(&["messages"])), Api::ChatCompletions);
+        assert_eq!(api_for(&v(&["responses", "messages"])), Api::Responses);
+        assert_eq!(api_for(&[]), Api::ChatCompletions);
+    }
+
+    #[test]
+    fn a_responses_native_model_gets_image_video_and_pdf_but_not_audio_inline() {
+        let muse = meta(
+            &[
+                "text",
+                "image/png",
+                "video/mp4",
+                "application/pdf",
+                "audio/mp3",
+            ],
+            &["responses"],
+        );
+        assert_eq!(
+            sendable_input_types(&muse, None),
+            ["text", "image/png", "video/mp4", "application/pdf"]
+        );
+        let p = MediaPolicy::for_model("muse-ember-1.1", Some(&muse), None, MediaSupport::Full);
+        assert_eq!(decide(&p, &att("v.mp4", "video/mp4", 10)), Ok(()));
+        assert_eq!(decide(&p, &att("d.pdf", "application/pdf", 10)), Ok(()));
+        assert_eq!(decide(&p, &att("s.mp3", "audio/mp3", 10)), Err(Skip::Api));
+        // A model native to Messages and Responses is a Responses model here.
+        let both = meta(&["text", "video/mp4"], &["responses", "messages"]);
+        assert_eq!(sendable_input_types(&both, None), ["text", "video/mp4"]);
+        // Generate-content only: images stay, the rest is by path.
+        let gemini = meta(&["text", "image/png", "video/mp4"], &["generate-content"]);
+        assert_eq!(sendable_input_types(&gemini, None), ["text", "image/png"]);
     }
 
     #[test]

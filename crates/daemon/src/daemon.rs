@@ -16,7 +16,6 @@ use wot_core::agent::{
 };
 use wot_core::credentials::{self, CredentialStore, OPENCODE_GO, OPENCODE_KEY_ENV};
 use wot_core::journal::Journal;
-use wot_core::llm::openai::OpenAiCompat;
 use wot_core::llm::{Effort, LlmBackend, opencode};
 use wot_core::memory::blocks::{Block, Blocks};
 use wot_core::memory::{self, MemoryCtx, MemoryStore, SearchOpts};
@@ -187,7 +186,10 @@ impl LlmProvider for OpenCodeProvider {
         let key = credentials::resolve(&store, OPENCODE_GO, OPENCODE_KEY_ENV)
             .map_err(|e| format!("reading credentials: {e}"))?
             .ok_or_else(|| "not signed in; run `wot login`".to_owned())?;
-        Ok(Arc::new(OpenAiCompat::new(opencode::chat_url(), key.key)))
+        Ok(Arc::new(wot_core::llm::go::GoBackend::new(
+            &opencode::go_root(),
+            &key.key,
+        )))
     }
 }
 

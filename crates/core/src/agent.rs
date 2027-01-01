@@ -5616,6 +5616,43 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_responses_native_model_gets_video_and_pdf_inline_but_audio_by_path() {
+        let h = vision_harness(
+            vec![say("ok")],
+            &[
+                "text",
+                "image/png",
+                "video/mp4",
+                "application/pdf",
+                "audio/mp3",
+            ],
+            &["responses"],
+        );
+        let src = h.dir.path().join("src-muse");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("c.mp4"), MP4).unwrap();
+        std::fs::write(src.join("d.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+        std::fs::write(src.join("s.mp3"), b"ID3\x03\0\0\0\0\0\0").unwrap();
+        let input = |n: &str| wot_protocol::AttachmentInput {
+            path: src.join(n).to_string_lossy().into_owned(),
+        };
+        let files = crate::attachments::ingest(
+            &[input("c.mp4"), input("d.pdf"), input("s.mp3")],
+            h.dir.path(),
+            &[],
+        )
+        .unwrap();
+        send_files(&h, "look", "k1", &files).await;
+        let reqs = h.llm.requests();
+        let user = last_user(&reqs[0]);
+        assert_eq!(kinds_of(user), ["video", "pdf"]);
+        let note = user.content.as_deref().unwrap();
+        assert!(
+            note.contains("s.mp3") && note.contains("through an API this client does not use yet")
+        );
+    }
+
     fn not_portable() -> Result<Vec<LlmEvent>, LlmError> {
         // Verbatim from OpenCode Go (muse-ember-1.1 over chat-completions).
         Err(LlmError::Status {
