@@ -1,0 +1,19 @@
+{"type": "session.inbox.enqueued", "data": {"inboxID": "msg_1", "sessionID": "ses_root", "item": {"type": "user", "payload": {"text": "Create file a.txt containing 'one', then edit it to 'two' with your edit tool."}, "delivery": "steer"}}}
+{"type": "session.execution.started", "data": {"sessionID": "ses_root"}}
+{"type": "session.inbox.delivered", "data": {"sessionID": "ses_root", "inboxID": "msg_1"}}
+{"type": "session.tool.input.started", "data": {"sessionID": "ses_root", "id": "call_1", "name": "write"}}
+{"type": "session.tool.called", "data": {"sessionID": "ses_root", "id": "call_1", "input": {"path": "/work/repo/a.txt", "content": "one\n"}}}
+{"type": "permission.asked", "data": {"id": "per_1", "sessionID": "ses_root", "action": "edit", "resources": ["a.txt"], "save": ["*"], "metadata": {"files": [{"file": "a.txt", "patch": "Index: a.txt\n===================================================================\n--- a.txt\n+++ a.txt\n@@ -0,0 +1,1 @@\n+one\n", "status": "added", "additions": 1, "deletions": 0}]}, "source": {"type": "tool", "messageID": "msg_2", "id": "call_1"}}}
+{"type": "permission.replied", "data": {"sessionID": "ses_root", "requestID": "per_1", "reply": "once"}}
+{"type": "session.tool.success", "data": {"sessionID": "ses_root", "id": "call_1", "content": [{"type": "text", "text": "Created file successfully: a.txt"}], "metadata": {"files": [{"file": "a.txt", "patch": "Index: a.txt\n===================================================================\n--- a.txt\n+++ a.txt\n@@ -0,0 +1,1 @@\n+one\n", "status": "added", "additions": 1, "deletions": 0}], "truncated": false}}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_root", "tokens": {"input": 286, "output": 116, "reasoning": 56, "cache": {"read": 10752, "write": 0}}, "cost": 0}}
+{"type": "session.tool.input.started", "data": {"sessionID": "ses_root", "id": "call_2", "name": "edit"}}
+{"type": "session.tool.called", "data": {"sessionID": "ses_root", "id": "call_2", "input": {"path": "/work/repo/a.txt", "oldString": "one", "newString": "two"}}}
+{"type": "permission.asked", "data": {"id": "per_2", "sessionID": "ses_root", "action": "edit", "resources": ["a.txt"], "save": ["*"], "metadata": {"files": [{"file": "a.txt", "patch": "Index: a.txt\n===================================================================\n--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-one\n+two\n", "status": "modified", "additions": 1, "deletions": 1}]}, "source": {"type": "tool", "messageID": "msg_3", "id": "call_2"}}}
+{"type": "permission.replied", "data": {"sessionID": "ses_root", "requestID": "per_2", "reply": "once"}}
+{"type": "session.tool.success", "data": {"sessionID": "ses_root", "id": "call_2", "content": [{"type": "text", "text": "Edited a.txt (1 replacement)"}], "metadata": {"files": [{"file": "a.txt", "patch": "Index: a.txt\n===================================================================\n--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-one\n+two\n", "status": "modified", "additions": 1, "deletions": 1}], "truncated": false}}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_root", "tokens": {"input": 219, "output": 133, "reasoning": 1, "cache": {"read": 11008, "write": 0}}, "cost": 0}}
+{"type": "session.text.delta", "data": {"sessionID": "ses_root", "ordinal": 0, "delta": "Done. Created `a.txt` containing `one`, then edited it to `two` with the edit tool.\n\nBANANA"}}
+{"type": "session.text.ended", "data": {"sessionID": "ses_root", "ordinal": 0, "text": "Done. Created `a.txt` containing `one`, then edited it to `two` with the edit tool.\n\nBANANA"}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_root", "tokens": {"input": 370, "output": 27, "reasoning": 1, "cache": {"read": 11008, "write": 0}}, "cost": 0}}
+{"type": "session.execution.succeeded", "data": {"sessionID": "ses_root"}}

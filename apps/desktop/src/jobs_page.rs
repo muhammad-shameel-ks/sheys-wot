@@ -84,8 +84,7 @@ pub struct JobsState {
     /// Job ids armed for delete confirmation (second tap deletes).
     pub armed_delete: HashSet<String>,
     /// Demo rows were seeded (or real data fetched): don't reseed over edits.
-    /// V3 global rail: open state, drill level (1 routines / 2 runs / 3 detail), selections.
-    pub rail_open: bool,
+    /// Routines tab: drill level (1 routines / 2 runs / 3 detail), selections.
     pub rail_level: u32,
     pub selected_job: Option<String>,
     pub selected_run: Option<String>,
@@ -149,7 +148,7 @@ pub struct JobsState {
     pub cache_armed: Vec<String>,
     pub cache_valid: bool,
     /// Bumped on every cache recompute; the table's virtual-rows
-    /// version input (with `rail_open`).
+    /// version input (with [`rail_open`]).
     pub filtered_gen: u64,
 }
 
@@ -166,7 +165,6 @@ impl Default for JobsState {
             runs: Vec::new(),
             expanded: HashSet::new(),
             armed_delete: HashSet::new(),
-            rail_open: false,
             rail_level: 1,
             selected_job: None,
             selected_run: None,
@@ -739,7 +737,7 @@ fn status_pill(status: &str, prefix: &str) -> El {
         .center_y()
         .px(9.0)
         .py(3.0)
-        .radius(10.0)
+        .radius(R_CHIP)
         .fill(c(bg));
     if status == "running" {
         pill = pill.child(status_dot("running"));
@@ -756,7 +754,7 @@ fn kind_pill(kind: &str, key: String) -> El {
     el().key(key)
         .px(8.0)
         .py(3.0)
-        .radius(9.0)
+        .radius(R_CHIP)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .shrink()
@@ -1079,10 +1077,14 @@ pub(crate) fn cancel_run_now(s: &mut State, id: &str) {
     }
 }
 
-/// Open the V3 rail, fetching/seeding its data (the rail now lives outside
-/// the Jobs page, so page-open seeding alone is not enough).
-pub fn open_rail(s: &mut State) {
-    s.jobs.rail_open = true;
+/// Whether the routines are on screen: the Routines tab of the side panel is the one showing.
+pub fn rail_open(s: &State) -> bool {
+    side_panel::showing(s) == Some(side_panel::Tab::Routines)
+}
+
+/// Fetch (or seed) what the routines tab shows; it lives outside the Jobs page, so page-open
+/// seeding alone is not enough.
+pub fn load_rail(s: &mut State) {
     if !s.connected {
         if !s.jobs.seeded {
             seed_demo(&mut s.jobs);
@@ -1093,53 +1095,20 @@ pub fn open_rail(s: &mut State) {
     }
 }
 
-/// Close the docked rail and reset its drill selection so reopening starts
-/// at L1 (no stale L2/L3 from the previous wot/inspection).
-pub fn close_rail(s: &mut State) {
-    s.jobs.rail_open = false;
-    reset_rail_selection(s);
-}
-
-pub fn toggle_rail(s: &mut State) {
-    if s.jobs.rail_open {
-        close_rail(s);
-    } else {
-        open_rail(s);
-    }
-}
-
 /// Demo-scene entry: seed (offline) and preset the rail drill state.
 pub fn show_rail_scene(s: &mut State, level: u32, job: Option<&str>, run: Option<&str>) {
     if !s.connected && !s.jobs.seeded {
         seed_demo(&mut s.jobs);
     }
-    s.jobs.rail_open = true;
+    side_panel::open_tab(s, side_panel::Tab::Routines);
     s.jobs.rail_level = level;
     s.jobs.selected_job = job.map(|x| x.to_string());
     s.jobs.selected_run = run.map(|x| x.to_string());
 }
 
-fn rail_close_btn(key: &str) -> El {
-    el().key(key.to_string())
-        .role("button")
-        .label("Close routines".to_string())
-        .size(32.0, 32.0)
-        .center()
-        .radius(16.0)
-        .fill(c(SURFACE2))
-        .border(1.0, c(BORDER2))
-        .hover_fill(c(BUBBLE_BOT))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP)
-        .shrink()
-        .on_press(|st: &mut State| close_rail(st))
-        .child(delete_icon(&format!("{key}-x"), TEXT2))
-}
-
 /// Rail-header gear: opens the Jobs section of Settings (the management
-/// surface for this wot's jobs/table/create). Unlike the X it never closes
-/// the rail; pressing it again keeps Settings open on Jobs.
+/// surface for this wot's jobs/table/create). Pressing it again keeps
+/// Settings open on Jobs.
 fn rail_gear_btn(key: &str) -> El {
     el().key(key.to_string())
         .role("button")
@@ -1147,7 +1116,7 @@ fn rail_gear_btn(key: &str) -> El {
         .help("Open Jobs in Settings")
         .size(32.0, 32.0)
         .center()
-        .radius(16.0)
+        .radius(R_CONTROL)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .hover_fill(c(BUBBLE_BOT))
@@ -1168,7 +1137,7 @@ fn rail_back_row(key: &str, label: &str, target_level: u32) -> El {
         .h(32.0)
         .px(8.0)
         .center_y()
-        .radius(8.0)
+        .radius(R_CHIP)
         .hover_fill(c(SURFACE2))
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -1275,7 +1244,7 @@ fn rail_preview(s: &State, owner: &str) -> Option<El> {
         .px(12.0)
         .py(12.0)
         .gap(8.0)
-        .radius(12.0)
+        .radius(R_CARD)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .child(
@@ -1428,7 +1397,7 @@ fn rail_l1(s: &State) -> El {
                     .py(10.0)
                     .gap(10.0)
                     .center_y()
-                    .radius(10.0)
+                    .radius(R_CONTROL)
                     .hover_fill(c(SURFACE2))
                     .press_scale(0.97)
                     .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -1531,7 +1500,7 @@ fn rail_l1(s: &State) -> El {
                     .py(10.0)
                     .gap(10.0)
                     .center_y()
-                    .radius(10.0)
+                    .radius(R_CONTROL)
                     .hover_fill(c(SURFACE2))
                     .press_scale(0.97)
                     .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -1752,7 +1721,7 @@ fn rail_l2(s: &State) -> El {
                     .py(10.0)
                     .gap(10.0)
                     .center_y()
-                    .radius(10.0)
+                    .radius(R_CONTROL)
                     .hover_fill(c(SURFACE2))
                     .press_scale(0.97)
                     .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -1780,7 +1749,7 @@ fn rail_mono_box(key: &str, text_s: &str, height: f32) -> El {
         .key(key.to_string())
         .w_full()
         .h(height)
-        .radius(10.0)
+        .radius(R_CARD)
         .fill(c("#101010"))
         .border(1.0, c(BORDER2))
         .scroll(ScrollSpec {
@@ -1886,7 +1855,7 @@ fn rail_l3(s: &State) -> El {
             .child(
                 el().key("jobs-rail-script-block")
                     .w_full()
-                    .radius(10.0)
+                    .radius(R_CARD)
                     .fill(c("#101010"))
                     .border(1.0, c(BORDER2))
                     .px(12.0)
@@ -1930,7 +1899,7 @@ fn rail_l3(s: &State) -> El {
                     .h(30.0)
                     .px(11.0)
                     .center()
-                    .radius(15.0)
+                    .radius(R_CONTROL)
                     .fill(c("#1a1a1a"))
                     .border(1.0, c(BORDER3))
                     .hover_fill(c("#2a2a2a"))
@@ -2027,10 +1996,8 @@ fn rail_l3(s: &State) -> El {
     panel_col
 }
 
-/// The docked rail panel (300px), on the shell's surface. Mounted by
-/// `shell::frame` as an in-flow third column after the main pane (with a 1px
-/// divider), so Chat transcript/composer narrow into the middle column
-/// and stay usable, and the Jobs table squeezes instead of being covered.
+/// The routines of the displayed wot: one tab of the side panel, which docks beside the chat
+/// and the Jobs page, so the table squeezes instead of being covered.
 pub fn rail_panel(s: &State) -> El {
     let owner = owner_bot(s);
     let level = s.jobs.rail_level;
@@ -2040,17 +2007,13 @@ pub fn rail_panel(s: &State) -> El {
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(rail_back_row("jobs-rail-back-routines", "Routines", 1))
-            .child(el().key("jobs-rail-head-grow2").grow(1.0))
-            .child(rail_close_btn("jobs-rail-close-l2")),
+            .child(rail_back_row("jobs-rail-back-routines", "Routines", 1)),
         3 => row()
             .key("jobs-rail-header-l3")
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(rail_back_row("jobs-rail-back-runs", "Runs", 2))
-            .child(el().key("jobs-rail-head-grow3").grow(1.0))
-            .child(rail_close_btn("jobs-rail-close-l3")),
+            .child(rail_back_row("jobs-rail-back-runs", "Runs", 2)),
         _ => row()
             .key("jobs-rail-header-l1")
             .w_full()
@@ -2083,8 +2046,7 @@ pub fn rail_panel(s: &State) -> El {
                         .truncate(),
                     ),
             )
-            .child(rail_gear_btn("jobs-rail-gear"))
-            .child(rail_close_btn("jobs-rail-close")),
+            .child(rail_gear_btn("jobs-rail-gear")),
     };
     let content = match level {
         2 => rail_l2(s),
@@ -2149,13 +2111,12 @@ pub fn rail_panel(s: &State) -> El {
                         ),
                 ),
         );
-    // Fixed 300px, deliberately no `shrink`: at the 900px minimum window
-    // the flex row must take the squeeze out of the grow main pane, not
-    // crush the rail itself away.
     col()
         .key("jobs-rail")
-        .w(300.0)
-        .h_full()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .px(16.0)
         .pt(16.0)
         .pb(12.0)
@@ -2268,7 +2229,7 @@ fn jobs_table(s: &State, pane_w: f32) -> El {
     let mut table = col()
         .key("jobs-table")
         .w_full()
-        .radius(12.0)
+        .radius(R_CARD)
         .fill(c(SURFACE))
         .border(1.0, c(BORDER2))
         .px(16.0);
@@ -2405,7 +2366,7 @@ fn jobs_table(s: &State, pane_w: f32) -> El {
         // responsive column set, invalidating cached row elements.
         let version = (
             s.jobs.filtered_gen,
-            s.jobs.rail_open as u64,
+            rail_open(s) as u64,
             pane_w.to_bits() as u64,
             s.appearance_gen,
         );
@@ -2479,7 +2440,7 @@ fn job_table_row(s: &State, job: &JobRow, i: usize, pane_w: f32) -> El {
     };
     // Beside the docked rail the Name column fits only a date, and the
     // Schedule column beside it already carries the time of day.
-    let nextlast = if s.jobs.rail_open {
+    let nextlast = if rail_open(s) {
         match (job.next_run_ms, job.last_run_ms) {
             (Some(n), _) => format!("Next {}", fmt_ms_short_date(n)),
             (None, Some(l)) => format!("Last {}", fmt_ms_short_date(l)),
@@ -2521,7 +2482,7 @@ fn job_table_row(s: &State, job: &JobRow, i: usize, pane_w: f32) -> El {
             .shrink()
             .min_w(0.0)
             .center_y()
-            .radius(8.0)
+            .radius(R_CHIP)
             .hover_fill(c(SURFACE2))
             .press_scale(0.97)
             .token_press_motion(motion::INSTANT, motion::SNAP)
@@ -2536,10 +2497,7 @@ fn job_table_row(s: &State, job: &JobRow, i: usize, pane_w: f32) -> El {
                 st.jobs.selected_job = Some(jid_name.clone());
                 st.jobs.selected_run = None;
                 st.jobs.rail_level = 2;
-                st.jobs.rail_open = true;
-                if !st.connected && !st.jobs.seeded {
-                    seed_demo(&mut st.jobs);
-                }
+                side_panel::open_tab(st, side_panel::Tab::Routines);
             })
             .child(
                 col()
@@ -2671,7 +2629,7 @@ pub fn modal_view(s: &State) -> El {
         .key("job-create-card")
         .w(560.0)
         .max_w(560.0)
-        .radius(20.0)
+        .radius(R_MODAL)
         .fill(c("#171717"))
         .border(1.0, c(BORDER2))
         .px(22.0)
@@ -2707,7 +2665,7 @@ pub fn modal_view(s: &State) -> El {
                         .label("Close job form".to_string())
                         .size(30.0, 30.0)
                         .center()
-                        .radius(15.0)
+                        .radius(R_CONTROL)
                         .fill(c("#1a1a1a"))
                         .border(1.0, c(BORDER3))
                         .hover_fill(c("#2a2a2a"))
@@ -2782,7 +2740,7 @@ pub fn modal_view(s: &State) -> El {
                         .w_full()
                         .h(40.0)
                         .px(12.0)
-                        .radius(10.0)
+                        .radius(R_CONTROL)
                         .fill(c("#101010"))
                         .border(1.0, c(BORDER2))
                         .motion(motion::SNAP),
@@ -2810,7 +2768,7 @@ pub fn modal_view(s: &State) -> El {
                         .w_full()
                         .h(40.0)
                         .px(12.0)
-                        .radius(10.0)
+                        .radius(R_CONTROL)
                         .fill(c("#101010"))
                         .border(1.0, c(BORDER2))
                         .motion(motion::SNAP),
@@ -2836,7 +2794,7 @@ pub fn modal_view(s: &State) -> El {
                         .h(90.0)
                         .px(12.0)
                         .py(10.0)
-                        .radius(10.0)
+                        .radius(R_CONTROL)
                         .fill(c("#101010"))
                         .border(1.0, c(BORDER2))
                         .motion(motion::SNAP),
@@ -2866,7 +2824,7 @@ pub fn modal_view(s: &State) -> El {
                         .w_full()
                         .h(40.0)
                         .px(12.0)
-                        .radius(10.0)
+                        .radius(R_CONTROL)
                         .fill(c("#101010"))
                         .border(1.0, c(BORDER2))
                         .motion(motion::SNAP),
@@ -2981,7 +2939,7 @@ pub fn view(s: &State, pane_w: f32) -> El {
         .min_w(0.0)
         .h(36.0)
         .px(12.0)
-        .radius(18.0)
+        .radius(R_CONTROL)
         .fill(c(SURFACE2))
         .border(1.0, c(BORDER2))
         .motion(motion::SNAP)
@@ -3105,7 +3063,7 @@ mod tests {
     fn rail_scene_state_and_derived_running() {
         let mut s = crate::demo_state();
         super::show_rail_scene(&mut s, 1, None, None);
-        assert!(s.jobs.rail_open);
+        assert!(super::rail_open(&s));
         assert_eq!(s.jobs.rail_level, 1);
         assert!(!s.jobs.jobs.is_empty(), "demo jobs seeded for the rail bot");
         assert!(
@@ -3695,8 +3653,9 @@ mod tests {
     fn jobs_rail_new_opens_create_card() {
         let s = crate::demo_state();
         let mut r = jobs_runtime_at(s, 1280.0, 800.0);
-        jobs_press(&mut r, "jobs-rail-toggle");
-        assert!(r.state.jobs.rail_open, "rail opened");
+        jobs_press(&mut r, "side-toggle");
+        jobs_press(&mut r, "side-open/routines");
+        assert!(rail_open(&r.state), "routines tab opened");
         r.state.jobs.status = "stale validation".into();
         jobs_press(&mut r, "jobs-rail-new");
         assert!(r.state.jobs.show_create, "rail new opens create modal");
@@ -3709,35 +3668,40 @@ mod tests {
         );
     }
 
-    /// Issue 19: closing the rail via X or the Chat header toggle resets
+    /// Issue 19: closing the Routines tab via its X, or the panel via the toggle, resets
     /// the drill so reopening starts at L1.
     #[test]
-    fn rail_close_resets_drill_and_reopen_lands_at_l1() {
+    fn routines_tab_close_resets_drill_and_reopen_lands_at_l1() {
         let mut s = crate::demo_state();
         show_rail_scene(&mut s, 3, Some("j1"), Some("r3"));
         let mut r = jobs_runtime_at(s, 1280.0, 800.0);
         assert_eq!(r.state.jobs.rail_level, 3);
         assert!(r.find("jobs-rail-l3").is_some());
-        jobs_press(&mut r, "jobs-rail-close-l3");
-        assert!(!r.state.jobs.rail_open, "X closes the rail");
+        jobs_press(&mut r, "side-tab-close/routines");
+        assert!(!rail_open(&r.state), "X closes the Routines tab");
         assert_eq!(r.state.jobs.rail_level, 1, "X reset drill to L1");
         assert_eq!(r.state.jobs.selected_job, None);
         assert_eq!(r.state.jobs.selected_run, None);
-        jobs_press(&mut r, "jobs-rail-toggle");
-        assert!(r.state.jobs.rail_open, "header toggle reopens");
+        assert!(
+            r.find("side-launcher").is_some(),
+            "launcher shows after the last tab"
+        );
+        jobs_press(&mut r, "side-open/routines");
+        assert!(rail_open(&r.state), "launcher reopens the tab");
         assert_eq!(r.state.jobs.rail_level, 1, "reopen lands at L1");
         assert!(r.find("jobs-rail-l1").is_some());
         assert!(r.find("jobs-rail-l3").is_none());
-        // Drill back to L3, then close via the Chat header toggle.
+        // Drill back to L3, then close the whole panel via its header toggle.
         jobs_press(&mut r, "jobs-rail-job/j1");
         jobs_press(&mut r, "jobs-rail-run/r3");
         assert_eq!(r.state.jobs.rail_level, 3);
-        jobs_press(&mut r, "jobs-rail-toggle");
-        assert!(!r.state.jobs.rail_open, "header toggle closes the rail");
-        assert_eq!(r.state.jobs.rail_level, 1, "header close resets drill");
+        jobs_press(&mut r, "side-toggle");
+        assert!(!r.state.side.open, "panel toggle closes the panel");
+        assert_eq!(r.state.jobs.rail_level, 1, "panel close resets drill");
         assert_eq!(r.state.jobs.selected_job, None);
         assert_eq!(r.state.jobs.selected_run, None);
-        jobs_press(&mut r, "jobs-rail-toggle");
+        jobs_press(&mut r, "side-toggle");
+        assert!(rail_open(&r.state), "the Routines tab comes back");
         assert_eq!(r.state.jobs.rail_level, 1);
         assert!(r.find("jobs-rail-l1").is_some(), "reopened at L1");
     }

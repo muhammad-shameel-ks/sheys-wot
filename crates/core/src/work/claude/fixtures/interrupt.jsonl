@@ -1,0 +1,18 @@
+> "subtype":"initialize"
+{"type":"control_response","response":{"subtype":"success","request_id":"init","response":{}}}
+> "type":"user"
+{"type":"system","subtype":"init","session_id":"sess-1","cwd":"/work"}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-1"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use"}},"parent_tool_use_id":null}
+{"type":"assistant","message":{"id":"msg-1","content":[{"type":"tool_use","id":"toolu-1","name":"Bash","input":{"command":"rm -f zzz.txt","description":"Remove zzz.txt if it exists"}}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -f zzz.txt","description":"Remove zzz.txt if it exists"},"tool_use_id":"toolu-1","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"rm -f zzz.txt"}],"behavior":"allow","destination":"localSettings"},{"type":"addDirectories","directories":["/work"],"destination":"session"},{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}
+> "subtype":"interrupt"
+{"type":"control_cancel_request","request_id":"req-1"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.\n\nNote: The user's next message may contain a correction or preference. Pay close attention — if they explain what went wrong or how they'd prefer you to work, consider saving that to memory for future sessions.","is_error":true,"tool_use_id":"toolu-1"}]},"parent_tool_use_id":null}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]},"parent_tool_use_id":null}
+{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":3,"terminal_reason":"aborted_tools","errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use"],"usage":{"input_tokens":2,"output_tokens":89,"cache_read_input_tokens":16977,"cache_creation_input_tokens":13694},"modelUsage":{"claude-haiku-5-5":{"inputTokens":2,"outputTokens":89,"cacheReadInputTokens":16977,"cacheCreationInputTokens":13694,"costUSD":0.00295327}}}
+{"type":"assistant","message":{"id":"msg-late","content":[{"type":"text","text":"late"}]},"parent_tool_use_id":null}
+> "type":"user"
+{"type":"assistant","message":{"id":"msg-D","content":[{"type":"text","text":"D"}]},"parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":false,"result":"D","num_turns":1,"terminal_reason":"completed","usage":{"input_tokens":2,"output_tokens":4},"modelUsage":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":100,"costUSD":0.004}}}

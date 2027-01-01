@@ -13,7 +13,7 @@ pub mod omp_cli;
 pub mod openai;
 pub mod opencode;
 pub mod opencode_cli;
-mod opencode_server;
+pub(crate) mod opencode_server;
 pub mod prompt_protocol;
 pub mod responses;
 pub mod sse;

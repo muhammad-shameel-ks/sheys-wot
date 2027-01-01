@@ -8,6 +8,7 @@ use rune::{Color, El};
 /// `DiamondFilled` and `SquareFilled` are the same geometry drawn as a fill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Icon {
+    Archive,
     ArrowUp,
     BookOpen,
     Bot,
@@ -20,13 +21,18 @@ pub(crate) enum Icon {
     CircleFilled,
     Clock,
     CloudDownload,
+    Code,
     Copy,
+    Diff,
     DiamondFilled,
     Ellipsis,
     FilePlus,
     FileText,
+    Folder,
+    GitBranch,
     Globe,
     Grid2x2,
+    Image,
     KeyRound,
     Layers,
     ListFilter,
@@ -35,9 +41,11 @@ pub(crate) enum Icon {
     MessageCircle,
     Mail,
     MailOpen,
-    Monitor,
+    Network,
     Palette,
     PanelLeft,
+    PanelRight,
+    PanelRightFilled,
     Pencil,
     Pin,
     PinOff,
@@ -68,6 +76,11 @@ pub(crate) enum Icon {
 impl Icon {
     fn source(self) -> &'static rune::Icon {
         match self {
+            Self::Network => &NETWORK,
+            Self::GitBranch => &GIT_BRANCH,
+            Self::Folder => &FOLDER,
+            Self::Code => &CODE,
+            Self::Archive => &ARCHIVE,
             Self::ArrowUp => &ARROW_UP,
             Self::BookOpen => &BOOK_OPEN,
             Self::Bot => &BOT,
@@ -86,6 +99,10 @@ impl Icon {
             Self::Clock => &CLOCK,
             Self::CloudDownload => &CLOUD_DOWNLOAD,
             Self::Copy => &COPY,
+            Self::Diff => &DIFF,
+            Self::Image => &IMAGE,
+            Self::PanelRight => &PANEL_RIGHT,
+            Self::PanelRightFilled => &PANEL_RIGHT_FILLED,
             Self::DiamondFilled => &DIAMOND_FILLED,
             Self::Ellipsis => &ELLIPSIS,
             Self::FilePlus => &FILE_PLUS,
@@ -98,7 +115,6 @@ impl Icon {
             Self::Maximize2 => &MAXIMIZE_2,
             Self::Mail => &MAIL,
             Self::MailOpen => &MAIL_OPEN,
-            Self::Monitor => &MONITOR,
             Self::Pencil => &PENCIL,
             Self::Pin => &PIN,
             Self::PinOff => &PIN_OFF,
@@ -134,6 +150,36 @@ static BOT: rune::Icon = rune::Icon {
     name: "lucide-bot",
     view: 24.0,
     body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8" /><rect width="16" height="12" x="4" y="8" rx="2" /><path d="M2 14h2" /><path d="M20 14h2" /><path d="M15 13v2" /><path d="M9 13v2" /></g>"##,
+};
+
+static ARCHIVE: rune::Icon = rune::Icon {
+    name: "lucide-archive",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1" /><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" /><path d="M10 12h4" /></g>"##,
+};
+
+static CODE: rune::Icon = rune::Icon {
+    name: "lucide-code",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 18 6-6-6-6" /><path d="m8 6-6 6 6 6" /></g>"##,
+};
+
+static FOLDER: rune::Icon = rune::Icon {
+    name: "lucide-folder",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></g>"##,
+};
+
+static GIT_BRANCH: rune::Icon = rune::Icon {
+    name: "lucide-git-branch",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" x2="6" y1="3" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" /></g>"##,
+};
+
+static NETWORK: rune::Icon = rune::Icon {
+    name: "lucide-network",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="16" y="16" width="6" height="6" rx="1" /><rect x="2" y="16" width="6" height="6" rx="1" /><rect x="9" y="2" width="6" height="6" rx="1" /><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3" /><path d="M12 12V8" /></g>"##,
 };
 
 static PALETTE: rune::Icon = rune::Icon {
@@ -355,14 +401,6 @@ static LAYERS: rune::Icon = rune::Icon {
   <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" />"##,
 };
 
-static MONITOR: rune::Icon = rune::Icon {
-    name: "lucide-monitor",
-    view: 24.0,
-    body: r##"<rect fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="20" height="14" x="2" y="3" rx="2" />
-  <line fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x1="8" x2="16" y1="21" y2="21" />
-  <line fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x1="12" x2="12" y1="17" y2="21" />"##,
-};
-
 static PLUG: rune::Icon = rune::Icon {
     name: "lucide-plug",
     view: 24.0,
@@ -517,6 +555,31 @@ static X: rune::Icon = rune::Icon {
     view: 24.0,
     body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M18 6 6 18" />
   <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m6 6 12 12" />"##,
+};
+
+static DIFF: rune::Icon = rune::Icon {
+    name: "lucide-diff",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v14" /><path d="M5 10h14" /><path d="M5 21h14" /></g>"##,
+};
+
+static IMAGE: rune::Icon = rune::Icon {
+    name: "lucide-image",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2" /><circle cx="9" cy="9" r="2" /><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" /></g>"##,
+};
+
+static PANEL_RIGHT: rune::Icon = rune::Icon {
+    name: "lucide-panel-right",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M15 3v18" /></g>"##,
+};
+
+// The same panel with its side filled: shown while it is open.
+static PANEL_RIGHT_FILLED: rune::Icon = rune::Icon {
+    name: "wot-panel-right-filled",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4z" fill="currentColor" /></g>"##,
 };
 
 /// One tinted icon in a square slot. The element keeps `key`, so callers can

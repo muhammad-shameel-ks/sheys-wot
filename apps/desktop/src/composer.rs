@@ -8,9 +8,9 @@ use crate::*;
 pub(crate) const MAX_LINES: usize = 6;
 #[cfg(test)]
 pub(crate) const LINE_H: f32 = 22.5;
-pub(crate) const RADIUS: f32 = 20.0;
+pub(crate) const RADIUS: f32 = crate::R_MODAL;
 /// Height of everything in the toolbar.
-const CONTROL: f32 = 32.0;
+pub(crate) const CONTROL: f32 = 32.0;
 const PAD: f32 = 10.0;
 const PAD_TOP: f32 = 12.0;
 const ROW_GAP: f32 = 8.0;
@@ -29,9 +29,9 @@ pub(crate) fn on_bar(p: &PointerEvent) -> bool {
 }
 
 /// The toolbar's right part under a panel card, where the model label sits: its own press
-/// toggles the panel, so the outside-press must not close it first.
-pub(crate) fn on_toolbar(p: &PointerEvent, win_h: f32) -> bool {
-    let toolbar = win_h - shell::INSET - ZONE_BOTTOM - PAD - CONTROL;
+/// toggles the panel, so the outside-press must not close it first. `bottom` is the chat's.
+pub(crate) fn on_toolbar(p: &PointerEvent, bottom: f32) -> bool {
+    let toolbar = bottom - ZONE_BOTTOM - PAD - CONTROL;
     on_bar(p) && p.window_y >= toolbar && p.x >= p.w * 0.35
 }
 
@@ -41,20 +41,31 @@ pub(crate) fn on_toolbar(p: &PointerEvent, win_h: f32) -> bool {
 /// Send, armed (the chat wot's light colour with a near-black glyph) only when there is text or
 /// a file to send. Nothing to send shows the same arrow dimmed and truly disabled: no role, no
 /// press, no hover, no handler.
-pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
+pub(crate) fn zone(s: &State, room: pane::Room, reduced_motion: bool) -> El {
     let ses = s.cur();
     let bot_id = s.display_bot();
-    let bot = s.bot(&bot_id);
+    let (in_work, composing) = (work::in_view(s), work::composing(s));
+    let bot = s.bot(&bot_id).filter(|_| !in_work);
     let has_text = !s.draft.text.trim().is_empty() || !s.attach.files.is_empty();
     let running_now = ses.is_some_and(|x| x.status == "running");
     let slot_kind = slot_state(has_text, running_now);
-    let slot_armed = running_now || has_text;
+    // A new workspace can be made without a message.
+    let can_send = if composing {
+        work::can_start(s, has_text)
+    } else {
+        has_text
+    };
+    let slot_armed = running_now || can_send;
     let (slot_key, slot_label, slot_glyph_kind) = match slot_kind {
+        SlotKind::Send if composing && !has_text => {
+            ("composer-slot-send", "Make just the workspace", "send")
+        }
         SlotKind::Send => ("composer-slot-send", "Send message", "send"),
         SlotKind::Stop => ("composer-slot-stop", "Stop this reply", "stop"),
     };
     let slot_glyph_color = match slot_kind {
-        SlotKind::Send if has_text => tc(Role::OnAccent),
+        SlotKind::Send if can_send && in_work => c(SURFACE),
+        SlotKind::Send if can_send => tc(Role::OnAccent),
         SlotKind::Stop => c(TEXT),
         SlotKind::Send => c(TEXT3), // dimmed arrow on the disabled Send
     };
@@ -69,7 +80,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         .help_above()
         .size(CONTROL, CONTROL)
         .center()
-        .radius(CONTROL / 2.0)
+        .radius(crate::R_CHIP)
         .shrink()
         .motion(motion::MORPH)
         .transition(
@@ -89,16 +100,19 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
     // chat/draft; neutral TEXT when no wot is in context.
     let send_fill = bot.map(|b| fixed(b.look.light.as_str())).unwrap_or(c(TEXT));
     slot = match slot_kind {
-        SlotKind::Send if has_text => slot
-            .fill(send_fill)
-            .hover_fill(send_fill)
-            .on_press(|st: &mut State, tx: &mut Tx| send_current(st, tx)),
+        SlotKind::Send if can_send => {
+            slot.fill(send_fill)
+                .hover_fill(send_fill)
+                .on_press(pane::press_tx(|st: &mut State, tx: &mut Tx| {
+                    send_current(st, tx)
+                }))
+        }
         SlotKind::Stop => {
             let sid = ses.map(|x| x.id.clone()).unwrap_or_default();
             slot.fill(c(BUBBLE_BOT))
                 .border(1.0, c(BORDER3))
                 .hover_fill(c(BORDER3))
-                .on_press(move |st: &mut State| stop_turn(st, &sid))
+                .on_press(pane::press(move |st: &mut State| stop_turn(st, &sid)))
         }
         // Disabled Send (empty draft, M-C1): raised fill + hairline with
         // the dimmed arrow from `slot_glyph_color` — visibly present,
@@ -115,7 +129,11 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         Some(ses) => ses.kind.as_deref() == Some("chat"),
         None => !s.draft_persistent,
     };
-    let placeholder = if quick {
+    let placeholder = if composing {
+        "Describe the task".to_string()
+    } else if in_work {
+        "Message this agent".to_string()
+    } else if quick {
         "Ask anything".to_string()
     } else {
         format!("Message {}", s.bot_label(&bot_id))
@@ -169,13 +187,13 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
                 .bg(c(BUBBLE_BOT))
                 .fg(c(TEXT))
                 .ring(c(BORDER3), 1.0)
-                .radius(999.0)
+                .radius(crate::R_CHIP)
                 .pad_x(8.0)
                 .margin_x(4.0)
         })
         .pill_image(move |id| pill_faces.get(id).cloned())
         .decorations(pill_bold)
-        .on_edit(|st: &mut State| &mut st.draft)
+        .on_edit(pane::field(|p| Some(&mut p.draft)))
         // `on_input_key`, not `on_key`: generic `on_key` is skipped
         // while a text field has focus (kit `element_key` bails when a
         // field is focused), so the popup/typed-mention interception
@@ -184,10 +202,10 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         // the earliest element hook (it runs before the keymap, the
         // default button and `on_input_key`), and only while the
         // popup is open with a selection to move/accept.
-        .on_key_preview(composer_preview_key)
-        .on_input_key(composer_on_key)
-        .on_input_paste(attachments::paste)
-        .on_submit(send_current);
+        .on_key_preview(pane::given(composer_preview_key))
+        .on_input_key(pane::given(composer_on_key))
+        .on_input_paste(pane::given(attachments::paste))
+        .on_submit(pane::press_tx(send_current));
     // Growth: the kit `auto_grow` viewport fits the field to its wrapped
     // lines (1..`MAX_LINES`), then scrolls inside with the caret
     // kept in view, so the bar grows in height instead of the text
@@ -248,7 +266,11 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
     let active_prov = active_provider(s);
     let active_model = picker_chosen_model(s);
     let active_effort = active_effort_wire(s);
-    let short_name = short_model_label(&model_label(s, &active_prov, &active_model));
+    let short_name = if work::model_unknown(s) {
+        "Default model".to_string()
+    } else {
+        short_model_label(&model_label(s, &active_prov, &active_model))
+    };
     let all_models = all_model_entries(s);
     let (toggle_only, non_reasoning) =
         settings_page::model_reasoning_flags(Some(&active_prov), &active_model, &all_models);
@@ -273,7 +295,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         .pr(6.0)
         .center_y()
         .gap(6.0)
-        .radius(CONTROL / 2.0)
+        .radius(crate::R_CHIP)
         .fill(if open {
             c(BUBBLE_BOT)
         } else {
@@ -290,13 +312,13 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         // Toggle (not open-only): the panel's outside-press
         // observer exempts this label band so clicking it while open
         // closes cleanly instead of close-then-reopen.
-        .on_press(|st: &mut State| {
+        .on_press(pane::press(|st: &mut State| {
             if st.expanded.contains(MODELS_PANEL_KEY) {
                 close_panels(st);
             } else {
                 open_panel(st, MODELS_PANEL_KEY);
             }
-        })
+        }))
         .shrink()
         .child(settings_page::provider_icon(
             Some(model_icon_provider(&active_prov, &active_model)),
@@ -322,7 +344,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         .size(CONTROL, CONTROL)
         .shrink_by(0.0)
         .center()
-        .radius(CONTROL / 2.0)
+        .radius(crate::R_CHIP)
         .fill(c(BUBBLE_BOT))
         .border(1.0, c(BORDER3))
         .hover_fill(c(BORDER3))
@@ -330,7 +352,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .focus_ring(1.5, 2.0, c(TEXT))
         .preserve_focus_on_press(true)
-        .on_press(attachments::pick)
+        .on_press(pane::press_tx(attachments::pick))
         .child(icons::icon(
             "composer-attach-icon",
             icons::Icon::Plus,
@@ -349,6 +371,7 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
             .center_y()
             .child(attach)
             .child(el().key("composer-toolbar-space").grow(1.0))
+            .children(work_page::mode_pill(s))
             .child(model)
             .child(slot),
     );
@@ -371,11 +394,11 @@ pub(crate) fn zone(s: &State, win_h: f32, reduced_motion: bool) -> El {
         .px(24.0)
         .pb(ZONE_BOTTOM)
         .pt(8.0);
-    if let Some(panel) = models_panel(s, win_h).or_else(|| usage_panel(s, win_h)) {
+    if let Some(panel) = models_panel(s, room).or_else(|| usage_panel(s, room)) {
         zone = zone.child(panel);
     } else if let Some(pop) = composer_popup(s) {
         zone = zone.child(pop);
-    } else if let Some(panel) = activity::panel(s, win_h - attachments::strip_height(s)) {
+    } else if let Some(panel) = activity::panel(s, room.win_h - attachments::strip_height(s)) {
         // Todos + sub-agents, attached to the composer's top edge. A
         // popup takes its place while open: there is no room for both.
         zone = zone.child(panel);

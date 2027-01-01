@@ -12,5 +12,6 @@ pub mod server;
 pub mod socket;
 pub mod tasks;
 pub mod web;
+pub mod work;
 
 pub use daemon::{ConfiguredProvider, Daemon, FixedProvider, LlmProvider, OpenCodeProvider};

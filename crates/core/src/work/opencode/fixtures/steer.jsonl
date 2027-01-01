@@ -1,0 +1,48 @@
+{"type": "session.inbox.enqueued", "data": {"inboxID": "msg_1", "sessionID": "ses_root", "item": {"type": "user", "payload": {"text": "Use your subagent tool to have a sub-agent read the file a.txt and report its content. Then tell me what it said."}, "delivery": "steer"}}}
+{"type": "session.execution.started", "data": {"sessionID": "ses_root"}}
+{"type": "session.inbox.delivered", "data": {"sessionID": "ses_root", "inboxID": "msg_1"}}
+{"type": "session.tool.input.started", "data": {"sessionID": "ses_root", "id": "call_1", "name": "subagent"}}
+{"type": "session.tool.called", "data": {"sessionID": "ses_root", "id": "call_1", "input": {"agent": "explore", "description": "Read a.txt and report content", "prompt": "Read the file `a.txt` in the current working directory and report its exact content verbatim. If the file does not exist or cannot be read, report that clearly instead."}}}
+{"type": "session.created", "data": {"sessionID": "ses_child", "parentID": "ses_root", "title": "Read a.txt and report content"}}
+{"type": "session.inbox.enqueued", "data": {"inboxID": "msg_2", "sessionID": "ses_child", "item": {"type": "user", "payload": {"text": "You are a subagent spawned by another session.\nRead the file `a.txt` in the current working directory and report its exact content verbatim. If the file does not exist or cannot be read, report that clearly instead."}, "delivery": "steer"}}}
+{"type": "session.tool.success", "data": {"sessionID": "ses_root", "id": "call_1", "content": [{"type": "text", "text": "The subagent is working in the background (sessionID: ses_child). You will receive a <background-result kind=\"subagent\"> message when it goes idle.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.\nWork on non-overlapping tasks, or briefly"}], "metadata": {"sessionID": "ses_child", "status": "running", "truncated": false}}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_root", "tokens": {"input": 218, "output": 112, "reasoning": 150, "cache": {"read": 10240, "write": 0}}, "cost": 0}}
+{"type": "session.execution.started", "data": {"sessionID": "ses_child"}}
+{"type": "session.inbox.delivered", "data": {"sessionID": "ses_child", "inboxID": "msg_2"}}
+{"type": "session.text.delta", "data": {"sessionID": "ses_root", "ordinal": 0, "delta": "I launched a sub-agent to read `a.txt`. I'll report back once it finishes."}}
+{"type": "session.text.ended", "data": {"sessionID": "ses_root", "ordinal": 0, "text": "I launched a sub-agent to read `a.txt`. I'll report back once it finishes."}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_root", "tokens": {"input": 600, "output": 21, "reasoning": 0, "cache": {"read": 10240, "write": 0}}, "cost": 0}}
+{"type": "session.execution.succeeded", "data": {"sessionID": "ses_root"}}
+{"type": "session.inbox.enqueued", "data": {"inboxID": "msg_3", "sessionID": "ses_root", "item": {"type": "user", "payload": {"text": "Run `sleep 4 && echo slept` then report."}, "delivery": "steer"}}}
+{"type": "session.execution.started", "data": {"sessionID": "ses_root"}}
+{"type": "session.inbox.delivered", "data": {"sessionID": "ses_root", "inboxID": "msg_3"}}
+{"type": "session.tool.input.started", "data": {"sessionID": "ses_child", "id": "call_2", "name": "read"}}
+{"type": "session.tool.called", "data": {"sessionID": "ses_child", "id": "call_2", "input": {"path": "/work/repo/a.txt"}}}
+{"type": "permission.asked", "data": {"id": "per_1", "sessionID": "ses_child", "action": "read", "resources": ["a.txt"], "save": ["*"], "source": {"type": "tool", "messageID": "msg_4", "id": "call_2"}}}
+{"type": "session.inbox.enqueued", "data": {"inboxID": "msg_5", "sessionID": "ses_root", "item": {"type": "user", "payload": {"text": "Also say the word PINEAPPLE at the end."}, "delivery": "steer"}}}
+{"type": "permission.replied", "data": {"sessionID": "ses_child", "requestID": "per_1", "reply": "once"}}
+{"type": "session.tool.success", "data": {"sessionID": "ses_child", "id": "call_2", "content": [{"type": "text", "text": "Read file /work/repo/a.txt, lines 1-1\n1: two"}], "metadata": {"truncated": false}}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_child", "tokens": {"input": 9633, "output": 99, "reasoning": 98, "cache": {"read": 256, "write": 0}}, "cost": 0}}
+{"type": "session.tool.input.started", "data": {"sessionID": "ses_root", "id": "call_3", "name": "shell"}}
+{"type": "session.tool.called", "data": {"sessionID": "ses_root", "id": "call_3", "input": {"command": "sleep 4 && echo slept"}}}
+{"type": "permission.asked", "data": {"id": "per_2", "sessionID": "ses_root", "action": "shell", "resources": ["sleep 4", "echo slept"], "save": ["sleep *", "echo *"], "source": {"type": "tool", "messageID": "msg_6", "id": "call_3"}}}
+{"type": "permission.replied", "data": {"sessionID": "ses_root", "requestID": "per_2", "reply": "once"}}
+{"type": "session.tool.input.started", "data": {"sessionID": "ses_child", "id": "call_4", "name": "shell"}}
+{"type": "session.tool.called", "data": {"sessionID": "ses_child", "id": "call_4", "input": {"command": "wc -c a.txt && od -c a.txt", "workdir": "/work/repo"}}}
+{"type": "permission.asked", "data": {"id": "per_3", "sessionID": "ses_child", "action": "shell", "resources": ["wc -c a.txt", "od -c a.txt"], "save": ["wc *", "od *"], "source": {"type": "tool", "messageID": "msg_7", "id": "call_4"}}}
+{"type": "permission.replied", "data": {"sessionID": "ses_child", "requestID": "per_3", "reply": "once"}}
+{"type": "session.tool.success", "data": {"sessionID": "ses_child", "id": "call_4", "content": [{"type": "text", "text": "       4 a.txt\n0000000    t   w   o  \\n                                                \n0000004\n"}], "metadata": {"status": "completed", "truncated": false, "exit": 0}}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_child", "tokens": {"input": 444, "output": 124, "reasoning": 56, "cache": {"read": 9728, "write": 0}}, "cost": 0}}
+{"type": "session.text.delta", "data": {"sessionID": "ses_child", "ordinal": 0, "delta": "The file exists at `/work/repo/a.txt`.\n\nIts exact content is:\n\n```\ntwo\n```\n\n(4 bytes: `t`, `w`, `o`, followed by a newline.)"}}
+{"type": "session.text.ended", "data": {"sessionID": "ses_child", "ordinal": 0, "text": "The file exists at `/work/repo/a.txt`.\n\nIts exact content is:\n\n```\ntwo\n```\n\n(4 bytes: `t`, `w`, `o`, followed by a newline.)"}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_child", "tokens": {"input": 146, "output": 97, "reasoning": 1, "cache": {"read": 10240, "write": 0}}, "cost": 0}}
+{"type": "session.execution.succeeded", "data": {"sessionID": "ses_child"}}
+{"type": "session.inbox.enqueued", "data": {"inboxID": "msg_8", "sessionID": "ses_root", "item": {"type": "synthetic", "payload": {"text": "<background-result kind=\"subagent\" sessionID=\"ses_child\" state=\"completed\" description=\"Read a.txt ", "description": "Read a.txt and report content", "metadata": {"source": "subagent", "childID": "ses_child", "agent": "Explore", "state": "completed"}}, "delivery": "steer"}}}
+{"type": "session.tool.success", "data": {"sessionID": "ses_root", "id": "call_3", "content": [{"type": "text", "text": "slept\n"}], "metadata": {"status": "completed", "truncated": false, "exit": 0}}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_root", "tokens": {"input": 125, "output": 43, "reasoning": 17, "cache": {"read": 10752, "write": 0}}, "cost": 0}}
+{"type": "session.inbox.delivered", "data": {"sessionID": "ses_root", "inboxID": "msg_5"}}
+{"type": "session.inbox.delivered", "data": {"sessionID": "ses_root", "inboxID": "msg_8"}}
+{"type": "session.text.delta", "data": {"sessionID": "ses_root", "ordinal": 0, "delta": "`sleep 4 && echo slept` output:\n\n```\nslept\n```\n\nThe sub-agent reported that `a.txt` exists and its exact content is:\n\n```\ntwo\n```\n\n(4 bytes: `t`, `w`, `o`, followed by a newline.)\n\nPINEAPPLE"}}
+{"type": "session.text.ended", "data": {"sessionID": "ses_root", "ordinal": 0, "text": "`sleep 4 && echo slept` output:\n\n```\nslept\n```\n\nThe sub-agent reported that `a.txt` exists and its exact content is:\n\n```\ntwo\n```\n\n(4 bytes: `t`, `w`, `o`, followed by a newline.)\n\nPINEAPPLE"}}
+{"type": "session.step.ended", "data": {"sessionID": "ses_root", "tokens": {"input": 355, "output": 61, "reasoning": 30, "cache": {"read": 10752, "write": 0}}, "cost": 0}}
+{"type": "session.execution.succeeded", "data": {"sessionID": "ses_root"}}

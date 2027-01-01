@@ -16,11 +16,12 @@
 //! Panels cap at [`PANEL_MAX_LINES`] visual rows; a "Show all" row toggles
 //! `s.expanded` under `{item key}-all`. Pure parsers below are unit tested.
 
+use crate::R_CHIP;
 use rune::{Color, El, col, row, text};
 use serde_json::Value;
 
 use crate::{
-    BORDER2, GREEN_OK, RED, SURFACE2, State, TEXT, TEXT2, TEXT3, body, c, toggle_expanded_key,
+    BORDER2, GREEN_OK, RED, SURFACE2, State, TEXT, TEXT2, TEXT3, body, c, pane, toggle_expanded_key,
 };
 
 /// Visual rows a panel shows before "Show all".
@@ -31,10 +32,10 @@ pub(crate) const PANEL_MAX_LINES: usize = 30;
 const CHUNK: usize = 64;
 /// Panel / diff palette (GitHub-dark-like tints on the near-black panel).
 const PANEL_BG: &str = "#101010";
-const ADD_BG: &str = "#0f2418";
-const ADD_FG: &str = "#8ee6a9";
-const DEL_BG: &str = "#2b1416";
-const DEL_FG: &str = "#ff9b95";
+pub(crate) const ADD_BG: &str = "#0f2418";
+pub(crate) const ADD_FG: &str = "#8ee6a9";
+pub(crate) const DEL_BG: &str = "#2b1416";
+pub(crate) const DEL_FG: &str = "#ff9b95";
 const GUTTER: &str = "#5c5c61";
 
 // ------------------------------------------------------------- parsing
@@ -255,7 +256,7 @@ fn panel(
         .w_full()
         .fill(c(PANEL_BG))
         .border(1.0, c(BORDER2))
-        .radius(8.0)
+        .radius(R_CHIP)
         .py(6.0)
         .gap(0.0);
     let mut shown = 0usize;
@@ -320,9 +321,9 @@ fn panel(
                 .w_full()
                 .px(10.0)
                 .pt(4.0)
-                .on_press(move |st: &mut State| {
+                .on_press(pane::press(move |st: &mut State| {
                     toggle_expanded_key(st, &toggle);
-                })
+                }))
                 .child(text(label).font(body(12.0, 500.0)).color(c(TEXT2))),
         );
     }

@@ -20,6 +20,8 @@ struct Tip {
     url: Arc<str>,
     /// The piece of link text the tip sits on.
     anchor: String,
+    /// The pane that text is in (`None`: the main one).
+    pane: Option<pane::PaneId>,
     /// What the pointer is on now: a piece of the link, or the tip itself.
     on: String,
 }
@@ -30,11 +32,14 @@ const TIP_KEY: &str = "link-tip";
 pub(crate) fn hover(s: &mut State, url: &Arc<str>, key: &str, inside: bool) {
     match &mut s.links.tip {
         // Along the words of one link the tip stays where it is.
-        Some(tip) if inside && tip.url == *url => tip.on = key.to_string(),
+        Some(tip) if inside && tip.url == *url && (key == TIP_KEY || tip.pane == pane::here()) => {
+            tip.on = key.to_string()
+        }
         _ if inside => {
             s.links.tip = Some(Tip {
                 url: url.clone(),
                 anchor: key.to_string(),
+                pane: pane::here(),
                 on: key.to_string(),
             });
         }
@@ -62,17 +67,20 @@ fn close_qr(s: &mut State) {
 pub(crate) fn tip_view(s: &State) -> Option<El> {
     let tip = s.links.tip.as_ref()?;
     let (hovered, shown) = (tip.url.clone(), tip.url.clone());
+    let mut card = row()
+        .key(TIP_KEY)
+        .anchored(tip.anchor.clone(), Side::Top, Align::Start, 6.0);
+    if let Some(id) = tip.pane {
+        card = card.anchored_scope(pane::root_key(id));
+    }
     Some(
-        row()
-            .key(TIP_KEY)
-            .anchored(tip.anchor.clone(), Side::Top, Align::Start, 6.0)
-            .max_w(420.0)
+        card.max_w(420.0)
             .h(36.0)
             .pl(12.0)
             .pr(4.0)
             .gap(8.0)
             .center_y()
-            .radius(12.0)
+            .radius(R_CARD)
             .fill(c(SURFACE2))
             .border(1.0, c(BORDER3))
             .shadow(4.0, 16.0, c("#00000066"))
@@ -98,7 +106,7 @@ pub(crate) fn tip_view(s: &State) -> Option<El> {
                     .help("Show QR code")
                     .size(28.0, 28.0)
                     .center()
-                    .radius(8.0)
+                    .radius(R_CHIP)
                     .hover_fill(c(BUBBLE_BOT))
                     .press_scale(0.97)
                     .on_press(move |st: &mut State| show_qr(st, &shown))
@@ -121,7 +129,7 @@ pub(crate) fn qr_modal(url: &str) -> El {
     col()
         .key("link-qr")
         .w(360.0)
-        .radius(20.0)
+        .radius(R_MODAL)
         .fill(c("#171717"))
         .border(1.0, c(BORDER2))
         .px(22.0)

@@ -71,6 +71,65 @@ fn random_password() -> Result<String, String> {
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
+/// A running `opencode serve --stdio` on loopback behind a password only we know.
+pub(crate) struct Running {
+    pub(crate) url: String,
+    pub(crate) password: String,
+    pub(crate) http: reqwest::Client,
+    /// It exits when the stdin handle is dropped.
+    pub(crate) process: (Child, ChildStdin),
+}
+
+/// Start the server from `cmd`: the executable with its working directory and environment set.
+pub(crate) async fn serve(mut cmd: tokio::process::Command) -> Result<Running, String> {
+    let password = random_password()?;
+    // `--stdio`: the server exits with us, even when the daemon is killed.
+    cmd.args(["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"])
+        .env("OPENCODE_PASSWORD", &password)
+        .env("OPENCODE_SERVER_PASSWORD", &password)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err("no pipes".to_owned());
+    };
+    let mut stdout = BufReader::new(stdout);
+    let mut line = String::new();
+    tokio::time::timeout(START_TIMEOUT, stdout.read_line(&mut line))
+        .await
+        .map_err(|_| "it did not start in time".to_owned())?
+        .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let mut sink = [0u8; 1024];
+        while matches!(stdout.read(&mut sink).await, Ok(n) if n > 0) {}
+    });
+    let url = serde_json::from_str::<Value>(&line)
+        .ok()
+        .and_then(|v| v.get("url")?.as_str().map(str::to_owned))
+        .filter(|u| u.starts_with("http://127.0.0.1:"))
+        .ok_or("it has no stdio server")?;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    // Anyone on this machine could use a server that ignores the password.
+    let open = http.get(format!("{url}/api/info")).timeout(CALL_TIMEOUT);
+    match open.send().await {
+        Ok(r) if r.status().as_u16() == 401 => {}
+        Ok(_) => return Err("its server is not password protected".to_owned()),
+        Err(e) => return Err(e.to_string()),
+    }
+    Ok(Running {
+        url,
+        password,
+        http,
+        process: (child, stdin),
+    })
+}
+
 impl Server {
     async fn start(command: &str) -> Result<Self, String> {
         let home = Isolated::new(&json!({
@@ -91,52 +150,13 @@ impl Server {
             "compaction": {"auto": false},
         }))
         .map_err(|e| e.to_string())?;
-        let password = random_password()?;
-        let mut cmd = home.command(command);
-        // `--stdio`: the server exits with us, even when the daemon is killed.
-        cmd.args(["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"])
-            .env("OPENCODE_PASSWORD", &password)
-            .env("OPENCODE_SERVER_PASSWORD", &password)
-            .stdin(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err("no pipes".to_owned());
-        };
-        let mut stdout = BufReader::new(stdout);
-        let mut line = String::new();
-        tokio::time::timeout(START_TIMEOUT, stdout.read_line(&mut line))
-            .await
-            .map_err(|_| "it did not start in time".to_owned())?
-            .map_err(|e| e.to_string())?;
-        tokio::spawn(async move {
-            let mut sink = [0u8; 1024];
-            while matches!(stdout.read(&mut sink).await, Ok(n) if n > 0) {}
-        });
-        let url = serde_json::from_str::<Value>(&line)
-            .ok()
-            .and_then(|v| v.get("url")?.as_str().map(str::to_owned))
-            .filter(|u| u.starts_with("http://127.0.0.1:"))
-            .ok_or("it has no stdio server")?;
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|e| e.to_string())?;
-        // Anyone on this machine could use a server that ignores the password.
-        let open = http.get(format!("{url}/api/info")).timeout(CALL_TIMEOUT);
-        match open.send().await {
-            Ok(r) if r.status().as_u16() == 401 => {}
-            Ok(_) => return Err("its server is not password protected".to_owned()),
-            Err(e) => return Err(e.to_string()),
-        }
+        let running = serve(home.command(command)).await?;
         Ok(Self {
             command: command.to_owned(),
-            url,
-            password,
-            http,
-            process: Some((child, stdin)),
+            url: running.url,
+            password: running.password,
+            http: running.http,
+            process: Some(running.process),
             _home: home,
         })
     }

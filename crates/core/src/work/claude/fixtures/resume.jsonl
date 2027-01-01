@@ -1,0 +1,14 @@
+> "subtype":"initialize"
+{"type":"control_response","response":{"subtype":"success","request_id":"init","response":{}}}
+> get_usage
+{"type":"control_response","response":{"subtype":"success","request_id":"usage","response":{"session":{"model_usage":{"claude-haiku-5-5":{"inputTokens":10,"outputTokens":774,"cacheReadInputTokens":1000,"cacheCreationInputTokens":200,"costUSD":0.0069}}}}}}
+> "type":"user"
+{"type":"system","subtype":"init","session_id":"sess-1","cwd":"/work"}
+{"type":"assistant","message":{"id":"msg-ok","content":[{"type":"text","text":"ok"}]},"parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"terminal_reason":"completed","usage":{"input_tokens":2,"output_tokens":4},"modelUsage":{"claude-haiku-5-5":{"inputTokens":14,"outputTokens":778,"cacheReadInputTokens":1500,"cacheCreationInputTokens":210,"costUSD":0.0074}}}
+> set_model
+{"type":"control_response","response":{"subtype":"success","request_id":"wot-1","response":{}}}
+> apply_flag_settings
+{"type":"control_response","response":{"subtype":"success","request_id":"wot-2"}}
+> set_permission_mode
+{"type":"control_response","response":{"subtype":"error","request_id":"wot-3","error":"not allowed here"}}
