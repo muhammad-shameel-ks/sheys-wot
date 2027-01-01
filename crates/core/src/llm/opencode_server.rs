@@ -189,7 +189,7 @@ impl Drop for Conversation {
 pub(super) struct Turn {
     conversation: Conversation,
     text: String,
-    images: Vec<String>,
+    images: Vec<super::Media>,
 }
 
 impl Conversations {
@@ -362,7 +362,7 @@ impl Turn {
         let files: Vec<Value> = self
             .images
             .iter()
-            .map(|i| json!({"uri": format!("data:image/png;base64,{i}")}))
+            .map(|i| json!({"uri": format!("data:{};base64,{}", i.mime, i.data)}))
             .collect();
         let mut prompt = Some(json!({"text": text, "files": files}));
 

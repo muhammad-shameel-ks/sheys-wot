@@ -162,6 +162,22 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
 - **Wot display names**: optional free-form `BotInfo.display_name` (`Op::SetBotName`, max 40 chars,
   `<data>/names/<id>`, removed with the wot / wipe). The id stays the directory, @mention and memory
   key. Onboarding names the default wot this way and creates none.
+- **Appearance (per-device desktop settings)** (`apps/desktop/src/theme.rs`, `appearance_page.rs`):
+  Settings > Appearance (near General) changes the whole app live, saves in `desktop.json`
+  (`appearance_theme`, `appearance_ui_font`, `appearance_code_font`, `appearance_scale`,
+  `appearance_text_size`; unknown keys kept), and applies from the first frame at next start with no
+  old-look flash (native `ColorScheme`, registered/chosen fonts, palette and zoom in `view`). Themes:
+  Default (pixel-identical), Tokyo Night, Everforest Dark/Light, Catppuccin Mocha/Latte, Gruvbox Dark,
+  Nord, Dracula, Rosé Pine, Kanagawa, One Dark, Solarized Dark — official-source palettes mapped onto
+  semantic roles (`Palette` table; contrast-tested, default tokens resolved by `c(hex)` with no lock;
+  wot faces/accents stay fixed via `fixed()`). No global accent: themes change neutrals/semantic
+  colours only. Fonts: interface + code pickers (Default Inter / system mono, bundled JetBrains Mono,
+  Cascadia Mono, OpenMono under SIL OFL in `apps/desktop/assets/fonts`, or installed families via
+  Rune's `installed_families`; missing falls back to default). Scale 80–150 % uses Rune `cx.zoom`
+  (⌘−/⌘+/⌘0; min window size scales; traffic-light strip pad follows zoom); text size 90–120 % scales
+  `body()`/row heights/virtual-list estimates. Every change bumps `appearance_gen` (memo row/list
+  versions) and clears markdown/relay/popup/avatar caches. Snapshot scenes accept
+  `--wot-theme ID --wot-font ID --wot-code-font ID --wot-scale N --wot-text-size N`.
 - **Wot faces** (`protocol BotAppearance`, `daemon/src/bots.rs`, `apps/desktop/src/face_editor.rs`): the avatar
   blob is per-wot data at `<data>/appearance/<wot>.json` (outside the workspace; removed with the wot / wipe).
   Every field optional — unset = the client's name-derived face — clamped by `BotAppearance::sanitized`:
@@ -171,6 +187,29 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   `reset`): own face always, any wot's for the default wot (re-checked in the daemon). The default wot always
   wears a crown (client-drawn, not stored). Desktop editor: `face_editor::open(st, wot)` (Settings > Wots page header,
   chat overflow "Face"); snap scenes `face-editor`, `face-gallery`.
+- **Attachments** (`core/src/attachments.rs`, `core/src/llm/{media,chat_completions}.rs`, `daemon.rs::send_with_attachments`):
+  `Op::StartChat`/`SendMessage` carry `attachments: [{path}]` (absolute local paths; max 10, 100 MB each, regular files,
+  never from the vault dir). The daemon copies them into `<session workspace>/attachments/` (sanitized, suffixed
+  on collision, refuses an `attachments` symlink) **before** logging, off the executor; refusals are op errors with no
+  partial copies or empty chat. Events/snapshots/queue carry `Attachment{name,mime,size,path}`, never bytes. Phones
+  (`Access::Phone`) may not attach (`allowed_remotely`); socket/web clients may. Queued messages keep them (removal
+  deletes the copies). The prompt gets a deterministic note (name, type, size, path) on the user message; model-native
+  media goes as parts when the model's `modalities.input` (from the model list, `llm/opencode.rs`) accepts the type and
+  it is under the per-kind inline cap (`MediaPolicy`, greedy oldest-first, so later messages never change earlier
+  decisions); else the note says why it was not shown. Bytes are read once into a bounded memo
+  (`load_media`), so rebuilds stay byte-identical even if the wot edits/deletes its copy. Non-image media is sent only
+  over APIs that carry it (`attachments::api_carries`); CLI backends get images only. A provider media refusal retries once
+  without non-image media and logs `MediaDropped` (kept for later prompts of that model). `ModelInfo.input_types`
+  reports what is really sent. Vision off (`settings.compaction.vision`) drops images only.
+- **Two wire APIs for OpenCode Go** (`core/src/llm/{go,openai,responses}.rs`): `GoBackend` speaks each model in its native
+  API, chosen per model (never per message) from the model list's `api` map (`attachments::api_for`): `responses` only when
+  listed without `chat-completions` (muse-ember), else chat-completions (also for models with no metadata, custom
+  endpoints and `messages`/`generate-content`-native ones, which get images inline and video/audio/PDF by path).
+  The Responses client is stateless (`store:false`, full history, frozen system prompt as `instructions`), maps
+  text/reasoning/parallel tool calls/usage (cached tokens)/effort onto the same `LlmEvent`s, maps rate-limit,
+  context-too-long and overload errors onto `LlmError::Status`, and reports a stream that ends before
+  `response.completed` as an error. Every request carries `x-opencode-session` (OpenCode Go refuses it otherwise).
+  Media: `input_image`, `input_video`, `input_file` (audio is not sent over Responses).
 - **Quick chats** (`sessions.kind = "chat"`): app opens a draft chat with the *default wot*
   (`Settings.default_bot`, else built-in `default`; `BotInfo.is_default`; `Op::SetDefaultBot`,
   `wot default-bot`). Nothing exists until the first message: `Op::StartChat{bot?, text,
@@ -179,16 +218,39 @@ no heavy ones, no needless allocation/copy/compute, no background work nobody as
   started. An ordinary attended session (own memory read/write, jobs, delegation) except its
   workspace is `<data>/chats/<session id>/` and file tools are **not confined** to it
   (`AgentConfig.global_access`; vault dir off limits; outside writes are `Risk::Other`, so `auto`
-  still asks). Shares the wot's memory. `SessionSummary.title` = first line of opening message.
-  `Op::DeleteChat` removes an idle chat + directory (memory stays); crash-left empty chats swept
-  at startup. Only `sub`/`job` are unattended runs (`is_run_kind`).
+  still asks). Shares the wot's memory. `SessionSummary.title` is the stored title when there is
+  one (`title_source` `auto`|`user`), else the first line of the opening message (never a
+  secret-looking line). On a chat's opening message a background call to the cheap/summary model
+  (`core/src/title.rs`: low effort, 64 tokens, 8s timeout, one retry, message truncated and labelled
+  untrusted, attachments by name/type only, secret input skipped) stores a cleaned 3–6-word title;
+  pending generations resume at startup, it never touches the event log, prompt, status or
+  recency. Chat metadata (`pinned`, `unread` columns on `sessions`, like the title columns;
+  optional `SessionSummary` fields omitted when false) is shared by `Op::SetChatPinned`,
+  `Op::SetChatUnread` and `Op::RenameChat` (only `kind = chat`; rename uses `Store::set_user_title`
+  after trim/single-line/control-strip/cap/`looks_secret` checks, empty clears to fallback;
+  sending marks read; none change recency, status, log or prompt). Live metadata changes push one
+  general `ServerMessage::SessionMeta` (title, title_source, pinned, unread) to clients that
+  advertise `CAP_CHAT_META` in `Op::Hello`; legacy `SessionTitle` still goes only to
+  `CAP_SESSION_TITLE` clients on title changes (old clients never receive an unknown message).
+  Desktop row menu: Pin/Unpin, Mark as unread/read, Rename inline, Delete (deferred Undo, no
+  Sure? step; running chats refused); pinned chats sit in a Pinned group above Today and unread
+  shows a neutral dot + brighter title until opened or sent in. `Op::DeleteChat` removes an
+  idle chat + directory (memory stays); crash-left empty chats swept at startup. Only `sub`/`job`
+  are unattended runs (`is_run_kind`).
 
 ## UI contract
 
 App start = quick chat: read `is_default` from `list_bots`, empty composer with wot dropdown
-(default preselected, "make default" → `set_default_bot`), `start_chat` on send. List
-`kind = chat` sessions in their own "Chats" section (title + wot tag, `delete_chat`); wot
-sessions (`kind` absent) under their wot. Do not remember the last-used wot for new chats.
+(default preselected, "make default" → `set_default_bot`), `start_chat` on send. It greets like a
+general assistant, not a DM to a bot. Do not remember the last-used wot for new chats.
+
+Desktop shell (`apps/desktop/src/shell.rs`): icon rail, section panel and content in one inset
+rounded surface. Sections are rows of `SECTIONS`; a new one is one row, plus one list function if it
+has a panel. **Chats** (default) lists only `kind = chat` sessions, grouped by recency (wot tag only
+when not the default wot, `delete_chat`); **Wots** lists the wots and opens their own session (`kind`
+absent). Jobs, Memory, Skills, MCP and Secrets open as pages in the surface; Settings is a modal. A
+section the panel isn't showing gets a rail badge while something in it waits for approval. The panel's
+collapsed state is `desktop.json` `panel_collapsed`.
 
 Durable events (arrive as `SessionEvent`s, and as `SessionSnapshot.notices` for late joiners):
 
@@ -196,6 +258,8 @@ Durable events (arrive as `SessionEvent`s, and as `SessionSnapshot.notices` for 
   `focus`): clear "context compacted" marker with expandable summary and token drop; never
   render `frames` (large base64 PNGs) as chat content; `/compact [focus]` sends `Op::Compact`.
   `shaken`: quiet "freed context" note.
+- `media_dropped` (`model`, `kinds`, `reason`): the model refused inline video/audio/PDF and the step was retried without
+  it; quiet notice.
 - `skill_learned` (`change_id` revertible): show in chat, link to diff/revert.
 - `message_queued` / `message_dequeued` (`sent`): waiting messages with "send now" and remove;
   `queue` in snapshot for late joiners.
@@ -245,6 +309,7 @@ wot web                            # open the UI (default 127.0.0.1:7777)
 cargo test --manifest-path apps/desktop/Cargo.toml
 cargo clippy --manifest-path apps/desktop/Cargo.toml --all-targets -- -D warnings
 cargo run --manifest-path apps/desktop/Cargo.toml -- --snap out.png --scene launch|editing|...
+cargo run --manifest-path apps/desktop/Cargo.toml -- --snap out.png --scene appearance --wot-theme catppuccin-latte --wot-font jetbrains-mono --wot-scale 1.25 --wot-text-size 1.1
 ```
 
 Before finishing: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,

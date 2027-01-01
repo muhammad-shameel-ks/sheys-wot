@@ -95,7 +95,7 @@ pub(crate) fn tip_view(s: &State) -> Option<El> {
                 el().key("link-tip-qr")
                     .role("button")
                     .label("Show QR code")
-                    .help("Open on your phone")
+                    .help("Show QR code")
                     .size(28.0, 28.0)
                     .center()
                     .radius(8.0)

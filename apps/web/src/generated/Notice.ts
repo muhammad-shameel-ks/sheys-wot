@@ -5,6 +5,6 @@
  */
 export type Notice = { at_message: number, 
 /**
- * `compacted` | `skill_learned` | `pairing`.
+ * `compacted` | `skill_learned` | `pairing` | `media_dropped`.
  */
 kind: string, title: string, detail: string, };

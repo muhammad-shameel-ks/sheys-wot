@@ -12,6 +12,15 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Added
 
+- Desktop: tooltips on icon-only buttons and unlabelled status dots (short, theme-aware and following text size), such as new chat, filters, send, stop and run status.
+- Desktop: each chat row has a three-dot menu (Pin/Unpin, Mark as unread/read, inline Rename, Delete with Undo); pinned chats group at the top, unread chats show a dot until opened, and the state is shared live across clients.
+- Quick chats get short, meaningful automatic titles in the background (cheap model, one retry, cleaned in code),
+  shown live in the sidebar and kept across restarts; a failed or secret-looking chat keeps its first-line title.
+- Desktop: attach files to a message with the new + button, by dropping them on the chat or by pasting, in a roomier
+  two-row message box.
+- Wots receive attached files (`attachments` on `start_chat`/`send_message`): the daemon keeps a copy in the workspace,
+  and models that accept images, video, audio or PDFs get them directly. Not available from paired phones.
+- Models whose only native API is Responses (such as Muse Ember) are now used through it, so they can watch video.
 - Remote access for phones through your own tunnel (`wot remote on wss://wot.example.com`), end-to-end encrypted so
   the tunnel provider cannot read it. `wot pair` shows a one-time QR code; `wot devices list|revoke` manages paired
   phones. Off by default. The mobile app itself does not exist yet.
@@ -27,9 +36,13 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 - Desktop: click a sub-agent to watch it work in a floating window, with its steps, a stop button and a link to
   the full transcript.
 - Wots can have a free-form display name (spaces, unicode, emoji); the id used for @mentions is unchanged.
+- Desktop: Settings > Appearance with live themes (Tokyo Night, Everforest, Catppuccin, Gruvbox, Nord, Dracula, Rosé Pine, Kanagawa, One Dark, Solarized), interface/code fonts (bundled JetBrains Mono, Cascadia Mono and OpenCode's OpenMono, or installed families), app scale 80–150% and text size, saved per device and applied from the first frame.
 
 ### Changed
 
+- Desktop: grouped tool calls now show a natural-language summary ("Ran 67 commands, read 11 files, and searched 4 times") with a sweeping highlight while running, rolling live counts, type icons and one-line steps with between-step text inside an expanded rail; a single tool uses the same step line.
+- Desktop: new app shell. An icon rail switches between Chats, Wots and the other pages, chats are grouped by date
+  with search and filters, the side panel can be hidden, and the app always opens on a new chat.
 - Settings > General: Providers is now one list (API and every agent) with a clear default, a "Make default" button
   and an on/off switch per agent. Every enabled agent's models show in the model picker, not only the
   default's. Rescan really re-checks what is installed.

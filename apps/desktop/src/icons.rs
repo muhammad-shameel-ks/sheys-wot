@@ -9,8 +9,8 @@ use rune::{Color, El};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Icon {
     ArrowUp,
-    Asterisk,
     BookOpen,
+    Bot,
     Brain,
     Check,
     ChevronDown,
@@ -19,19 +19,32 @@ pub(crate) enum Icon {
     Circle,
     CircleFilled,
     Clock,
+    CloudDownload,
     Copy,
     DiamondFilled,
     Ellipsis,
+    FilePlus,
+    FileText,
+    Globe,
     Grid2x2,
     KeyRound,
     Layers,
+    ListFilter,
     LoaderCircle,
     Maximize2,
+    MessageCircle,
+    Mail,
+    MailOpen,
     Monitor,
+    Palette,
+    PanelLeft,
     Pencil,
+    Pin,
+    PinOff,
     Plug,
     Plus,
     QrCode,
+    RefreshCw,
     Search,
     Send,
     Settings,
@@ -42,10 +55,13 @@ pub(crate) enum Icon {
     SquareFilled,
     Star,
     StarFilled,
+    Terminal,
     ThumbsDown,
     ThumbsUp,
+    Trash2,
     Undo2,
     UserRound,
+    Wrench,
     X,
 }
 
@@ -53,8 +69,13 @@ impl Icon {
     fn source(self) -> &'static rune::Icon {
         match self {
             Self::ArrowUp => &ARROW_UP,
-            Self::Asterisk => &ASTERISK,
             Self::BookOpen => &BOOK_OPEN,
+            Self::Bot => &BOT,
+            Self::ListFilter => &LIST_FILTER,
+            Self::MessageCircle => &MESSAGE_CIRCLE,
+            Self::Palette => &PALETTE,
+            Self::PanelLeft => &PANEL_LEFT,
+            Self::RefreshCw => &REFRESH_CW,
             Self::Brain => &BRAIN,
             Self::Check => &CHECK,
             Self::ChevronDown => &CHEVRON_DOWN,
@@ -63,15 +84,24 @@ impl Icon {
             Self::Circle => &CIRCLE,
             Self::CircleFilled => &CIRCLE_FILLED,
             Self::Clock => &CLOCK,
+            Self::CloudDownload => &CLOUD_DOWNLOAD,
             Self::Copy => &COPY,
             Self::DiamondFilled => &DIAMOND_FILLED,
             Self::Ellipsis => &ELLIPSIS,
+            Self::FilePlus => &FILE_PLUS,
+            Self::FileText => &FILE_TEXT,
+            Self::Globe => &GLOBE,
             Self::Grid2x2 => &GRID_2X2,
             Self::KeyRound => &KEY_ROUND,
             Self::Layers => &LAYERS,
             Self::LoaderCircle => &LOADER_CIRCLE,
             Self::Maximize2 => &MAXIMIZE_2,
+            Self::Mail => &MAIL,
+            Self::MailOpen => &MAIL_OPEN,
             Self::Monitor => &MONITOR,
+            Self::Pencil => &PENCIL,
+            Self::Pin => &PIN,
+            Self::PinOff => &PIN_OFF,
             Self::Plug => &PLUG,
             Self::Plus => &PLUS,
             Self::QrCode => &QR_CODE,
@@ -85,11 +115,13 @@ impl Icon {
             Self::SquareFilled => &SQUARE_FILLED,
             Self::Star => &STAR,
             Self::StarFilled => &STAR_FILLED,
+            Self::Terminal => &TERMINAL,
             Self::ThumbsDown => &THUMBS_DOWN,
             Self::ThumbsUp => &THUMBS_UP,
-            Self::Pencil => &PENCIL,
+            Self::Trash2 => &TRASH_2,
             Self::Undo2 => &UNDO_2,
             Self::UserRound => &USER_ROUND,
+            Self::Wrench => &WRENCH,
             Self::X => &X,
         }
     }
@@ -97,6 +129,42 @@ impl Icon {
 
 // Lucide ISC. Bodies are the published 24-unit geometry; the outer `<g>`
 // restates the attributes the `<svg>` root normally supplies.
+
+static BOT: rune::Icon = rune::Icon {
+    name: "lucide-bot",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8" /><rect width="16" height="12" x="4" y="8" rx="2" /><path d="M2 14h2" /><path d="M20 14h2" /><path d="M15 13v2" /><path d="M9 13v2" /></g>"##,
+};
+
+static PALETTE: rune::Icon = rune::Icon {
+    name: "lucide-palette",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z" /><circle cx="13.5" cy="6.5" r=".5" fill="currentColor" /><circle cx="17.5" cy="10.5" r=".5" fill="currentColor" /><circle cx="6.5" cy="12.5" r=".5" fill="currentColor" /><circle cx="8.5" cy="7.5" r=".5" fill="currentColor" /></g>"##,
+};
+
+static LIST_FILTER: rune::Icon = rune::Icon {
+    name: "lucide-list-filter",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20" /><path d="M6 12h12" /><path d="M9 19h6" /></g>"##,
+};
+
+static MESSAGE_CIRCLE: rune::Icon = rune::Icon {
+    name: "lucide-message-circle",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719" /></g>"##,
+};
+
+static PANEL_LEFT: rune::Icon = rune::Icon {
+    name: "lucide-panel-left",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M9 3v18" /></g>"##,
+};
+
+static REFRESH_CW: rune::Icon = rune::Icon {
+    name: "lucide-refresh-cw",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" /></g>"##,
+};
 
 static QR_CODE: rune::Icon = rune::Icon {
     name: "lucide-qr-code",
@@ -115,14 +183,6 @@ static ARROW_UP: rune::Icon = rune::Icon {
     view: 24.0,
     body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m5 12 7-7 7 7" />
   <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 19V5" />"##,
-};
-
-static ASTERISK: rune::Icon = rune::Icon {
-    name: "lucide-asterisk",
-    view: 24.0,
-    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 5v14" />
-  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m18.065 8.496-12.125 7" />
-  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m5.94 8.504 12.125 7" />"##,
 };
 
 static BOOK_OPEN: rune::Icon = rune::Icon {
@@ -201,6 +261,54 @@ static CLOCK: rune::Icon = rune::Icon {
     view: 24.0,
     body: r##"<circle fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" cx="12" cy="12" r="10" />
   <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 6v6l4 2" />"##,
+};
+
+static CLOUD_DOWNLOAD: rune::Icon = rune::Icon {
+    name: "lucide-cloud-download",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 13v8l-4-4" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m12 21 4-4" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4.393 15.269A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.436 8.284" />"##,
+};
+
+static FILE_PLUS: rune::Icon = rune::Icon {
+    name: "lucide-file-plus",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M14 2v4a2 2 0 0 0 2 2h4" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 15h6" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 18v-6" />"##,
+};
+
+static FILE_TEXT: rune::Icon = rune::Icon {
+    name: "lucide-file-text",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M14 2v4a2 2 0 0 0 2 2h4" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M10 9H8" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M16 13H8" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M16 17H8" />"##,
+};
+
+static GLOBE: rune::Icon = rune::Icon {
+    name: "lucide-globe",
+    view: 24.0,
+    body: r##"<circle fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" cx="12" cy="12" r="10" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M2 12h20" />"##,
+};
+
+static TERMINAL: rune::Icon = rune::Icon {
+    name: "lucide-terminal",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m4 17 6-6-6-6" />
+  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 19h8" />"##,
+};
+
+static WRENCH: rune::Icon = rune::Icon {
+    name: "lucide-wrench",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />"##,
 };
 
 static COPY: rune::Icon = rune::Icon {
@@ -372,6 +480,36 @@ static USER_ROUND: rune::Icon = rune::Icon {
     view: 24.0,
     body: r##"<circle fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" cx="12" cy="8" r="5" />
   <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M20 21a8 8 0 0 0-16 0" />"##,
+};
+
+static MAIL: rune::Icon = rune::Icon {
+    name: "lucide-mail",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2" /><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" /></g>"##,
+};
+
+static MAIL_OPEN: rune::Icon = rune::Icon {
+    name: "lucide-mail-open",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.2 8.4c.5.38.8.97.8 1.6v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V10a2 2 0 0 1 .8-1.6l8-6a2 2 0 0 1 2.4 0l8 6Z" /><path d="m22 10-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 10" /></g>"##,
+};
+
+static PIN: rune::Icon = rune::Icon {
+    name: "lucide-pin",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5" /><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" /></g>"##,
+};
+
+static PIN_OFF: rune::Icon = rune::Icon {
+    name: "lucide-pin-off",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5" /><path d="M15 9.34V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89" /><path d="m2 2 20 20" /><path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11" /></g>"##,
+};
+
+static TRASH_2: rune::Icon = rune::Icon {
+    name: "lucide-trash-2",
+    view: 24.0,
+    body: r##"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18" /><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /><line x1="10" x2="10" y1="11" y2="17" /><line x1="14" x2="14" y1="11" y2="17" /></g>"##,
 };
 
 static X: rune::Icon = rune::Icon {

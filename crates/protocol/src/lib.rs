@@ -24,6 +24,13 @@ pub use secret::*;
 /// Bumped on any breaking wire change. Checked during the `Hello` handshake.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// `Op::Hello` capability: the client folds unsolicited `ServerMessage::SessionTitle` pushes
+/// (automatic chat titles, the older title-only push).
+pub const CAP_SESSION_TITLE: &str = "session_title";
+/// `Op::Hello` capability: the client folds unsolicited `ServerMessage::SessionMeta` pushes
+/// (a quick chat's title, pin and read state changing live).
+pub const CAP_CHAT_META: &str = "chat_meta";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -46,8 +53,50 @@ mod tests {
                 text: "hello".into(),
                 idempotency_key: "k1".into(),
                 options: TurnOptions::default(),
+                attachments: vec![AttachmentInput {
+                    path: "/tmp/a.png".into(),
+                }],
             },
         });
+    }
+
+    #[test]
+    fn attachments_are_optional_on_the_wire() {
+        // Old clients omit `attachments`; an attachment-only message may omit `text`.
+        let op: Op = serde_json::from_str(
+            r#"{"type":"send_message","session":"s","text":"hi","idempotency_key":"k"}"#,
+        )
+        .unwrap();
+        assert!(matches!(op, Op::SendMessage { attachments, .. } if attachments.is_empty()));
+        let op: Op = serde_json::from_str(
+            r#"{"type":"start_chat","idempotency_key":"k","attachments":[{"path":"/x/y.png"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(op, Op::StartChat { text, attachments, .. }
+            if text.is_empty() && attachments[0].path == "/x/y.png"));
+        // Old logs: events without `attachments` parse; empty ones are not written back.
+        let ev: SessionEvent =
+            serde_json::from_str(r#"{"type":"user_message","turn":"t","text":"hi"}"#).unwrap();
+        assert!(
+            matches!(&ev, SessionEvent::UserMessage { attachments, .. } if attachments.is_empty())
+        );
+        assert!(!serde_json::to_string(&ev).unwrap().contains("attachments"));
+        let ev: SessionEvent =
+            serde_json::from_str(r#"{"type":"message_queued","id":"k","text":"hi"}"#).unwrap();
+        assert!(!serde_json::to_string(&ev).unwrap().contains("attachments"));
+        let ev = SessionEvent::UserMessage {
+            turn: TurnId::new(),
+            text: String::new(),
+            attachments: vec![Attachment {
+                name: "a.png".into(),
+                mime: "image/png".into(),
+                size: 3,
+                path: "/w/attachments/a.png".into(),
+            }],
+        };
+        roundtrip(&ev);
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains(r#""attachments":[{"name":"a.png","mime":"image/png","size":3,"path":"/w/attachments/a.png"}]"#));
     }
 
     #[test]
@@ -64,6 +113,93 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             server_version: "0.1.0".into(),
         });
+    }
+
+    #[test]
+    fn old_hello_omits_capabilities_and_title_messages_roundtrip() {
+        let op: Op = serde_json::from_str(
+            r#"{"type":"hello","client":"old","protocol_version":1,"token":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(op, Op::Hello { capabilities, .. } if capabilities.is_empty()));
+
+        let msg = ServerMessage::SessionTitle {
+            session: SessionId("s1".into()),
+            title: Some("Plan my week".into()),
+            title_source: Some("auto".into()),
+        };
+        roundtrip(&msg);
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains(r#""type":"session_title""#), "json: {json}");
+
+        // Older `SessionSummary` JSON has no `title_source` field.
+        let old: SessionSummary = serde_json::from_str(
+            r#"{"id":"s1","bot":"default","status":"idle","workspace":null,
+                "updated_at_ms":1,"kind":"chat","title":"hi"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.title_source, None);
+        roundtrip(&old);
+        let newer = SessionSummary {
+            title_source: Some("user".into()),
+            ..old
+        };
+        roundtrip(&newer);
+    }
+
+    #[test]
+    fn chat_meta_ops_and_push_roundtrip_and_old_summaries_omit_false_fields() {
+        for op in [
+            Op::SetChatPinned {
+                session: SessionId("s1".into()),
+                pinned: true,
+            },
+            Op::SetChatUnread {
+                session: SessionId("s1".into()),
+                unread: true,
+            },
+            Op::RenameChat {
+                session: SessionId("s1".into()),
+                title: Some("Plan".into()),
+            },
+            Op::RenameChat {
+                session: SessionId("s1".into()),
+                title: None,
+            },
+        ] {
+            roundtrip(&op);
+        }
+        let msg = ServerMessage::SessionMeta {
+            session: SessionId("s1".into()),
+            title: Some("Plan".into()),
+            title_source: Some("user".into()),
+            pinned: true,
+            unread: true,
+        };
+        roundtrip(&msg);
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains(r#""type":"session_meta""#), "json: {json}");
+        // Old SessionSummary JSON leaves the optional chat-meta fields out; false ones are
+        // omitted on the wire too.
+        let old: SessionSummary = serde_json::from_str(
+            r#"{"id":"s1","bot":"default","status":"idle","workspace":null,
+                "updated_at_ms":1,"kind":"chat","title":"hi"}"#,
+        )
+        .unwrap();
+        assert!(!old.pinned && !old.unread);
+        let plain = serde_json::to_string(&old).unwrap();
+        assert!(
+            !plain.contains("pinned") && !plain.contains("unread"),
+            "{plain}"
+        );
+        let pinned = SessionSummary {
+            pinned: true,
+            unread: true,
+            ..old
+        };
+        roundtrip(&pinned);
+        let json = serde_json::to_string(&pinned).unwrap();
+        assert!(json.contains(r#""pinned":true"#) && json.contains(r#""unread":true"#));
     }
 
     #[test]

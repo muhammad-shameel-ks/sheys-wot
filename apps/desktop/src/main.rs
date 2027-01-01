@@ -29,15 +29,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ipc::{Stream as DaemonStream, socket_path};
+use shell::{close_sidebar_search, refresh_chat_order};
 
 use rune::tok::motion;
 use rune::{
     Align, AppSpec, Beat, Color, Curve, Cx, Easing, El, GrowthSpec, Key, KeyEvent, LoopSpec, Mark,
-    MarkRange, PillStyle, Pixels, PointerEvent, ScrollFade, ScrollSpec, Sequence, Span, TextEdit,
-    TextStyle, Transition, Tx, Waker, auto_grow, col, color, el, memo, row, text, text_input,
+    MarkRange, PillStyle, Pixels, PointerEvent, ScrollFade, ScrollSpec, Sequence, Side, Span,
+    TextEdit, TextStyle, Transition, Tx, Waker, auto_grow, col, el, memo, row, text, text_input,
 };
 
 mod activity;
+mod appearance_page;
+mod attachments;
+mod composer;
 mod face_editor;
 mod icons;
 mod ipc;
@@ -52,11 +56,16 @@ mod phones_page;
 mod qr;
 mod secrets_page;
 mod settings_page;
+mod shell;
+mod theme;
 mod tool_detail;
+mod tool_group;
 mod updates;
 mod updates_page;
 mod wot_admin;
 mod wots_page;
+
+pub(crate) use theme::{Role, c, fixed, tc};
 
 // Decorative loops (avatar breathing/blink, thinking dots, shimmer, carets,
 // empty-state float) pause while the window is unfocused. Rune only releases
@@ -77,27 +86,17 @@ fn set_ambient_animation(on: bool) {
 }
 
 // ---------------------------------------------------------------- tokens
-
-fn c(hex: &str) -> Color {
-    // Perf-UI1: `color::hex` re-parses (and sRGB-decodes) the same palette
-    // strings for every element on every rebuild. Cache by hex string;
-    // the parse happens once per distinct colour for the process life.
-    static CACHE: OnceLock<Mutex<HashMap<String, Color>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(col) = guard.get(hex) {
-            return *col;
-        }
-    }
-    let col = color::hex(hex).unwrap_or(Color::WHITE);
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(hex.to_string(), col);
-    }
-    col
-}
+//
+// `c(hex)` and `body()` are the theme/text-size seams (see `theme.rs`): default token hexes
+// resolve through the active palette with no lock or allocation, and text sizes multiply by the
+// saved text-size factor. Wot faces, avatar accents, QR modules and provider marks call `fixed()`.
 
 const APP_BG: &str = "#0a0a0a";
 const SIDEBAR_BG: &str = "#0d0d0d";
+/// Behind everything: strip, rail and the margin around the inset surface.
+const WINDOW_BG: &str = "#050505";
+/// The inset surface: section panel, chat or page, and the docked rail.
+const SHELL_BG: &str = "#101010";
 const SURFACE: &str = "#141414";
 const SURFACE2: &str = "#1e1e1e";
 const BUBBLE_BOT: &str = "#2a2a2a";
@@ -133,20 +132,6 @@ const PILL_BUTTON_RADIUS: f32 = 18.0;
 /// body's `max_w` and the 3-line clamp budget read.
 const RELAY_BODY_W: f32 = 600.0;
 
-/// Composer growth cap: the field auto-grows line by line (`auto_grow`)
-/// up to this many wrapped lines, then scrolls inside the bar with the
-/// caret kept in view. Six lines at the composer's 15px/1.5 type
-/// (22.5px line) is a 135px field / 147px bar — tall enough for a pasted
-/// paragraph, short enough (~18% of an 800px viewport) that the
-/// transcript stays readable; the kit's plain-composer example grows to
-/// 8 lines and its trailing-button one only 4.
-const COMPOSER_MAX_LINES: usize = 6;
-const COMPOSER_LINE_H: f32 = 22.5;
-/// Single-line bar height (unchanged rest size) and the grown cap:
-/// max lines of field plus the bar's 6px top/bottom padding.
-const COMPOSER_BAR_MIN_H: f32 = 56.0;
-const COMPOSER_BAR_MAX_H: f32 = COMPOSER_MAX_LINES as f32 * COMPOSER_LINE_H + 12.0;
-
 /// User bubble (Claude-style): radius and max width (~70% of the 720
 /// column).
 const USER_BUBBLE_RADIUS: f32 = 18.0;
@@ -163,7 +148,15 @@ const ACCENTS: [(&str, &str); 6] = [
 ];
 
 fn body(size: f32, weight: f32) -> TextStyle {
+    let size = size * theme::text_scale();
     TextStyle::new(size, weight).lh(size * 1.5)
+}
+
+/// Body text with a custom line-height multiplier (used where a compact two-line block needs its
+/// own ratio); both size and line height follow the text-size setting.
+fn body_lh(size: f32, weight: f32, lh: f32) -> TextStyle {
+    let k = theme::text_scale();
+    TextStyle::new(size * k, weight).lh(lh * k)
 }
 
 /// Enter: rise 8pt + fade + slight scale, on SETTLE.
@@ -207,6 +200,8 @@ struct ModelEntry {
     has_metadata: bool,
     /// Backend provider serving this model (`"api"`, `"claude-code"`, ...).
     provider: Option<String>,
+    /// MIME types the model takes as they are; `None` when the daemon does not say.
+    input_types: Option<Vec<String>>,
 }
 
 /// One row from a `providers` reply: API flow or installed agent CLI, with
@@ -273,6 +268,11 @@ fn parse_model_entry(v: &serde_json::Value) -> Option<ModelEntry> {
             || v.get("efforts").is_some()
             || v.get("context").is_some(),
         provider: (!provider.is_empty()).then_some(provider),
+        input_types: get(v, "input_types").as_array().map(|a| {
+            a.iter()
+                .filter_map(|t| t.as_str().map(str::to_string))
+                .collect()
+        }),
     })
 }
 
@@ -393,6 +393,7 @@ enum Item {
         /// directly-built fixtures — the view then falls back to the
         /// derivation (identical strings).
         phrase: String,
+        #[allow(dead_code)]
         intent: String,
         ok: Option<bool>,
         output: String,
@@ -546,6 +547,7 @@ struct SecretReq {
 struct QueuedMsg {
     id: String,
     text: String,
+    attachments: Vec<attachments::Attachment>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -559,6 +561,11 @@ struct Session {
     /// opened from the bot row so its card can be answered.
     peer: Option<String>,
     title: Option<String>,
+    title_source: Option<String>,
+    /// Pinned quick chat: sits in the Pinned group at the top of the Chats list.
+    pinned: bool,
+    /// Quick chat marked unread until opened (or a message is sent in it).
+    unread: bool,
     status: String,
     seq: u64,
     /// Last activity, epoch ms: the daemon's `SessionSummary.updated_at_ms`
@@ -600,6 +607,10 @@ struct Session {
     /// Bumped on every tool-cache recompute (session-local; tests prove
     /// repeated views/polls without a fingerprint change are free).
     tool_cache_gen: u64,
+    /// Live tool-start counter tagging the group that just grew (count
+    /// animation gate): only a fresh live increase may roll digits.
+    live_count_group: Option<String>,
+    live_count_seq: u64,
     /// Client transcript window: index into `items` of the first row
     /// the view builds. `apply_snapshot` snaps it to the last user
     /// boundary at/before `len − TRANSCRIPT_WINDOW_ITEMS` (0 = full),
@@ -639,6 +650,8 @@ struct Session {
     /// `turn_completed` arrival. Drives the action-row relative time;
     /// absent keys omit the time word.
     msg_ts: HashMap<String, i64>,
+    /// User item key → the files sent with it; absent for most messages.
+    attachments: HashMap<String, Vec<attachments::Attachment>>,
     /// Cumulative provider spend: snapshot `spend` at subscribe, then
     /// every live `usage` delta added on.
     spend_in: u64,
@@ -828,6 +841,10 @@ struct BotPrecomp {
     activity: Option<(BotActivity, Option<String>)>,
     expr: Expr,
     settle_gen: u32,
+    /// Latest message of the wot's newest conversation (one line), and when
+    /// that conversation was last active (epoch ms, 0 = never).
+    latest: Option<String>,
+    last_ms: i64,
 }
 
 /// Precomputed transcript tool derivations for one session (F5):
@@ -842,14 +859,90 @@ struct ToolCache {
     fp: u64,
     /// Call ids with a pending approval card (excluded from groups).
     approval_calls: HashSet<String>,
-    /// Absolute range start → `(start, end)` for each tool group.
-    ranges_by_start: HashMap<usize, (usize, usize)>,
+    /// Render-start absolute index → visible group info (stable first key,
+    /// range, summary).
+    groups: HashMap<usize, tool_group::GroupInfo>,
+    /// Parsed per-call metadata (kind/name/arg), reused across rebuilds so
+    /// arguments are never re-parsed on view frames.
+    meta_by_call: HashMap<String, tool_group::ToolMeta>,
     /// Oldest unfinished tool of the latest run while running.
     executing: Option<usize>,
     /// First assistant/tool item of the latest run.
     latest_run_abs: Option<usize>,
     /// `session_expr` for the session (face expression).
     expr: Expr,
+}
+
+/// One item in a sidebar chat row's three-dot menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ChatMenuAction {
+    Pin,
+    Unread,
+    Rename,
+    Delete,
+}
+
+impl ChatMenuAction {
+    pub(crate) const ALL: [ChatMenuAction; 4] = [
+        ChatMenuAction::Pin,
+        ChatMenuAction::Unread,
+        ChatMenuAction::Rename,
+        ChatMenuAction::Delete,
+    ];
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            ChatMenuAction::Pin => "chat-menu-pin",
+            ChatMenuAction::Unread => "chat-menu-unread",
+            ChatMenuAction::Rename => "chat-menu-rename",
+            ChatMenuAction::Delete => "chat-menu-delete",
+        }
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            ChatMenuAction::Pin => "pin",
+            ChatMenuAction::Unread => "unread",
+            ChatMenuAction::Rename => "rename",
+            ChatMenuAction::Delete => "delete",
+        }
+    }
+}
+
+/// Open chat actions menu on a row.
+#[derive(Clone, Debug)]
+pub(crate) struct ChatMenu {
+    pub session: String,
+    /// Keyboard-highlighted item index into [`ChatMenuAction::ALL`].
+    pub index: usize,
+}
+
+/// Active inline rename row.
+#[derive(Clone, Debug)]
+pub(crate) struct ChatRename {
+    pub session: String,
+}
+
+/// Rollback data for an optimistic chat metadata update.
+#[derive(Clone, Debug)]
+enum ChatMetaRollback {
+    Pinned {
+        session: String,
+        old: bool,
+    },
+    Unread {
+        session: String,
+        old: bool,
+    },
+    Title {
+        session: String,
+        old_title: Option<String>,
+        old_source: Option<String>,
+    },
+    Delete {
+        session: String,
+        value: Box<Session>,
+    },
 }
 
 struct State {
@@ -996,9 +1089,6 @@ struct State {
     /// Manual-reconnect signal for the io thread (SB-B1): the profile
     /// row's tiny Retry press sets it and `io_loop`'s backoff sleeps wake early.
     reconnect: Arc<AtomicBool>,
-    /// Chat-row delete confirm arm (SB-B2): the session id whose delete
-    /// slot is armed to "Sure?" after a first press; `None` = no arm.
-    confirm_delete: Option<String>,
     /// Deferred chat deletes (SB-C2): session id → poll-clock deadline.
     /// A confirmed delete hides the row locally at once and parks the id
     /// here; the real `delete_chat` op goes out only when `poll` flushes
@@ -1017,6 +1107,21 @@ struct State {
     writer: Arc<Mutex<Option<DaemonStream>>>,
     req_seq: u64,
     pending: HashMap<String, (String, String)>, // req_id -> (kind, arg)
+    /// Optimistic chat metadata (pin / unread / rename / delete) rollback data keyed by req_id.
+    chat_meta_rollback: HashMap<String, ChatMetaRollback>,
+    /// Open three-dot menu on a sidebar chat row (one at a time).
+    chat_menu: Option<ChatMenu>,
+    /// Inline title edit in a sidebar chat row.
+    chat_rename: Option<ChatRename>,
+    /// The rename field lost focus: save on the next poll so the click that blurred it cannot
+    /// also open a chat row in the same gesture.
+    chat_rename_blur_pending: bool,
+    /// Text buffer for the inline rename editor (separate from the stored title so a live
+    /// automatic title push never overwrites what is being typed).
+    rename_draft: TextEdit,
+    /// Last offset of the panel scroller, paired with a moved flag: scrolling closes the menu.
+    chat_scroll_pos: Arc<Mutex<[f32; 2]>>,
+    chat_scroll_moved: Arc<AtomicBool>,
     /// First message stashed while a persistent-session create is in
     /// flight (`create_persistent` pending kind): sent via
     /// `SendMessage` when the `SessionCreated` reply lands.
@@ -1038,6 +1143,9 @@ struct State {
     /// reported; before the first report it falls back to
     /// `RELAY_BODY_W`.
     relay_widths: HashMap<String, f32>,
+    /// Last rendered summary (live-counter seq + parts) per group, so only a
+    /// live increase animates and opening/loading/expanding never does.
+    tool_summary_seen: Mutex<HashMap<String, tool_group::SummaryShown>>,
     /// Session whose transcript scroller was last laid out (`None` on the
     /// empty-draft column); a change means the scroller remounted for a
     /// new session, so its layout report re-lands at the latest message
@@ -1069,6 +1177,7 @@ struct State {
     scroll_pos: Arc<Mutex<rune::ScrollPos>>,
     search_open: bool,
     search: TextEdit,
+    shell: shell::ShellState,
     suppress_edit: Option<(String, String)>, // (turn, text) of a locally-applied edit
     /// Sub-agent strip fetch state (see `maybe_refresh_subagent_strip`):
     /// the session the last `list_runs` fetch was issued for, its
@@ -1097,6 +1206,14 @@ struct State {
     settings_open: bool,
     last_settings_open: bool,
     settings: settings_page::SettingsState,
+    /// Per-device appearance (theme, fonts, scale, text size), saved in `desktop.json`.
+    appearance: theme::Appearance,
+    /// Bumped on every appearance change; mixed into memo row versions and virtual-list
+    /// versions so coloured/measured cached rows rebuild (markdown, tools, avatars, lists).
+    appearance_gen: u64,
+    appearance_page: appearance_page::PageState,
+    /// Last zoom scale pushed to the window size limits (min window size follows scale).
+    window_limits_scale: f32,
     library: library::LibraryState,
     mcp: mcp_page::McpState,
     jobs: jobs_page::JobsState,
@@ -1105,6 +1222,7 @@ struct State {
     links: links::LinksState,
     wot_admin: wot_admin::WotAdminState,
     face_editor: face_editor::FaceEditorState,
+    attach: attachments::AttachState,
     onboarding: onboarding::OnboardState,
     updates: updates_page::UpdatesState,
 }
@@ -1203,126 +1321,12 @@ fn bump_session_activity(ses: &mut Session, at_ms: i64) {
     }
 }
 
-/// Order sidebar chats most-recently-active first. Ties (including the
-/// all-zero stamps of an older daemon/demo seed) fall back to id
-/// descending, mirroring the daemon store's
-/// `ORDER BY updated_ms DESC, id DESC` so local and relisted order agree.
-fn sort_chats_by_recency(chats: &mut Vec<&Session>) {
-    chats.sort_by(|a, b| {
-        b.updated_at_ms
-            .cmp(&a.updated_at_ms)
-            .then_with(|| b.id.cmp(&a.id))
-    });
-}
-
-/// Recompute the sidebar Chats order (`State::chat_order`): chats only,
-/// filtered by the sidebar search text, most-recently-active first.
-/// Runs in poll after the folds (and after the deferred-delete flush),
-/// so session/search changes made by handlers or folds land here even
-/// when nothing else flagged the frame changed. Bumps
-/// `chat_order_gen` — the virtual list's `virtual_rows_version` — only
-/// when the resulting order actually changed; a same-order refresh
-/// (e.g. a title edit, or search text that narrows to the same set)
-/// leaves the version alone so layout skips the key scan. Returns
-/// whether the order changed.
-/// Refresh the cached lowered sidebar-search text when the raw text
-/// changed (F11); a steady query costs one string compare per poll.
-fn ensure_search_lowered(s: &mut State) {
-    if s.search_lowered_for != s.search.text {
-        s.search_lowered_for = s.search.text.clone();
-        s.search_lowered = s.search.text.trim().to_lowercase();
-    }
-}
-
-/// The sidebar query, lowered: the poll-maintained cache when it is
-/// current, else a local lowering (a view rendered before any poll).
-fn sidebar_query(s: &State) -> String {
-    if s.search_lowered_for == s.search.text {
-        s.search_lowered.clone()
-    } else {
-        s.search.text.trim().to_lowercase()
-    }
-}
-
-/// Close the sidebar search, clear its query and drop the field's focus.
-fn close_sidebar_search(s: &mut State) {
-    s.search_open = false;
-    s.search.clear();
-    s.search.focused = false;
-}
-
-/// Sidebar-search field keys (`text_input.on_input_key`): Escape closes
-/// the search, clears the query and hands typing back to the composer.
-fn sidebar_search_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if matches!(ev.key, Key::Escape) {
-        close_sidebar_search(s);
-        s.draft.focused = true;
-        tx.focus("composer", false);
-        return true;
-    }
-    false
-}
-
-/// Fingerprint of everything the chat order can depend on (F6): per
-/// session id/kind/title + recency stamp. Titles are short; hashing
-/// them is far cheaper than the collect+sort this key gates.
-fn chat_order_fingerprint(s: &State) -> u64 {
-    let mut h: u64 = 0xa076_1d64_78bd_642f;
-    h = fnv_mix(h, s.sessions.len() as u64);
-    for ses in &s.sessions {
-        h = fnv_str(h, &ses.id);
-        h = fnv_mix(h, (ses.kind.as_deref() == Some("chat")) as u64);
-        h = fnv_mix(h, ses.updated_at_ms as u64);
-        match &ses.title {
-            Some(t) => h = fnv_str(h, t),
-            None => h = fnv_mix(h, 0),
-        }
-    }
-    h
-}
-
 #[cfg(test)]
 static CHAT_ORDER_RECOMPUTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static BOTS_APPLY_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static SESSIONS_APPLY_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn refresh_chat_order(s: &mut State) -> bool {
-    ensure_search_lowered(s);
-    // Cache hit (F6): same sessions fingerprint + same lowered query
-    // as last time — the collect+sort below would produce the same
-    // order, so skip it (and keep `chat_order_gen` put).
-    let fp = chat_order_fingerprint(s);
-    if s.chat_order_seen && fp == s.chat_order_fp && s.chat_order_query == s.search_lowered {
-        return false;
-    }
-    #[cfg(test)]
-    CHAT_ORDER_RECOMPUTES.fetch_add(1, Ordering::Relaxed);
-    let q = s.search_lowered.clone();
-    let mut chats: Vec<&Session> = s
-        .sessions
-        .iter()
-        .filter(|x| x.kind.as_deref() == Some("chat"))
-        .filter(|x| q.is_empty() || x.title.as_deref().unwrap_or("").to_lowercase().contains(&q))
-        .collect();
-    sort_chats_by_recency(&mut chats);
-    s.chat_order_fp = fp;
-    s.chat_order_seen = true;
-    s.chat_order_query = q;
-    let unchanged = chats.len() == s.chat_order.len()
-        && chats
-            .iter()
-            .zip(&s.chat_order)
-            .all(|(chat, id)| chat.id == *id);
-    if unchanged {
-        return false;
-    }
-    let order: Vec<String> = chats.iter().map(|chat| chat.id.clone()).collect();
-    s.chat_order = order;
-    s.chat_order_gen = s.chat_order_gen.wrapping_add(1);
-    true
-}
 
 fn now_ms() -> i64 {
     (nanos() / 1_000_000) as i64
@@ -1815,7 +1819,7 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
     } else {
         blink_anim(blink_delay)
     };
-    let grad = |e: El| e.gradient(c(light), c(base));
+    let grad = |e: El| e.gradient(fixed(light), fixed(base));
     // The body draws at `fs` inside the `size` box, centred (offset `o`).
     let fs = size * look.scale;
     let o = (size - fs) / 2.0;
@@ -1854,7 +1858,7 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
                     )
                     .size(small, small)
                     .radius(fs * 0.14)
-                    .fill(c(base)),
+                    .fill(fixed(base)),
             )
         }
         4 => {
@@ -1890,7 +1894,10 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
                         .size(p.w * fs, p.h * fs)
                         .corners(p.r.map(|r| r * fs))
                         .rotate(p.rot)
-                        .gradient(c(&lerp_hex(light, base, y0)), c(&lerp_hex(light, base, y1))),
+                        .gradient(
+                            fixed(&lerp_hex(light, base, y0)),
+                            fixed(&lerp_hex(light, base, y1)),
+                        ),
                 );
             }
             group
@@ -1922,7 +1929,7 @@ fn avatar_with(bot: &Bot, size: f32, idx: usize, running: bool, expr: Expr, sett
             .absolute(ex - eye_w / 2.0, cy - eye_h / 2.0)
             .size(eye_w, eye_h)
             .radius(eye_r)
-            .fill(c(FACE_INK))
+            .fill(fixed(FACE_INK))
             .scale_xy(sx, sy)
             .offset(ox, oy)
             .motion(motion::SNAP);
@@ -2010,7 +2017,7 @@ fn mood_features(
     (eye_w, eye_h, spread): (f32, f32, f32),
 ) -> Vec<El> {
     let u = fs / 28.0;
-    let ink = c(FACE_INK);
+    let ink = fixed(FACE_INK);
     let mood = MOODS.get(mood as usize).copied().unwrap_or("neutral");
     let mouth_y = cy + eye_h / 2.0 + 2.6 * u;
     let key = |part: &str| format!("mood/{id}/{}/{part}", size as i32);
@@ -2051,7 +2058,7 @@ fn mood_features(
                     .absolute(cx + sx * (spread + 3.4 * u) - bw / 2.0, cy + eye_h * 0.35)
                     .size(bw, bh)
                     .radius(bh / 2.0)
-                    .fill(c("#ff7aa880")),
+                    .fill(fixed("#ff7aa880")),
             );
         }
     };
@@ -2089,7 +2096,7 @@ fn mood_features(
                     .key(key("z"))
                     .absolute(cx + spread + 4.0 * u, cy - eye_h - 6.0 * u)
                     .font(body(7.0 * u, 800.0))
-                    .color(c(TEXT2)),
+                    .color(fixed(TEXT2)),
             );
         }
         "wink" => {
@@ -2123,7 +2130,7 @@ fn face_accessories(
     let o = (size - fs) / 2.0;
     let u = fs / 28.0;
     let key = |part: &str| format!("acc/{}/{}/{part}", bot.id, size as i32);
-    let gold = |e: El| e.gradient(c(GOLD_LIGHT), c(GOLD_BASE));
+    let gold = |e: El| e.gradient(fixed(GOLD_LIGHT), fixed(GOLD_BASE));
     let mut out = Vec::new();
     let mut kind = look.accessory;
     if bot.is_default {
@@ -2163,7 +2170,7 @@ fn accessory_parts(
     (o, fs, u, cx, cy): (f32, f32, f32, f32, f32),
     (eye_w, eye_h, spread): (f32, f32, f32),
 ) -> Vec<El> {
-    let ink = c(FACE_INK);
+    let ink = fixed(FACE_INK);
     let mut out = Vec::new();
     match ACCESSORIES.get(kind as usize).copied().unwrap_or("none") {
         "crown" => {
@@ -2200,7 +2207,7 @@ fn accessory_parts(
                     .absolute(cx - j / 2.0, band_top + (band_h - j) / 2.0)
                     .size(j, j)
                     .radius(j / 2.0)
-                    .fill(c("#e5484d")),
+                    .fill(fixed("#e5484d")),
             );
         }
         "halo" => {
@@ -2210,7 +2217,7 @@ fn accessory_parts(
                     .absolute(cx - w / 2.0, o - h * 0.9)
                     .size(w, h)
                     .radius(h / 2.0)
-                    .border((1.6 * u).max(1.0), c(GOLD_LIGHT)),
+                    .border((1.6 * u).max(1.0), fixed(GOLD_LIGHT)),
             );
         }
         "glasses" => {
@@ -2222,7 +2229,7 @@ fn accessory_parts(
                         .absolute(cx + sx * spread - d / 2.0, cy - d / 2.0)
                         .size(d, d)
                         .radius(d / 2.0)
-                        .fill(c("#ffffff22"))
+                        .fill(fixed("#ffffff22"))
                         .border(bw, ink),
                 );
             }
@@ -2246,7 +2253,7 @@ fn accessory_parts(
                         .size(w, w * 0.8)
                         .radius(w * 0.3)
                         .rotate(rot)
-                        .gradient(c("#ff9ec4"), c("#e2457a")),
+                        .gradient(fixed("#ff9ec4"), fixed("#e2457a")),
                 );
             }
             let k = w * 0.45;
@@ -2255,7 +2262,7 @@ fn accessory_parts(
                     .absolute(bx - k / 2.0, by - k / 2.0)
                     .size(k, k)
                     .radius(k / 2.0)
-                    .fill(c("#c2185b")),
+                    .fill(fixed("#c2185b")),
             );
         }
         "party_hat" => {
@@ -2267,12 +2274,12 @@ fn accessory_parts(
                     .size(w, h)
                     .corners([w * 0.5, w * 0.5, w * 0.12, w * 0.12])
                     .rotate(0.3)
-                    .gradient(c("#ff9ec4"), c("#8b5cf6"))
+                    .gradient(fixed("#ff9ec4"), fixed("#8b5cf6"))
                     .child(
                         el().key(key("hat-stripe"))
                             .absolute(0.0, h * 0.5)
                             .size(w, (h * 0.12).max(1.0))
-                            .fill(c("#ffffffaa")),
+                            .fill(fixed("#ffffffaa")),
                     ),
             );
             let p = fs * 0.11;
@@ -2281,7 +2288,7 @@ fn accessory_parts(
                     .absolute(hx - p / 2.0 + h * 0.15, top - p * 0.6)
                     .size(p, p)
                     .radius(p / 2.0)
-                    .fill(c("#fff4d6")),
+                    .fill(fixed("#fff4d6")),
             );
         }
         "antenna" => {
@@ -2298,7 +2305,7 @@ fn accessory_parts(
                     .absolute(cx - b / 2.0, o - h + fs * 0.05 - b * 0.8)
                     .size(b, b)
                     .radius(b / 2.0)
-                    .gradient(c(&look.light), c(&look.base))
+                    .gradient(fixed(&look.light), fixed(&look.base))
                     .border((0.8 * u).max(0.75), ink),
             );
         }
@@ -2313,7 +2320,7 @@ fn accessory_parts(
                         .absolute(fx + a.cos() * r - p / 2.0, fy + a.sin() * r - p / 2.0)
                         .size(p, p)
                         .radius(p / 2.0)
-                        .fill(c("#fff1f7")),
+                        .fill(fixed("#fff1f7")),
                 );
             }
             let m = fs * 0.09;
@@ -2322,7 +2329,7 @@ fn accessory_parts(
                     .absolute(fx - m / 2.0, fy - m / 2.0)
                     .size(m, m)
                     .radius(m / 2.0)
-                    .fill(c("#ffd166")),
+                    .fill(fixed("#ffd166")),
             );
         }
         _ => {}
@@ -2668,9 +2675,22 @@ fn ensure_bot_activity(s: &mut State) {
     for b in &s.bots {
         let empty: Vec<&Session> = Vec::new();
         let sessions = grouped.get(&b.id).unwrap_or(&empty);
+        let newest = sessions
+            .iter()
+            .filter(|x| x.kind.is_none())
+            .max_by_key(|x| x.updated_at_ms);
+        let latest = newest.and_then(|x| {
+            shell::latest_line(x).or_else(|| {
+                // History evicted from memory: keep the line it last had.
+                let old = s.bot_activity_map.get(&b.id)?;
+                x.items_evicted.then(|| old.latest.clone())?
+            })
+        });
         map.insert(
             b.id.clone(),
             BotPrecomp {
+                latest,
+                last_ms: newest.map_or(0, |x| x.updated_at_ms),
                 activity: bot_activity(&b.status, sessions),
                 expr: activity_expr(&b.status, sessions),
                 settle_gen: bot_settle_gen(sessions),
@@ -2753,6 +2773,11 @@ fn ensure_transcript_tool_cache(s: &mut State) {
         if ses.tool_cache.as_ref().is_some_and(|c| c.fp == fp) {
             continue;
         }
+        let old_meta = ses
+            .tool_cache
+            .take()
+            .map(|c| c.meta_by_call)
+            .unwrap_or_default();
         let vis = window_from(ses);
         let approval_calls: HashSet<String> = ses
             .approvals
@@ -2760,17 +2785,26 @@ fn ensure_transcript_tool_cache(s: &mut State) {
             .map(|a| a.call.clone())
             .filter(|c| !c.is_empty())
             .collect();
-        let ranges_by_start: HashMap<usize, (usize, usize)> =
-            tool_activity_ranges(&ses.items[vis..], &approval_calls)
-                .into_iter()
-                .map(|(a, b)| (vis + a, (vis + a, vis + b)))
-                .collect();
+        // Parse metadata once per call; carry it forward across rebuilds so
+        // streaming deltas/finishes never re-parse arguments.
+        let mut meta_by_call: HashMap<String, tool_group::ToolMeta> = HashMap::new();
+        for it in &ses.items[vis..] {
+            if let Item::Tool { call, label, .. } = it {
+                let meta = old_meta
+                    .get(call)
+                    .cloned()
+                    .unwrap_or_else(|| tool_group::tool_meta(label));
+                meta_by_call.insert(call.clone(), meta);
+            }
+        }
+        let groups = tool_group::window_groups(ses, &approval_calls, &meta_by_call);
         let latest_run_abs = latest_run_start(&ses.items[vis..]).map(|r| vis + r);
         let executing = executing_tool_index(ses);
         ses.tool_cache = Some(ToolCache {
             fp,
             approval_calls,
-            ranges_by_start,
+            groups,
+            meta_by_call,
             executing,
             latest_run_abs,
             expr: Expr::Idle,
@@ -2791,25 +2825,6 @@ fn cached_executing_tool_index(ses: &Session) -> Option<usize> {
     match &ses.tool_cache {
         Some(c) => c.executing,
         None => executing_tool_index(ses),
-    }
-}
-
-/// Cached step phrase for a tool item; empty cache fields (directly
-/// built fixtures) fall back to the label derivation — same string.
-fn tool_item_phrase<'a>(phrase: &'a str, label: &'a str) -> Cow<'a, str> {
-    if phrase.is_empty() {
-        Cow::Owned(tool_step_phrase(label))
-    } else {
-        Cow::Borrowed(phrase)
-    }
-}
-
-/// Cached group intent phrase; same fallback rule as `tool_item_phrase`.
-fn tool_item_intent<'a>(intent: &'a str, label: &'a str) -> Cow<'a, str> {
-    if intent.is_empty() {
-        Cow::Owned(tool_intent_phrase(label))
-    } else {
-        Cow::Borrowed(intent)
     }
 }
 
@@ -2894,6 +2909,7 @@ fn enforce_retained_item_caps(s: &mut State) {
         ses.items_gen = ses.items_gen.wrapping_add(1);
         ses.tool_cache = None;
         ses.msg_ts.clear();
+        ses.attachments.clear();
         // F9: no items remain — window at 0, fold indexes empty.
         ses.visible_from = 0;
         ses.rebuild_item_index();
@@ -3249,7 +3265,7 @@ fn face_ring(key: String, size: f32, light: &str) -> El {
         .absolute(-pad, -pad)
         .size(d, d)
         .radius(d / 2.0)
-        .border(1.5, c(light))
+        .border(1.5, fixed(light))
 }
 
 /// Memory work: a halo ring pulses outward behind the face (paint-safe
@@ -3292,9 +3308,9 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
             .size(w * u, h * u)
     };
     let group = |name: &str| part(name, 0.0, 0.0, 16.0, 16.0);
-    let accent = c(light);
-    let paper = c(TEXT);
-    let ink = c(FACE_INK);
+    let accent = fixed(light);
+    let paper = fixed(TEXT);
+    let ink = fixed(FACE_INK);
     let pen = |g: El| {
         // Shaft slanted toward the face, nib at its lower-left end.
         g.child(
@@ -3377,9 +3393,9 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                     .radius(1.5 * u)
                     .fill(paper)
                     .sequence(prop_loop(&PROP_HOP_BEATS))
-                    .child(part("page-l1", 1.5, 3.0, 6.0, 1.0).fill(c(MUTED)))
-                    .child(part("page-l2", 1.5, 5.5, 4.5, 1.0).fill(c(MUTED)))
-                    .child(part("page-l3", 1.5, 8.0, 5.5, 1.0).fill(c(MUTED))),
+                    .child(part("page-l1", 1.5, 3.0, 6.0, 1.0).fill(fixed(MUTED)))
+                    .child(part("page-l2", 1.5, 5.5, 4.5, 1.0).fill(fixed(MUTED)))
+                    .child(part("page-l3", 1.5, 8.0, 5.5, 1.0).fill(fixed(MUTED))),
             )
             .child(pen(group("pen").sequence(prop_loop(&PROP_SCRIBBLE_BEATS)))),
         Expr::Reading => group("book")
@@ -3406,7 +3422,7 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                 part("screen", 0.0, 2.0, 16.0, 12.0)
                     .radius(3.0 * u)
                     .fill(ink)
-                    .border(1.0, c(BORDER3)),
+                    .border(1.0, fixed(BORDER3)),
             )
             .child(
                 part("chev-a", 2.6, 5.4, 4.6, 1.5)
@@ -3677,7 +3693,7 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
                 .absolute(1.0 * u, 1.0 * u)
                 .size(14.0 * u, 14.0 * u)
                 .radius(7.0 * u)
-                .fill(c(AMBER))
+                .fill(fixed(AMBER))
                 .center_y()
                 .justify_center()
                 .child(
@@ -3691,7 +3707,7 @@ fn avatar_prop(bot_id: &str, expr: Expr, size: f32, light: &str) -> Option<El> {
             .child(
                 part("badge", 2.0, 2.0, 12.0, 12.0)
                     .radius(6.0 * u)
-                    .fill(c(RED)),
+                    .fill(fixed(RED)),
             )
             .child(
                 part("x-a", 4.5, 7.1, 7.0, 1.8)
@@ -3776,11 +3792,14 @@ fn avatar_shape_contains(look: &Look, u: f32, v: f32) -> bool {
 /// and cached (the handle is an Arc, cloning it per frame is free).
 type AvatarPixelCache = HashMap<(String, u64), Pixels>;
 
-fn bot_avatar_pixels(bot: &Bot) -> Pixels {
-    use std::sync::OnceLock;
+fn avatar_pixel_cache() -> &'static Mutex<AvatarPixelCache> {
     static CACHE: OnceLock<Mutex<AvatarPixelCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bot_avatar_pixels(bot: &Bot) -> Pixels {
     let key = (bot.id.clone(), bot.look.hash());
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = avatar_pixel_cache();
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(p) = guard.get(&key) {
         return p.clone();
@@ -3788,6 +3807,14 @@ fn bot_avatar_pixels(bot: &Bot) -> Pixels {
     let p = raster_bot_avatar(bot);
     guard.insert(key, p.clone());
     p
+}
+
+/// Drop cached rasterized avatar pixels (appearance change invalidates raster caches; avatars
+/// keep their own fixed colours, so this is just a cheap safety clear).
+pub(crate) fn clear_avatar_pixel_cache() {
+    if let Ok(mut guard) = avatar_pixel_cache().lock() {
+        guard.clear();
+    }
 }
 
 fn raster_bot_avatar(bot: &Bot) -> Pixels {
@@ -3931,6 +3958,7 @@ fn demo_state() -> State {
     demo_chat.kind = Some("chat".into());
     demo_chat.title = Some("Launch email threads".into());
     demo_chat.status = "idle".into();
+    demo_chat.updated_at_ms = now_ms();
     demo_chat.items = vec![
         Item::User {
             key: "msg/c1".into(),
@@ -4012,7 +4040,6 @@ fn demo_state() -> State {
         conn_label: "Demo · wotd not reachable yet".into(),
         daemon_version: String::new(),
         reconnect: Arc::new(AtomicBool::new(false)),
-        confirm_delete: None,
         pending_delete_chats: HashMap::new(),
         connected: false,
         demo: true,
@@ -4022,17 +4049,26 @@ fn demo_state() -> State {
         writer: Arc::new(Mutex::new(None)),
         req_seq: 0,
         pending: HashMap::new(),
+        chat_meta_rollback: HashMap::new(),
+        chat_menu: None,
+        chat_rename: None,
+        chat_rename_blur_pending: false,
+        rename_draft: TextEdit::new(""),
+        chat_scroll_pos: Arc::new(Mutex::new([0.0, 0.0])),
+        chat_scroll_moved: Arc::new(AtomicBool::new(false)),
         pending_persistent_send: None,
         subscribed: HashSet::new(),
         secret_drafts: Vec::new(),
         md_cache: Mutex::new(HashMap::new()),
         expanded: HashSet::new(),
         relay_widths: HashMap::new(),
+        tool_summary_seen: Mutex::new(HashMap::new()),
         messages_scroller_session: None,
         jump_latest_pending: false,
         jump_latest_visible: false,
         earlier_auto_latched: false,
         scroll_pos: Arc::new(Mutex::new(rune::ScrollPos::default())),
+        shell: Default::default(),
         search_open: false,
         search: TextEdit::new(""),
         suppress_edit: None,
@@ -4052,6 +4088,10 @@ fn demo_state() -> State {
         settings_open: false,
         last_settings_open: false,
         settings: settings_page::SettingsState::default(),
+        appearance: theme::Appearance::default(),
+        appearance_gen: 0,
+        appearance_page: appearance_page::PageState::default(),
+        window_limits_scale: 0.0,
         library: library::LibraryState::default(),
         mcp: mcp_page::McpState::default(),
         jobs: jobs_page::JobsState::default(),
@@ -4060,6 +4100,7 @@ fn demo_state() -> State {
         links: links::LinksState::default(),
         wot_admin: wot_admin::WotAdminState::default(),
         face_editor: face_editor::FaceEditorState::default(),
+        attach: Default::default(),
         onboarding: onboarding::OnboardState::default(),
         updates: updates_page::UpdatesState::default(),
     };
@@ -4076,7 +4117,15 @@ fn demo_state() -> State {
 }
 
 fn init() -> State {
-    demo_state()
+    let mut s = demo_state();
+    if !cfg!(test) {
+        // Saved per-device appearance applies before the first frame: palette/scale/text size are
+        // read by `view`, and fonts are registered/chosen here before the window's TextSystem is
+        // created. Headless snapshots get defaults plus `--wot-*` overrides, never the real file.
+        s.appearance = theme::startup_appearance().clone();
+        theme::apply_startup(&s.appearance);
+    }
+    s
 }
 
 // ---------------------------------------------------------------- daemon bridge
@@ -4337,7 +4386,7 @@ fn io_loop_at(
         {
             let hello = serde_json::json!({
                 "req_id": "hello",
-                "op": { "type": "hello", "client": "desktop", "protocol_version": 1, "token": token }
+                "op": { "type": "hello", "client": "desktop", "protocol_version": 1, "token": token, "capabilities": ["session_title", "chat_meta"] }
             })
             .to_string();
             let mut ok = false;
@@ -4427,9 +4476,16 @@ fn request_reconnect(s: &mut State) {
 }
 
 fn setup(s: &mut State, waker: Waker) {
-    if rune::is_headless() || std::env::var_os("WOT_DESKTOP_NO_DAEMON").is_some() {
+    attachments::setup(s, waker.clone());
+    if rune::is_headless() {
         return;
     }
+    // Every start is a new chat with the default wot, in Chats.
+    new_chat(s);
+    if std::env::var_os("WOT_DESKTOP_NO_DAEMON").is_some() {
+        return;
+    }
+    s.shell.collapsed = shell::load_collapsed_at(&desktop_config_path());
     load_model_favorites(s);
     s.session_models = load_session_models_at(&desktop_config_path());
     s.activity_closed = activity::Closed::load_at(&desktop_config_path());
@@ -4485,6 +4541,7 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
     #[cfg(test)]
     BOTS_APPLY_COUNT.fetch_add(1, Ordering::Relaxed);
     let mut changed = s.demo;
+    let was_demo = s.demo;
     if s.demo {
         s.demo = false;
         s.sessions.retain(|x| !x.id.starts_with("demo-"));
@@ -4544,6 +4601,11 @@ fn apply_bots(s: &mut State, arr: &[serde_json::Value]) -> bool {
             changed = true;
         }
     }
+    if was_demo && s.sel == Sel::Draft && !s.draft_persistent {
+        // The seed's wot stood in until now: the launch draft is the real default wot's.
+        s.selected_bot = s.default_bot();
+        s.draft_bot = s.selected_bot.clone();
+    }
     s.bots_reply_fp = fp;
     s.bots_reply_seen = true;
     let was_onboarding = s.onboarding.active;
@@ -4575,6 +4637,21 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
     if s.sessions.len() != before_len {
         changed = true;
     }
+    // The chat being deleted elsewhere while its menu or rename is open.
+    if s.chat_menu
+        .as_ref()
+        .is_some_and(|m| s.session(&m.session).is_none())
+    {
+        s.chat_menu = None;
+        changed = true;
+    }
+    if s.chat_rename
+        .as_ref()
+        .is_some_and(|r| s.session(&r.session).is_none())
+    {
+        cancel_chat_rename(s);
+        changed = true;
+    }
     // id -> index (F6): replaces the per-summary linear `session()`
     // scan (was O(S) renders of O(S) summaries).
     let mut index: HashMap<String, usize> = s
@@ -4592,18 +4669,36 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
         let bot = get_str(sum, "bot");
         let peer = get(sum, "peer").as_str().map(|x| x.to_string());
         let title = get(sum, "title").as_str().map(|x| x.to_string());
+        let title_source = get(sum, "title_source")
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .map(|x| x.to_string());
+        let pinned = get(sum, "pinned").as_bool().unwrap_or(false);
+        let unread = get(sum, "unread").as_bool().unwrap_or(false);
         let status = get_str(sum, "status");
         let updated_at_ms = get_i64(sum, "updated_at_ms");
+        // A live relist must not overwrite the title under an inline editor.
+        let editing = s.chat_rename.as_ref().is_some_and(|r| r.session == id);
         match index.get(&id).copied() {
             Some(i) => {
                 let ses = &mut s.sessions[i];
-                if ses.bot != bot || ses.kind != kind || ses.title != title {
+                if ses.bot != bot
+                    || ses.kind != kind
+                    || (!editing && (ses.title != title || ses.title_source != title_source))
+                    || ses.pinned != pinned
+                    || ses.unread != unread
+                {
                     changed = true;
                 }
                 ses.bot = bot;
                 ses.kind = kind;
                 ses.peer = peer;
-                ses.title = title;
+                if !editing {
+                    ses.title = title;
+                    ses.title_source = title_source;
+                }
+                ses.pinned = pinned;
+                ses.unread = unread;
                 let new_status = if ses.status.is_empty() {
                     status.clone()
                 } else {
@@ -4627,6 +4722,9 @@ fn apply_sessions(s: &mut State, arr: &[serde_json::Value]) -> bool {
                 ses.kind = kind;
                 ses.peer = peer;
                 ses.title = title;
+                ses.title_source = title_source;
+                ses.pinned = pinned;
+                ses.unread = unread;
                 ses.status = status;
                 ses.updated_at_ms = updated_at_ms;
                 index.insert(id.clone(), s.sessions.len());
@@ -4718,6 +4816,9 @@ fn apply_snapshot_inner(
                 kind: x.kind.clone(),
                 peer: x.peer.clone(),
                 title: x.title.clone(),
+                title_source: x.title_source.clone(),
+                pinned: x.pinned,
+                unread: x.unread,
                 status: x.status.clone(),
                 updated_at_ms: x.updated_at_ms,
                 // F1: a snapshot rebuild is a wholesale item replace —
@@ -4790,6 +4891,7 @@ fn apply_snapshot_inner(
                     }
                 }
             }
+            attachments::record(&mut ses, &key, m);
             ses.items.push(user_item(
                 &ses.bot.clone(),
                 key,
@@ -4874,6 +4976,7 @@ fn apply_snapshot_inner(
                 .map(|x| QueuedMsg {
                     id: get_str(x, "id"),
                     text: get_str(x, "text"),
+                    attachments: attachments::parse(x),
                 })
                 .collect()
         })
@@ -4978,6 +5081,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             let turn = id_str(get(ev, "turn"));
             let text = get_str(ev, "text");
             activity::on_user_message(ses, &text, at_ms, agents_running);
+            attachments::record(ses, &format!("msg/{turn}"), ev);
             if let Some(u) = ses.usage.as_mut() {
                 u.run_tokens = 0; // a new run starts (stuck::run_tokens boundary)
             }
@@ -5123,6 +5227,20 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                     intent,
                     guardian: None,
                 });
+                // Tag the group whose summary just grew so the view may
+                // roll only these live count changes.
+                let approval_calls: HashSet<String> = ses
+                    .approvals
+                    .iter()
+                    .map(|a| a.call.clone())
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                if let Some(group) =
+                    tool_group::trailing_group_first_key(&ses.items, &approval_calls)
+                {
+                    ses.live_count_group = Some(group);
+                    ses.live_count_seq = ses.live_count_seq.wrapping_add(1);
+                }
             }
             changed = true;
             if let Some(u) = ses.usage.as_mut() {
@@ -5283,6 +5401,7 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
             ses.queue.push(QueuedMsg {
                 id: get_str(ev, "id"),
                 text: get_str(ev, "text"),
+                attachments: attachments::parse(ev),
             });
             changed = true;
         }
@@ -5378,6 +5497,20 @@ fn apply_delta(s: &mut State, msg: &serde_json::Value) -> bool {
                         "Improved"
                     }
                 ),
+                detail: get_str(ev, "reason"),
+            });
+            changed = true;
+        }
+        "media_dropped" => {
+            // Same wording as the daemon's snapshot notice, so a late joiner reads the same line.
+            let kinds: Vec<&str> = get(ev, "kinds")
+                .as_array()
+                .map(|a| a.iter().filter_map(|k| k.as_str()).collect())
+                .unwrap_or_default();
+            ses.items.push(Item::Notice {
+                key: format!("notice/media-{seq}"),
+                kind: "media_dropped".into(),
+                title: format!("Left out {} for {}", kinds.join(", "), get_str(ev, "model")),
                 detail: get_str(ev, "reason"),
             });
             changed = true;
@@ -5569,9 +5702,14 @@ pub(crate) fn reset_after_wipe(s: &mut State) {
     s.sessions_reply_seen = false;
     s.pending.clear();
     s.pending_persistent_send = None;
+    attachments::reset(s);
     s.draft_persistent = false;
     s.pending_delete_chats.clear();
-    s.confirm_delete = None;
+    s.chat_meta_rollback.clear();
+    s.chat_menu = None;
+    s.chat_rename = None;
+    s.chat_rename_blur_pending = false;
+    s.rename_draft = TextEdit::new("");
     s.secret_drafts.clear();
     s.suppress_edit = None;
     s.editing = None;
@@ -5634,6 +5772,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     // clearing it here would strand the selection on demo-launch.
                     s.conn_label = format!("Connected · wotd {}", get_str(msg, "version"));
                     s.subscribed.clear();
+                    reset_chat_transients_on_reconnect(s);
                     // F6: a reconnect must re-run the full relist
                     // applies (resubscription), never hash-skip.
                     s.bots_reply_seen = false;
@@ -5661,6 +5800,8 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                     s.connected = false;
                     s.daemon_version.clear();
                     s.subscribed.clear();
+                    attachments::restore_all(s);
+                    s.pending_persistent_send = None;
                     if s.demo {
                         s.conn_label = "Demo · wotd not reachable yet".into();
                     } else {
@@ -5678,6 +5819,62 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             Some(a) => apply_sessions(s, a),
             None => false,
         },
+        // Unsolicited title update (daemon push to older title-capable clients):
+        // update the row/title/search without touching recency or status.
+        "session_title" => {
+            let sid = get_str(msg, "session");
+            let title = get(msg, "title")
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let source = get(msg, "title_source")
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let editing = s.chat_rename.as_ref().is_some_and(|r| r.session == sid);
+            match s.session_mut(&sid) {
+                Some(ses) if !editing && (ses.title != title || ses.title_source != source) => {
+                    ses.title = title;
+                    ses.title_source = source;
+                    true
+                }
+                _ => false,
+            }
+        }
+        // General chat metadata push (title + pin + read state) for clients that advertised
+        // `chat_meta`. Never touches recency or status; a live title never overwrites an
+        // inline rename's buffered text.
+        "session_meta" => {
+            let sid = get_str(msg, "session");
+            let title = get(msg, "title")
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let title_source = get(msg, "title_source")
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let pinned = get(msg, "pinned").as_bool().unwrap_or(false);
+            let unread = get(msg, "unread").as_bool().unwrap_or(false);
+            let editing = s.chat_rename.as_ref().is_some_and(|r| r.session == sid);
+            let mut changed = false;
+            if let Some(ses) = s.session_mut(&sid) {
+                if !editing && (ses.title != title || ses.title_source != title_source) {
+                    ses.title = title;
+                    ses.title_source = title_source;
+                    changed = true;
+                }
+                if ses.pinned != pinned {
+                    ses.pinned = pinned;
+                    changed = true;
+                }
+                if ses.unread != unread {
+                    ses.unread = unread;
+                    changed = true;
+                }
+            }
+            changed
+        }
         // Reply to `list_models`: entries are protocol `ModelInfo` objects
         // (`id`/`efforts`/`reasoning`/`context`); plain strings and
         // `name`-keyed objects are tolerated for older daemons. Entries
@@ -5752,6 +5949,9 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // not a SessionSummary — the summary arrives via the next list_sessions.
             let req = get_str(msg, "req_id");
             let (kind, botarg) = s.pending.remove(&req).unwrap_or_default();
+            if kind != "create_persistent" {
+                attachments::answered(s, &req);
+            }
             let sv = get(msg, "session");
             let sid = if sv.is_string() {
                 get_str(msg, "session")
@@ -5801,13 +6001,19 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                 if kind == "create_persistent" {
                     s.draft_persistent = false;
                     if let Some((text, options)) = s.pending_persistent_send.take() {
-                        let _ = send_op(
+                        let next = s.next_req();
+                        let op = attachments::hand_over(
                             s,
+                            &req,
+                            &next,
                             serde_json::json!({
                                 "type": "send_message", "session": sid, "text": text,
                                 "idempotency_key": uid(), "options": options,
                             }),
                         );
+                        if !send_op_with_id(s, next.clone(), op) {
+                            attachments::restore(s, &next);
+                        }
                     }
                 }
             }
@@ -5844,8 +6050,32 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // A failed wipe must unbusy the danger zone and say so where
             // the user is looking (the Settings footer, not just chat).
             let req = get_str(msg, "req_id");
-            if let Some((kind, _)) = s.pending.remove(&req) {
-                if kind.starts_with("phones_") {
+            let why_text = get_str(msg, "message");
+            // An older daemon cannot parse the new chat ops and answers with a request-less
+            // "invalid message" error: roll back every optimistic chat update honestly.
+            if why_text.contains("invalid message") || why_text.contains("unknown variant") {
+                let stale: Vec<String> = s
+                    .pending
+                    .iter()
+                    .filter(|(r, (k, _))| {
+                        k.starts_with("chat_") && (req.is_empty() || r.as_str() == req)
+                    })
+                    .map(|(r, _)| r.clone())
+                    .collect();
+                let code = get_str(msg, "code");
+                for r in stale {
+                    if let Some((kind, arg)) = s.pending.remove(&r) {
+                        chat_meta_failed(s, &r, &kind, &arg, &code, &why_text);
+                    }
+                }
+            }
+            attachments::restore(s, &req);
+            if let Some((kind, arg)) = s.pending.remove(&req) {
+                if kind.starts_with("chat_") {
+                    let why = s.error_note.clone();
+                    let code = get_str(msg, "code");
+                    chat_meta_failed(s, &req, &kind, &arg, &code, &why);
+                } else if kind.starts_with("phones_") {
                     let why = std::mem::take(&mut s.error_note);
                     phones_page::failed(s, &kind, why);
                 } else if kind == "check_api_key" {
@@ -5892,6 +6122,7 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
             // Only a tracked wipe ack changes anything (reset local state);
             // every other ack stays a quiet no-op, as before.
             let req = get_str(msg, "req_id");
+            attachments::answered(s, &req);
             match s.pending.remove(&req) {
                 Some((kind, _)) if kind == "wipe_all" => {
                     reset_after_wipe(s);
@@ -5904,6 +6135,10 @@ fn apply_message(s: &mut State, msg: &serde_json::Value) -> bool {
                 Some((kind, name)) if kind == "update_bot" => {
                     wots_page::persona_saved(s, &name);
                     true
+                }
+                Some((kind, _)) if kind.starts_with("chat_") => {
+                    s.chat_meta_rollback.remove(&req);
+                    false
                 }
                 _ => false,
             }
@@ -6002,6 +6237,15 @@ fn step_live_replies(s: &mut State, t: f64, tx: &mut Tx) -> bool {
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     s.clock_t = t;
     let mut changed = false;
+    // Minimum window size follows the zoom scale so the 900x600 layout minimum always fits
+    // (Rune's zoom divides window points by scale for the view).
+    if (s.window_limits_scale - s.appearance.scale).abs() > 0.0005 {
+        s.window_limits_scale = s.appearance.scale;
+        tx.set_window_size_limits(
+            Some((900.0 * s.appearance.scale, 600.0 * s.appearance.scale)),
+            None,
+        );
+    }
     if !s.error_note.is_empty() && t - s.error_note_at >= ERROR_NOTE_TTL {
         s.error_note.clear();
         changed = true;
@@ -6072,6 +6316,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // Backfill drafts for any pending secret that has none (see
     // ensure_secret_drafts), before the view renders this frame.
     if ensure_secret_drafts(s) {
+        changed = true;
+    }
+    if attachments::tick(s, t, tx) {
         changed = true;
     }
     // Jump-to-latest button press (set by `on_press`, consumed on the
@@ -6160,6 +6407,12 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if flush_expired_chat_deletes(s, t) {
         changed = true;
     }
+    // Scrolling the sidebar closes the row menu.
+    let scroll_moved = s.chat_scroll_moved.swap(false, Ordering::Relaxed);
+    if scroll_moved && s.chat_menu.is_some() {
+        close_chat_menu(s);
+        changed = true;
+    }
     // Stamp run starts on the running transition (M-B3): whatever fold
     // set a session running (delta, snapshot, demo send) starts its
     // elapsed clock here, on the poll clock; an already-stamped run
@@ -6231,6 +6484,13 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
     }
     s.last_display_bot = bot_now;
+    if s.chat_rename_blur_pending {
+        s.chat_rename_blur_pending = false;
+        if s.chat_rename.is_some() {
+            commit_chat_rename(s, tx);
+            changed = true;
+        }
+    }
     // Sidebar Chats order, recomputed after every fold/flush above (and
     // after handler-side search edits / send stamps): a changed order
     // rekeys the virtual row list in place and flags this frame.
@@ -6295,6 +6555,7 @@ fn awaiting_approval_session(s: &State, bot_id: &str) -> Option<String> {
 
 fn open_bot(s: &mut State, bot_id: &str) {
     s.error_note.clear();
+    close_chat_menu(s);
     s.selected_bot = bot_id.to_string();
     s.draft_bot = bot_id.to_string();
     s.editing = None;
@@ -6349,15 +6610,15 @@ fn open_bot(s: &mut State, bot_id: &str) {
     if let Sel::Session(id) = &s.sel.clone() {
         refetch_evicted_session(s, id);
     }
+    shell::follow_selection(s);
 }
 
+/// A new quick chat, always starting on the default wot.
 fn new_chat(s: &mut State) {
     s.error_note.clear();
-    s.draft_bot = if s.selected_bot.is_empty() {
-        s.default_bot()
-    } else {
-        s.selected_bot.clone()
-    };
+    close_chat_menu(s);
+    s.selected_bot = s.default_bot();
+    s.draft_bot = s.selected_bot.clone();
     s.sel = Sel::Draft;
     // "+ New chat" is always a quick chat, never the persistent one.
     s.draft_persistent = false;
@@ -6369,12 +6630,15 @@ fn new_chat(s: &mut State) {
     s.popup_dismissed = None;
     s.recall_back = None;
     s.sub_strip_fetch_session = None;
+    shell::follow_selection(s);
 }
 
 /// Open any session by id (chat or a sub/job run transcript from the Jobs page),
 /// subscribing if needed; the snapshot/deltas fill it in.
 fn open_session_by_id(s: &mut State, id: &str) {
     s.error_note.clear();
+    close_chat_menu(s);
+    let was_selected = matches!(&s.sel, Sel::Session(cur) if cur == id);
     if s.session(id).is_none() {
         let mut ses = Session::default();
         ses.id = id.to_string();
@@ -6390,6 +6654,14 @@ fn open_session_by_id(s: &mut State, id: &str) {
     }
     // Already subscribed but history evicted (MED 8): refetch snapshot.
     refetch_evicted_session(s, id);
+    // Opening a chat marks it read (unless it is already the open chat: choosing Mark as unread
+    // on the open chat keeps it unread until the user leaves and comes back).
+    if !was_selected
+        && s.session(id)
+            .is_some_and(|x| x.kind.as_deref() == Some("chat") && x.unread)
+    {
+        set_chat_unread_optimistic(s, id, false);
+    }
     s.sel = Sel::Session(id.to_string());
     s.draft_persistent = false;
     s.editing = None;
@@ -6405,6 +6677,7 @@ fn open_session_by_id(s: &mut State, id: &str) {
             s.selected_bot = b;
         }
     }
+    shell::follow_selection(s);
 }
 
 const DEMO_REPLIES: [&str; 3] = [
@@ -6470,7 +6743,7 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
     let text = serialize_draft_pills(&s.draft.text, &pills)
         .trim()
         .to_string();
-    if text.is_empty() {
+    if text.is_empty() && s.attach.files.is_empty() {
         return;
     }
     // Exact-text panel/recall commands, never chat messages: opening
@@ -6520,6 +6793,13 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
         }
         return;
     }
+    // Every command above returned without touching the attached files:
+    // they stay in the composer for the next message.
+    if !attachments::sendable(s) {
+        return;
+    }
+    let files = std::mem::take(&mut s.attach.files);
+    let mut unsent = None;
     match s.sel.clone() {
         Sel::Draft => {
             if s.demo {
@@ -6533,10 +6813,15 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
                 } else {
                     Some("chat".into())
                 };
-                ses.title = Some(text.clone());
+                ses.title = Some(if text.is_empty() {
+                    attachments::summary(&files)
+                } else {
+                    text.clone()
+                });
                 ses.status = "running".into();
                 ses.updated_at_ms = now_ms();
                 let turn = format!("demo-{}", s.demo_turn);
+                attachments::set(&mut ses, &format!("msg/{turn}"), files);
                 ses.items.push(Item::User {
                     key: format!("msg/{turn}"),
                     turn,
@@ -6561,24 +6846,28 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
                     ("create_persistent".into(), s.draft_bot.clone()),
                 );
                 s.pending_persistent_send = Some((text.clone(), turn_options_json(s)));
-                let _ = send_op_with_id(
-                    s,
-                    req,
-                    serde_json::json!({ "type": "create_session", "bot": s.draft_bot }),
-                );
+                attachments::hold(s, &req, &files);
+                let op = serde_json::json!({ "type": "create_session", "bot": s.draft_bot });
+                if !send_op_with_id(s, req.clone(), op) {
+                    s.pending_persistent_send = None;
+                    unsent = Some(req);
+                }
             } else {
                 let req = s.next_req();
                 s.pending_chat_models = Some((req.clone(), current_session_model_state(s)));
                 s.pending
                     .insert(req.clone(), ("start_chat".into(), s.draft_bot.clone()));
-                let _ = send_op_with_id(
-                    s,
-                    req,
+                attachments::hold(s, &req, &files);
+                let op = attachments::with_files(
                     serde_json::json!({
                         "type": "start_chat", "bot": s.draft_bot, "text": text,
                         "idempotency_key": uid(), "options": turn_options_json(s)
                     }),
+                    &files,
                 );
+                if !send_op_with_id(s, req.clone(), op) {
+                    unsent = Some(req);
+                }
             }
         }
         Sel::Session(sid) => {
@@ -6587,6 +6876,7 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
                 s.demo_turn += 1;
                 let turn = format!("demo-{}", s.demo_turn);
                 if let Some(ses) = s.session_mut(&sid) {
+                    attachments::set(ses, &format!("msg/{turn}"), files);
                     ses.items.push(Item::User {
                         key: format!("msg/{turn}"),
                         turn,
@@ -6594,6 +6884,7 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
                         reactions: Vec::new(),
                     });
                     ses.status = "running".into();
+                    ses.unread = false;
                     bump_session_activity(ses, now_ms());
                 }
                 schedule_demo_reply(s);
@@ -6603,13 +6894,23 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
                 if let Some(ses) = s.session_mut(&sid) {
                     bump_session_activity(ses, now_ms());
                 }
-                let _ = send_op(
-                    s,
+                let req = s.next_req();
+                attachments::hold(s, &req, &files);
+                let op = attachments::with_files(
                     serde_json::json!({
                         "type": "send_message", "session": sid, "text": text,
                         "idempotency_key": uid(), "options": turn_options_json(s)
                     }),
+                    &files,
                 );
+                if send_op_with_id(s, req.clone(), op) {
+                    // Sending in a chat marks it read (the daemon does too and pushes it).
+                    if let Some(ses) = s.session_mut(&sid) {
+                        ses.unread = false;
+                    }
+                } else {
+                    unsent = Some(req);
+                }
             }
         }
     }
@@ -6623,6 +6924,11 @@ fn send_current(s: &mut State, _tx: &mut Tx) {
     s.draft.clear();
     // A sent message retires any stale error banner with it.
     s.error_note.clear();
+    if let Some(req) = unsent {
+        s.pending.remove(&req);
+        attachments::restore(s, &req);
+        set_error_note(s, "Not connected. Your message was not sent.");
+    }
 }
 
 /// Key of a session's transcript scroller. Per-session keying means
@@ -6787,7 +7093,12 @@ fn expand_earlier(s: &mut State, tx: &mut Tx) {
         if from == 0 {
             return;
         }
-        let first_old_key = item_row_key(&ses.items[from]);
+        let first_old_key = ses
+            .tool_cache
+            .as_ref()
+            .and_then(|c| c.groups.get(&from))
+            .map(|g| format!("tool-group-row/{}", g.first_key))
+            .unwrap_or_else(|| item_row_key(&ses.items[from]));
         let new_from = expanded_window_start(&ses.items, from, LOAD_EARLIER_STEP_ITEMS);
         if new_from == from {
             return;
@@ -7070,21 +7381,280 @@ fn submit_secret(s: &mut State, session_id: &str, req: &SecretReq, value: Option
     s.secret_drafts.retain(|(id, _)| id != &req.id);
 }
 
-/// What a chat-row delete-slot press does (SB-B2): the first press arms
-/// the confirm state on that row; only a second press while armed
-/// deletes. Pure so the arm logic is unit-testable without a frame.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DeleteAction {
-    Arm,
-    Confirm,
+/// Close the sidebar chat row's three-dot menu.
+fn close_chat_menu(s: &mut State) {
+    s.chat_menu = None;
 }
 
-fn chat_delete_action(armed: Option<&str>, sid: &str) -> DeleteAction {
-    if armed == Some(sid) {
-        DeleteAction::Confirm
-    } else {
-        DeleteAction::Arm
+/// Open the three-dot menu on `sid` with its first item highlighted and focused.
+fn open_chat_menu(s: &mut State, sid: &str, tx: &mut Tx) {
+    if s.session(sid).is_none() || s.chat_rename.is_some() {
+        return;
     }
+    s.chat_menu = Some(ChatMenu {
+        session: sid.to_string(),
+        index: 0,
+    });
+    tx.focus(ChatMenuAction::ALL[0].key(), false);
+}
+
+fn toggle_chat_menu(s: &mut State, sid: &str, tx: &mut Tx) {
+    if s.chat_menu.as_ref().is_some_and(|m| m.session == sid) {
+        close_chat_menu(s);
+    } else {
+        open_chat_menu(s, sid, tx);
+    }
+}
+
+/// Optimistic pin/unpin; rolls back and reports an honest error if the daemon refuses.
+fn set_chat_pinned_optimistic(s: &mut State, sid: &str, pinned: bool) {
+    let Some(old) = s.session(sid).map(|x| x.pinned) else {
+        return;
+    };
+    if old == pinned {
+        return;
+    }
+    if let Some(ses) = s.session_mut(sid) {
+        ses.pinned = pinned;
+    }
+    if s.demo {
+        return;
+    }
+    let req = s.next_req();
+    let op = serde_json::json!({ "type": "set_chat_pinned", "session": sid, "pinned": pinned });
+    if !send_op_with_id(s, req.clone(), op) {
+        if let Some(ses) = s.session_mut(sid) {
+            ses.pinned = old;
+        }
+        set_error_note(s, "Not connected. The chat was not updated.");
+        return;
+    }
+    s.pending
+        .insert(req.clone(), ("chat_pin".into(), sid.to_string()));
+    s.chat_meta_rollback.insert(
+        req,
+        ChatMetaRollback::Pinned {
+            session: sid.to_string(),
+            old,
+        },
+    );
+}
+
+fn toggle_chat_pin(s: &mut State, sid: &str) {
+    let Some(pinned) = s.session(sid).map(|x| x.pinned) else {
+        return;
+    };
+    set_chat_pinned_optimistic(s, sid, !pinned);
+}
+
+/// Optimistic unread/read; rolls back and reports an honest error if the daemon refuses.
+fn set_chat_unread_optimistic(s: &mut State, sid: &str, unread: bool) {
+    let Some(old) = s.session(sid).map(|x| x.unread) else {
+        return;
+    };
+    if old == unread {
+        return;
+    }
+    if let Some(ses) = s.session_mut(sid) {
+        ses.unread = unread;
+    }
+    if s.demo {
+        return;
+    }
+    let req = s.next_req();
+    let op = serde_json::json!({ "type": "set_chat_unread", "session": sid, "unread": unread });
+    if !send_op_with_id(s, req.clone(), op) {
+        if let Some(ses) = s.session_mut(sid) {
+            ses.unread = old;
+        }
+        set_error_note(s, "Not connected. The chat was not updated.");
+        return;
+    }
+    s.pending
+        .insert(req.clone(), ("chat_unread".into(), sid.to_string()));
+    s.chat_meta_rollback.insert(
+        req,
+        ChatMetaRollback::Unread {
+            session: sid.to_string(),
+            old,
+        },
+    );
+}
+
+fn toggle_chat_unread(s: &mut State, sid: &str) {
+    let Some(unread) = s.session(sid).map(|x| x.unread) else {
+        return;
+    };
+    set_chat_unread_optimistic(s, sid, !unread);
+}
+
+/// Start editing a chat row's title inline, with the current text selected.
+fn begin_chat_rename(s: &mut State, sid: &str, tx: &mut Tx) {
+    let Some(ses) = s.session(sid) else {
+        return;
+    };
+    let title = ses.title.clone().unwrap_or_default();
+    close_chat_menu(s);
+    s.rename_draft = TextEdit::new(title);
+    let len = s.rename_draft.text.len();
+    s.rename_draft.anchor = 0;
+    s.rename_draft.focus = len;
+    s.rename_draft.focused = true;
+    s.chat_rename = Some(ChatRename {
+        session: sid.to_string(),
+    });
+    tx.focus(format!("chat-rename-input/{sid}"), false);
+}
+
+/// Cancel an inline rename without changing the stored title.
+fn cancel_chat_rename(s: &mut State) {
+    s.chat_rename_blur_pending = false;
+    if s.chat_rename.take().is_some() {
+        s.rename_draft.focused = false;
+    }
+}
+
+/// Enter/Esc inside the inline rename field: Enter saves, Esc cancels.
+fn chat_rename_on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Enter => {
+            commit_chat_rename(s, tx);
+            true
+        }
+        Key::Escape => {
+            cancel_chat_rename(s);
+            if s.connected {
+                list_all(s);
+            }
+            tx.focus("composer", false);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Commit the inline rename optimistically, keeping rollback data for a daemon refusal.
+fn commit_chat_rename(s: &mut State, _tx: &mut Tx) {
+    s.chat_rename_blur_pending = false;
+    let Some(rename) = s.chat_rename.take() else {
+        return;
+    };
+    s.rename_draft.focused = false;
+    let sid = rename.session;
+    let Some(ses) = s.session(&sid) else {
+        return;
+    };
+    let raw = s.rename_draft.text.clone();
+    let trimmed = raw.trim();
+    let optimistic = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    let old_title = ses.title.clone();
+    let old_source = ses.title_source.clone();
+    if let Some(ses) = s.session_mut(&sid) {
+        ses.title = optimistic;
+        ses.title_source = (!trimmed.is_empty()).then(|| "user".to_string());
+    }
+    if s.demo {
+        return;
+    }
+    let req = s.next_req();
+    let title_value = if trimmed.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(raw)
+    };
+    let op = serde_json::json!({ "type": "rename_chat", "session": sid, "title": title_value });
+    if !send_op_with_id(s, req.clone(), op) {
+        if let Some(ses) = s.session_mut(&sid) {
+            ses.title = old_title;
+            ses.title_source = old_source;
+        }
+        set_error_note(s, "Not connected. The rename was not saved.");
+        return;
+    }
+    s.pending
+        .insert(req.clone(), ("chat_rename".into(), sid.clone()));
+    s.chat_meta_rollback.insert(
+        req,
+        ChatMetaRollback::Title {
+            session: sid,
+            old_title,
+            old_source,
+        },
+    );
+}
+
+/// Run a chat row menu action (and close the menu first).
+fn run_chat_menu_action(s: &mut State, sid: &str, action: ChatMenuAction, tx: &mut Tx) {
+    close_chat_menu(s);
+    match action {
+        ChatMenuAction::Pin => toggle_chat_pin(s, sid),
+        ChatMenuAction::Unread => toggle_chat_unread(s, sid),
+        ChatMenuAction::Rename => begin_chat_rename(s, sid, tx),
+        ChatMenuAction::Delete => delete_chat_from_menu(s, sid),
+    }
+}
+
+/// Delete chosen from the row menu: no extra "Sure?" step, but keep the deferred Undo window
+/// and refuse a chat whose turn is running (with a clear message).
+fn delete_chat_from_menu(s: &mut State, sid: &str) {
+    let Some(ses) = s.session(sid) else {
+        return;
+    };
+    if ses.status == "running" || session_needs_approval(ses) {
+        set_error_note(s, "Stop the chat before deleting it.");
+        return;
+    }
+    defer_chat_delete(s, sid, s.clock_t);
+}
+
+/// Roll back an optimistic chat metadata update after a daemon refusal and surface an honest
+/// message (including for an older daemon that does not know the op).
+fn chat_meta_failed(s: &mut State, req: &str, kind: &str, _arg: &str, code: &str, why: &str) {
+    let msg = if why.contains("invalid message") || why.contains("unknown variant") {
+        "This daemon doesn't support this chat action; update wotd.".to_string()
+    } else if kind == "chat_delete" && (why.contains("stop the chat") || why.contains("running")) {
+        "Stop the chat before deleting it.".to_string()
+    } else {
+        why.to_string()
+    };
+    set_error_note(s, msg);
+    match s.chat_meta_rollback.remove(req) {
+        Some(ChatMetaRollback::Pinned { session, old }) => {
+            if let Some(ses) = s.session_mut(&session) {
+                ses.pinned = old;
+            }
+        }
+        Some(ChatMetaRollback::Unread { session, old }) => {
+            if let Some(ses) = s.session_mut(&session) {
+                ses.unread = old;
+            }
+        }
+        Some(ChatMetaRollback::Title {
+            session,
+            old_title,
+            old_source,
+        }) => {
+            if let Some(ses) = s.session_mut(&session) {
+                ses.title = old_title;
+                ses.title_source = old_source;
+            }
+        }
+        Some(ChatMetaRollback::Delete { session, value })
+            if code != "not_found" && s.session(&session).is_none() =>
+        {
+            s.sessions.push(*value);
+        }
+        _ => {}
+    }
+}
+
+/// On a daemon reconnect, drop transient menu/rename state and in-flight optimistic rollbacks;
+/// the fresh `list_sessions` reply is authoritative.
+fn reset_chat_transients_on_reconnect(s: &mut State) {
+    close_chat_menu(s);
+    cancel_chat_rename(s);
+    s.pending.retain(|_, (kind, _)| !kind.starts_with("chat_"));
+    s.chat_meta_rollback.clear();
 }
 
 /// Deferred-delete Undo window (SB-C2), on the poll clock — the same
@@ -7108,20 +7678,6 @@ fn expired_chat_deletes(pending: &HashMap<String, f64>, now: f64) -> Vec<String>
         .collect();
     ids.sort();
     ids
-}
-
-/// Chat-row delete press (SB-B2 + SB-C2): arm on first press; a second
-/// press while armed hides the row locally as a pending delete with a
-/// 5s Undo window — no daemon op yet. Selecting another row clears the
-/// arm (the sidebar row press handler), as does the confirm itself.
-fn press_chat_delete(s: &mut State, sid: &str) {
-    match chat_delete_action(s.confirm_delete.as_deref(), sid) {
-        DeleteAction::Arm => s.confirm_delete = Some(sid.to_string()),
-        DeleteAction::Confirm => {
-            s.confirm_delete = None;
-            defer_chat_delete(s, sid, s.clock_t);
-        }
-    }
 }
 
 /// Park a confirmed chat delete (SB-C2): record the deadline, move the
@@ -7174,19 +7730,29 @@ fn flush_expired_chat_deletes(s: &mut State, now: f64) -> bool {
 
 /// The real chat delete, reached only from the SB-C2 flush: send the
 /// daemon op (unless demo) and, only once it is sent, drop the
-/// session locally. Returns false when the op could not be sent, so
-/// the caller keeps the pending delete for the next tick's retry.
+/// session locally. Keeps a rollback copy so a daemon refusal (for
+/// example a chat that started running meanwhile) restores the row.
+/// Returns false when the op could not be sent, so the caller keeps
+/// the pending delete for the next tick's retry.
 fn delete_chat(s: &mut State, sid: &str) -> bool {
-    if !s.demo
-        && !send_op(
-            s,
-            serde_json::json!({ "type": "delete_chat", "session": sid }),
-        )
-    {
-        return false;
-    }
-    if s.confirm_delete.as_deref() == Some(sid) {
-        s.confirm_delete = None;
+    let backup = s.session(sid).cloned();
+    if !s.demo {
+        let req = s.next_req();
+        let op = serde_json::json!({ "type": "delete_chat", "session": sid });
+        if !send_op_with_id(s, req.clone(), op) {
+            return false;
+        }
+        if let Some(ses) = backup {
+            s.chat_meta_rollback.insert(
+                req.clone(),
+                ChatMetaRollback::Delete {
+                    session: sid.to_string(),
+                    value: Box::new(ses),
+                },
+            );
+        }
+        s.pending
+            .insert(req, ("chat_delete".into(), sid.to_string()));
     }
     s.sessions.retain(|x| x.id != sid);
     if s.sel == Sel::Session(sid.to_string()) {
@@ -7430,7 +7996,7 @@ fn latest_avatar_view(
             .key("latest-face-fallback")
             .size(28.0, 28.0)
             .radius(14.0)
-            .fill(c(accent_hex)),
+            .fill(accent_color(accent_hex)),
     };
     let slot = el().key("latest-avatar-slot").size(36.0, 36.0).shrink();
     // F4: no wrapper scale loop — `avatar_with` already breathes this
@@ -7479,6 +8045,7 @@ fn action_button(
     el().key(key)
         .role("button")
         .label(label.to_string())
+        .help(label)
         .size(28.0, 28.0)
         .center()
         .radius(8.0)
@@ -7533,7 +8100,7 @@ fn message_actions_view(s: &State, ses: &Session) -> Option<El> {
     let lk = last_key.clone();
     let like_btn = action_button(
         format!("act-like/{last_key}"),
-        "Like",
+        if liked { "Remove like" } else { "Like" },
         thumb_icon(
             "act-like-icon",
             if liked { TEXT } else { TEXT3 },
@@ -7545,7 +8112,11 @@ fn message_actions_view(s: &State, ses: &Session) -> Option<El> {
     let dk = last_key.clone();
     let dislike_btn = action_button(
         format!("act-dislike/{last_key}"),
-        "Dislike",
+        if disliked {
+            "Remove dislike"
+        } else {
+            "Dislike"
+        },
         thumb_icon(
             "act-dislike-icon",
             if disliked { TEXT } else { TEXT3 },
@@ -7671,7 +8242,7 @@ fn bot_activity(bot_status: &str, sessions: &[&Session]) -> Option<(BotActivity,
 fn activity_dot_fill(kind: BotActivity, accent_hex: &str) -> Color {
     match kind {
         BotActivity::Thinking | BotActivity::Tool | BotActivity::Editing | BotActivity::Memory => {
-            c(accent_hex)
+            accent_color(accent_hex)
         }
         BotActivity::NeedsApproval => c(AMBER),
         BotActivity::Error => c(RED),
@@ -7707,9 +8278,11 @@ fn tool_is_groupable(item: &Item, approval_calls: &HashSet<String>) -> bool {
     matches!(item, Item::Tool { call, .. } if !approval_calls.contains(call))
 }
 
-/// Ranges of consecutive groupable tool items in `items`. Any non-tool
-/// item (assistant text, user, relay, notice, date) breaks a run, and
-/// an approval-pending tool both breaks and is excluded from the run.
+/// Ranges of activity groups in `items`. A group starts at a groupable
+/// tool and includes later tool calls in the same turn plus assistant
+/// text sitting between them; text after the last tool (the answer) is
+/// excluded. Any non-tool/non-assistant item, an approval-pending tool or
+/// a failed turn notice breaks the run and stays visible.
 fn tool_activity_ranges(items: &[Item], approval_calls: &HashSet<String>) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut i = 0;
@@ -7719,11 +8292,24 @@ fn tool_activity_ranges(items: &[Item], approval_calls: &HashSet<String>) -> Vec
             continue;
         }
         let start = i;
-        i += 1;
-        while i < items.len() && tool_is_groupable(&items[i], approval_calls) {
-            i += 1;
+        let mut last_tool = i;
+        let mut k = i + 1;
+        while k < items.len() {
+            match &items[k] {
+                Item::Assistant { .. } => {
+                    // Tentative: only inside the group if another tool
+                    // follows before the run breaks.
+                    k += 1;
+                }
+                _ if tool_is_groupable(&items[k], approval_calls) => {
+                    last_tool = k;
+                    k += 1;
+                }
+                _ => break,
+            }
         }
-        ranges.push((start, i));
+        ranges.push((start, last_tool + 1));
+        i = last_tool + 1;
     }
     ranges
 }
@@ -8162,7 +8748,7 @@ fn relay_clamp_budget(body_w: f32, char_w: f32) -> usize {
 /// and marked with an ellipsis. `body_w` is the relay body's measured
 /// width (M-D2; `RELAY_BODY_W` before the first layout report).
 fn relay_body_shown(text: &str, expanded: bool, body_w: f32) -> (String, bool) {
-    let budget = relay_clamp_budget(body_w, 8.8);
+    let budget = relay_clamp_budget(body_w, 8.8 * theme::text_scale());
     if text.chars().count() <= budget {
         return (text.to_string(), false);
     }
@@ -8360,7 +8946,6 @@ enum NavIcon {
     Updates,
     Persona,
     Face,
-    Search,
     Plus,
     Overflow,
     /// Monitor/screen: the docked "{Bot}'s computer" rail toggle.
@@ -8380,7 +8965,6 @@ impl NavIcon {
             Self::Updates => icons::Icon::ArrowUp,
             Self::Persona => icons::Icon::UserRound,
             Self::Face => icons::Icon::CircleFilled,
-            Self::Search => icons::Icon::Search,
             Self::Plus => icons::Icon::Plus,
             Self::Overflow => icons::Icon::Ellipsis,
             Self::Monitor => icons::Icon::Monitor,
@@ -8431,6 +9015,7 @@ fn queue_icon_button(
         .role("button")
         .label(label.to_string())
         .help(label)
+        .help_above()
         .size(28.0, 28.0)
         .center()
         .radius(14.0)
@@ -8458,35 +9043,19 @@ fn slot_glyph(key: &str, kind: &str, color: Color) -> El {
     }
 }
 
-/// Empty-transcript centre identity: just the floating centre pill,
-/// centred in the empty area (the caller spaces it vertically). No
-/// hero face, name line or guide — the pill carries the bot's name.
-fn empty_bot_view(s: &State) -> El {
-    let bot_name = s.bot_label(&s.display_bot());
-    match centre_bot_pill(s) {
-        Some(pill) => row().key("empty-centre").w_full().center().child(pill),
-        None => row().key("empty-centre").w_full().center().child(
-            text(bot_name)
-                .font(body(13.0, 600.0))
-                .color(c(TEXT))
-                .shrink(),
-        ),
-    }
-}
-
 fn hairline_el(key: &str, colour: &str) -> El {
     el().key(key.to_string()).w_full().h(1.0).fill(c(colour))
 }
 
 /// Three staggered dots after the thinking verb (in-chat "working").
-fn working_dots(hex: &str) -> El {
+fn working_dots(color: Color) -> El {
     let mut r = row().key("think-dots").gap(3.0).center_y().shrink();
     for i in 0..3 {
         let mut dot = el()
             .key(format!("think-dot/{i}"))
             .size(4.0, 4.0)
             .radius(2.0)
-            .fill(c(hex));
+            .fill(color);
         if ambient_animations() {
             dot = dot.looping(LoopSpec::opacity(1.2, i as f64 * 0.2, 0.45, 1.0).fps(30.0));
         }
@@ -8519,7 +9088,7 @@ fn thinking_row(verb: &str) -> El {
                 .color(c(TEXT3))
                 .transition(Transition::opacity().springs(motion::pair::SNAP)),
         )
-        .child(working_dots(TEXT3))
+        .child(working_dots(c(TEXT3)))
 }
 
 fn status_dot(status: &str) -> El {
@@ -8548,348 +9117,17 @@ fn status_dot(status: &str) -> El {
     }
 }
 
-/// Current bot's light accent end for a session's tool steps (falls
-/// back to neutral muted when the bot is unknown — never ACCENTS[0]).
-fn session_accent_hex<'a>(s: &'a State, ses: &Session) -> &'a str {
+/// Fixed colour for a wot accent hex, or the themed muted fallback when the hex is empty (no bot
+/// in context). Wot accents keep their own colours in every theme.
+pub(crate) fn accent_color(hex: &str) -> Color {
+    if hex.is_empty() { c(TEXT3) } else { fixed(hex) }
+}
+
+/// Resolved accent colour for a session (wot accent fixed, unknown bot neutral muted).
+pub(crate) fn session_accent_color(s: &State, ses: &Session) -> Color {
     s.bot(&ses.bot)
-        .map(|bot| bot.look.light.as_str())
-        .unwrap_or(TEXT3)
-}
-
-/// Running-step glyph: Lucide `asterisk` in the chat wot's accent. The
-/// child key stays `-spin` because the transcript tests and motion code
-/// use it to tell running from finished.
-fn tool_asterisk(key: &str, accent_hex: &str) -> El {
-    let mut slot = el().key(key.to_string()).size(16.0, 16.0).shrink();
-    slot = slot.child(icons::icon(
-        &format!("{key}-spin"),
-        icons::Icon::Asterisk,
-        16.0,
-        c(accent_hex),
-    ));
-    slot
-}
-
-/// Completed-step glyph: Lucide `check` (child key `-short` kept for the
-/// existing transcript tests).
-fn tool_check_icon(key: &str, colour: &str) -> El {
-    let mut slot = el().key(key.to_string()).size(16.0, 16.0).shrink();
-    slot = slot.child(icons::icon(
-        &format!("{key}-short"),
-        icons::Icon::Check,
-        16.0,
-        c(colour),
-    ));
-    slot
-}
-
-/// Failed-step glyph: Lucide `x`.
-fn tool_cross_icon(key: &str, colour: &str) -> El {
-    let mut slot = el().key(key.to_string()).size(16.0, 16.0).shrink();
-    slot = slot.child(icons::icon(
-        &format!("{key}-mark"),
-        icons::Icon::X,
-        16.0,
-        c(colour),
-    ));
-    slot
-}
-
-/// One grouped tool-activity step. Collapsed it is a single borderless
-/// line (glyph + human phrase + chevron); expanded (`s.expanded` under
-/// the item key `tool/{call}`) a detail block indents under the label:
-/// tool-name chip, wrapped args, status line, output tail, and the
-/// guardian verdict line when present. No text-gradient sweep exists in
-/// the kit for labels (only avatar shape gradients), so the running
-/// label shimmers with an opacity pulse .55-1 at fps30 instead.
-fn tool_step_view(s: &State, ses: &Session, item: &Item, idx: usize, accent_hex: &str) -> El {
-    let (key, call, label, phrase, ok, output, diff, guardian) = match item {
-        Item::Tool {
-            key,
-            call,
-            label,
-            phrase,
-            ok,
-            output,
-            diff,
-            guardian,
-            ..
-        } => (key, call, label, phrase, ok, output, diff, guardian),
-        _ => {
-            return el().key("tool-step-empty").size(16.0, 16.0).shrink();
-        }
-    };
-    // F5: fold-time cached phrase (fallback derivation when empty).
-    let phrase: String = tool_item_phrase(phrase, label).into_owned();
-    let expanded = s.expanded.contains(key);
-    // A stale unfinished row (idle session, older run) is not running:
-    // it takes the completed-style glyph and says "Stopped".
-    let stale = ok.is_none() && !tool_pending_live(ses, idx);
-    let glyph_ok = if stale { Some(true) } else { *ok };
-    let (glyph, fg, weight) = match glyph_ok {
-        None => (
-            tool_asterisk(&format!("tool-glyph/{call}"), accent_hex),
-            TEXT,
-            600.0,
-        ),
-        Some(true) => (
-            tool_check_icon(&format!("tool-glyph/{call}"), TEXT3),
-            TEXT3,
-            400.0,
-        ),
-        Some(false) => (
-            tool_cross_icon(&format!("tool-glyph/{call}"), RED),
-            TEXT2,
-            400.0,
-        ),
-    };
-    let label_el = text(phrase.clone())
-        .key(format!("tool-label/{call}"))
-        .font(body(13.5, weight))
-        .color(c(fg))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .truncate();
-    let toggle = key.clone();
-    let header = row()
-        .key(format!("tool-step/{call}"))
-        .role("button")
-        .label(phrase)
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .on_press(move |st: &mut State| {
-            toggle_expanded_key(st, &toggle);
-        })
-        .child(glyph)
-        .child(label_el)
-        .child(centre_chevron(&format!("tool-chevron/{call}"), expanded));
-    let mut step = col()
-        .key(key.clone())
-        .w_full()
-        .motion(motion::REFLOW)
-        .transition(enter_snap())
-        .enter_in_instant()
-        .enter_delay((window_rel_idx(ses, idx) % 5) as f32 * 0.03)
-        .child(header);
-    if expanded {
-        let tool_name = tool_name_of(label);
-        let status_line = match *ok {
-            None if stale => "Stopped",
-            None => "Running",
-            Some(true) => "Done",
-            Some(false) => "Failed",
-        };
-        let view = tool_detail::ToolView {
-            key,
-            call,
-            tool: tool_name,
-            args: tool_args_of(label),
-            ok: if stale { Some(false) } else { *ok },
-            output,
-            diff,
-        };
-        let mut status_row = row()
-            .key(format!("tool-chip-row/{call}"))
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                el().key(format!("tool-chip/{call}"))
-                    .px(8.0)
-                    .py(3.0)
-                    .center()
-                    .radius(6.0)
-                    .fill(c(SURFACE2))
-                    .shrink()
-                    .child(
-                        text(if tool_name.is_empty() {
-                            "tool".to_string()
-                        } else {
-                            tool_name.to_string()
-                        })
-                        .font(body(12.5, 600.0).mono())
-                        .color(c(TEXT2)),
-                    ),
-            )
-            .child(
-                text(status_line.to_string())
-                    .key(format!("tool-status/{call}"))
-                    .font(body(12.5, 500.0))
-                    .color(tool_detail::status_colour(if stale { None } else { *ok })),
-            );
-        if let Some(extra) = tool_detail::status_extra(&view) {
-            status_row = status_row.child(
-                text(format!("· {extra}"))
-                    .key(format!("tool-status-extra/{call}"))
-                    .font(body(12.5, 400.0).mono())
-                    .color(c(TEXT3))
-                    .shrink(),
-            );
-        }
-        let mut detail = col()
-            .key(format!("tool-detail/{call}"))
-            .w_full()
-            .ml(24.0)
-            .mt(6.0)
-            .mb(4.0)
-            .gap(8.0)
-            .motion(motion::REFLOW)
-            .transition(enter_snap())
-            .enter_in_instant()
-            .child(status_row);
-        for block in tool_detail::detail_blocks(s, &view) {
-            detail = detail.child(block);
-        }
-        if let Some(verdict) = guardian {
-            detail = detail.child(
-                text(verdict.clone())
-                    .key(format!("guardian/{call}"))
-                    .font(body(13.0, 500.0))
-                    .color(c(AMBER)),
-            );
-        }
-        step = step.child(detail);
-    }
-    step
-}
-
-/// One activity group: consecutive tool steps between non-tool items,
-/// rendered borderless as a single column (no per-tool cards).
-///
-/// A single-step group renders its step row directly, exactly as
-/// before. A multi-step group collapses to one summary line by default
-/// — status glyph + live intent phrase (`tool_intent_phrase` of the
-/// latest running step, else the last step) + "· N tools" + chevron —
-/// and pressing it (`s.expanded` under the group key, its own namespace
-/// apart from the step keys, so per-step expansion survives) reveals
-/// the step rows below, each still toggling its own detail. The
-/// summary row carries no enter of its own: the group container's
-/// REFLOW enter covers the whole group, collapsed or expanded.
-fn tool_group_view(s: &State, ses: &Session, start: usize, end: usize, accent_hex: &str) -> El {
-    let first_key = ses.items[start].key().to_string();
-    let group_key = format!("tool-group/{first_key}");
-    let n = end - start;
-    let mut group = col()
-        .key(group_key.clone())
-        .w_full()
-        .max_w(640.0)
-        .gap(4.0)
-        .motion(motion::REFLOW)
-        .transition(enter_snap())
-        .enter_in_instant();
-    let mut show_steps = true;
-    if n >= 2 {
-        let mut latest_running: Option<&Item> = None;
-        let mut last_item: Option<&Item> = None;
-        let mut last_ok: Option<Option<bool>> = None;
-        // Running (accent asterisk + shimmer) only while the session is
-        // executing a tool of THIS group; a stale unfinished row (idle
-        // session after a stop, or an older run) renders completed-style.
-        // F5: executing index + intent phrase come from the poll cache
-        // / fold-time item fields, never a rescan or args re-parse.
-        let executing = cached_executing_tool_index(ses).filter(|i| (start..end).contains(i));
-        let any_running = executing.is_some();
-        if let Some(it) = executing.map(|i| &ses.items[i]) {
-            latest_running = Some(it);
-        }
-        for item in &ses.items[start..end] {
-            if let Item::Tool { ok, .. } = item {
-                last_item = Some(item);
-                last_ok = Some(*ok);
-            }
-        }
-        let intent = match latest_running.or(last_item) {
-            Some(Item::Tool { intent, label, .. }) => tool_item_intent(intent, label).into_owned(),
-            _ => tool_intent_phrase(""),
-        };
-        // Glyph + intent style follow the step label styles: running is
-        // the accent asterisk in TEXT 600, a latest-step failure the red
-        // cross in TEXT2 400, all-done the muted check in TEXT3 400.
-        let (glyph, fg, weight) = if any_running {
-            (
-                tool_asterisk(&format!("tool-group-glyph/{first_key}"), accent_hex),
-                TEXT,
-                600.0,
-            )
-        } else if last_ok == Some(Some(false)) {
-            (
-                tool_cross_icon(&format!("tool-group-glyph/{first_key}"), RED),
-                TEXT2,
-                400.0,
-            )
-        } else {
-            (
-                tool_check_icon(&format!("tool-group-glyph/{first_key}"), TEXT3),
-                TEXT3,
-                400.0,
-            )
-        };
-        let mut intent_el = text(intent.clone())
-            .key(format!("tool-group-intent/{first_key}"))
-            .font(body(13.5, weight))
-            .color(c(fg))
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .truncate();
-        if any_running && ambient_animations() {
-            // Shimmer only while a step runs. Low/high are swapped so
-            // phase 0 — the first beat, and the Reduce Motion hold —
-            // is opacity 1.0, dipping to 0.55 mid-cycle.
-            intent_el = intent_el.looping(LoopSpec::opacity(1.4, 0.0, 1.0, 0.55).fps(30.0));
-        }
-        let expanded = s.expanded.contains(&group_key);
-        show_steps = expanded;
-        let toggle = group_key.clone();
-        let summary = row()
-            .key(format!("tool-group-summary/{first_key}"))
-            .role("button")
-            .label(intent)
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .on_press(move |st: &mut State| {
-                toggle_expanded_key(st, &toggle);
-            })
-            .child(glyph)
-            .child(intent_el)
-            .child(
-                text(format!("· {n} tools"))
-                    .key(format!("tool-group-count/{first_key}"))
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT3))
-                    .shrink(),
-            )
-            .child(centre_chevron(
-                &format!("tool-group-chevron/{first_key}"),
-                expanded,
-            ));
-        group = group.child(summary);
-    }
-    if show_steps {
-        if n >= 2 {
-            let mut steps = col()
-                .key(format!("tool-group-steps/{first_key}"))
-                .w_full()
-                .pl(24.0)
-                .gap(4.0);
-            for idx in start..end {
-                steps = steps.child(tool_step_view(s, ses, &ses.items[idx], idx, accent_hex));
-            }
-            group = group.child(steps);
-        } else {
-            for idx in start..end {
-                group = group.child(tool_step_view(s, ses, &ses.items[idx], idx, accent_hex));
-            }
-        }
-    }
-    row()
-        .key(format!("tool-group-row/{first_key}"))
-        .w_full()
-        .justify_start()
-        .child(group)
+        .map(|bot| fixed(&bot.look.light))
+        .unwrap_or_else(|| c(TEXT3))
 }
 
 // --- Transcript row memoization (F1) -----------------------------------
@@ -8930,6 +9168,7 @@ fn transcript_row_version(s: &State, ses: &Session, idx: usize, rel: usize) -> u
     h = fnv_mix(h, rel as u64);
     h = fnv_mix(h, s.roster_gen);
     h = fnv_mix(h, s.bots.len() as u64);
+    h = fnv_mix(h, s.appearance_gen);
     match &ses.items[idx] {
         Item::Date(d) => {
             h = fnv_str(h, d);
@@ -8942,6 +9181,7 @@ fn transcript_row_version(s: &State, ses: &Session, idx: usize, rel: usize) -> u
         } => {
             h = fnv_mix(h, 1);
             h = fnv_mix(h, text.len() as u64);
+            h = fnv_mix(h, ses.attachments.get(key).map_or(0, Vec::len) as u64);
             if activity::is_delivery(text) {
                 let open = s.expanded.contains(&activity::delivery_key(key));
                 h = fnv_mix(h, open as u64);
@@ -9047,67 +9287,6 @@ fn transcript_row_version(s: &State, ses: &Session, idx: usize, rel: usize) -> u
     h
 }
 
-/// Memo version for one tool activity group: every input
-/// `tool_group_view`/`tool_step_view` reads over `[start, end)`.
-fn tool_group_memo_version(
-    s: &State,
-    ses: &Session,
-    start: usize,
-    end: usize,
-    accent_hex: &str,
-) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_str(h, &ses.id);
-    h = fnv_mix(h, ses.items_gen);
-    h = fnv_mix(h, start as u64);
-    h = fnv_mix(h, (end - start) as u64);
-    h = fnv_mix(h, window_rel_idx(ses, start) as u64);
-    h = fnv_str(h, accent_hex);
-    h = fnv_str(h, &ses.status);
-    h = fnv_mix(
-        h,
-        cached_executing_tool_index(ses)
-            .map(|i| i as u64)
-            .unwrap_or(u64::MAX),
-    );
-    h = fnv_mix(
-        h,
-        s.expanded
-            .contains(&format!("tool-group/{}", ses.items[start].key())) as u64,
-    );
-    for idx in start..end {
-        h = fnv_mix(h, ses.rev_at(idx));
-        if let Item::Tool {
-            key,
-            ok,
-            output,
-            diff,
-            guardian,
-            ..
-        } = &ses.items[idx]
-        {
-            h = fnv_mix(h, diff.len() as u64);
-            // Format only for an expanded step (no per-frame alloc otherwise).
-            h = fnv_mix(
-                h,
-                (s.expanded.contains(key) && s.expanded.contains(&format!("{key}-all"))) as u64,
-            );
-            h = fnv_mix(
-                h,
-                match ok {
-                    None => 0,
-                    Some(true) => 1,
-                    Some(false) => 2,
-                },
-            );
-            h = fnv_mix(h, output.len() as u64);
-            h = fnv_mix(h, guardian.is_some() as u64);
-            h = fnv_mix(h, s.expanded.contains(key) as u64);
-        }
-    }
-    h
-}
-
 /// Memo version for the latest-run avatar row: bot identity/accent/
 /// shape, expression, working flag and settle generation.
 fn latest_avatar_memo_version(
@@ -9123,6 +9302,7 @@ fn latest_avatar_memo_version(
     h = fnv_str(h, &ses.id);
     h = fnv_mix(h, s.roster_gen);
     h = fnv_mix(h, s.bots.len() as u64);
+    h = fnv_mix(h, s.appearance_gen);
     h = fnv_mix(h, working as u64);
     h = fnv_str(h, expr.slug());
     h = fnv_mix(h, settle as u64);
@@ -9146,15 +9326,6 @@ fn memo_transcript_row(s: &State, ses: &Session, idx: usize, rel: usize) -> El {
     let version = transcript_row_version(s, ses, idx, rel);
     let id = item_row_key(item);
     memo(id, version, || message_view(s, ses, item, idx))
-}
-
-/// One tool activity group, memoized as a unit.
-fn memo_tool_group(s: &State, ses: &Session, start: usize, end: usize, accent_hex: &str) -> El {
-    let version = tool_group_memo_version(s, ses, start, end, accent_hex);
-    let id = format!("tool-group-row/{}", ses.items[start].key());
-    memo(id, version, || {
-        tool_group_view(s, ses, start, end, accent_hex)
-    })
 }
 
 /// The latest-run avatar row, memoized. Its two call sites (before
@@ -9433,6 +9604,8 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                 }
                 wrap = wrap.child(badges);
             }
+            let has_bubble = editing || !txt.is_empty();
+            let wrap = attachments::above_bubble(s, ses, key, wrap, has_bubble);
             row()
                 .key(format!("urow/{key}"))
                 .w_full()
@@ -9473,7 +9646,14 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
                     caret = caret.looping(LoopSpec::opacity(1.06, 0.0, 0.15, 1.0).fps(30.0));
                 }
                 match ses.live.as_ref().filter(|l| l.key == *key) {
-                    Some(live) => markdown::render_live(live, &s.bots, s.roster_gen, key, caret),
+                    Some(live) => markdown::render_live(
+                        live,
+                        &s.bots,
+                        s.roster_gen,
+                        s.appearance_gen,
+                        key,
+                        caret,
+                    ),
                     None => {
                         markdown::render_markdown_parsed(&s.md_parsed(key, txt), Some(&s.bots), key)
                             .child(caret)
@@ -9705,7 +9885,7 @@ fn message_view(s: &State, ses: &Session, item: &Item, idx: usize) -> El {
         }
         // A lone tool item (the stream loop renders consecutive tools as
         // one group via `tool_group_view`): the same borderless step.
-        Item::Tool { .. } => tool_step_view(s, ses, item, idx, session_accent_hex(s, ses)),
+        Item::Tool { .. } => tool_group::tool_step_view(s, ses, item, idx),
         Item::Notice {
             key,
             kind,
@@ -9995,146 +10175,6 @@ fn secret_view(s: &State, ses: &Session, sec: &SecretReq, draft_idx: usize) -> E
         .child(row().gap(10.0).mt(14.0).child(submit).child(decline))
 }
 
-/// Uniform wot row (Sidebar winner): every wot is the same h44 row —
-/// its own 28px blob face, name + one-line preview truncating in-row,
-/// and a small dot that is this wot's own accent while running (data,
-/// not chrome). Selected = the same neutral raised fill for every wot.
-/// Wot-row highlight: only while viewing this wot's persistent
-/// (kind-less, incl. legacy peer) session. A quick chat (kind=chat)
-/// selected from the Chats section highlights its chat row only —
-/// the wot row stays unselected even though the chat is this wot's.
-fn bot_row_selected(s: &State, bot_id: &str) -> bool {
-    match &s.sel {
-        Sel::Session(id) => s.session(id).is_some_and(|x| {
-            x.bot == bot_id && !matches!(x.kind.as_deref(), Some("chat" | "sub" | "job"))
-        }),
-        Sel::Draft => false,
-    }
-}
-
-fn bot_row(s: &State, bot: &Bot, idx: usize) -> El {
-    let selected = bot_row_selected(s, &bot.id);
-    let id = bot.id.clone();
-    // F11: prettified once per row (label + name text share it).
-    let pretty = bot.label();
-    // Needs-approval row: the click goes straight to the awaiting session
-    // (a main, or a legacy peer) where the card can be answered.
-    let awaiting = awaiting_approval_session(s, &bot.id);
-    let mut row_el = el()
-        .key(format!("botrow/{}", bot.id))
-        .role("button")
-        .label(pretty.clone())
-        .w_full()
-        .h(44.0)
-        .px(10.0)
-        .radius(10.0)
-        .center_y()
-        .hover_fill(c(SURFACE))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP)
-        .transition(enter_snap())
-        .enter_delay(idx as f32 * 0.04)
-        .on_press(move |st: &mut State| match &awaiting {
-            Some(sid) => open_session_by_id(st, sid),
-            None => open_bot(st, &id),
-        });
-    if selected {
-        row_el = row_el.fill(c(SURFACE2));
-    }
-    let dot_fill = match bot.status.as_str() {
-        "running" => c(bot.look.light.as_str()),
-        "awaiting_approval" => c(AMBER),
-        "paused" => c(RED),
-        _ => c(BORDER3),
-    };
-    // Living row (design §3): activity only from real state; idle rows
-    // are exactly the static row. Read the per-bot precomputed entry
-    // (MED 5, built in poll); the on-the-fly derivation is only a
-    // fallback for a view rendered before the first poll built it.
-    let (activity, expr, settle_gen) = match s.bot_activity_map.get(&bot.id) {
-        Some(p) => (p.activity.clone(), p.expr, p.settle_gen),
-        None => {
-            let bot_sessions: Vec<&Session> = s
-                .sessions
-                .iter()
-                .filter(|x| x.bot == bot.id && feeds_wot_row(x))
-                .collect();
-            (
-                bot_activity(&bot.status, &bot_sessions),
-                activity_expr(&bot.status, &bot_sessions),
-                bot_settle_gen(&bot_sessions),
-            )
-        }
-    };
-    let accent_hex = bot.look.light.as_str();
-    // The wrapper always mounts so the face keeps one node path (and its
-    // blink/breathe loop phase) when the row turns active or idle; only
-    // the active breathe loop toggles on it.
-    let mut face = el().key("botrow-face-breathe").size(28.0, 28.0).shrink();
-    if ambient_animations()
-        && matches!(
-            activity,
-            Some((
-                BotActivity::Thinking
-                    | BotActivity::Tool
-                    | BotActivity::Editing
-                    | BotActivity::Memory,
-                _
-            ))
-        )
-    {
-        face = face.looping(LoopSpec::scale(1.6, idx as f64 * 0.2, 0.95, 1.06).fps(30.0));
-    }
-    let face = face.child(avatar_with(
-        bot,
-        28.0,
-        idx,
-        bot.status == "running",
-        expr,
-        settle_gen,
-    ));
-    let preview = match &activity {
-        Some((_, Some(verb))) => Some(
-            text(verb.clone())
-                .key(format!("bot-activity/{verb}"))
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .truncate(),
-        ),
-        _ if !bot.preview.trim().is_empty() => Some(
-            text(bot.preview.clone())
-                .key("bot-preview")
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .truncate(),
-        ),
-        _ => None,
-    };
-    let dot_fill = match activity {
-        Some((kind, _)) => activity_dot_fill(kind, accent_hex),
-        None => dot_fill,
-    };
-    let trailing = el()
-        .key("botrow-dot")
-        .size(8.0, 8.0)
-        .radius(4.0)
-        .fill(dot_fill)
-        .ml(8.0)
-        .shrink();
-    let mut name_col = col().grow(1.0).shrink().min_w(0.0).ml(10.0).child(
-        text(pretty)
-            .key("bot-name")
-            .font(body(14.0, 600.0))
-            .color(c(TEXT))
-            .truncate(),
-    );
-    if let Some(p) = preview {
-        name_col = name_col.child(p);
-    }
-    row_el.child(face).child(name_col).child(trailing)
-}
-
 fn mini_pill(key: &str, label: &str, accent: bool, on_press: impl Fn(&mut State) + 'static) -> El {
     el().key(key.to_string())
         .role("button")
@@ -10160,18 +10200,6 @@ fn mini_pill(key: &str, label: &str, accent: bool, on_press: impl Fn(&mut State)
                 .min_w(0.0)
                 .truncate(),
         )
-}
-
-/// Sidebar section label (winner): small bold plain muted text, no
-/// uppercase tint, no dot bullet.
-fn section_label(key: &str, label: &str) -> El {
-    text(label.to_string())
-        .key(key.to_string())
-        .ml(10.0)
-        .mt(16.0)
-        .mb(6.0)
-        .font(body(13.0, 600.0))
-        .color(c(TEXT3))
 }
 
 /// Rail gear (Jobs rail): Lucide `settings` at 20 px in a 28 px box.
@@ -10337,6 +10365,123 @@ fn overflow_menu(persona_bot: &str) -> El {
     )
 }
 
+/// The sidebar chat row's three-dot menu (root-level anchored overlay so it is never clipped by
+/// the scrolling list or the rounded surface; flips up near the window bottom). Uses the same
+/// card/row language as `overflow_menu`, drawn Lucide icons, Delete last and red after a hairline.
+fn chat_menu_view(s: &State) -> Option<El> {
+    let menu = s.chat_menu.as_ref()?;
+    let ses = s.session(&menu.session)?;
+    let sid = ses.id.clone();
+    let title = ses.title.clone().unwrap_or_else(|| "New chat".into());
+    let pinned = ses.pinned;
+    let unread = ses.unread;
+    let mut card = col()
+        .key("chat-menu")
+        .role("menu")
+        .label(format!("Chat actions for {title}"))
+        .w(196.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(12.0)
+        .fill(c(SURFACE2))
+        .border(1.0, c(BORDER2))
+        .transition(enter_snap())
+        .motion(motion::POP)
+        .enter_in_instant();
+    let n = ChatMenuAction::ALL.len();
+    for (idx, action) in ChatMenuAction::ALL.into_iter().enumerate() {
+        if action == ChatMenuAction::Delete {
+            card = card.child(
+                hairline_el("chat-menu-div", BORDER2)
+                    .mt(4.0)
+                    .mb(4.0)
+                    .shrink_by(0.0),
+            );
+        }
+        let (label, icon, danger) = match action {
+            ChatMenuAction::Pin => (
+                if pinned { "Unpin" } else { "Pin" },
+                if pinned {
+                    icons::Icon::PinOff
+                } else {
+                    icons::Icon::Pin
+                },
+                false,
+            ),
+            ChatMenuAction::Unread => (
+                if unread {
+                    "Mark as read"
+                } else {
+                    "Mark as unread"
+                },
+                if unread {
+                    icons::Icon::MailOpen
+                } else {
+                    icons::Icon::Mail
+                },
+                false,
+            ),
+            ChatMenuAction::Rename => ("Rename", icons::Icon::Pencil, false),
+            ChatMenuAction::Delete => ("Delete", icons::Icon::Trash2, true),
+        };
+        let sid_item = sid.clone();
+        let mut item = el()
+            .key(action.key().to_string())
+            .role("menuitem")
+            .label(label.to_string())
+            .focusable(true)
+            .w_full()
+            .h(32.0 * theme::text_scale())
+            .px(8.0)
+            .gap(8.0)
+            .radius(8.0)
+            .center_y()
+            .hover_fill(c(BUBBLE_BOT))
+            .press_scale(0.97)
+            .token_press_motion(motion::INSTANT, motion::SNAP)
+            .motion(motion::SNAP)
+            .focus_ring(1.5, 2.0, c(TEXT))
+            .preserve_focus_on_press(true)
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                run_chat_menu_action(st, &sid_item, action, tx);
+            })
+            .shrink_by(0.0);
+        if menu.index.min(n - 1) == idx {
+            item = item.fill(c(BUBBLE_BOT)).border(1.0, c(BORDER3)).autofocus();
+        }
+        card = card.child(
+            item.child(icons::icon(
+                &format!("chat-menu-icon-{}", action.slug()),
+                icon,
+                16.0,
+                c(if danger { RED } else { TEXT3 }),
+            ))
+            .child(
+                text(label.to_string())
+                    .font(body(13.0, 500.0))
+                    .color(c(if danger { RED } else { TEXT2 }))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+        );
+    }
+    // Outside press closes (non-blocking). Exempt the trigger strip above/below the card's
+    // right edge (the menu button sits on the row, anchored to the card's right edge) so its
+    // own press toggles closed instead of close-then-reopen.
+    let card = dismiss_outside(
+        card,
+        |p: PointerEvent| {
+            p.x >= p.w - 28.0
+                && p.x <= p.w
+                && ((p.y < 0.0 && p.y >= -44.0) || (p.y > p.h && p.y <= p.h + 44.0))
+        },
+        |st: &mut State| close_chat_menu(st),
+    );
+    Some(card.anchored(format!("chat/{sid}"), Side::Bottom, Align::End, 4.0))
+}
+
 /// Expanded-set key for the floating centre-pill bot menu (closed by
 /// default; cleared on every draft/session switch — `open_bot`,
 /// `new_chat`, `open_session_by_id`).
@@ -10493,14 +10638,14 @@ fn attached_card(card: El) -> El {
         .border_sides([1.0, 1.0, 0.0, 1.0], c(BORDER2))
 }
 
-/// Seats an [`attached_card`] on the composer: centred, inset from the bar's rounded ends.
+/// Seats an [`attached_card`] on the composer: centred, inset past the bar's corners.
 fn attached_row(key: &str, card: El) -> El {
     row().key(key.to_string()).w_full().center().child(
         row()
             .key(format!("{key}-inset"))
             .w_full()
             .max_w(720.0)
-            .px(40.0)
+            .px(composer::RADIUS)
             .child(card),
     )
 }
@@ -11722,6 +11867,7 @@ fn recall_last_user(s: &mut State, strip_trigger: bool) {
     s.recall_back = Some(0);
     s.popup_sel = None;
     s.popup_dismissed = None;
+    attachments::recall(s);
 }
 
 /// The daemon/core usage record for a session (protocol
@@ -12408,6 +12554,33 @@ fn update_popup_visible(s: &State) -> bool {
     s.updates.popup_open && !modal_overlay_open(s)
 }
 
+/// Window-wide keyboard shortcuts that do not depend on focus: Cmd/Ctrl `-`/`+`/`0` change
+/// the app scale from anywhere (settings, chat, popups). Registered both as `on_key_preview`
+/// on the root (so focused text fields cannot swallow Cmd+-) and `AppSpec::on_key` (so the
+/// keys work when nothing is focused).
+fn global_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Key::Command(ch) = ev.key {
+        if !ev.mods.ctrl && !ev.mods.alt {
+            return match ch {
+                '+' | '=' => {
+                    appearance_page::zoom_step(s, tx, 1);
+                    true
+                }
+                '-' => {
+                    appearance_page::zoom_step(s, tx, -1);
+                    true
+                }
+                '0' => {
+                    appearance_page::zoom_reset(s, tx);
+                    true
+                }
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
 /// App-root Esc fallback (kit `on_key_preview` on the root ancestor;
 /// previews run outermost-first, so this handler sees Esc before the
 /// innermost ones and must defer to them): while a more specific
@@ -12420,11 +12593,60 @@ fn update_popup_visible(s: &State) -> bool {
 /// own Escape preview (dropdown first, then modal dismissal). Returns
 /// true = consumed.
 fn root_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if global_key(s, ev, tx) {
+        return true;
+    }
+    let modal_open = modal_overlay_open(s);
+    // Sidebar chat too menu: arrows move, Enter activates, Esc closes.
+    if let Some(menu) = s.chat_menu.clone()
+        && !modal_open
+    {
+        let n = ChatMenuAction::ALL.len();
+        match ev.key {
+            Key::Down | Key::Up => {
+                let idx = if matches!(ev.key, Key::Down) {
+                    (menu.index + 1) % n
+                } else {
+                    (menu.index + n - 1) % n
+                };
+                if let Some(m) = s.chat_menu.as_mut() {
+                    m.index = idx;
+                }
+                tx.focus(ChatMenuAction::ALL[idx].key(), false);
+                return true;
+            }
+            Key::Enter => {
+                let action = ChatMenuAction::ALL[menu.index.min(n - 1)];
+                run_chat_menu_action(s, &menu.session, action, tx);
+                return true;
+            }
+            Key::Escape => {
+                close_chat_menu(s);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if let Some(rename) = s.chat_rename.clone()
+        && !modal_open
+        && matches!(ev.key, Key::Escape)
+    {
+        cancel_chat_rename(s);
+        let _ = rename;
+        if s.connected {
+            list_all(s);
+        }
+        tx.focus("composer", false);
+        return true;
+    }
     if !matches!(ev.key, Key::Escape) {
         return false;
     }
-    let modal_open = modal_overlay_open(s);
     if !modal_open {
+        if s.shell.filter_open {
+            shell::close_filter(s);
+            return true;
+        }
         // Sidebar search is an open field: Escape closes it and clears
         // the query. Its field handler covers the case where the composer
         // deferral below returns false first.
@@ -12831,7 +13053,7 @@ fn composer_popup(s: &State) -> Option<El> {
     let dismissed = trigger_key(&open.query, open.kind);
     let card = dismiss_outside(
         card,
-        |p: PointerEvent| p.y > p.h && p.y <= p.h + 64.0 && p.x >= -200.0 && p.x <= p.w + 200.0,
+        |p: PointerEvent| composer::on_bar(&p),
         move |st: &mut State| {
             st.popup_dismissed = Some(dismissed.clone());
             st.popup_sel = None;
@@ -12842,10 +13064,10 @@ fn composer_popup(s: &State) -> Option<El> {
 
 /// Panel close button (drawn × in a 28px hit slot): closes both composer
 /// panels and hands typing back to the composer, like the Esc path.
-fn panel_close_btn(key: &str, icon_key: &str) -> El {
+fn panel_close_btn(key: &str, icon_key: &str, label: &str) -> El {
     el().key(key.to_string())
         .role("button")
-        .label("Close".to_string())
+        .label(label.to_string())
         .size(28.0, 28.0)
         .center()
         .radius(14.0)
@@ -13036,16 +13258,19 @@ fn models_preview_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Height cap for the composer-anchored panels (`/models`, `/usage`):
-/// the window minus the composer zone (~88pt: bar + gaps + padding) and
-/// the chat header (~52pt), with slack.
+/// the window minus the composer zone (~110pt: bar + gaps + padding) and
+/// the chat header (~56pt), with slack, inside the window frame.
 fn panel_max_h(win_h: f32) -> f32 {
-    (win_h - 164.0).max(220.0)
+    (win_h - shell::STRIP_H - shell::INSET - 192.0 * theme::text_scale()).max(220.0)
 }
 
 fn models_panel(s: &State, win_h: f32) -> Option<El> {
     if !s.expanded.contains(MODELS_PANEL_KEY) {
         return None;
     }
+    // The card gives way to what attached files add to the composer.
+    let full_h = win_h;
+    let win_h = win_h - attachments::strip_height(s);
     const RAIL_BLUE: &str = "#3b82f6";
     let cur_prov = active_provider(s);
     let cur_model = picker_chosen_model(s);
@@ -13072,10 +13297,12 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
                 active,
             ),
         };
+        let tab_label = tab.label();
         let mut btn = el()
             .key(tab.rail_key().to_string())
             .role("button")
-            .label(tab.label().to_string())
+            .label(tab_label.to_string())
+            .help(tab_label)
             .w(48.0)
             .h(36.0)
             .center()
@@ -13106,6 +13333,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
             el().key("model-rail/add-provider")
                 .role("button")
                 .label("Configure providers".to_string())
+                .help("Configure providers")
                 .w(48.0)
                 .h(34.0)
                 .center()
@@ -13281,14 +13509,16 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
         }
         let star_prov = choice.provider.clone();
         let star_id = choice.id.clone();
+        let star_label = if fav {
+            format!("Unstar {}", choice.id)
+        } else {
+            format!("Star {}", choice.id)
+        };
         let star_btn = el()
             .key(star_key.clone())
             .role("button")
-            .label(if fav {
-                format!("Unstar {}", choice.id)
-            } else {
-                format!("Star {}", choice.id)
-            })
+            .label(star_label.clone())
+            .help(star_label)
             .size(24.0, 24.0)
             .center()
             .radius(6.0)
@@ -13489,10 +13719,11 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
                         .align(Align::End)
                         .truncate(),
                 )
-                .child(
-                    panel_close_btn("models-close", "models-close-icon")
-                        .label("Close models".to_string()),
-                ),
+                .child(panel_close_btn(
+                    "models-close",
+                    "models-close-icon",
+                    "Close models",
+                )),
         )
         .child(
             col()
@@ -13522,7 +13753,7 @@ fn models_panel(s: &State, win_h: f32) -> Option<El> {
     // close-then-reopen.
     let card = dismiss_outside(
         card,
-        |p: PointerEvent| p.y > p.h && p.y <= p.h + 68.0 && p.x >= p.w * 0.35 && p.x <= p.w + 90.0,
+        move |p: PointerEvent| composer::on_toolbar(&p, full_h),
         close_panels,
     );
     Some(attached_row("models-panel-row", card))
@@ -13790,6 +14021,9 @@ fn usage_panel(s: &State, win_h: f32) -> Option<El> {
     if !s.expanded.contains(USAGE_PANEL_KEY) {
         return None;
     }
+    // The card gives way to what attached files add to the composer.
+    let full_h = win_h;
+    let win_h = win_h - attachments::strip_height(s);
     let stats = s.cur().map(usage_stats_for).unwrap_or_default();
     let dash = "\u{2014}";
     let window = stats
@@ -13947,7 +14181,11 @@ fn usage_panel(s: &State, win_h: f32) -> Option<El> {
                         .color(c(TEXT))
                         .grow(1.0),
                 )
-                .child(panel_close_btn("usage-close", "usage-close-icon")),
+                .child(panel_close_btn(
+                    "usage-close",
+                    "usage-close-icon",
+                    "Close usage",
+                )),
         );
     // Scrolling body under the pinned header: the card is capped at
     // `panel_max_h`, so at short windows the Weekly/Monthly Go rows stay
@@ -14070,9 +14308,7 @@ fn usage_panel(s: &State, win_h: f32) -> Option<El> {
     // via its toggle, which closes this panel in `open_panel`.
     let card = dismiss_outside(
         card,
-        |p: PointerEvent| {
-            p.y > p.h && p.y <= p.h + 56.0 && p.x >= p.w / 2.0 + 60.0 && p.x <= p.w / 2.0 + 360.0
-        },
+        move |p: PointerEvent| composer::on_toolbar(&p, full_h),
         close_panels,
     );
     Some(attached_row("usage-panel-row", card))
@@ -14096,6 +14332,26 @@ fn usage_go_unavailable_row(line: &str) -> El {
                 .truncate(),
         )
 }
+
+/// The pill on the chat header's centreline, in new and started chats alike.
+/// Pinned out of flow from the stream wrap so it paints and hits above both.
+fn pill_overlay(s: &State) -> Option<El> {
+    Some(
+        row()
+            .key("centre-pill-overlay")
+            .w_full()
+            .center()
+            .pin(
+                Some(0.0),
+                Some(-(shell::HEADER_H + CENTRE_PILL_H) / 2.0),
+                Some(0.0),
+                None,
+            )
+            .child(centre_bot_pill(s)?),
+    )
+}
+
+const CENTRE_PILL_H: f32 = 32.0;
 
 /// Floating centre pill (the only bot identity in active chat): the
 /// display bot's own 20px face and name 13/600 in a SURFACE2 hairline
@@ -14127,7 +14383,7 @@ fn centre_bot_pill(s: &State) -> Option<El> {
     let mut pill = el()
         .key("centre-bot-pill")
         .label(cur_pretty.clone())
-        .h(32.0)
+        .h(CENTRE_PILL_H)
         .px(10.0)
         .gap(8.0)
         .center_y()
@@ -14282,218 +14538,6 @@ fn centre_bot_pill(s: &State) -> Option<El> {
     Some(wrap)
 }
 
-/// One sidebar Chats row, built by the `virtual_rows` list in `view`
-/// for index `i` of `State::chat_order` (kept current by
-/// `refresh_chat_order` in poll). Handlers key by session id, never
-/// by index, so a row kept across a reorder still acts on its own
-/// chat. The pending-deferred-delete branch renders the Undo strip
-/// in the row's place (same 34pt height).
-fn chat_sidebar_row(s: &State, i: usize) -> El {
-    let Some(chat_id) = s.chat_order.get(i) else {
-        return el().w_full().h(34.0);
-    };
-    let Some(chat) = s.session(chat_id) else {
-        return el().key(format!("chat/{chat_id}")).w_full().h(34.0);
-    };
-    // Pending deferred delete (SB-C2): the row is hidden and an
-    // Undo strip stands in its place until the poll tick flushes
-    // the real delete. Undo drops the pending entry locally —
-    // no daemon op was sent, so the row simply comes back.
-    if s.pending_delete_chats.contains_key(&chat.id) {
-        let sid_undo = chat.id.clone();
-        return row()
-            .key(format!("chat-undo/{}", chat.id))
-            .w_full()
-            .h(34.0)
-            .px(10.0)
-            .radius(10.0)
-            .center_y()
-            .fill(c(SURFACE))
-            .transition(enter_snap())
-            .motion(motion::SNAP)
-            .child(
-                text("Chat deleted".to_string())
-                    .ml(8.0)
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT2))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(
-                el().key(format!("chat-undo-btn/{}", chat.id))
-                    .role("button")
-                    .label("Undo chat delete".to_string())
-                    .h(24.0)
-                    .px(10.0)
-                    .center()
-                    .radius(12.0)
-                    .fill(c(SURFACE2))
-                    .border(1.0, c(BORDER2))
-                    .hover_fill(c(BUBBLE_BOT))
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .on_press(move |st: &mut State| {
-                        undo_chat_delete(st, &sid_undo);
-                    })
-                    .shrink()
-                    .child(
-                        text("Undo".to_string())
-                            .font(body(13.0, 500.0))
-                            .color(c(TEXT)),
-                    ),
-            );
-    }
-    let cid = chat.id.clone();
-    let title = chat.title.clone().unwrap_or_else(|| "New chat".into());
-    let tag = s.bot_tag(&chat.bot);
-    let selected = matches!(&s.sel, Sel::Session(id) if id == &chat.id);
-    // Lead with the chat wot's blob face at the 20px sender-cluster
-    // size (plain Idle face via `avatar`, roster index for the
-    // breathe/blink stagger); with no such wot in the roster, an
-    // 8px neutral dot centred in a 20px slot keeps the title x
-    // identical across known/unknown rows.
-    let leading = match s.bot(&chat.bot) {
-        Some(bot) => {
-            let roster_idx = s.bot_idx(&bot.id);
-            let running = chat.status == "running";
-            let expr = if running {
-                session_expr(chat)
-            } else {
-                Expr::Idle
-            };
-            avatar_with(bot, 20.0, roster_idx, running, expr, 0)
-        }
-        None => el().size(20.0, 20.0).center().shrink().child(
-            el().key("chat-dot")
-                .size(8.0, 8.0)
-                .radius(4.0)
-                .fill(c(BORDER3))
-                .shrink(),
-        ),
-    };
-    let mut r = el()
-        .key(format!("chat/{}", chat.id))
-        .role("button")
-        .label(title.clone())
-        .w_full()
-        .h(34.0)
-        .px(10.0)
-        .radius(10.0)
-        .center_y()
-        .hover_fill(c(SURFACE))
-        .press_scale(0.97)
-        .token_press_motion(motion::INSTANT, motion::SNAP)
-        .motion(motion::SNAP)
-        .transition(enter_snap())
-        .on_press(move |st: &mut State| {
-            // Selecting a different chat disarms any delete confirm.
-            if st.confirm_delete.as_deref() != Some(cid.as_str()) {
-                st.confirm_delete = None;
-            }
-            st.sel = Sel::Session(cid.clone());
-            st.selected_bot = st.session(&cid).map(|x| x.bot.clone()).unwrap_or_default();
-            // Evicted history (MED 8): reopening refetches the
-            // full snapshot; badges already kept working.
-            refetch_evicted_session(st, &cid);
-        });
-    // Delete-confirm arm for this row (SB-B2), read before `r`
-    // captures anything: the armed slot widens to "Sure?".
-    let armed = s.confirm_delete.as_deref() == Some(chat.id.as_str());
-    if selected {
-        // Delete sits out of flow at the row's right edge; the
-        // row's right padding grows to absorb it (28px for the
-        // x slot, 60px for the armed "Sure?" pill) so the tag
-        // pins before it and the title truncates last.
-        r = r.fill(c(SURFACE2)).pr(if armed { 60.0 } else { 28.0 });
-    }
-    // Inner gap is 8px on selected rows too (SB-B4): the delete
-    // slot is absorbed by right padding only, never by the
-    // icon-to-label gap.
-    let inner_gap = 8.0;
-    r = r.child(leading).child(
-        text(title)
-            .ml(inner_gap)
-            .font(body(13.0, if selected { 600.0 } else { 500.0 }))
-            .color(if selected { c(TEXT) } else { c(TEXT2) })
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .truncate(),
-    );
-    // Activity: while THIS chat's turn runs (session status, not the
-    // wot's roster status) the `@wot` tag becomes an accent "Working"
-    // with pulsing dots; the tag returns when idle. Mounted only then, so
-    // the loops (and frames) exist only while work does.
-    if chat.status == "running" {
-        let hex = s
-            .bot(&chat.bot)
-            .map(|b| b.look.light.as_str())
-            .unwrap_or(TEXT);
-        r = r.child(
-            row()
-                .key(format!("chat-activity/{}", chat.id))
-                .ml(inner_gap)
-                .gap(4.0)
-                .center_y()
-                .shrink()
-                .child(
-                    text("Working".to_string())
-                        .font(body(13.0, 500.0))
-                        .color(c(hex))
-                        .shrink(),
-                )
-                .child(working_dots(hex)),
-        );
-    } else {
-        r = r.child(
-            text(tag)
-                .ml(inner_gap)
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3))
-                .shrink(),
-        );
-    }
-    if selected {
-        // Two-step delete (SB-B2), deferred (SB-C2): first press
-        // arms this slot ("Sure?" pill, destructive red); only a
-        // second press while armed hides the row as a pending
-        // delete with Undo — the daemon op waits for the window.
-        let sid_del = chat.id.clone();
-        let mut del = el()
-            .key(format!("chat-del/{}", chat.id))
-            .role("button")
-            .label(if armed {
-                "Delete chat — press again to confirm".to_string()
-            } else {
-                "Delete chat".to_string()
-            })
-            .absolute(if armed { 172.0 } else { 204.0 }, 5.0)
-            .size(if armed { 56.0 } else { 24.0 }, 24.0)
-            .center()
-            .radius(12.0)
-            .hover_fill(if armed { c(RED) } else { c(BUBBLE_BOT) })
-            .press_scale(0.97)
-            .token_press_motion(motion::INSTANT, motion::SNAP)
-            .motion(motion::SNAP)
-            .on_press(move |st: &mut State| press_chat_delete(st, &sid_del))
-            .shrink();
-        del = if armed {
-            del.fill(c(RED)).child(
-                text("Sure?".to_string())
-                    .font(body(13.0, 600.0))
-                    .color(c(APP_BG)),
-            )
-        } else {
-            del.child(delete_icon(&format!("chat-del-icon/{}", chat.id), TEXT3))
-        };
-        r = r.child(del);
-    }
-    r
-}
-
 /// Full-window scrim with `card` centred on it.
 fn overlay(key: &'static str, card: El) -> El {
     el().key(key)
@@ -14505,367 +14549,16 @@ fn overlay(key: &'static str, card: El) -> El {
         .child(card)
 }
 
-fn view(s: &State, cx: &mut Cx<State>) -> El {
-    // Pause decorative loops while unfocused so Rune can enter its idle rest.
-    // Headless runs (--snap/--script) and tests stay animated.
-    set_ambient_animation(cfg!(test) || rune::is_headless() || cx.window_focused());
-    if s.onboarding.active {
-        return onboarding::view(s);
-    }
-    let (win_w, win_h) = cx.window_size();
-    // F11: lowered query from the poll cache (recomputed only on edit);
-    // bot rows iterate the roster directly below — no `Vec<&Bot>`
-    // collect per view.
-    let q = sidebar_query(s);
-    // Sidebar Chats order (search-filtered, most-recently-active first)
-    // is `s.chat_order`, refreshed by poll — the virtual rows below index
-    // it through `&State`, so the view never sorts or filters here.
-
-    // ---- sidebar: three hard zones (Sidebar winner). Fixed top, the
-    // sole scrolling middle (`min_h(0)`, no edge fade — a hard clip on a
-    // row boundary), and a pinned footer painted after the scroller with
-    // a solid fill so nothing bleeds behind its hairline.
-    let mut side = col()
-        .key("sidebar")
-        .w(260.0)
-        .h_full()
-        .shrink()
-        .fill(c(SIDEBAR_BG))
-        .pt(8.0)
-        .px(16.0)
-        .pb(0.0)
-        .gap(0.0);
-    // Draggable traffic strip (SB-C1): 32px tall from y=8, empty except
-    // for the native macOS traffic lights parked at (18,16) over it, so
-    // the sidebar's top-left quadrant drags the window like the header
-    // row does. Controls sit below the zone, aligned to the 16px edge.
-    side = side.child(el().key("traffic-space").h(32.0).w_full().window_drag());
-    // Fixed top: the shell's one `+`, drawn inside the neutral
-    // raised-inverse "New chat" pill (TEXT fill, dark label), beside the
-    // search circle with its drawn magnifier.
-    side = side.child(
-        row()
-            .key("sidebar-top")
-            .w_full()
-            .mt(8.0)
-            .gap(8.0)
-            .center_y()
-            .child(
-                el().key("new-chat-btn")
-                    .role("button")
-                    .label("New chat".to_string())
-                    .grow(1.0)
-                    .h(36.0)
-                    .center()
-                    .radius(18.0)
-                    .fill(c(TEXT))
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .on_press(|st: &mut State| new_chat(st))
-                    .child(nav_icon(NavIcon::Plus, "new-chat-plus", APP_BG))
-                    .child(
-                        text("New chat".to_string())
-                            .ml(8.0)
-                            .font(body(13.5, 600.0))
-                            .color(c(APP_BG)),
-                    ),
-            )
-            .child(
-                el().key("search-btn")
-                    .role("button")
-                    .label("Search bots and chats".to_string())
-                    .size(36.0, 36.0)
-                    .center()
-                    .radius(18.0)
-                    .fill(c(SURFACE2))
-                    .border(1.0, c(BORDER2))
-                    .hover_fill(c(BUBBLE_BOT))
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .on_press(|st: &mut State, tx: &mut Tx| {
-                        if st.search_open {
-                            close_sidebar_search(st);
-                            st.draft.focused = true;
-                            tx.focus("composer", false);
-                        } else {
-                            st.search_open = true;
-                            st.search.focused = true;
-                        }
-                    })
-                    .preserve_focus_on_press(true)
-                    .shrink()
-                    .child(nav_icon(NavIcon::Search, "search-icon", TEXT2)),
-            ),
-    );
-    if s.search_open {
-        // Focus ring mirrors the centre-menu search pill: 1.5px brightest
-        // while the field is focused, 1px hairline otherwise.
-        let (search_bw, search_bc) = if s.search.focused {
-            (1.5, TEXT)
-        } else {
-            (1.0, BORDER2)
-        };
-        let field = text_input(&s.search, body(13.0, 400.0))
-            .key("search-input")
-            .label("Search")
-            .placeholder("Search bots / chats", c(TEXT3))
-            .color(c(TEXT))
-            .align_y(Align::Center)
-            .grow(1.0)
-            .h(36.0)
-            .px(12.0)
-            .radius(18.0)
-            .fill(c(SURFACE2))
-            .border(search_bw, c(search_bc))
-            .motion(motion::SNAP)
-            .autofocus()
-            .on_edit(|st: &mut State| &mut st.search)
-            .on_input_key(sidebar_search_on_key);
-        side = side.child(
-            row()
-                .key("search-row")
-                .mt(8.0)
-                .transition(enter_snap())
-                .motion(motion::SNAP)
-                .enter_in_instant()
-                .child(field),
-        );
-    }
-    // Scrolling middle: Wots + Chats only — the one grow child.
-    let mut middle = col().key("sidebar-scroll-inner").w_full().pb(16.0).gap(2.0);
-    middle = middle.child(
-        row()
-            .key("wots-head")
-            .w_full()
-            .mt(16.0)
-            .mb(6.0)
-            .center_y()
-            .child(
-                text("Wots".to_string())
-                    .key("wots-label")
-                    .font(body(13.0, 600.0))
-                    .color(c(TEXT3))
-                    .ml(10.0),
-            )
-            .child(el().key("wots-head-grow").grow(1.0))
-            .child(
-                el().key("new-wot-btn")
-                    .role("button")
-                    .label("New wot".to_string())
-                    .h(28.0)
-                    .px(8.0)
-                    .center()
-                    .radius(8.0)
-                    .hover_fill(c(SURFACE))
-                    .press_scale(0.97)
-                    .token_press_motion(motion::INSTANT, motion::SNAP)
-                    .motion(motion::SNAP)
-                    .on_press(|st: &mut State| wot_admin::open_new(st))
-                    .child(
-                        text("New wot".to_string())
-                            .font(body(13.0, 500.0))
-                            .color(c(TEXT2)),
-                    ),
-            ),
-    );
-    let mut bot_list = col().key("bot-list").w_full().gap(2.0);
-    // F11 deferred bot virtualization: rosters are wot counts (a
-    // handful in practice), so all-rows materialization is bounded by
-    // the number of wots a user creates; virtualize this list if a
-    // realistic roster exceeds ~100 wots (each row is ~30 elements).
-    // Until then the Chats list below carries the virtualization.
-    let mut bot_rows = 0usize;
-    for (i, b) in s
-        .bots
-        .iter()
-        .filter(|b| q.is_empty() || b.id.contains(&q) || b.label().to_lowercase().contains(&q))
-        .enumerate()
-    {
-        bot_list = bot_list.child(bot_row(s, b, i));
-        bot_rows += 1;
-    }
-    if bot_rows == 0 && !q.is_empty() {
-        bot_list = bot_list.child(
-            text("No wots match".to_string())
-                .key("wots-empty")
-                .ml(10.0)
-                .mt(2.0)
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3)),
-        );
-    }
-    middle = middle.child(bot_list);
-    // The "Chats" label always renders (SB-B3); with no chats a
-    // one-line guide keeps first-run users off a bare void. A non-empty
-    // search that filters every chat says so instead of claiming none
-    // exist.
-    middle = middle.child(section_label("chats-label", "Chats"));
-    if s.chat_order.is_empty() {
-        let empty_copy = if q.is_empty() {
-            "No chats yet"
-        } else {
-            "No chats match"
-        };
-        middle = middle.child(
-            text(empty_copy.to_string())
-                .key("chats-empty")
-                .ml(10.0)
-                .mt(2.0)
-                .font(body(13.0, 400.0))
-                .color(c(TEXT3)),
-        );
-    } else {
-        // Virtualized Chats: only the viewport (plus overscan) rows
-        // are built, so thousands of chats cost what the visible
-        // screenful costs. `chat_order_gen` bumps only when poll's
-        // recompute changes the order/search result, letting layout
-        // skip the per-row key scan on steady frames. Recency bumps
-        // rekey in place — Rune anchoring keeps the reader's row
-        // put — and only a selection change reveals (below).
-        let selected_key = match &s.sel {
-            Sel::Session(id) if s.chat_order.contains(id) => Some(format!("chat/{id}")),
-            _ => None,
-        };
-        let chat_list = col()
-            .key("chat-list")
-            .w_full()
-            .gap(2.0)
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                s.chat_order.len(),
-                // Row height; the list's 2pt gap is added by the extent
-                // index on top of the estimate for unmounted rows.
-                34.0,
-                |s: &State, i| match s.chat_order.get(i) {
-                    Some(id) => Cow::Owned(format!("chat/{id}")),
-                    None => Cow::Owned(format!("chat/missing-{i}")),
-                },
-                chat_sidebar_row,
-            )
-            .virtual_rows_version(s.chat_order_gen)
-            .virtual_overscan(1.0, 0.5)
-            .reveal_selected(true)
-            .virtual_selected_row(selected_key.as_deref());
-        middle = middle.child(chat_list);
-    }
-    side = side.child(
-        col()
-            .key("sidebar-scroll")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .fill(c(SIDEBAR_BG))
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            // Hold the first visible row in place when content above it
-            // changes (a chat bump reordering the virtual list, bot rows
-            // filtering): the virtual list anchors inserts/removals on
-            // its own, and this covers the reorders it deliberately
-            // slides instead. Inert at the very top, so a bumped chat
-            // still lands visibly at the top there.
-            .scroll_anchor()
-            .child(middle),
-    );
-    // Minimal pinned footer: identity + a circular Settings button. The
-    // library pages live in the chat-header overflow menu; no daemon
-    // status strip or nav row takes up space here.
-    let mut footer = col()
-        .key("sidebar-footer")
-        .w_full()
-        .fill(c(SIDEBAR_BG))
-        .shrink()
-        .pb(10.0)
-        .child(hairline_el("footer-hairline", BORDER2));
-    let (user_name, initial_str) = if s.demo {
-        ("Armand Segall".to_string(), "AS".to_string())
-    } else {
-        cached_user_identity()
-    };
-    let mut footer_row = row()
-        .key("sidebar-footer-row")
-        .w_full()
-        .mt(8.0)
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            el().key("user-avatar")
-                .size(28.0, 28.0)
-                .radius(14.0)
-                .fill(c(SURFACE2))
-                .center()
-                .shrink()
-                .child(text(initial_str).font(body(13.0, 700.0)).color(c(TEXT2))),
-        )
-        .child(
-            text(user_name)
-                .key("user-name")
-                .font(body(13.5, 500.0))
-                .color(c(TEXT))
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        );
-    if !s.connected {
-        footer_row = footer_row.child(
-            el().key("daemon-retry")
-                .role("button")
-                .label("Retry daemon connection".to_string())
-                .h(24.0)
-                .px(8.0)
-                .center()
-                .radius(12.0)
-                .fill(c(SURFACE))
-                .border(1.0, c(BORDER3))
-                .hover_fill(c(BUBBLE_BOT))
-                .press_scale(0.97)
-                .token_press_motion(motion::INSTANT, motion::SNAP)
-                .motion(motion::SNAP)
-                .on_press(|st: &mut State| request_reconnect(st))
-                .shrink()
-                .child(
-                    text("Retry".to_string())
-                        .font(body(12.0, 500.0))
-                        .color(c(TEXT2)),
-                ),
-        );
-    }
-    footer_row = footer_row.child(
-        el().key("settings-btn")
-            .role("button")
-            .label("Settings".to_string())
-            .size(30.0, 30.0)
-            .center()
-            .radius(15.0)
-            .fill(c(SURFACE2))
-            .border(1.0, c(BORDER2))
-            .hover_fill(c(BUBBLE_BOT))
-            .press_scale(0.97)
-            .token_press_motion(motion::INSTANT, motion::SNAP)
-            .motion(motion::SNAP)
-            .on_press(|st: &mut State| {
-                st.expanded.remove(HEADER_MENU_KEY);
-                settings_page::toggle(st);
-            })
-            .shrink()
-            .child(nav_icon(NavIcon::Gear, "settings-btn-icon", TEXT2)),
-    );
-    footer = footer.child(footer_row);
-    side = side.child(footer);
-
+/// The chat column: header, transcript, queue and composer.
+fn chat_view(s: &State, cx: &mut Cx<State>, win_h: f32) -> El {
     // ---- main
     let bot_id = s.display_bot();
     let bot = s.bot(&bot_id);
-    let bot_name = s.bot_label(&bot_id);
     let accent_hex = bot
         .map(|b| b.look.light.as_str())
-        // No bot in context: neutral muted, never the global teal ACCENTS[0].
-        .unwrap_or(TEXT3);
+        // No bot in context: neutral themed muted, never the global teal ACCENTS[0].
+        .unwrap_or("");
+    let motion_allowed = !cx.is_reduced_motion();
     let ses = s.cur();
 
     // Chat header (Sidebar/Messages winners, centre-only identity):
@@ -14890,14 +14583,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // edge), so opening never shifts it.
     {
         let rail_open = s.jobs.rail_open;
+        let rail_label = if rail_open {
+            "Hide routines"
+        } else {
+            "Show routines"
+        };
         right_head = right_head.child(
             el().key("jobs-rail-toggle")
                 .role("button")
-                .label(if rail_open {
-                    "Close routines".to_string()
-                } else {
-                    "Routines".to_string()
-                })
+                .label(rail_label.to_string())
+                .help(rail_label)
                 .size(32.0, 32.0)
                 .center()
                 .radius(16.0)
@@ -14947,10 +14642,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .map(|x| x.bot.clone())
             .unwrap_or_else(|| s.display_bot());
         let menu_toggle = HEADER_MENU_KEY.to_string();
+        let (overflow_label, overflow_help) = if menu_open {
+            ("Close menu", "")
+        } else {
+            ("More actions for this wot", "More actions for this wot")
+        };
         right_head = right_head.child(
             el().key("overflow-btn")
                 .role("button")
-                .label("More actions for this wot".to_string())
+                .label(overflow_label.to_string())
+                .help(overflow_help)
                 .size(32.0, 32.0)
                 .center()
                 .radius(16.0)
@@ -14996,13 +14697,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(header_left)
         .child(right_head);
 
-    let mut main = col()
-        .key("main")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h_full()
-        .fill(c(APP_BG));
+    let mut main = col().key("main").grow(1.0).shrink().min_w(0.0).h_full();
 
     // ---- stream
     // Transcript content column: capped at 720 pt and centred by the
@@ -15032,11 +14727,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Transcript window: only `items[visible_from..]` builds rows.
         let vis = window_from(x);
         let window = &x.items[vis..];
-        let fallback_by_start: HashMap<usize, (usize, usize)>;
+        let fallback_groups: HashMap<usize, tool_group::GroupInfo>;
         let fallback_approvals: HashSet<String>;
-        let (range_by_start, approval_calls): (&HashMap<usize, (usize, usize)>, &HashSet<String>) =
+        let fallback_meta: HashMap<String, tool_group::ToolMeta>;
+        let (groups, approval_calls): (&HashMap<usize, tool_group::GroupInfo>, &HashSet<String>) =
             match &x.tool_cache {
-                Some(c) => (&c.ranges_by_start, &c.approval_calls),
+                Some(c) => (&c.groups, &c.approval_calls),
                 None => {
                     fallback_approvals = x
                         .approvals
@@ -15044,11 +14740,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .map(|approval| approval.call.clone())
                         .filter(|call| !call.is_empty())
                         .collect();
-                    fallback_by_start = tool_activity_ranges(window, &fallback_approvals)
-                        .into_iter()
-                        .map(|(a, b)| (vis + a, (vis + a, vis + b)))
+                    fallback_meta = window
+                        .iter()
+                        .filter_map(|it| match it {
+                            Item::Tool { call, label, .. } => {
+                                Some((call.clone(), tool_group::tool_meta(label)))
+                            }
+                            _ => None,
+                        })
                         .collect();
-                    (&fallback_by_start, &fallback_approvals)
+                    fallback_groups =
+                        tool_group::window_groups(x, &fallback_approvals, &fallback_meta);
+                    (&fallback_groups, &fallback_approvals)
                 }
             };
         // Latest working avatar (design §3): the wot's face once, before
@@ -15082,9 +14785,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     accent_hex,
                 ));
             }
-            if let Some(&(start, end)) = range_by_start.get(&idx) {
-                stream_inner = stream_inner.child(memo_tool_group(s, x, start, end, accent_hex));
-                rel = end - vis;
+            if let Some(info) = groups.get(&idx) {
+                stream_inner = stream_inner.child(tool_group::memo_tool_group(
+                    s,
+                    x,
+                    info,
+                    accent_hex,
+                    motion_allowed,
+                ));
+                rel = info.end - vis;
                 continue;
             }
             let pending_approval = matches!(
@@ -15218,7 +14927,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // on the first scrolled frame (a first send leaves draft).
             .on_layout_tx(messages_viewport_layout)
             .child(el().key("empty-top-space").w_full().grow(1.0))
-            .child(empty_bot_view(s))
+            .child(shell::empty_chat(s))
             .child(el().key("empty-bottom-space").w_full().grow(1.0))
     } else {
         // Keyed per session (`messages/{id}`): Rune preserves scroll
@@ -15283,19 +14992,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .shrink()
             .min_h(0.0)
             .child(stream);
-        if let Some(pill) = centre_bot_pill(s) {
-            wrap = wrap.child(
-                row()
-                    .key("centre-pill-overlay")
-                    .w_full()
-                    .center()
-                    // Top −6 relative to the stream wrap (56px header
-                    // +10px was pin 10, centre-y 82): puts the 32px
-                    // pill's centre at 66, the same line as the
-                    // sidebar "+ New chat" row (top 48 + height 36).
-                    .pin(Some(0.0), Some(-6.0), Some(0.0), None)
-                    .child(pill),
-            );
+        if let Some(pill) = pill_overlay(s) {
+            wrap = wrap.child(pill);
         }
         // Jump-to-latest visibility is computed in `poll` (stored in
         // `jump_latest_visible`) so a flip rebuilds this view.
@@ -15304,6 +15002,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .key("jump-latest-btn")
             .role("button")
             .label("Jump to latest")
+            .help("Jump to latest")
+            .help_above()
             .size(36.0, 36.0)
             .center()
             .radius(18.0)
@@ -15334,7 +15034,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
         wrap
     } else {
-        stream
+        let wrap = col()
+            .key("stream-wrap")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(stream);
+        match pill_overlay(s) {
+            Some(pill) => wrap.child(pill),
+            None => wrap,
+        }
     };
     // Header first (SB-C1): the draggable h56 header tops the main
     // column; bot identity floats in the centre of the transcript below,
@@ -15363,6 +15073,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 for (i, q) in x.queue.iter().enumerate() {
                     let (qid, sid) = (q.id.clone(), x.id.clone());
                     let (qid2, sid2) = (q.id.clone(), x.id.clone());
+                    if let Some(files) = attachments::queued(s, q) {
+                        qcol = qcol.child(files);
+                    }
                     qcol = qcol.child(
                         row()
                             .key(format!("queue-centre/{}", q.id))
@@ -15377,7 +15090,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     .px(8.0)
                                     .gap(8.0)
                                     .center_y()
-                                    .radius(18.0)
+                                    .radius(12.0)
                                     .fill(c(SURFACE))
                                     .border(1.0, c(BORDER2))
                                     .transition(enter_snap())
@@ -15392,6 +15105,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                         text(match activity::parse_delivery(&q.text) {
                                             Some(d) if d.name.is_empty() => d.title().to_string(),
                                             Some(d) => format!("{} \u{b7} {}", d.title(), d.name),
+                                            None if q.text.is_empty() => {
+                                                attachments::summary(&q.attachments)
+                                            }
                                             None => q.text.clone(),
                                         })
                                             .key(format!("queue-text/{}", q.id))
@@ -15453,336 +15169,57 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
 
-    // ---- composer: one pill, one trailing slot. The slot state is
-    // derived from the real draft/running state (M13): Stop while
-    // running, else Send — armed (the chat wot's light colour with a
-    // near-black glyph) only when the draft is non-empty. An empty
-    // draft shows the same arrow dimmed and truly disabled: no role,
-    // no press scale/motion, no hover, no handler (M-C1 — the old Mic
-    // no-op button is gone; there is no voice path to wire). Focus
-    // (M-B4/M-C2): the bar rests at 0.98 paint scale unfocused and
-    // expands to 1.0 on field focus while a pinned neutral TEXT ring
-    // fades in on SNAP (below; replaces the instant `focus_within_ring`
-    // outline) — and the same `focus_ring` on the 36px slot itself
-    // when it is armed.
-    let has_text = !s.draft.text.trim().is_empty();
-    let running_now = ses.is_some_and(|x| x.status == "running");
-    let slot_kind = slot_state(has_text, running_now);
-    let slot_armed = running_now || has_text;
-    let (slot_key, slot_label, slot_glyph_kind) = match slot_kind {
-        SlotKind::Send => ("composer-slot-send", "Send", "send"),
-        SlotKind::Stop => ("composer-slot-stop", "Stop", "stop"),
-    };
-    let slot_glyph_color = match slot_kind {
-        SlotKind::Send if has_text => c(APP_BG),
-        SlotKind::Stop => c(TEXT),
-        SlotKind::Send => c(TEXT3), // dimmed arrow on the disabled Send
-    };
-    let mut slot = el()
-        .key(slot_key.to_string())
-        .size(36.0, 36.0)
-        .center()
-        .radius(18.0)
-        .shrink()
-        .motion(motion::MORPH)
-        .transition(
-            Transition::scale(0.92)
-                .combined(Transition::opacity())
-                .springs(motion::pair::MORPH),
-        );
-    if slot_armed {
-        slot = slot
-            .role("button")
-            .label(slot_label.to_string())
-            .press_scale(0.97)
-            .focus_ring(1.5, 2.0, c(TEXT))
-            .token_press_motion(motion::INSTANT, motion::MORPH);
-    }
-    // Send colour (M-B4): the display wot's light accent inside its own
-    // chat/draft; neutral TEXT when no wot is in context.
-    let send_fill = bot.map(|b| c(b.look.light.as_str())).unwrap_or(c(TEXT));
-    slot = match slot_kind {
-        SlotKind::Send if has_text => slot
-            .fill(send_fill)
-            .hover_fill(send_fill)
-            .on_press(|st: &mut State, tx: &mut Tx| send_current(st, tx)),
-        SlotKind::Stop => {
-            let sid = ses.map(|x| x.id.clone()).unwrap_or_default();
-            slot.fill(c(SURFACE2))
-                .border(1.0, c(BORDER2))
-                .hover_fill(c(BUBBLE_BOT))
-                .on_press(move |st: &mut State| stop_turn(st, &sid))
-        }
-        // Disabled Send (empty draft, M-C1): raised fill + hairline with
-        // the dimmed arrow from `slot_glyph_color` — visibly present,
-        // responding to nothing.
-        SlotKind::Send => slot.fill(c(SURFACE2)).border(1.0, c(BORDER2)),
-    };
-    let slot = slot.child(slot_glyph(
-        &format!("{slot_key}-glyph"),
-        slot_glyph_kind,
-        slot_glyph_color,
-    ));
-    let placeholder = format!("Message {bot_name}");
-    // The placeholder is drawn by the multi-line field, so an over-long
-    // one wraps onto several lines when the bar is squeezed (long model
-    // label slot at a narrow window). Cap the drawn hint to one line's
-    // worth of characters; the accessible name keeps the full text.
-    let placeholder_drawn = if placeholder.chars().count() > 28 {
-        let head: String = placeholder.chars().take(27).collect();
-        format!("{head}\u{2026}")
-    } else {
-        placeholder.clone()
-    };
-    // Mention pills in the draft: SURFACE2 capsule + BORDER3 ring +
-    // the bot's raster face + a bold prettified-name label (no `@`;
-    // weight via a per-frame span over each pill range; the marks
-    // themselves live in `draft`, so caret/editing stay kit-native).
-    // Same treatment as chat `mention_chip`, sized by kit pill metrics.
-    let pill_bold: Vec<Span> = s
-        .draft
-        .pills()
-        .map(|(r, _)| Span::new(r.start, r.end).weight(700.0))
-        .collect();
-    let pill_faces: HashMap<String, Pixels> = s
-        .bots
-        .iter()
-        .map(|b| (b.id.clone(), bot_avatar_pixels(b)))
-        .collect();
-    let field = text_input(&s.draft, body(15.0, 400.0))
-        .key("composer")
-        .label(placeholder.clone())
-        .placeholder(placeholder_drawn, c(MUTED))
-        .color(c(TEXT))
-        .align_y(Align::Center)
-        .w_full()
-        .shrink()
-        .min_w(0.0)
-        // `text_input` wraps only at spaces by default (its
-        // `wrap_anywhere` is set for secure fields only), so a long
-        // unbroken word's min-content is the whole word: the glyphs
-        // paint past the field, over the Send slot and out of the
-        // window. `El::wrap_anywhere` breaks inside a word only when
-        // the word alone would overflow the line and lowers the
-        // min-content width (rune `el/text/wrap.rs`); with the
-        // shrink/min_w(0) above the row can then keep the field
-        // inside the bar. Spaced text wraps exactly as before.
-        .wrap_anywhere()
-        .px(8.0)
-        .pill_style(|_id| {
-            PillStyle::new()
-                .bg(c(SURFACE2))
-                .fg(c(TEXT))
-                .ring(c(BORDER3), 1.0)
-                .radius(999.0)
-                .pad_x(8.0)
-                .margin_x(4.0)
-        })
-        .pill_image(move |id| pill_faces.get(id).cloned())
-        .decorations(pill_bold)
-        .on_edit(|st: &mut State| &mut st.draft)
-        // `on_input_key`, not `on_key`: generic `on_key` is skipped
-        // while a text field has focus (kit `element_key` bails when a
-        // field is focused), so the popup/typed-mention interception
-        // in `composer_on_key` must hang off the input itself. Popup
-        // arrow/Enter navigation also hangs off `on_key_preview`,
-        // the earliest element hook (it runs before the keymap, the
-        // default button and `on_input_key`), and only while the
-        // popup is open with a selection to move/accept.
-        .on_key_preview(composer_preview_key)
-        .on_input_key(composer_on_key)
-        .on_submit(send_current);
-    // Growth: the kit `auto_grow` viewport fits the field to its wrapped
-    // lines (1..`COMPOSER_MAX_LINES`), then scrolls inside with the caret
-    // kept in view, so the bar grows in height instead of the text
-    // overflowing horizontally or painting over the Send slot. The
-    // viewport takes the row's flexible width; the field keeps its key
-    // and handlers (attached above, per `auto_grow`'s contract).
-    let field = auto_grow(field, 1, COMPOSER_MAX_LINES)
-        .key("composer-scroll")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0);
-    // Focus expansion: unfocused the bar rests at 0.98 paint scale
-    // (layout box unchanged; kit scale pivots about the centre) and
-    // expands to 1.0 on field focus while a pinned TEXT ring fades
-    // in — paint-only, no reflow. Both ride mechanisms that play on
-    // a landing commit (the field-press commit lands, so authored
-    // scale/opacity property tracks snap — Runtime samples prove
-    // it): the scale is a finite sequence swapped by focus state (a
-    // changed spec restarts its track; the played-out pose holds),
-    // and the ring mounts/unmounts with a SNAP presence fade, like
-    // the composer popup. The ring is a plain border element (no
-    // handler, hit flag, role or focus), so it never takes presses
-    // meant for the field or bar buttons. Under Reduce Motion: no
-    // sequence (scale stays 1.0) and the ring mounts/unmounts with
-    // no transition. Focus source is the field itself
-    // (`draft.focused`): the model label preserves field focus on
-    // press, so pointer focus anywhere in the bar reads the same;
-    // Tabbing off the field to a bar button blurs it and bar + ring
-    // rest.
-    let composer_focused = s.draft.focused;
-    let reduced_motion = cx.is_reduced_motion();
-    let mut composer = row()
-        .key("composer-bar")
-        .w_full()
-        .max_w(720.0)
-        // Height follows the auto-grown field (plus this 6px vertical
-        // padding): 56px at one line, capped at `COMPOSER_BAR_MAX_H`
-        // once the field scrolls internally.
-        .min_h(COMPOSER_BAR_MIN_H)
-        .max_h(COMPOSER_BAR_MAX_H)
-        .py(6.0)
-        .px(8.0)
-        .gap(6.0)
-        .center_y()
-        .radius(28.0)
-        .fill(c(SURFACE))
-        .border(1.0, c(BORDER2))
-        .motion(motion::SNAP)
-        .child(field);
-    if !reduced_motion {
-        static COMPOSER_FOCUS_BEATS: [Beat; 2] =
-            [Beat::new(0.0).scale(0.98), Beat::new(0.25).scale(1.0)];
-        static COMPOSER_REST_BEATS: [Beat; 2] =
-            [Beat::new(0.0).scale(1.0), Beat::new(0.25).scale(0.98)];
-        composer = composer.sequence(Sequence::new(if composer_focused {
-            &COMPOSER_FOCUS_BEATS
-        } else {
-            &COMPOSER_REST_BEATS
-        }));
-    }
-    // Always render the active model + reasoning pill right before the
-    // Send/Stop slot; pressing toggles the 3-pane `/model` popover above.
-    let active_prov = active_provider(s);
-    let active_model = picker_chosen_model(s);
-    let active_effort = active_effort_wire(s);
-    let short_name = short_model_label(&model_label(s, &active_prov, &active_model));
-    let all_models = all_model_entries(s);
-    let (toggle_only, non_reasoning) =
-        settings_page::model_reasoning_flags(Some(&active_prov), &active_model, &all_models);
-    let effort_label = if let Some(w) = &active_effort {
-        Some(reasoning_wire_label(w))
-    } else if toggle_only || non_reasoning {
-        None
-    } else {
-        Some("Auto".to_string())
-    };
-    let label_text = match &effort_label {
-        Some(e) => format!("{short_name} {e}"),
-        None => short_name,
-    };
-    let pill_open = s.expanded.contains(MODELS_PANEL_KEY);
-    composer = composer.child(
-        row()
-            .key("composer-model-label")
-            .role("button")
-            .label(label_text.clone())
-            .h(28.0)
-            .px(10.0)
-            .center_y()
-            .gap(6.0)
-            .radius(14.0)
-            .fill(c(if pill_open { BUBBLE_BOT } else { SURFACE2 }))
-            .border(1.0, c(if pill_open { BORDER3 } else { BORDER }))
-            .hover_fill(c(BUBBLE_BOT))
-            .press_scale(0.97)
-            .token_press_motion(motion::INSTANT, motion::SNAP)
-            .motion(motion::SNAP)
-            .preserve_focus_on_press(true)
-            .min_w(0.0)
-            .max_w(210.0)
-            // Toggle (not open-only): the panel's outside-press
-            // observer exempts this label band so clicking it while open
-            // closes cleanly instead of close-then-reopen.
-            .on_press(|st: &mut State| {
-                if st.expanded.contains(MODELS_PANEL_KEY) {
-                    close_panels(st);
-                } else {
-                    open_panel(st, MODELS_PANEL_KEY);
-                }
-            })
-            .shrink()
-            .child(settings_page::provider_icon(
-                Some(model_icon_provider(&active_prov, &active_model)),
-                "composer-model-icon",
-                true,
-            ))
-            .child(
-                text(label_text)
-                    .key("composer-model-text")
-                    .font(body(13.0, 500.0))
-                    .color(c(TEXT2))
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            ),
-    );
-    let mut composer = composer.child(slot);
-    if composer_focused {
-        let mut ring = el()
-            .key("composer-ring")
-            .pin(Some(-2.0), Some(-2.0), Some(-2.0), Some(-2.0))
-            .radius(30.0)
-            .border(1.5, c(TEXT));
-        if !reduced_motion {
-            ring = ring
-                .transition(Transition::opacity().springs(motion::pair::SNAP))
-                .enter_in_instant();
-        }
-        composer = composer.child(ring);
-    }
-    {
-        let mut zone = col()
-            .key("composer-zone")
-            .w_full()
-            .px(24.0)
-            .pb(16.0)
-            .pt(8.0);
-        if let Some(panel) = models_panel(s, win_h).or_else(|| usage_panel(s, win_h)) {
-            zone = zone.child(panel);
-        } else if let Some(pop) = composer_popup(s) {
-            zone = zone.child(pop);
-        } else if let Some(panel) = activity::panel(s, win_h) {
-            // Todos + sub-agents, attached to the composer's top edge. A
-            // popup takes its place while open: there is no room for both.
-            zone = zone.child(panel);
-        }
-        zone = zone.child(
-            row()
-                .key("composer-centre")
-                .w_full()
-                .center()
-                .child(composer),
-        );
-        main = main.child(zone);
-    }
+    // ---- composer (composer.rs); files dropped anywhere on the chat attach to it
+    main = main.child(composer::zone(s, win_h, cx.is_reduced_motion()));
+    main = attachments::drop_target(s, main);
+    main
+}
 
-    // Root: sidebar | divider | main | divider | docked rail (when open).
-    // The rail is an in-flow third column (300px), never an overlay: Chat
-    // transcript/composer narrow into the middle column and stay usable,
-    // the centre pill re-centres within that column, and the Jobs table
-    // squeezes beside it — its Actions are narrowed to, never covered.
-    // Closed, the row is exactly sidebar | divider | main as before.
+/// Rune's built-in `.help` tooltip look: theme roles so it reads in every palette, `body()` so it
+/// follows the text-size setting, and a short hover delay. Placement flips at window edges and
+/// Rune hides it on press or while a popup covers its control.
+fn tooltip_look() -> rune::HelpLook {
+    let dark = theme::THEMES[theme::active_theme()].dark;
+    rune::HelpLook::system(dark)
+        .fill(c(SURFACE2))
+        .ink(c(TEXT))
+        .ring(1.0, c(BORDER3))
+        .radius(8.0)
+        .padding(8.0, 5.0)
+        .font(body(13.0, 400.0))
+        .gap(6.0)
+        .margin(8.0)
+        .delay(0.35)
+        .skip_delay(0.25)
+}
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // Appearance first: every c()/body() call in the tree reads the active palette and text scale,
+    // and Rune's zoom lays out in view points (window / scale) from the very first frame.
+    theme::activate(&s.appearance);
+    cx.zoom(s.appearance.scale);
+    cx.help_look(tooltip_look());
+    // Pause decorative loops while unfocused so Rune can enter its idle rest.
+    // Headless runs (--snap/--script) and tests stay animated.
+    set_ambient_animation(cfg!(test) || rune::is_headless() || cx.window_focused());
+    if s.onboarding.active {
+        return onboarding::view(s);
+    }
+    let (win_w, win_h) = cx.window_size();
+    let content = match shell::page(s) {
+        Some(_) => settings_page::view(s, shell::page_width(s, win_w)),
+        None => chat_view(s, cx, win_h),
+    };
     let mut root = row()
         .key("root")
         .w_full()
         .h_full()
         .on_key_preview(root_preview_key)
-        .fill(c(APP_BG))
-        .child(side)
-        .child(el().key("divider").w(1.0).h_full().fill(c(BORDER)))
-        .child(main);
-    if s.jobs.rail_open {
-        root = root
-            .child(
-                el().key("jobs-rail-divider")
-                    .w(1.0)
-                    .h_full()
-                    .fill(c(BORDER))
-                    .shrink(),
-            )
-            .child(jobs_page::rail_panel(s));
+        .fill(c(WINDOW_BG))
+        .child(shell::frame(s, win_w, content));
+    // Sidebar chat-row menu: root-level anchored overlay, never clipped by the list or surface.
+    if let Some(menu) = chat_menu_view(s) {
+        root = root.child(menu);
     }
     // "Update available" popup: pinned under the header at the right, above
     // the chat but below modal scrims. Hidden whenever Settings or any
@@ -15798,19 +15235,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(
             row()
                 .key("update-popup-layer")
-                .pin(None, Some(64.0), Some(24.0), None)
+                .pin(
+                    None,
+                    Some(shell::STRIP_H + 64.0),
+                    Some(shell::INSET + 24.0),
+                    None,
+                )
                 .child(card),
         );
     }
     // One sub-agent's live transcript: floats over the chat, below modals.
-    if let Some(win) = activity::window(s, win_w, win_h) {
+    if let Some(win) = activity::window(s, win_w, win_h, !cx.is_reduced_motion()) {
         root = root.child(win);
     }
     // Settings is a modal over Chat: the chat stays mounted underneath; the
-    // rail, pane and save bar float in a rounded card centred in the main
-    // area right of the sidebar, so the sidebar (and its gear) stays
-    // uncovered while the scrim still covers it.
-    if s.settings_open {
+    // rail, pane and save bar float in a rounded card centred right of the
+    // icon rail, so its gear stays uncovered while the scrim still covers it.
+    if s.settings_open && !s.shell.page {
         let left_offset = settings_page::modal_left_offset(win_w);
         let mut settings_overlay = el()
             .key("settings-modal-overlay")
@@ -16010,6 +15451,373 @@ fn tools_detail_scene(s: &mut State) {
     s.expanded.insert("tool-group/tool/td-edit".into());
 }
 
+#[derive(Clone, Copy)]
+enum ToolGroupScene {
+    Collapsed,
+    Running,
+    Expanded,
+    Failed,
+    Single,
+    Many,
+    LongCommand,
+    Narrow,
+}
+
+fn tool_scene_tool(call: &str, label: String, ok: Option<bool>, output: &str) -> Item {
+    let (phrase, intent) = tool_phrases(&label);
+    Item::Tool {
+        key: format!("tool/{call}"),
+        call: call.into(),
+        label,
+        phrase,
+        intent,
+        ok,
+        output: output.into(),
+        diff: String::new(),
+        guardian: None,
+    }
+}
+
+fn tool_scene_text(key: &str, turn: &str, text: &str) -> Item {
+    Item::Assistant {
+        scan: scan_of(text),
+        key: key.into(),
+        turn: turn.into(),
+        text: text.into(),
+        worked_s: None,
+    }
+}
+
+fn tool_group_scene(s: &mut State, scene: ToolGroupScene) {
+    s.sel = Sel::Session("demo-launch".into());
+    let now = s.clock_t;
+    let mut expand_keys: Vec<String> = Vec::new();
+    let Some(ses) = s.session_mut("demo-launch") else {
+        return;
+    };
+    ses.approvals.clear();
+    ses.secrets.clear();
+    ses.queue.clear();
+    ses.streaming_turn = None;
+    ses.status = "idle".into();
+    ses.visible_from = 0;
+    ses.live_count_group = None;
+    ses.live_count_seq = 0;
+    let mut items = vec![Item::User {
+        key: "msg/g-user".into(),
+        turn: "g-user".into(),
+        text: "Can you tidy up the build and check the launch copy?".into(),
+        reactions: Vec::new(),
+    }];
+    match scene {
+        ToolGroupScene::Collapsed => {
+            for i in 0..67 {
+                items.push(tool_scene_tool(
+                    &format!("g-cmd-{i}"),
+                    format!(
+                        "bash {}",
+                        serde_json::json!({"command": format!("cargo test -p crate-{i} --quiet")})
+                    ),
+                    Some(true),
+                    "",
+                ));
+            }
+            for i in 0..11 {
+                items.push(tool_scene_tool(
+                    &format!("g-read-{i}"),
+                    format!(
+                        "read {}",
+                        serde_json::json!({"path": format!("src/module_{i}.rs")})
+                    ),
+                    Some(true),
+                    "",
+                ));
+            }
+            for i in 0..4 {
+                items.push(tool_scene_tool(
+                    &format!("g-search-{i}"),
+                    format!(
+                        "grep {}",
+                        serde_json::json!({"pattern": format!("TODO-{i}")})
+                    ),
+                    Some(true),
+                    "",
+                ));
+            }
+            items.push(tool_scene_text(
+                "msg/g-final",
+                "g-final",
+                "All set — everything passes and the launch copy is ready.",
+            ));
+        }
+        ToolGroupScene::Running => {
+            items.push(tool_scene_tool(
+                "g-r1",
+                format!(
+                    "bash {}",
+                    serde_json::json!({"command": "cargo test --workspace"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-r2",
+                format!("read {}", serde_json::json!({"path": "src/main.rs"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-r3",
+                format!(
+                    "bash {}",
+                    serde_json::json!({"command": "cargo clippy --all-targets"})
+                ),
+                None,
+                "",
+            ));
+            ses.status = "running".into();
+            ses.run_started_t = Some(now - 6.0);
+        }
+        ToolGroupScene::Expanded => {
+            items.push(tool_scene_tool(
+                "g-e1",
+                format!(
+                    "bash {}",
+                    serde_json::json!({"command": "git -C ../chat-titles status --short | head; git -C ../chat-titles log --oneline -1"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_text(
+                "msg/g-mid",
+                "g-mid",
+                "The old agent hadn't written any code, so nothing is lost by closing it. I'll start a new one with the same prompt, set to max.",
+            ));
+            items.push(tool_scene_tool(
+                "g-e2",
+                format!(
+                    "mcp__agents__archive_agent {}",
+                    serde_json::json!({"id": "a6fbc17c-4df5-4b29-b029-34be1f8aac92"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-e3",
+                format!("read {}", serde_json::json!({"path": "docs/launch.md"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-e4",
+                format!("edit {}", serde_json::json!({"path": "docs/launch.md"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-e5",
+                format!(
+                    "websearch {}",
+                    serde_json::json!({"query": "pendel arc launch"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_text(
+                "msg/g-e-final",
+                "g-e-final",
+                "Done — the notes are updated and the launch copy reads cleanly.",
+            ));
+            expand_keys.push("tool-group/tool/g-e1".into());
+        }
+        ToolGroupScene::Failed => {
+            items.push(tool_scene_tool(
+                "g-f1",
+                format!("bash {}", serde_json::json!({"command": "cargo test --workspace"})),
+                Some(false),
+                "exit: 101\n--- stdout ---\nfailures:\n    deploy_shows_release_copy\n--- stderr ---\nerror: test failed\n",
+            ));
+            items.push(tool_scene_tool(
+                "g-f2",
+                format!("read {}", serde_json::json!({"path": "src/deploy.rs"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-f3",
+                format!(
+                    "memory {}",
+                    serde_json::json!({"action": "recall", "query": "launch"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_text(
+                "msg/g-f-final",
+                "g-f-final",
+                "One test is failing; I'm checking the release copy now.",
+            ));
+            expand_keys.push("tool-group/tool/g-f1".into());
+            expand_keys.push("tool/g-f1".into());
+        }
+        ToolGroupScene::Single => {
+            items.push(tool_scene_tool(
+                "g-s1",
+                format!(
+                    "bash {}",
+                    serde_json::json!({"command": "cargo test -p launch --quiet"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_text(
+                "msg/g-s-final",
+                "g-s-final",
+                "The launch tests pass.",
+            ));
+        }
+        ToolGroupScene::Many => {
+            for i in 0..2 {
+                items.push(tool_scene_tool(
+                    &format!("g-m-cmd-{i}"),
+                    format!(
+                        "bash {}",
+                        serde_json::json!({"command": format!("cargo check -p part-{i}")})
+                    ),
+                    Some(true),
+                    "",
+                ));
+            }
+            items.push(tool_scene_tool(
+                "g-m-read",
+                format!("read {}", serde_json::json!({"path": "src/part_0.rs"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-edit",
+                format!("edit {}", serde_json::json!({"path": "src/part_0.rs"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-write",
+                format!("write {}", serde_json::json!({"path": "NOTES.md"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-grep",
+                format!("grep {}", serde_json::json!({"pattern": "TODO"})),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-web",
+                format!(
+                    "websearch {}",
+                    serde_json::json!({"query": "changelog format"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-mem",
+                format!(
+                    "memory {}",
+                    serde_json::json!({"action": "recall", "query": "build"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-skill",
+                format!(
+                    "skill {}",
+                    serde_json::json!({"action": "load", "name": "release-notes"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-m-mcp",
+                format!(
+                    "mcp__github__search_code {}",
+                    serde_json::json!({"q": "version"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_text(
+                "msg/g-m-final",
+                "g-m-final",
+                "Everything checks out; here is the short summary.",
+            ));
+            expand_keys.push("tool-group/tool/g-m-cmd-0".into());
+        }
+        ToolGroupScene::LongCommand => {
+            items.push(tool_scene_tool(
+                "g-l1",
+                format!(
+                    "bash {}",
+                    serde_json::json!({"command": "git -C ../chat-titles log --oneline --decorate --stat --all --since=2026-01-01 --pretty=format:'%h %ad %s' --date=short | head -n 40 | tee /tmp/chat-titles-log.txt"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-l2",
+                format!("read {}", serde_json::json!({"path": "docs/design.md"})),
+                Some(true),
+                "",
+            ));
+            expand_keys.push("tool-group/tool/g-l1".into());
+        }
+        ToolGroupScene::Narrow => {
+            for i in 0..2 {
+                items.push(tool_scene_tool(
+                    &format!("g-n-cmd-{i}"),
+                    format!(
+                        "bash {}",
+                        serde_json::json!({"command": format!("cargo test -p wot-desktop --lib tool_group_case_{i}")})
+                    ),
+                    Some(true),
+                    "",
+                ));
+            }
+            items.push(tool_scene_tool(
+                "g-n-read",
+                format!(
+                    "read {}",
+                    serde_json::json!({"path": "apps/desktop/src/tool_group.rs"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_tool(
+                "g-n-edit",
+                format!(
+                    "edit {}",
+                    serde_json::json!({"path": "apps/desktop/src/tool_group.rs"})
+                ),
+                Some(true),
+                "",
+            ));
+            items.push(tool_scene_text(
+                "msg/g-n-mid",
+                "g-n-mid",
+                "The summary stays one line and the steps wrap their text inside the narrower column.",
+            ));
+            expand_keys.push("tool-group/tool/g-n-cmd-0".into());
+        }
+    }
+    ses.items = items;
+    ses.rebuild_item_index();
+    for key in expand_keys {
+        s.expanded.insert(key);
+    }
+}
+
 /// Window rested (Rune: 2 s with no frame, or hidden/covered): drop
 /// app caches of what isn't on screen. Rune has already released its own
 /// GPU/text/image caches. Poll rebuilds the derived transcript/popup
@@ -16027,12 +15835,181 @@ fn on_rest(s: &mut State, _tx: &mut Tx) -> bool {
     false
 }
 
+/// Chat-row menu proof scenes (added for the row three-dot menu).
+fn chat_hover_scene(s: &mut State) {
+    shell::history_scene(s);
+    new_chat(s);
+    rune::scene_hover("chat/demo-chat-h2");
+}
+
+fn chat_menu_scene(s: &mut State, target: &str, index: usize) {
+    shell::history_scene(s);
+    new_chat(s);
+    s.chat_menu = Some(ChatMenu {
+        session: target.to_string(),
+        index,
+    });
+}
+
+fn chat_menu_bottom_scene(s: &mut State) {
+    shell::history_scene(s);
+    let now = now_ms();
+    let titles = [
+        "Archive: launch retro notes",
+        "Archive: vendor shortlist",
+        "Archive: press draft v1",
+        "Archive: weekly metrics",
+        "Archive: onboarding feedback",
+        "Archive: pricing appendix",
+        "Archive: legal review notes",
+        "Archive: design handoff",
+        "Archive: beta feedback",
+        "Archive: support themes",
+        "Archive: roadmap draft",
+        "Archive: hiring notes",
+        "Archive: event checklist",
+        "Archive: budget draft",
+        "Archive: partner update",
+        "Archive: quarter planning",
+    ];
+    for (i, title) in titles.into_iter().enumerate() {
+        s.sessions.push(Session {
+            id: format!("demo-chat-h{}", 10 + i),
+            bot: "launch-bot".into(),
+            kind: Some("chat".into()),
+            title: Some(title.into()),
+            status: "idle".into(),
+            updated_at_ms: now - (42 + i as i64) * 86_400_000 - i as i64,
+            ..Default::default()
+        });
+    }
+    new_chat(s);
+    refresh_chat_order(s);
+    s.chat_menu = Some(ChatMenu {
+        session: "demo-chat-h13".into(),
+        index: 0,
+    });
+}
+
+fn chat_pinned_scene(s: &mut State) {
+    shell::history_scene(s);
+    for id in ["demo-chat-h4", "demo-chat-h8"] {
+        if let Some(ses) = s.session_mut(id) {
+            ses.pinned = true;
+        }
+    }
+    new_chat(s);
+    refresh_chat_order(s);
+}
+
+fn chat_unread_scene(s: &mut State) {
+    shell::history_scene(s);
+    // h0 is running (Working wins), h1 needs approval (amber wins), h2 is idle (unread dot).
+    for id in ["demo-chat-h0", "demo-chat-h1", "demo-chat-h2"] {
+        if let Some(ses) = s.session_mut(id) {
+            ses.unread = true;
+        }
+    }
+    new_chat(s);
+    refresh_chat_order(s);
+}
+
+fn chat_rename_scene(s: &mut State) {
+    shell::history_scene(s);
+    new_chat(s);
+    refresh_chat_order(s);
+    let title = "Plan the team offsite";
+    s.rename_draft = TextEdit::new(title.to_string());
+    let len = s.rename_draft.text.len();
+    s.rename_draft.anchor = 0;
+    s.rename_draft.focus = len;
+    s.rename_draft.focused = true;
+    s.chat_rename = Some(ChatRename {
+        session: "demo-chat-h2".into(),
+    });
+    rune::scene_focus("chat-rename-input/demo-chat-h2", true);
+}
+
 fn main() {
     rune::set_app_id("dev.sheys.wot.desktop");
+    let startup = theme::startup_appearance();
     rune::App::new(AppSpec::<State> {
         scenes: &[
             ("launch", |_s: &mut State| {}),
+            ("shell-chats", |s: &mut State| {
+                shell::history_scene(s);
+                new_chat(s);
+            }),
+            ("shell-chat-open", |s: &mut State| {
+                shell::history_scene(s);
+                open_session_by_id(s, "demo-chat-1");
+            }),
+            ("shell-wots", |s: &mut State| {
+                shell::history_scene(s);
+                open_bot(s, "launch-bot");
+            }),
+            ("shell-wot-draft", |s: &mut State| {
+                shell::history_scene(s);
+                open_bot(s, "design-bot");
+            }),
+            ("shell-collapsed", |s: &mut State| {
+                shell::history_scene(s);
+                open_session_by_id(s, "demo-chat-1");
+                s.shell.collapsed = true;
+            }),
+            ("shell-search", |s: &mut State| {
+                shell::history_scene(s);
+                new_chat(s);
+                s.search_open = true;
+                s.search = TextEdit::new("launch");
+                s.search.focused = true;
+            }),
+            ("shell-filter", |s: &mut State| {
+                shell::history_scene(s);
+                new_chat(s);
+                s.shell.filter_open = true;
+                s.shell.chat_bot = Some("data-bot".into());
+            }),
+            ("shell-empty", |s: &mut State| {
+                s.sessions.clear();
+                new_chat(s);
+            }),
+            ("chat-hover", chat_hover_scene),
+            ("chat-menu", |s: &mut State| {
+                chat_menu_scene(s, "demo-chat-h2", 0);
+            }),
+            ("chat-menu-bottom", chat_menu_bottom_scene),
+            ("chat-pinned", chat_pinned_scene),
+            ("chat-unread", chat_unread_scene),
+            ("chat-rename", chat_rename_scene),
+            ("chat-900", |s: &mut State| {
+                chat_menu_scene(s, "demo-chat-h2", 0);
+            }),
             ("tools", tools_detail_scene),
+            ("tool-group-collapsed", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Collapsed)
+            }),
+            ("tool-group-running", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Running)
+            }),
+            ("tool-group-expanded", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Expanded)
+            }),
+            ("tool-group-failed", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Failed)
+            }),
+            ("tool-group-single", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Single)
+            }),
+            ("tool-group-many", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Many)
+            }),
+            ("tool-group-long", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::LongCommand)
+            }),
+            ("tool-group-900", |s: &mut State| {
+                tool_group_scene(s, ToolGroupScene::Narrow)
+            }),
             ("turn-failed", turn_failed_scene),
             ("onboarding", |s: &mut State| onboarding::open(s)),
             ("onboarding-wot", |s: &mut State| onboarding::open_at(s, 1)),
@@ -16208,10 +16185,12 @@ fn main() {
                     x.status = "running".into();
                     x.queue = vec![
                         QueuedMsg {
+                            attachments: Vec::new(),
                             id: "q1".into(),
                             text: "thank you".into(),
                         },
                         QueuedMsg {
+                            attachments: Vec::new(),
                             id: "q2".into(),
                             text: "also ping @Social Bot when the replies slow down, \
                                    and add the exact counts from the thread to the \
@@ -16222,6 +16201,27 @@ fn main() {
                     ];
                 }
             }),
+            ("new-chat", |s: &mut State| new_chat(s)),
+            ("composer-focused", |s: &mut State| s.draft.focused = true),
+            ("composer-multiline", |s: &mut State| {
+                s.draft.replace_text(
+                    "Two things before the launch note goes out:\n\n\
+                     1. Check the numbers against the thread\n\
+                     2. Shorten the intro to one line\n\n\
+                     Then post it for review and tell me who still has to answer.\n\
+                     The old draft is in the workspace.",
+                );
+                s.draft.focused = true;
+            }),
+            ("attachments", attachments::scene),
+            ("attachments-many", attachments::many_scene),
+            ("attachments-models", |s: &mut State| {
+                attachments::scene(s);
+                open_panel(s, MODELS_PANEL_KEY);
+            }),
+            ("attachments-activity", attachments::activity_scene),
+            ("attachments-drop", |s: &mut State| s.attach.dragging = true),
+            ("attachments-sent", attachments::sent_scene),
             ("activity", |s: &mut State| activity::scene(s, false, false)),
             ("activity-collapsed", |s: &mut State| {
                 activity::scene(s, true, false)
@@ -16233,6 +16233,16 @@ fn main() {
                 activity::scene(s, false, true)
             }),
             ("settings", |s: &mut State| s.settings_open = true),
+            ("settings-learning", |s: &mut State| {
+                s.settings_open = true;
+                s.last_settings_open = true;
+                settings_page::select_dest(s, settings_page::RailDest::Learning);
+            }),
+            ("appearance", |s: &mut State| {
+                s.settings_open = true;
+                s.last_settings_open = true;
+                settings_page::select_dest(s, settings_page::RailDest::Appearance);
+            }),
             // Providers block with every row state: default, on, off,
             // signed out and not usable.
             ("settings-providers", |s: &mut State| {
@@ -16663,9 +16673,11 @@ fn main() {
         ],
         setup: Some(setup),
         poll: Some(poll),
-        min_size: Some((900.0, 600.0)),
+        on_key: Some(global_key),
+        min_size: Some((900.0 * startup.scale, 600.0 * startup.scale)),
         ..AppSpec::new("wot", (1280.0, 800.0), init, view)
     })
+    .color_scheme(startup.color_scheme())
     .on_rest(on_rest)
     // Focused: only unsteered motion is paced (our loops already run at 30 fps).
     // Unfocused: any unsteered animation/stream commit is capped at 1 Hz;
@@ -16674,7 +16686,7 @@ fn main() {
     .unfocused_fps(1.0)
     .chrome(rune::Chrome {
         full_size_content: true,
-        traffic_lights: Some((18.0, 16.0)),
+        traffic_lights: Some((18.0, 11.0)),
         drag_regions: true,
     })
     .run();
@@ -16683,6 +16695,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::{ChatRow, StatusFilter, bot_row_selected, sort_chats_by_recency};
     use rune::{Env, Runtime};
 
     fn rt() -> Runtime<State> {
@@ -16695,9 +16708,16 @@ mod tests {
         r
     }
 
+    /// [`rt`] with the Wots section in the panel.
+    fn rt_wots() -> Runtime<State> {
+        let mut r = rt();
+        r.update(|s, _| shell::set_section(s, shell::Section::Wots));
+        r
+    }
+
     #[test]
     fn switching_bots_selects_their_conversation() {
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         let (x, y) = r.find("botrow/data-bot").expect("data bot row");
         r.pointer_down(x, y);
@@ -17087,6 +17107,7 @@ mod tests {
         }
         fn entry(id: &str, efforts: &[&str]) -> ModelEntry {
             ModelEntry {
+                input_types: None,
                 id: id.to_string(),
                 display_name: None,
                 efforts: efforts.iter().map(|s| s.to_string()).collect(),
@@ -17162,6 +17183,7 @@ mod tests {
         // new model doesn't offer; wot pill opens its menu.
         fn entry(id: &str, efforts: &[&str]) -> ModelEntry {
             ModelEntry {
+                input_types: None,
                 id: id.to_string(),
                 display_name: None,
                 efforts: efforts.iter().map(|s| s.to_string()).collect(),
@@ -18192,7 +18214,11 @@ mod tests {
         ensure_transcript_tool_cache(&mut s);
         let ses = s.session("demo-launch").unwrap();
         let cache = ses.tool_cache.as_ref().expect("cache built");
-        let mut got_ranges: Vec<(usize, usize)> = cache.ranges_by_start.values().copied().collect();
+        let mut got_ranges: Vec<(usize, usize)> = cache
+            .groups
+            .values()
+            .map(|g| (g.render_start, g.end))
+            .collect();
         got_ranges.sort();
         assert_eq!(got_ranges, want_ranges, "ranges match legacy derivation");
         assert!(cache.approval_calls.contains("tool/c3"));
@@ -18563,7 +18589,7 @@ mod tests {
                         .is_some_and(|k| k.starts_with("md-code1-chunk"))
             })
             .collect();
-        // 315 chars at 72/row = 5 rows, plus the short second line = 6.
+        // 315 chars at 64/row = 5 rows, plus the short second line = 6.
         assert_eq!(chunks.len(), 6, "chunk rows: {chunks:?}");
         let joined: String = chunks.iter().filter_map(|e| e.text.clone()).collect();
         assert_eq!(
@@ -18825,6 +18851,33 @@ mod tests {
     }
 
     #[test]
+    fn media_dropped_shows_a_notice() {
+        let mut s = demo_state();
+        s.sessions.clear();
+        s.sessions.push(Session {
+            id: "s1".into(),
+            bot: "default".into(),
+            ..Session::default()
+        });
+        apply_delta(
+            &mut s,
+            &serde_json::json!({ "type": "delta", "seq": 1, "session": "s1", "event": {
+                "type": "media_dropped", "turn": "t1", "model": "muse-ember-1.1",
+                "kinds": ["video", "pdf"], "reason": "not portable" } }),
+        );
+        let items = &s.session("s1").expect("session").items;
+        assert!(
+            items
+                .iter()
+                .any(|it| matches!(it, Item::Notice { kind, title, detail, .. }
+                if kind == "media_dropped"
+                    && title == "Left out video, pdf for muse-ember-1.1"
+                    && detail == "not portable")),
+            "{items:?}"
+        );
+    }
+
+    #[test]
     fn mcp_baseline_notice_hidden_until_activity() {
         use serde_json::json;
         fn fresh() -> State {
@@ -19019,7 +19072,7 @@ mod tests {
         r.frame(0.0);
         // Drive through the real button: direct state pokes do not dirty
         // the harness tree the way a press commit does.
-        let (x, y) = r.find("new-chat-btn").expect("new chat pill");
+        let (x, y) = r.find("panel-add-btn").expect("new chat button");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
@@ -19485,8 +19538,6 @@ mod tests {
         {
             let ses = st.session_mut("demo-launch").expect("demo session");
             ses.approvals.clear();
-            // A running tool only animates in a running session (the
-            // executing-tool rule), so the fixture really runs.
             ses.status = "running".into();
             ses.streaming_turn = None;
             ses.items = vec![
@@ -19542,28 +19593,29 @@ mod tests {
             r.find("tool-group/tool/c1").is_some(),
             "consecutive tools render as one group"
         );
-        // Multi-step groups collapse to the summary line by default: the
-        // latest running step (c2, still running) drives the intent text,
-        // and no step rows render until the group is pressed open.
-        assert!(r.find("tool-group-summary/tool/c1").is_some());
-        let intent = r
+        let summary = "tool-group-summary/tool/c1";
+        assert!(r.find(summary).is_some(), "collapsed summary");
+        let label = r
             .elements()
             .into_iter()
-            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-intent/tool/c1"))
-            .expect("summary intent text");
-        assert_eq!(intent.text.as_deref(), Some("Reading main.rs"));
-        assert!(intent.loop_phase.is_some(), "running intent shimmers");
+            .find(|e| !e.exiting && e.key.as_deref() == Some(summary))
+            .and_then(|e| e.label)
+            .unwrap_or_default();
+        assert_eq!(label, "Ran 1 command and read 1 file");
+        let sheen = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-sheen/tool/c1"))
+            .expect("running summary sweep sheen");
+        assert!(sheen.loop_phase.is_some(), "sheen sweeps while running");
         assert!(r.find("tool-step/c1").is_none(), "steps hidden collapsed");
         assert!(r.find("tool-step/c2").is_none());
-        assert!(r.find("tool-glyph/c1").is_none());
         assert!(r.find("tool-detail/c1").is_none(), "collapsed by default");
         assert!(
             r.find("guardian/c1").is_none(),
             "guardian line lives in the expanded detail"
         );
-        let (x, y) = r
-            .find("tool-group-summary/tool/c1")
-            .expect("summary header pressable");
+        let (x, y) = r.find(summary).expect("summary header pressable");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         r.frame(1.0 / 60.0);
@@ -19572,6 +19624,22 @@ mod tests {
         assert!(r.find("tool-step/c2").is_some());
         assert!(r.find("tool-glyph/c1").is_some());
         assert!(r.find("tool-glyph/c2").is_some());
+        assert_eq!(
+            r.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-step-name/c1"))
+                .and_then(|e| e.text)
+                .as_deref(),
+            Some("Shell")
+        );
+        assert_eq!(
+            r.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-step-arg/c1"))
+                .and_then(|e| e.text)
+                .as_deref(),
+            Some("ls -la")
+        );
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
         }
@@ -19589,8 +19657,7 @@ mod tests {
             r.find("tool-out/c1").is_some(),
             "bash output renders in the detail's output panel"
         );
-        // Pressing again collapses via the same factored toggle, without
-        // touching the group's own expanded state.
+        // Pressing again collapses the detail without touching the group.
         let (x, y) = r.find("tool-step/c1").expect("step header pressable");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
@@ -19608,8 +19675,6 @@ mod tests {
             {
                 let ses = st.session_mut("demo-launch").expect("demo session");
                 ses.approvals.clear();
-                // A running tool only animates in a running session (the
-                // executing-tool rule), so the fixture really runs.
                 ses.status = "running".into();
                 ses.streaming_turn = None;
                 ses.items = items;
@@ -19649,9 +19714,8 @@ mod tests {
                 .into_iter()
                 .find(|e| !e.exiting && e.key.as_deref() == Some(key))
         };
-        // Three steps, the last still running a weather curl: the summary
-        // shows that step's intent (no raw command), shimmers, counts the
-        // tools, and hides every step row until pressed.
+        // Three steps, the last still running: natural summary, sweeping
+        // sheen while running, steps hidden until pressed.
         let mut r = group_runtime(vec![
             user(),
             tool(
@@ -19677,23 +19741,18 @@ mod tests {
             ),
         ]);
         let summary = "tool-group-summary/tool/c1";
-        let intent_key = "tool-group-intent/tool/c1";
         assert!(r.find(summary).is_some(), "collapsed summary line");
-        let intent = by_key(&r, intent_key).expect("intent text element");
-        assert_eq!(intent.text.as_deref(), Some("Checking the weather"));
-        assert!(
-            intent.loop_phase.is_some(),
-            "shimmer loop phases on the intent key while running"
-        );
         assert_eq!(
-            by_key(&r, "tool-group-count/tool/c1")
-                .and_then(|e| e.text)
-                .as_deref(),
-            Some("· 3 tools")
+            by_key(&r, summary).and_then(|e| e.label).as_deref(),
+            Some("Ran 2 commands and used memory")
         );
         assert!(
-            by_key(&r, "tool-group-glyph/tool/c1-spin").is_some(),
-            "running summary glyph is the static asterisk"
+            by_key(&r, "tool-group-sheen/tool/c1").is_some_and(|e| e.loop_phase.is_some()),
+            "running summary sheen sweeps"
+        );
+        assert!(
+            by_key(&r, "tool-group-glyph/tool/c1").is_some(),
+            "collapsed summary uses the wrench glyph"
         );
         for call in ["c1", "c2", "c3"] {
             assert!(
@@ -19722,7 +19781,7 @@ mod tests {
             by_key(&r, "tool-chip/c3").is_some(),
             "pressing a step expands its detail chip"
         );
-        // All-done variant: check glyph, last step's intent, no shimmer.
+        // All-done variant: no sheen, natural summary, same step style.
         let r = group_runtime(vec![
             user(),
             tool("c1", "bash {\"command\":\"ls -la\"}", Some(true)),
@@ -19732,14 +19791,14 @@ mod tests {
                 Some(true),
             ),
         ]);
-        let intent = by_key(&r, intent_key).expect("intent text element");
-        assert_eq!(intent.text.as_deref(), Some("Reading main.rs"));
-        assert!(intent.loop_phase.is_none(), "no shimmer once done");
-        assert!(
-            by_key(&r, "tool-group-glyph/tool/c1-short").is_some(),
-            "all-done summary glyph is the check"
+        assert_eq!(
+            by_key(&r, summary).and_then(|e| e.label).as_deref(),
+            Some("Ran 1 command and read 1 file")
         );
-        assert!(by_key(&r, "tool-group-glyph/tool/c1-spin").is_none());
+        assert!(
+            by_key(&r, "tool-group-sheen/tool/c1").is_none(),
+            "no sweep once finished"
+        );
         // Single-step group: the step row renders directly, no summary.
         let r = group_runtime(vec![
             user(),
@@ -19748,6 +19807,12 @@ mod tests {
         assert!(r.find("tool-group/tool/c1").is_some());
         assert!(r.find(summary).is_none(), "one tool gets no double level");
         assert!(r.find("tool-step/c1").is_some());
+        assert_eq!(
+            by_key(&r, "tool-step-name/c1")
+                .and_then(|e| e.text)
+                .as_deref(),
+            Some("Shell")
+        );
     }
 
     #[test]
@@ -19853,7 +19918,7 @@ mod tests {
 
     #[test]
     fn sidebar_footer_is_minimal_user_and_circle_settings_button() {
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         // The old five-icon nav row and daemon status strip are gone.
         assert!(r.find("library-icons").is_none());
@@ -19861,25 +19926,22 @@ mod tests {
         assert!(r.find("daemon-status-dot").is_none());
         assert!(r.find("daemon-banner").is_none());
         assert!(r.find("daemon-connected").is_none());
-        // Minimal identity row: avatar + name + circular settings button.
+        // Pinned at the foot of the rail: settings, then the user avatar.
         assert!(r.find("user-avatar").is_some());
-        assert!(r.find("user-name").is_some());
         assert!(r.find("settings-btn").is_some());
         assert!(r.find("settings-btn-icon").is_some());
         assert!(
             r.find("daemon-retry").is_some(),
-            "disconnected demo shows the tiny footer Retry"
+            "disconnected demo shows Retry in the rail"
         );
-        // Leading edges (centre minus half the element): wot avatar 28
-        // and profile avatar 28 both sit on x26.
-        let (wx, _) = r.find("avatar/launch-bot/28").expect("wot avatar");
-        let (px, _) = r.find("user-avatar").expect("profile avatar");
-        let wot_left = wx - 14.0;
-        let profile_left = px - 14.0;
-        assert!(
-            (profile_left - wot_left).abs() < 3.0,
-            "profile avatar left {profile_left} vs wot avatar left {wot_left}"
-        );
+        // Everything in the rail shares its centreline.
+        let (px, py) = r.find("user-avatar").expect("profile avatar");
+        for key in ["rail/chats", "rail/wots", "daemon-retry", "settings-btn"] {
+            let (x, y) = r.find(key).unwrap_or_else(|| panic!("{key} in the rail"));
+            assert!((x - shell::RAIL_W / 2.0).abs() < 1.0, "{key} centred: {x}");
+            assert!((x - px).abs() < 1.0, "{key} on the avatar's centreline");
+            assert!(y < py, "{key} above the avatar");
+        }
         // Pressing the circle settings button navigates to Settings.
         let (x, y) = r.find("settings-btn").expect("settings button");
         r.pointer_down(x, y);
@@ -20023,25 +20085,28 @@ mod tests {
     }
 
     #[test]
-    fn chat_delete_arms_before_it_deletes() {
-        assert_eq!(chat_delete_action(None, "s1"), DeleteAction::Arm);
-        assert_eq!(chat_delete_action(Some("s1"), "s1"), DeleteAction::Confirm);
-        assert_eq!(chat_delete_action(Some("s2"), "s1"), DeleteAction::Arm);
+    fn chat_delete_from_menu_defers_with_undo_and_refuses_running_chats() {
         let mut s = demo_state();
         s.clock_t = 10.0;
-        press_chat_delete(&mut s, "demo-launch");
-        assert_eq!(s.confirm_delete.as_deref(), Some("demo-launch"));
+        // A running chat cannot be deleted; the refusal is a clear message and no pending delete.
+        if let Some(ses) = s.session_mut("demo-launch") {
+            ses.status = "running".into();
+        }
+        delete_chat_from_menu(&mut s, "demo-launch");
+        assert!(s.pending_delete_chats.is_empty());
+        assert_eq!(s.error_note, "Stop the chat before deleting it.");
+        assert!(s.session("demo-launch").is_some());
+        if let Some(ses) = s.session_mut("demo-launch") {
+            ses.status = "idle".into();
+            ses.approvals.clear();
+            ses.paused_reason = None;
+        }
+        s.error_note.clear();
+        // Choosing Delete in the menu goes straight to the deferred Undo window (no "Sure?").
+        delete_chat_from_menu(&mut s, "demo-launch");
         assert!(
             s.session("demo-launch").is_some(),
-            "first press only arms — nothing deleted yet"
-        );
-        press_chat_delete(&mut s, "demo-launch");
-        assert!(s.confirm_delete.is_none());
-        // SB-C2: the confirm defers — the row survives locally as a
-        // pending delete with a 5s deadline, and no flush happens early.
-        assert!(
-            s.session("demo-launch").is_some(),
-            "second press parks a pending delete — session still here"
+            "deferred delete parks the row — session still here"
         );
         assert_eq!(
             s.pending_delete_chats.get("demo-launch"),
@@ -20061,9 +20126,8 @@ mod tests {
             !flush_expired_chat_deletes(&mut s, 999.0),
             "cancelled stays kept"
         );
-        // Re-confirm and let the window expire: the poll flush deletes.
-        press_chat_delete(&mut s, "demo-launch");
-        press_chat_delete(&mut s, "demo-launch");
+        // Delete again and let the window expire: the poll flush deletes.
+        delete_chat_from_menu(&mut s, "demo-launch");
         assert!(flush_expired_chat_deletes(
             &mut s,
             chat_delete_deadline(10.0)
@@ -20275,6 +20339,7 @@ mod tests {
         r.update(|s, _| {
             s.models = (0..14)
                 .map(|i| ModelEntry {
+                    input_types: None,
                     id: format!("model-{i}"),
                     display_name: None,
                     efforts: vec!["high".into()],
@@ -20313,6 +20378,7 @@ mod tests {
         r.frame(0.0);
         r.update(|s, _| {
             s.models = vec![ModelEntry {
+                input_types: None,
                 id: "kimi-k3".into(),
                 display_name: None,
                 efforts: vec![],
@@ -20365,6 +20431,31 @@ mod tests {
     }
 
     #[test]
+    fn placeholder_names_the_wot_only_in_its_own_chat() {
+        let hint = |sel: Sel, persistent: bool, kind: Option<&str>| {
+            let mut r = rt();
+            r.update(move |s, _| {
+                s.sel = sel;
+                s.draft_persistent = persistent;
+            });
+            if let Some(ses) = r.state.cur_mut() {
+                ses.kind = kind.map(str::to_string);
+            }
+            r.frame(0.0);
+            r.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("composer"))
+                .and_then(|e| e.label.clone())
+                .unwrap_or_default()
+        };
+        let launch = || Sel::Session("demo-launch".into());
+        assert_eq!(hint(Sel::Draft, false, None), "Ask anything");
+        assert_eq!(hint(launch(), false, Some("chat")), "Ask anything");
+        assert_eq!(hint(launch(), false, None), "Message Launch Bot");
+        assert!(hint(Sel::Draft, true, None).starts_with("Message "));
+    }
+
+    #[test]
     fn composer_placeholder_one_line_with_long_model_label_at_900() {
         // Item 9: with an over-long armed model label the placeholder
         // (and the bar) stay one line tall at 900pt; the label chip
@@ -20377,7 +20468,7 @@ mod tests {
         settle_frames(&mut r, 10);
         let bar = keyed_rect(&r, "composer-bar").expect("composer bar");
         assert!(
-            bar[3] < 75.0,
+            bar[3] <= composer::MIN_H + 1.0,
             "one-line bar at 900 (placeholder not wrapping): h={}",
             bar[3]
         );
@@ -20615,11 +20706,10 @@ mod tests {
             r.frame(1.0 / 60.0);
         }
         // Started session (demo launch): the overlay pill's centre sits
-        // on the sidebar "+ New chat" row's centreline. Pin top −6
-        // (was 10, 16px low) puts the 32px pill at y50 — 6px above the
-        // stream wrap's top (56), over the empty header strip.
+        // on the panel header buttons' centreline, over the empty
+        // header strip above the stream wrap.
         let pill = rect_of(&r, "centre-bot-pill");
-        let btn = rect_of(&r, "new-chat-btn");
+        let btn = rect_of(&r, "panel-add-btn");
         let stream = rect_of(&r, "stream-wrap");
         let pill_cy = pill[1] + pill[3] / 2.0;
         let btn_cy = btn[1] + btn[3] / 2.0;
@@ -20708,7 +20798,8 @@ mod tests {
         // grow child's rect at its measured content width, not its flex
         // allocation, so allocation is what the sibling rects prove.
         let main_left = sidebar_closed[0] + sidebar_closed[2] + 1.0;
-        let main_closed_centre = (main_left + 1280.0) / 2.0;
+        let surface_right = 1280.0 - shell::INSET;
+        let main_closed_centre = (main_left + surface_right) / 2.0;
         let composer_closed = jobs_rect_of(&r, "composer-bar");
         // Closed: the composer centres on the (full) main pane.
         assert!(
@@ -20726,12 +20817,12 @@ mod tests {
         let composer_open = jobs_rect_of(&r, "composer-bar");
         let pill_open = jobs_rect_of(&r, "centre-bot-pill");
         let stream_open = jobs_rect_of(&r, "stream-wrap");
-        // Docked third column: 300px, right edge on the window edge, a 1px
+        // Docked third column: 300px, right edge on the surface edge, a 1px
         // divider between main and rail; sidebar untouched.
         assert!((rail[2] - 300.0).abs() < 1.0, "rail width 300: {rail:?}");
         assert!(
-            (rail[0] + rail[2] - 1280.0).abs() < 1.0,
-            "rail right edge on window edge: {rail:?}"
+            (rail[0] + rail[2] - surface_right).abs() < 1.5,
+            "rail right edge on the surface edge: {rail:?}"
         );
         assert!(
             (rail[0] - main_open_right - 1.0).abs() < 1.5,
@@ -20810,17 +20901,12 @@ mod tests {
             settings_page::RailDest::Jobs
         );
         let rail = jobs_rect_of(&r, "jobs-rail");
-        let sidebar = jobs_rect_of(&r, "sidebar");
-        // The Settings card centres in the main area left of the docked
-        // rail; the Jobs table and its Actions stay inside it, never
-        // covered by the rail.
-        let main_left = sidebar[0] + sidebar[2] + 1.0;
+        // The Jobs page fills the surface left of the docked rail, without
+        // a panel; the table and its Actions are never covered by the rail.
+        assert!(r.find("sidebar").is_none(), "a page has no panel");
+        let main_left = shell::RAIL_W;
         let main_right = rail[0] - 1.0;
-        let card = jobs_rect_of(&r, "settings-modal-card");
-        assert!(
-            card[0] >= main_left - 0.5 && card[0] + card[2] <= main_right + 0.5,
-            "settings card inside main column {main_left}..{main_right}: {card:?}"
-        );
+        assert!(r.find("settings-modal-card").is_none(), "a page, no modal");
         let table = jobs_rect_of(&r, "jobs-table");
         let actions = jobs_rect_of(&r, "jobs-row-actions/j1");
         let actions2 = jobs_rect_of(&r, "jobs-row-actions/j2");
@@ -20847,23 +20933,19 @@ mod tests {
             table[0] + table[2] <= main_right + 0.5,
             "table inside main pane: {table:?} main right {main_right}"
         );
-        // Close Settings, close the rail with its X, then reopen Settings:
-        // the card reclaims the rail space and widens.
-        jobs_click(&mut r, "settings-close");
-        assert!(!r.state.settings_open, "close X closes Settings");
+        // Closing the rail gives its width to the page.
         jobs_click(&mut r, "jobs-rail-close");
         assert!(!r.state.jobs.rail_open, "X closes the rail");
         assert!(r.find("jobs-rail").is_none(), "rail unmounted when closed");
-        jobs_click(&mut r, "settings-btn");
+        let table_wide = jobs_rect_of(&r, "jobs-table");
         assert!(
-            r.state.settings_open,
-            "Settings reopens on its last rail destination"
+            table_wide[2] > table[2] + 200.0,
+            "page reclaims the rail space: {table:?} -> {table_wide:?}"
         );
-        let card_wide = jobs_rect_of(&r, "settings-modal-card");
-        assert!(
-            card_wide[2] > card[2] + 200.0,
-            "settings card reclaims the rail space: {card:?} -> {card_wide:?}"
-        );
+        // Back returns to the chat.
+        jobs_click(&mut r, "settings-back");
+        assert!(!r.state.settings_open, "back leaves the page");
+        assert!(r.find("composer").is_some(), "chat is back");
     }
 
     #[test]
@@ -20877,21 +20959,18 @@ mod tests {
         jobs_click(&mut r, "jobs-rail-toggle");
         assert!(r.state.jobs.rail_open, "monitor opens the rail");
         assert!(r.find("jobs-rail-gear").is_some(), "gear in rail header");
-        // Gear press opens Settings on Jobs; the rail stays open behind it.
+        // Gear press opens the Jobs page; the rail stays docked beside it.
         jobs_click(&mut r, "jobs-rail-gear");
-        assert!(r.state.settings_open, "gear opens Settings");
+        assert!(r.state.settings_open, "gear opens the page");
         assert_eq!(
             settings_page::selected_dest(&r.state),
             settings_page::RailDest::Jobs,
-            "Settings opens on Jobs"
+            "on Jobs"
         );
-        assert!(r.state.jobs.rail_open, "rail stays open beside Settings");
-        assert!(
-            r.find("jobs-page").is_some(),
-            "Jobs pane mounted in Settings"
-        );
-        // Close Settings, then rail X closes the rail; monitor reopens it.
-        jobs_click(&mut r, "settings-close");
+        assert!(r.state.jobs.rail_open, "rail stays open beside the page");
+        assert!(r.find("jobs-page").is_some(), "Jobs page mounted");
+        // Back to the chat, then rail X closes the rail; monitor reopens it.
+        jobs_click(&mut r, "settings-back");
         assert!(!r.state.settings_open);
         jobs_click(&mut r, "jobs-rail-close");
         assert!(!r.state.jobs.rail_open, "X closes the rail");
@@ -20996,7 +21075,7 @@ mod tests {
 
     #[test]
     fn bot_switch_resets_rail_selection() {
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         for _ in 0..30 {
             r.frame(1.0 / 60.0);
@@ -21023,10 +21102,9 @@ mod tests {
 
     #[test]
     fn jobs_table_actions_stay_in_main_at_900px_with_rail_open() {
-        // Minimum window (900x600) with the docked rail open: the Settings
-        // modal expands to the full window (responsive sizing) so its pane
-        // and table stay usable, while every row's Actions (Run/Pause/Delete
-        // pills) must stay inside the modal card/window — columns
+        // Minimum window (900x600) with the docked rail open: every row's
+        // Actions (Run/Pause/Delete pills) must stay inside the Jobs page,
+        // between the icon rail and the docked rail — columns
         // squeeze/truncate, Actions are never covered or hidden.
         let env = Env {
             system_dark: true,
@@ -21041,21 +21119,13 @@ mod tests {
             r.frame(1.0 / 60.0);
         }
         let rail = jobs_rect_of(&r, "jobs-rail");
-        let sidebar = jobs_rect_of(&r, "sidebar");
-        let main_left = sidebar[0] + sidebar[2] + 1.0;
+        let main_left = shell::RAIL_W;
         let main_right = rail[0] - 1.0;
         assert!((rail[2] - 300.0).abs() < 1.0, "rail stays 300px: {rail:?}");
         assert!(
-            (rail[0] + rail[2] - 900.0).abs() < 1.0,
-            "rail right edge on 900px window edge: {rail:?}"
+            (rail[0] + rail[2] - (900.0 - shell::INSET)).abs() < 1.5,
+            "rail right edge on the surface edge: {rail:?}"
         );
-        let card = jobs_rect_of(&r, "settings-modal-card");
-        assert!(
-            card[0] >= -0.5 && card[0] + card[2] <= 900.5 && card[2] >= 800.0,
-            "settings modal card expands to the full window at 900: {card:?}"
-        );
-        let card_left = card[0];
-        let card_right = card[0] + card[2];
         for jid in ["j1", "j2", "j3", "j4"] {
             for key in [
                 format!("jobs-row-actions/{jid}"),
@@ -21065,20 +21135,16 @@ mod tests {
             ] {
                 let a = jobs_rect_of(&r, &key);
                 assert!(
-                    a[0] >= card_left - 0.5 && a[0] + a[2] <= card_right + 0.5,
-                    "{key} inside modal card {card_left}..{card_right}: {a:?}"
+                    a[0] >= main_left - 0.5 && a[0] + a[2] <= main_right + 0.5,
+                    "{key} inside the page {main_left}..{main_right}: {a:?}"
                 );
             }
             let table = jobs_rect_of(&r, "jobs-table");
             assert!(
-                table[0] >= card_left - 0.5 && table[0] + table[2] <= card_right + 0.5,
-                "table inside modal card {card_left}..{card_right}: {table:?}"
+                table[0] >= main_left - 0.5 && table[0] + table[2] <= main_right + 0.5,
+                "table inside the page {main_left}..{main_right}: {table:?}"
             );
         }
-        assert!(
-            main_left < main_right,
-            "main column still exists behind modal"
-        );
     }
 
     #[test]
@@ -21290,14 +21356,14 @@ mod tests {
         );
 
         // Settle the entrance: the card sits pinned under the button —
-        // top at 64 (56 header + 8 gap), right edge on the button's.
+        // top 8 below the 56 header, under the strip, right edge on the button's.
         for _ in 0..90 {
             r.frame(1.0 / 60.0);
         }
         let card = rect_of(&r, "header-menu");
         assert!(
-            (card[1] - 64.0).abs() < 1.0,
-            "card top pinned at 64: {card:?}"
+            (card[1] - (shell::STRIP_H + 64.0)).abs() < 1.5,
+            "card top pinned under the header: {card:?}"
         );
         let btn_right = btn_before[0] + btn_before[2];
         let card_right = card[0] + card[2];
@@ -21324,19 +21390,19 @@ mod tests {
             "menu paints above the transcript"
         );
 
-        // Pressing Memory closes the menu and opens Settings on that rail
-        // destination (the Memory pane swaps inside the modal).
+        // Pressing Memory closes the menu and opens the Memory page in the
+        // surface, with its rail item selected.
         let (x, y) = r.find("header-menu-Memory").expect("Memory menu item");
         r.pointer_down(x, y);
         r.pointer_up(x, y);
         for _ in 0..4 {
             r.frame(1.0 / 60.0);
         }
-        assert!(r.state.settings_open, "Memory item opens Settings");
+        assert!(r.state.settings_open, "Memory item opens its page");
         assert_eq!(
             settings_page::selected_dest(&r.state),
             settings_page::RailDest::Memory,
-            "Settings opens on the Memory destination"
+            "on the Memory destination"
         );
         assert!(
             !r.state.expanded.contains("header-menu-open"),
@@ -21345,16 +21411,17 @@ mod tests {
         assert!(r.find("header-menu").is_none(), "menu card gone");
         assert!(r.find("header-menu-row").is_none(), "pinned row gone");
         assert!(
-            r.find("settings-modal-card").is_some(),
-            "Settings modal card mounted"
+            r.find("settings-modal-card").is_none(),
+            "a page, not the Settings modal"
         );
-        assert!(r.find("memory-page").is_some(), "Memory pane in the modal");
-        assert!(
-            r.find("composer").is_some(),
-            "Chat still mounted underneath"
+        assert!(r.find("memory-page").is_some(), "Memory page mounted");
+        assert_eq!(
+            shell::active_section(&r.state),
+            Some(shell::Section::Memory),
+            "rail follows the page"
         );
 
-        // Close Settings, reopen the overflow and press Settings itself.
+        // Close the page, reopen the overflow and press Settings itself.
         r.update(|s, _| settings_page::close(s));
         for _ in 0..4 {
             r.frame(1.0 / 60.0);
@@ -21445,17 +21512,16 @@ mod tests {
         for _ in 0..4 {
             r.frame(1.0 / 60.0);
         }
-        assert!(r.state.settings_open, "Skills opens Settings from a draft");
+        assert!(r.state.settings_open, "Skills opens its page from a draft");
         assert_eq!(
             settings_page::selected_dest(&r.state),
             settings_page::RailDest::Skills,
             "Skills opens on the Skills destination"
         );
-        assert!(r.find("skills-page").is_some(), "Skills pane mounted");
-        assert!(
-            r.find("composer").is_some(),
-            "Chat stays mounted underneath"
-        );
+        assert!(r.find("skills-page").is_some(), "Skills page mounted");
+        tap_key(&mut r, "settings-back");
+        assert!(r.state.cur().is_none(), "back on the same draft");
+        assert!(r.find("composer").is_some(), "back returns to the chat");
     }
 
     /// Each Pages rail link swaps only the right pane inside the still-open
@@ -21622,13 +21688,13 @@ mod tests {
             card[0] + card[2] < 1280.0 && card[1] + card[3] < 800.0,
             "card leaves a visible backdrop margin: {card:?}"
         );
-        // Card sits in the main area right of the sidebar: the sidebar and
+        // Card sits in the main area right of the icon rail: the rail and
         // its gear stay uncovered (the scrim still covers them).
-        let sidebar = rect_of_key(&r, "sidebar");
+        let rail = rect_of_key(&r, "rail");
         let gear = rect_of_key(&r, "settings-btn");
         assert!(
-            card[0] >= sidebar[0] + sidebar[2] + 1.0,
-            "card starts right of the sidebar: card {card:?} sidebar {sidebar:?}"
+            card[0] >= rail[0] + rail[2] + 1.0,
+            "card starts right of the rail: card {card:?} rail {rail:?}"
         );
         assert!(
             card[0] > gear[0] + gear[2],
@@ -21713,10 +21779,10 @@ mod tests {
             );
             let card = rect_of_key(&r, "settings-modal-card");
             let gear = rect_of_key(&r, "settings-btn");
-            let sidebar = rect_of_key(&r, "sidebar");
+            let rail = rect_of_key(&r, "rail");
             assert!(
-                card[0] >= sidebar[0] + sidebar[2] + 1.0,
-                "{w}x{h}: card stays right of the sidebar: card {card:?} sidebar {sidebar:?}"
+                card[0] >= rail[0] + rail[2] + 1.0,
+                "{w}x{h}: card stays right of the rail: card {card:?} rail {rail:?}"
             );
             assert!(
                 card[0] > gear[0] + gear[2],
@@ -21905,7 +21971,7 @@ mod tests {
             r.pointer_up(x, y);
             r.frame(1.0 / 60.0);
         }
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         tap(&mut r, "overflow-btn");
         assert!(
@@ -22055,7 +22121,7 @@ mod tests {
             r.pointer_up(x, y);
             r.frame(1.0 / 60.0);
         }
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         r.update(|s, _| {
             s.settings_open = true;
@@ -22172,7 +22238,7 @@ mod tests {
                 r.frame(1.0 / 60.0);
             }
         }
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         r.update(|s, _| {
             s.draft_model = Some("kimi-k3".to_string());
@@ -23137,7 +23203,7 @@ mod tests {
                 let gap = bar[1] - (card[1] + card[3]);
                 assert!(gap.abs() <= 1.5, "{key} at {w}x{h}: gap {gap}");
                 assert!(
-                    (bar[2] - card[2] - 80.0).abs() < 16.0,
+                    (bar[2] - card[2] - 2.0 * composer::RADIUS).abs() < 16.0,
                     "{key} at {w}x{h}: {card:?} vs bar {bar:?}"
                 );
             }
@@ -23166,7 +23232,7 @@ mod tests {
         // Count rows have no bar fill at all (blank bar column).
         assert!(!has_key(&r, "usage-row-tool-calls-bar-fill"));
         let panel = keyed_rect(&r, "usage-panel").expect("panel rect");
-        assert!((panel[2] - 640.0).abs() < 1.0, "panel w {}", panel[2]);
+        assert!((panel[2] - 680.0).abs() < 1.0, "panel w {}", panel[2]);
         // Centred over the composer (not right-flush).
         let align = keyed_rect(&r, "composer-bar").expect("composer bar");
         let panel_cx = panel[0] + panel[2] / 2.0;
@@ -23674,6 +23740,7 @@ mod tests {
             })],
         );
         s.models = vec![ModelEntry {
+            input_types: None,
             id: "deepseek-v4.1-flash".to_string(),
             display_name: None,
             efforts: vec!["low".to_string(), "high".to_string(), "max".to_string()],
@@ -24811,8 +24878,8 @@ mod tests {
         assert!(
             field[0] >= bar[0] - 0.5
                 && field[0] + field[2] <= bar[0] + bar[2] + 0.5
-                && field[0] + field[2] <= slot[0] + 0.5,
-            "field {field:?} horizontally inside bar {bar:?}, disjoint from slot {slot:?}"
+                && viewport[1] + viewport[3] <= slot[1] + 0.5,
+            "field {field:?} horizontally inside bar {bar:?}, shown above slot {slot:?}"
         );
         let caret = caret.expect("focused composer caret");
         assert!(
@@ -24823,8 +24890,8 @@ mod tests {
             "caret {caret:?} inside bar {bar:?}"
         );
         assert!(
-            caret[0] < slot[0],
-            "caret {caret:?} left of send slot {slot:?}"
+            caret[1] + caret[3] <= slot[1] + 0.5,
+            "caret {caret:?} above send slot {slot:?}"
         );
     }
 
@@ -24850,7 +24917,7 @@ mod tests {
         // without exceeding the cap.
         let (bar, _) = composer_elem(&r, "composer-bar");
         assert!(
-            bar[3] > COMPOSER_BAR_MIN_H && bar[3] <= COMPOSER_BAR_MAX_H + 0.5,
+            bar[3] > composer::MIN_H && bar[3] <= composer::MAX_H + 0.5,
             "bar grew beyond single-line height, within cap: {bar:?}"
         );
         assert_composer_text_inside_bar(&r);
@@ -24867,7 +24934,7 @@ mod tests {
         assert_eq!(r.state.draft.text.len(), 400);
         let (bar, _) = composer_elem(&r, "composer-bar");
         assert!(
-            bar[3] > COMPOSER_BAR_MIN_H && bar[3] <= COMPOSER_BAR_MAX_H + 0.5,
+            bar[3] > composer::MIN_H && bar[3] <= composer::MAX_H + 0.5,
             "spaced text grows the bar line by line, within cap: {bar:?}"
         );
         assert_composer_text_inside_bar(&r);
@@ -24888,13 +24955,15 @@ mod tests {
         // Height stops exactly at the cap: max lines of field + padding.
         let (bar, _) = composer_elem(&r, "composer-bar");
         assert!(
-            (bar[3] - COMPOSER_BAR_MAX_H).abs() < 1.5,
-            "bar height at the exact cap {COMPOSER_BAR_MAX_H}: {bar:?}"
+            (bar[3] - composer::MAX_H).abs() < 1.5,
+            "bar height at the exact cap {}: {bar:?}",
+            composer::MAX_H
         );
         let (viewport, _) = composer_elem(&r, "composer-scroll");
         assert!(
-            (viewport[3] - COMPOSER_MAX_LINES as f32 * COMPOSER_LINE_H).abs() < 1.5,
-            "field viewport capped at {COMPOSER_MAX_LINES} lines: {viewport:?}"
+            (viewport[3] - composer::MAX_LINES as f32 * composer::LINE_H).abs() < 1.5,
+            "field viewport capped at {} lines: {viewport:?}",
+            composer::MAX_LINES
         );
         // The text scrolls inside the capped field, pinned near the
         // bottom so the end caret stays visible.
@@ -24903,7 +24972,7 @@ mod tests {
             max > 0.0
                 && off > 0.0
                 && off <= max + 0.5
-                && (max - off) < f64::from(COMPOSER_LINE_H) + 1.0,
+                && (max - off) < f64::from(composer::LINE_H) + 1.0,
             "field scrolled to the caret at the end: off={off} max={max}"
         );
         let (_, caret) = composer_elem(&r, "composer");
@@ -24924,18 +24993,18 @@ mod tests {
         let mut r = Runtime::new(demo_state(), view, (640.0, 800.0), env);
         r.poll = Some(poll);
         focus_composer_via_pointer(&mut r);
-        composer_type(&mut r, &"adfa".repeat(75));
+        composer_type(&mut r, &"adfa".repeat(120));
         for _ in 0..90 {
             r.frame(1.0 / 60.0);
         }
-        assert_eq!(r.state.draft.text.len(), 300);
+        assert_eq!(r.state.draft.text.len(), 480);
         let (bar, _) = composer_elem(&r, "composer-bar");
         assert!(
             bar[2] < 720.0 && bar[0] + bar[2] <= 640.0 + 0.5,
             "bar shrinks with the pane: {bar:?}"
         );
         assert!(
-            (bar[3] - COMPOSER_BAR_MAX_H).abs() < 1.5,
+            (bar[3] - composer::MAX_H).abs() < 1.5,
             "narrow pane caps the bar at the exact max height: {bar:?}"
         );
         assert_composer_text_inside_bar(&r);
@@ -26313,6 +26382,61 @@ mod tests {
     }
 
     #[test]
+    fn session_title_push_updates_sidebar_search_and_grouping_in_place() {
+        use serde_json::json;
+        let mut s = demo_state();
+        s.demo = false;
+        apply_sessions(
+            &mut s,
+            json!([
+                { "id": "chat-a", "bot": "launch-bot", "status": "idle", "kind": "chat", "title": "Old title", "updated_at_ms": 100 },
+                { "id": "chat-b", "bot": "launch-bot", "status": "idle", "kind": "chat", "title": "Other chat", "updated_at_ms": 200 },
+            ])
+            .as_array()
+            .unwrap(),
+        );
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["chat-b", "chat-a"]);
+        let updated_before = s.session("chat-a").unwrap().updated_at_ms;
+        let status_before = s.session("chat-a").unwrap().status.clone();
+
+        // Live push arrives through the inbox fold (as from wotd).
+        s.inbox.lock().unwrap().push_back(json!({
+            "type": "session_title",
+            "session": "chat-a",
+            "title": "Rust Memory Notes",
+            "title_source": "auto"
+        }));
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, 2.0, &mut tx), "title push marks changed");
+        assert_eq!(
+            s.session("chat-a").unwrap().title.as_deref(),
+            Some("Rust Memory Notes")
+        );
+        assert_eq!(
+            s.session("chat-a").unwrap().updated_at_ms,
+            updated_before,
+            "title push never bumps recency"
+        );
+        assert_eq!(
+            s.session("chat-a").unwrap().status,
+            status_before,
+            "title push does not make the chat look busy"
+        );
+        // Grouping follows recency, so the order does not move.
+        refresh_chat_order(&mut s);
+        assert_eq!(s.chat_order, ["chat-b", "chat-a"]);
+
+        // Search uses the new title live.
+        s.search = TextEdit::new("rust memory");
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["chat-a"]);
+        s.search = TextEdit::new("old title");
+        refresh_chat_order(&mut s);
+        assert!(s.chat_order.is_empty(), "old title no longer matches");
+    }
+
+    #[test]
     fn open_bot_prefers_awaiting_approval_then_newest_main() {
         use serde_json::json;
         let mut s = demo_state();
@@ -26675,9 +26799,9 @@ mod tests {
         let mut r = rt();
         seed_chats(&mut r, 500);
         settle_frames(&mut r, 60);
-        r.update(|_, tx| tx.scroll_to_instant("sidebar-scroll", 0.0, 6_000.0));
+        r.update(|_, tx| tx.scroll_to_instant("panel-scroll/chats", 0.0, 6_000.0));
         settle_frames(&mut r, 60);
-        let scroller = keyed_rect(&r, "sidebar-scroll").expect("sidebar scroller");
+        let scroller = keyed_rect(&r, "panel-scroll/chats").expect("sidebar scroller");
         let mut rows: Vec<(String, [f32; 4])> = r
             .elements()
             .into_iter()
@@ -26741,7 +26865,7 @@ mod tests {
             r.frame(1.0 / 60.0);
             if let (Some(rect), Some(sc)) = (
                 keyed_rect(&r, "chat/seed-chat-01500"),
-                keyed_rect(&r, "sidebar-scroll"),
+                keyed_rect(&r, "panel-scroll/chats"),
             ) && rect[1] >= sc[1] - 0.5
                 && rect[1] + rect[3] <= sc[1] + sc[3] + 0.5
             {
@@ -26816,11 +26940,6 @@ mod tests {
         assert_eq!(r.state.search.text, "data", "typing reaches the search");
         assert_eq!(r.state.draft.text, "", "typing does not hit the composer");
         settle_frames(&mut r, 20);
-        assert!(has_key(&r, "botrow/data-bot"), "matching wot stays");
-        assert!(
-            !has_key(&r, "botrow/launch-bot"),
-            "non-matching wot filtered out"
-        );
         assert!(
             r.state.chat_order.is_empty(),
             "no chat title matches the query"
@@ -26851,6 +26970,24 @@ mod tests {
             r.frame(1.0 / 60.0);
         }
         assert_eq!(r.state.draft.text, "hi", "typing returns to composer");
+
+        // The same button searches the wots while their section shows.
+        let mut r = rt_wots();
+        r.frame(0.0);
+        tap_key(&mut r, "search-btn");
+        for ch in "data".chars() {
+            r.key(rune::KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: rune::Mods::default(),
+            });
+            r.frame(1.0 / 60.0);
+        }
+        settle_frames(&mut r, 20);
+        assert!(has_key(&r, "botrow/data-bot"), "matching wot stays");
+        assert!(
+            !has_key(&r, "botrow/launch-bot"),
+            "non-matching wot filtered out"
+        );
     }
 
     #[test]
@@ -26873,10 +27010,6 @@ mod tests {
             Some("No chats yet"),
             "empty query keeps the first-run copy"
         );
-        assert!(
-            !has_key(&r, "wots-empty"),
-            "no wot empty line with empty query"
-        );
         for ch in "zzz".chars() {
             r.key(rune::KeyEvent {
                 key: Key::Text(ch.to_string()),
@@ -26890,10 +27023,21 @@ mod tests {
             Some("No chats match"),
             "non-empty query changes the chat copy"
         );
+        r.update(|s, _| {
+            // Straight to the field: switching section would clear the query.
+            s.shell.section = shell::Section::Wots;
+        });
+        settle_frames(&mut r, 20);
         assert_eq!(
             copy(&r, "wots-empty").as_deref(),
             Some("No wots match"),
             "empty wot list names the search"
+        );
+        r.update(|s, _| s.search.clear());
+        settle_frames(&mut r, 20);
+        assert!(
+            !has_key(&r, "wots-empty"),
+            "no wot empty line with empty query"
         );
     }
 
@@ -26963,7 +27107,7 @@ mod tests {
         });
         settle_frames(&mut r, 30);
         assert!(r.state.chat_order.is_empty());
-        assert!(has_key(&r, "chats-label"), "Chats header always renders");
+        assert!(has_key(&r, "panel-title"), "Chats header always renders");
         assert!(has_key(&r, "chats-empty"), "empty guide renders");
         assert_eq!(mounted_chat_rows(&r), 0, "no chat rows mount");
     }
@@ -27489,6 +27633,7 @@ mod tests {
             })
             .collect();
         old.queue = vec![QueuedMsg {
+            attachments: Vec::new(),
             id: "q1".into(),
             text: "later".into(),
         }];
@@ -27690,7 +27835,7 @@ mod tests {
 
     #[test]
     fn sidebar_and_chat_faces_act_out_activity() {
-        let mut r = rt();
+        let mut r = rt_wots();
         expressions_scene(&mut r.state, None);
         r.frame(0.0);
         r.frame(0.5);
@@ -27770,7 +27915,7 @@ mod tests {
     #[test]
     fn blob_loops_advance_and_wake_while_streaming() {
         use serde_json::json;
-        let mut r = rt();
+        let mut r = rt_wots();
         start_running(&mut r);
         r.frame(0.0);
         let sid = r.state.cur().unwrap().id.clone();
@@ -27842,7 +27987,7 @@ mod tests {
     /// sleep); running mounts the blink on the same element path.
     #[test]
     fn row_face_keeps_phase_when_activity_starts() {
-        let mut r = rt();
+        let mut r = rt_wots();
         r.frame(0.0);
         r.frame(0.5);
         // Genuinely idle (the demo seed's launch session starts running):
@@ -27918,7 +28063,7 @@ mod tests {
                 agents_md: String::new(),
                 model_role_default: String::new(),
             };
-            col().child(working_dots(TEXT3)).child(avatar_with(
+            col().child(working_dots(c(TEXT3))).child(avatar_with(
                 &bot,
                 28.0,
                 0,
@@ -27962,7 +28107,7 @@ mod tests {
     /// spinners) are gone, and the row dot is static in the wot's accent.
     #[test]
     fn working_state_mounts_no_ornament_loops() {
-        let mut r = rt();
+        let mut r = rt_wots();
         start_running(&mut r);
         r.frame(0.0);
         r.frame(1.0);
@@ -28278,6 +28423,8 @@ mod tests {
     #[test]
     fn idle_settles_neutral_with_one_shot_burst() {
         let mut r = chat_running(Some("memory {\"action\":\"recall\"}"), false);
+        r.update(|s, _| shell::set_section(s, shell::Section::Wots));
+        r.frame(1.0 / 30.0);
         assert!(latest_face_el(&r, "avatar-halo/launch-bot").is_some());
         finish_live_run(&mut r);
         assert_eq!(r.state.cur().unwrap().settle_gen, 1);
@@ -28353,38 +28500,41 @@ mod tests {
             r.frame(0.0);
             r
         };
-        let intent = |r: &Runtime<State>| {
+        let sheen = |r: &Runtime<State>| {
             r.elements()
                 .into_iter()
-                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-intent/tool/c1"))
-                .expect("intent")
+                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-sheen/tool/c1"))
         };
-        let spin = |r: &Runtime<State>| {
+        let label = |r: &Runtime<State>| {
             r.elements()
-                .iter()
-                .any(|e| e.key.as_deref() == Some("tool-group-glyph/tool/c1-spin"))
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-summary/tool/c1"))
+                .and_then(|e| e.label)
         };
         // Running: c2 executes (c3 is queued behind it).
         let r = mk("running");
-        let i = intent(&r);
-        assert_eq!(i.text.as_deref(), Some("Reading a.rs"));
-        assert!(i.loop_phase.is_some(), "executing group shimmers");
-        assert!(spin(&r), "running asterisk");
+        assert_eq!(
+            label(&r).as_deref(),
+            Some("Ran 1 command, read 1 file, and edited 1 file")
+        );
+        assert!(
+            sheen(&r).is_some_and(|e| e.loop_phase.is_some()),
+            "executing group sweeps"
+        );
         // Idle after a stop: same rows, nothing animates.
         let mut r = mk("idle");
-        let i = intent(&r);
-        assert!(i.loop_phase.is_none(), "stale row must not shimmer");
-        assert!(!spin(&r), "stale row shows the completed-style glyph");
+        assert!(sheen(&r).is_none(), "stale row must not sweep");
         r.update(|st, _| {
             st.expanded.insert("tool-group/tool/c1".into());
             st.expanded.insert("tool/c2".into());
         });
         r.frame(0.5);
+        assert!(r.find("tool-step/tool/c1").is_some());
+        assert!(r.find("tool-step/tool/c2").is_some());
+        assert!(r.find("tool-step/tool/c3").is_some());
         assert!(
-            !r.elements()
-                .iter()
-                .any(|e| e.key.as_deref() == Some("tool-glyph/c2-spin")),
-            "stale step row is static"
+            r.find("tool-glyph/tool/c2").is_some(),
+            "step kind icon renders"
         );
         assert!(
             r.elements()
@@ -28402,10 +28552,12 @@ mod tests {
                 x.status = "running".into();
                 x.queue = vec![
                     QueuedMsg {
+                        attachments: Vec::new(),
                         id: "q1".into(),
                         text: "thank you".into(),
                     },
                     QueuedMsg {
+                        attachments: Vec::new(),
                         id: "q2".into(),
                         text: "also ping @Social Bot when the replies slow down, \
                                and add the exact counts from the thread to the launch \
@@ -28646,5 +28798,2314 @@ mod tests {
         assert_eq!(op["type"], "send_queued_now", "send-now icon op type");
         assert_eq!(op["session"], "demo-launch", "send-now icon op session");
         assert_eq!(op["id"], "q1", "send-now icon op carries its row id");
+    }
+    // ---- Grouped tool activity: summary, grouping, count animation ----
+
+    fn tg_user() -> Item {
+        Item::User {
+            key: "msg/u-g".into(),
+            turn: "u-g".into(),
+            text: "go".into(),
+            reactions: Vec::new(),
+        }
+    }
+
+    fn tg_tool(call: &str, label: String, ok: Option<bool>) -> Item {
+        let (phrase, intent) = tool_phrases(&label);
+        Item::Tool {
+            diff: String::new(),
+            key: format!("tool/{call}"),
+            call: call.into(),
+            label,
+            phrase,
+            intent,
+            ok,
+            output: String::new(),
+            guardian: None,
+        }
+    }
+
+    fn tg_bash(call: &str, ok: Option<bool>) -> Item {
+        tg_tool(
+            call,
+            format!("bash {}", serde_json::json!({"command": "ls"})),
+            ok,
+        )
+    }
+
+    fn tg_asst(key: &str, text: &str) -> Item {
+        Item::Assistant {
+            scan: scan_of(text),
+            key: key.into(),
+            turn: key.into(),
+            text: text.into(),
+            worked_s: None,
+        }
+    }
+
+    fn tg_runtime(items: Vec<Item>, status: &str) -> Runtime<State> {
+        let mut st = demo_state();
+        {
+            let ses = st.session_mut("demo-launch").expect("demo session");
+            ses.approvals.clear();
+            ses.secrets.clear();
+            ses.queue.clear();
+            ses.status = status.into();
+            ses.streaming_turn = None;
+            ses.visible_from = 0;
+            ses.live_count_group = None;
+            ses.live_count_seq = 0;
+            ses.items = items;
+            ses.rebuild_item_index();
+        }
+        let mut r = Runtime::new(
+            st,
+            view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(poll);
+        r.frame(0.0);
+        r
+    }
+
+    fn tg_push_delta(r: &Runtime<State>, seq: u64, event: serde_json::Value) {
+        r.state.inbox.lock().unwrap().push_back(serde_json::json!({
+            "type": "delta", "seq": seq, "session": "demo-launch", "event": event
+        }));
+    }
+
+    fn tg_summary_label(r: &Runtime<State>, key: &str) -> Option<String> {
+        r.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .and_then(|e| e.label)
+    }
+
+    #[test]
+    fn tool_group_summary_wording_and_plurals() {
+        use tool_group::{format_count, summarize_labels};
+        let summary = |labels: &[String]| {
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            summarize_labels(&refs, 0).text
+        };
+        let cmd = || format!("bash {}", serde_json::json!({"command": "ls"}));
+        let read = |p: &str| format!("read {}", serde_json::json!({"path": p}));
+        let edit = |p: &str| format!("edit {}", serde_json::json!({"path": p}));
+        let write = |p: &str| format!("write {}", serde_json::json!({"path": p}));
+        let grep = || format!("grep {}", serde_json::json!({"pattern": "todo"}));
+        let web = || format!("websearch {}", serde_json::json!({"query": "q"}));
+        let http = |u: &str| format!("http {}", serde_json::json!({"url": u}));
+        let memory = || format!("memory {}", serde_json::json!({"action": "recall"}));
+        let skill = || {
+            format!(
+                "skill {}",
+                serde_json::json!({"action": "load", "name": "s"})
+            )
+        };
+        let delegate = || format!("delegate {}", serde_json::json!({"name": "a"}));
+        let mcp = || format!("mcp__github__search_code {}", serde_json::json!({"q": "x"}));
+        let job = || format!("job {}", serde_json::json!({"action": "list"}));
+
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1000), "1,000");
+        assert_eq!(format_count(1_234_567), "1,234,567");
+        assert_eq!(summary(&[cmd()]), "Ran 1 command");
+        assert_eq!(summary(&[cmd(), cmd()]), "Ran 2 commands");
+        assert_eq!(summary(&[read("a"), read("b")]), "Read 2 files");
+        assert_eq!(summary(&[read("a"), read("a")]), "Read 1 file");
+        assert_eq!(summary(&[edit("a"), edit("b")]), "Edited 2 files");
+        assert_eq!(summary(&[edit("a"), edit("a")]), "Edited 1 file");
+        assert_eq!(summary(&[write("a"), write("b")]), "Created 2 files");
+        assert_eq!(summary(&[grep(), grep()]), "Searched 2 times");
+        assert_eq!(summary(&[grep()]), "Searched 1 time");
+        assert_eq!(summary(&[web(), web()]), "Searched the web");
+        assert_eq!(
+            summary(&[http("https://a.test"), http("https://b.test")]),
+            "Fetched 2 pages"
+        );
+        assert_eq!(summary(&[http("https://a.test")]), "Fetched 1 page");
+        assert_eq!(summary(&[memory(), memory()]), "Used memory");
+        assert_eq!(summary(&[skill(), skill()]), "Loaded 2 skills");
+        assert_eq!(summary(&[skill()]), "Loaded 1 skill");
+        assert_eq!(summary(&[delegate(), delegate()]), "Started 2 sub-agents");
+        assert_eq!(summary(&[delegate()]), "Started 1 sub-agent");
+        assert_eq!(summary(&[mcp(), mcp()]), "Used 2 MCP tools");
+        assert_eq!(summary(&[mcp()]), "Used 1 MCP tool");
+        assert_eq!(summary(&[job(), job()]), "Used 2 other tools");
+        // A read with no known path cannot dedupe: each call counts.
+        assert_eq!(
+            summary(&["read {}".to_string(), "read {}".to_string()]),
+            "Read 2 files"
+        );
+        // Natural join: two parts with "and", three with the Oxford comma,
+        // and only the first word of the sentence is capitalised.
+        assert_eq!(
+            summary(&[cmd(), read("a")]),
+            "Ran 1 command and read 1 file"
+        );
+        assert_eq!(
+            summary(&[cmd(), read("a"), grep()]),
+            "Ran 1 command, read 1 file, and searched 1 time"
+        );
+        assert_eq!(
+            summary(&[cmd(), web(), memory()]),
+            "Ran 1 command, searched the web, and used memory"
+        );
+        assert_eq!(
+            summary(&[cmd(), read("a"), grep(), http("https://a.test")]),
+            "Ran 1 command, read 1 file, searched 1 time, and fetched 1 page"
+        );
+        // Parts are ordered by first appearance.
+        assert_eq!(
+            summary(&[web(), cmd(), read("a")]),
+            "Searched the web, ran 1 command, and read 1 file"
+        );
+        // Cap: keep the first four categories, fold the rest into other tools.
+        let many: Vec<String> = vec![
+            cmd(),
+            read("a"),
+            edit("a"),
+            write("a"),
+            grep(),
+            web(),
+            http("https://a.test"),
+            memory(),
+            skill(),
+            delegate(),
+            mcp(),
+            job(),
+        ];
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let capped = summarize_labels(&refs, 0);
+        assert_eq!(capped.parts.len(), tool_group::SUMMARY_PART_MAX);
+        let kinds: Vec<_> = capped.parts.iter().map(|p| p.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                tool_group::SummaryKind::Commands,
+                tool_group::SummaryKind::ReadFiles,
+                tool_group::SummaryKind::EditedFiles,
+                tool_group::SummaryKind::CreatedFiles,
+                tool_group::SummaryKind::Other,
+            ]
+        );
+        assert_eq!(
+            capped.text,
+            "Ran 1 command, read 1 file, edited 1 file, created 1 file, and used 8 other tools"
+        );
+        let total: u64 = capped.parts.iter().map(|p| p.count).sum();
+        assert_eq!(total, many.len() as u64, "no tool is lost in the cap");
+        // Failure count rides alongside, not in the sentence.
+        let failed_labels = [cmd(), cmd()];
+        let failed_refs: Vec<&str> = failed_labels.iter().map(String::as_str).collect();
+        let failed = summarize_labels(&failed_refs, 1);
+        assert_eq!(failed.failed, 1);
+        assert_eq!(failed.text, "Ran 2 commands");
+    }
+
+    #[test]
+    fn tool_group_step_names_arguments_and_icons() {
+        use tool_group::{ToolKind, tool_meta};
+        let js = |v: serde_json::Value| v.to_string();
+        let meta = |tool: &str, args: serde_json::Value| {
+            let label = if args.is_null() {
+                tool.to_string()
+            } else {
+                format!("{tool} {args}")
+            };
+            tool_meta(&label)
+        };
+        let m = meta(
+            "bash",
+            serde_json::json!({"command": "  cargo   test\nsecond"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Command, "Shell", "cargo test")
+        );
+        let m = meta("read", serde_json::json!({"path": "/repo/src/a.rs"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Read, "Read", "/repo/src/a.rs")
+        );
+        assert_eq!(m.file.as_deref(), Some("/repo/src/a.rs"));
+        let m = meta("write", serde_json::json!({"path": "b.md"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Create, "Write", "b.md")
+        );
+        let m = meta("edit", serde_json::json!({"path": "b.md"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.file.as_deref()),
+            (ToolKind::Edit, "Edit", Some("b.md"))
+        );
+        let m = meta("grep", serde_json::json!({"pattern": "todo"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Search, "Search", "todo")
+        );
+        let m = meta("glob", serde_json::json!({"pattern": "**/*.rs"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Search, "Search", "**/*.rs")
+        );
+        let m = meta("websearch", serde_json::json!({"query": "launch plans"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::WebSearch, "Web search", "launch plans")
+        );
+        let m = meta("http", serde_json::json!({"url": "https://example.com/a"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Fetch, "Fetch", "https://example.com/a")
+        );
+        let m = meta(
+            "memory",
+            serde_json::json!({"action": "recall", "query": "launch"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Memory, "Memory", "launch")
+        );
+        let m = meta(
+            "skill",
+            serde_json::json!({"action": "load", "name": "weekly"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Skill, "Skill", "weekly")
+        );
+        let m = meta("delegate", serde_json::json!({"name": "audit"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::SubAgent, "Delegate", "audit")
+        );
+        let m = meta(
+            "job",
+            serde_json::json!({"action": "create", "name": "nightly"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Job, "Job", "nightly")
+        );
+        let m = meta(
+            "secret",
+            serde_json::json!({"action": "request", "name": "API_KEY"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Secret, "Secret", "API_KEY")
+        );
+        let m = meta("task", serde_json::json!({"action": "list"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Background task", "list")
+        );
+        let m = meta(
+            "todo",
+            serde_json::json!({"todos": [{"text": "write tests"}]}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Todo", "write tests")
+        );
+        let m = meta("react", serde_json::json!({"emoji": "👍"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Reaction", "👍")
+        );
+        let m = meta("wots", serde_json::json!({"action": "list"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Wots", "list")
+        );
+        let m = meta("remote", serde_json::json!({"action": "status"}));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Remote", "status")
+        );
+        let m = meta(
+            "sessions",
+            serde_json::json!({"action": "search", "query": "launch"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Sessions", "launch")
+        );
+        // MCP names humanise server + tool words.
+        let m = meta(
+            "mcp__github__search_code",
+            serde_json::json!({"q": "launch"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Mcp, "Github search code", "launch")
+        );
+        let m = meta(
+            "mcp__linear__create_issue",
+            serde_json::json!({"title": "Bug"}),
+        );
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Mcp, "Linear create issue", "Bug")
+        );
+        // Unknown tool falls back to humanised name + bare argument.
+        let m = meta("frobnicate", serde_json::json!("now"));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Frobnicate", "now")
+        );
+        let m = meta("custom_search", serde_json::json!(null));
+        assert_eq!(
+            (m.kind, m.name.as_str(), m.arg.as_str()),
+            (ToolKind::Other, "Custom search", "")
+        );
+        let _ = js(serde_json::json!({}));
+        // One distinct drawn icon per kind.
+        let kinds = [
+            ToolKind::Command,
+            ToolKind::Read,
+            ToolKind::Edit,
+            ToolKind::Create,
+            ToolKind::Search,
+            ToolKind::WebSearch,
+            ToolKind::Fetch,
+            ToolKind::Memory,
+            ToolKind::Skill,
+            ToolKind::SubAgent,
+            ToolKind::Job,
+            ToolKind::Secret,
+            ToolKind::Mcp,
+            ToolKind::Other,
+        ];
+        for i in 0..kinds.len() {
+            for j in i + 1..kinds.len() {
+                assert_ne!(
+                    kinds[i].icon(),
+                    kinds[j].icon(),
+                    "icon for {:?} must differ from {:?}",
+                    kinds[i],
+                    kinds[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_group_ranges_include_between_text_and_leave_answer_out() {
+        let items = vec![
+            tg_user(),                                 // 0
+            tg_bash("c1", Some(true)),                 // 1
+            tg_asst("msg/mid", "between calls"),       // 2
+            tg_bash("c2", Some(true)),                 // 3
+            tg_asst("msg/answer", "the final answer"), // 4
+            Item::Relay {
+                key: "msg/r1".into(),
+                sender: "data-bot".into(),
+                text: "hi".into(),
+                ts_ms: 0,
+            }, // 5
+            tg_bash("c3", Some(true)),                 // 6
+            Item::Notice {
+                key: "notice/n1".into(),
+                kind: "compacted".into(),
+                title: "Context compacted".into(),
+                detail: String::new(),
+            }, // 7
+            tg_bash("c4", Some(true)),                 // 8
+            tg_bash("c5", Some(true)),                 // 9 (pending approval)
+            tg_bash("c6", Some(true)),                 // 10
+            Item::Date("Today".into()),                // 11
+            tg_bash("c7", Some(true)),                 // 12
+        ];
+        let approvals: HashSet<String> = ["c5".to_string()].into_iter().collect();
+        assert_eq!(
+            tool_activity_ranges(&items, &approvals),
+            vec![(1, 4), (6, 7), (8, 9), (10, 11), (12, 13)]
+        );
+        // Answer after the last tool is outside the group.
+        assert!(matches!(items[4], Item::Assistant { .. }));
+        // While a turn streams, trailing text stays outside until another
+        // tool call follows it.
+        let mut streaming = vec![
+            tg_user(),
+            tg_bash("c1", Some(true)),
+            tg_asst("msg/mid", "working"),
+        ];
+        assert_eq!(tool_activity_ranges(&streaming, &approvals), vec![(1, 2)]);
+        streaming.push(tg_bash("c2", Some(true)));
+        assert_eq!(tool_activity_ranges(&streaming, &approvals), vec![(1, 4)]);
+        streaming.push(tg_asst("msg/answer", "answer"));
+        assert_eq!(tool_activity_ranges(&streaming, &approvals), vec![(1, 4)]);
+        // Hard breaks (user, relay, notice, date, approval-pending tool)
+        // each break the group and stay outside it.
+        for break_item in [
+            Item::User {
+                key: "msg/u2".into(),
+                turn: "u2".into(),
+                text: "next".into(),
+                reactions: Vec::new(),
+            },
+            Item::Relay {
+                key: "msg/r2".into(),
+                sender: "data-bot".into(),
+                text: "note".into(),
+                ts_ms: 0,
+            },
+            Item::Notice {
+                key: "notice/err".into(),
+                kind: "error".into(),
+                title: "Turn failed".into(),
+                detail: "boom".into(),
+            },
+            Item::Date("Later".into()),
+        ] {
+            let got = vec![
+                tg_user(),
+                tg_bash("a", Some(true)),
+                break_item,
+                tg_bash("b", Some(true)),
+            ];
+            assert_eq!(
+                tool_activity_ranges(&got, &approvals),
+                vec![(1, 2), (3, 4)],
+                "break stays outside the groups"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_group_window_crossing_keeps_group_key_and_open_state() {
+        use tool_group::tool_meta;
+        let items = vec![
+            tg_user(),
+            tg_bash("a", Some(true)),
+            tg_asst("msg/mid", "between"),
+            tg_bash("b", Some(true)),
+            tg_bash("c", Some(true)),
+            tg_bash("d", Some(true)),
+        ];
+        let mut ses = Session::default();
+        ses.id = "s".into();
+        ses.items = items;
+        let none: HashSet<String> = HashSet::new();
+        let mut meta = HashMap::new();
+        for it in &ses.items {
+            if let Item::Tool { call, label, .. } = it {
+                meta.insert(call.clone(), tool_meta(label));
+            }
+        }
+        ses.visible_from = 2;
+        let groups = tool_group::window_groups(&ses, &none, &meta);
+        let info = groups.get(&2).expect("window starts inside group");
+        assert_eq!(info.full_start, 1);
+        assert_eq!(info.render_start, 2);
+        assert_eq!(info.end, 6);
+        assert_eq!(info.first_key, "tool/a");
+        assert_eq!(info.summary.text, "Ran 3 commands");
+        ses.visible_from = 4;
+        let groups = tool_group::window_groups(&ses, &none, &meta);
+        let info = groups.get(&4).expect("later start on a tool");
+        assert_eq!(info.first_key, "tool/a");
+        assert_eq!(info.render_start, 4);
+        assert_eq!(info.summary.text, "Ran 2 commands");
+
+        // Runtime: expanding then loading earlier keeps the same group key
+        // and its open state, revealing the earlier text and steps.
+        let mut r = tg_runtime(
+            vec![
+                tg_user(),
+                tg_bash("a", Some(true)),
+                tg_asst("msg/mid", "between"),
+                tg_bash("b", Some(true)),
+                tg_bash("c", Some(true)),
+                tg_bash("d", Some(true)),
+            ],
+            "idle",
+        );
+        r.update(|s, _| {
+            s.session_mut("demo-launch").unwrap().visible_from = 4;
+        });
+        r.frame(1.0 / 60.0);
+        assert!(r.find("tool-group-row/tool/a").is_some());
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/a").as_deref(),
+            Some("Ran 2 commands")
+        );
+        let (x, y) = r.find("tool-group-summary/tool/a").expect("summary");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.expanded.contains("tool-group/tool/a"));
+        r.update(expand_earlier);
+        for _ in 0..6 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.state.session("demo-launch").unwrap().visible_from, 0);
+        assert!(
+            r.state.expanded.contains("tool-group/tool/a"),
+            "open group stays open across load earlier"
+        );
+        assert!(r.find("tool-group-row/tool/a").is_some());
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/a").as_deref(),
+            Some("Ran 4 commands")
+        );
+        for call in ["a", "b", "c", "d"] {
+            assert!(
+                r.find(&format!("tool-step/{call}")).is_some(),
+                "step {call} visible"
+            );
+        }
+        assert!(
+            r.find("tool-group-text/tool/a/2").is_some(),
+            "between text now rendered inside"
+        );
+        assert!(
+            !r.elements().iter().any(|e| {
+                e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("tool-group-line/") && (k.contains("/out-") || k.contains("/in-"))
+                })
+            }),
+            "loading earlier never animates the count"
+        );
+    }
+
+    #[test]
+    fn tool_group_streaming_key_stable_expanded_and_answer_outside() {
+        let mut r = tg_runtime(
+            vec![
+                tg_user(),
+                tg_bash("c1", Some(true)),
+                tg_asst("msg/mid", "checking that now"),
+                tg_bash("c2", Some(true)),
+                tg_asst("msg/answer", "first answer"),
+            ],
+            "running",
+        );
+        assert!(r.find("tool-group-row/tool/c1").is_some());
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 2 commands")
+        );
+        // The answer after the last tool is a normal row outside the group.
+        assert!(r.find("arow/msg/answer").is_some());
+        let (x, y) = r.find("tool-group-summary/tool/c1").expect("summary");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.expanded.contains("tool-group/tool/c1"));
+        // Stream text after the last tool: it stays outside until a new
+        // tool call follows it.
+        tg_push_delta(
+            &r,
+            5001,
+            serde_json::json!({"type": "assistant_text_delta", "turn": "live", "text": "streamed answer"}),
+        );
+        for _ in 0..180 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(
+            r.find("tool-group-text/tool/c1/5").is_none(),
+            "streaming trailing text is not inside the group"
+        );
+        assert!(
+            r.elements()
+                .iter()
+                .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains("streamed"))),
+            "streaming text stays visible outside"
+        );
+        // Now the streamed text becomes an in-between step when a new tool
+        // follows: same group key, expansion remembered, steps added.
+        tg_push_delta(
+            &r,
+            5002,
+            serde_json::json!({"type": "tool_call_started", "turn": "live", "call": "c3", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 60.0);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.expanded.contains("tool-group/tool/c1"));
+        assert!(r.find("tool-step/c1").is_some());
+        assert!(r.find("tool-step/c2").is_some());
+        assert!(r.find("tool-step/c3").is_some());
+        assert!(
+            r.find("tool-group-text/tool/c1/5").is_some(),
+            "between text joins the group"
+        );
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 3 commands")
+        );
+    }
+
+    #[test]
+    fn tool_group_approvals_and_notices_never_hidden() {
+        let mut st = demo_state();
+        {
+            let ses = st.session_mut("demo-launch").expect("demo session");
+            ses.approvals.clear();
+            ses.secrets.clear();
+            ses.queue.clear();
+            ses.status = "awaiting_approval".into();
+            ses.streaming_turn = None;
+            ses.visible_from = 0;
+            ses.live_count_group = None;
+            ses.live_count_seq = 0;
+            ses.items = vec![
+                tg_user(),
+                tg_bash("c1", Some(true)),
+                tg_bash("c2", None),
+                Item::Notice {
+                    key: "notice/n1".into(),
+                    kind: "compacted".into(),
+                    title: "Context compacted".into(),
+                    detail: String::new(),
+                },
+                tg_bash("c3", Some(true)),
+            ];
+            ses.approvals = vec![Approval {
+                id: "ap1".into(),
+                call: "c2".into(),
+                tool: "bash".into(),
+                summary: "Run the command".into(),
+                session_approvable: true,
+                session_pattern: None,
+                primary: None,
+                secondary: None,
+            }];
+            ses.rebuild_item_index();
+        }
+        let mut r = Runtime::new(
+            st,
+            view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(poll);
+        r.frame(0.0);
+        assert!(r.find("approval/ap1").is_some(), "approval card visible");
+        assert!(r.find("nrow/notice/n1").is_some(), "notice visible");
+        // c1 and c3 are single-tool groups separated by the pending tool
+        // and the notice; neither has a summary row.
+        assert!(r.find("tool-step/c1").is_some());
+        assert!(r.find("tool-step/c3").is_some());
+        assert!(
+            r.find("tool-step/c2").is_none(),
+            "pending tool is not a step row"
+        );
+        assert!(r.find("tool-group-summary/tool/c1").is_none());
+        assert!(r.find("tool-group-summary/tool/c3").is_none());
+    }
+
+    #[test]
+    fn tool_group_memo_version_tracks_every_input() {
+        let mut s = demo_state();
+        {
+            let ses = s.session_mut("demo-launch").unwrap();
+            ses.approvals.clear();
+            ses.status = "idle".into();
+            ses.items = vec![
+                tg_user(),
+                tg_bash("c1", Some(true)),
+                tg_asst("msg/mid", "between"),
+                tg_tool(
+                    "c2",
+                    format!("read {}", serde_json::json!({"path": "/r/a.rs"})),
+                    Some(true),
+                ),
+            ];
+            ses.rebuild_item_index();
+        }
+        ensure_transcript_tool_cache(&mut s);
+        let info = s
+            .session("demo-launch")
+            .unwrap()
+            .tool_cache
+            .as_ref()
+            .unwrap()
+            .groups
+            .get(&1)
+            .cloned()
+            .expect("group at 1");
+        let version = |s: &State, info: &tool_group::GroupInfo| {
+            tool_group::tool_group_memo_version(
+                s,
+                s.session("demo-launch").unwrap(),
+                info,
+                "accent",
+                true,
+            )
+        };
+        let v0 = version(&s, &info);
+        assert_eq!(version(&s, &info), v0, "steady state is stable");
+        // Group expansion.
+        s.expanded.insert("tool-group/tool/c1".into());
+        let v1 = version(&s, &info);
+        assert_ne!(v1, v0);
+        // Step detail expansion and show-all.
+        s.expanded.insert("tool/c1".into());
+        let v2 = version(&s, &info);
+        assert_ne!(v2, v1);
+        s.expanded.insert("tool/c1-all".into());
+        let v3 = version(&s, &info);
+        assert_ne!(v3, v2);
+        // Tool item mutations (output length / ok / guardian / diff).
+        {
+            let ses = s.session_mut("demo-launch").unwrap();
+            if let Item::Tool { output, .. } = &mut ses.items[1] {
+                output.push_str("more");
+            }
+        }
+        let v4 = version(&s, &info);
+        assert_ne!(v4, v3);
+        {
+            let ses = s.session_mut("demo-launch").unwrap();
+            if let Item::Tool { ok, .. } = &mut ses.items[1] {
+                *ok = Some(false);
+            }
+            ses.bump_rev(1);
+        }
+        let v5 = version(&s, &info);
+        assert_ne!(v5, v4);
+        // Between-text change.
+        {
+            let ses = s.session_mut("demo-launch").unwrap();
+            if let Item::Assistant { text, .. } = &mut ses.items[2] {
+                text.push_str(" changed");
+            }
+            ses.bump_rev(2);
+        }
+        let v6 = version(&s, &info);
+        assert_ne!(v6, v5);
+        // Status, animate flag, accent, width, roster, items generation.
+        s.session_mut("demo-launch").unwrap().status = "running".into();
+        let v7 = version(&s, &info);
+        assert_ne!(v7, v6);
+        let v8 = tool_group::tool_group_memo_version(
+            &s,
+            s.session("demo-launch").unwrap(),
+            &info,
+            "accent",
+            false,
+        );
+        assert_ne!(v8, v7);
+        let v9 = tool_group::tool_group_memo_version(
+            &s,
+            s.session("demo-launch").unwrap(),
+            &info,
+            "other-accent",
+            false,
+        );
+        assert_ne!(v9, v8);
+        {
+            let ses = s.session_mut("demo-launch").unwrap();
+            ses.live_count_group = Some("tool/c1".into());
+            ses.live_count_seq = 1;
+        }
+        let v10 = version(&s, &info);
+        assert_ne!(v10, v9);
+        s.session_mut("demo-launch").unwrap().live_count_seq = 2;
+        let v10b = version(&s, &info);
+        assert_ne!(v10b, v10);
+        s.roster_gen = s.roster_gen.wrapping_add(1);
+        let v11 = version(&s, &info);
+        assert_ne!(v11, v10b);
+        s.session_mut("demo-launch").unwrap().items_gen += 1;
+        let v12 = version(&s, &info);
+        assert_ne!(v12, v11);
+        // Summary text/part changes are covered too.
+        let mut info2 = info.clone();
+        info2.summary.text.push('!');
+        assert_ne!(version(&s, &info2), v12);
+        let mut info3 = info.clone();
+        if let Some(p) = info3.summary.parts.first_mut() {
+            p.count += 1;
+        }
+        assert_ne!(version(&s, &info3), v12);
+        // Info range change.
+        let mut info4 = info.clone();
+        info4.end = info4.end.saturating_sub(1);
+        assert_ne!(version(&s, &info4), v12);
+    }
+
+    #[test]
+    fn tool_group_failure_count_and_mark() {
+        let mut r = tg_runtime(
+            vec![
+                tg_user(),
+                tg_tool(
+                    "f1",
+                    format!("bash {}", serde_json::json!({"command": "false"})),
+                    Some(false),
+                ),
+                tg_tool(
+                    "f2",
+                    format!("read {}", serde_json::json!({"path": "a.rs"})),
+                    Some(true),
+                ),
+                tg_tool(
+                    "f3",
+                    format!("memory {}", serde_json::json!({"action": "recall"})),
+                    Some(true),
+                ),
+            ],
+            "idle",
+        );
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/f1").as_deref(),
+            Some("Ran 1 command, read 1 file, and used memory · 1 failed")
+        );
+        let failed = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-failed/tool/f1"))
+            .and_then(|e| e.text);
+        assert_eq!(failed.as_deref(), Some("· 1 failed"));
+        assert!(
+            r.find("tool-fail/f1").is_none(),
+            "step rows hidden collapsed"
+        );
+        let (x, y) = r
+            .find("tool-group-summary/tool/f1")
+            .expect("summary pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(
+            r.find("tool-fail/f1").is_some(),
+            "failed step has a red mark"
+        );
+        assert!(r.find("tool-fail/f2").is_none());
+        assert!(r.find("tool-fail/f3").is_none());
+        let mark = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-fail-icon/f1"))
+            .expect("failed mark icon");
+        assert_eq!(mark.text_color, Some(c(RED)));
+    }
+
+    /// Helper: a session with `n` completed commands and one user turn.
+    fn tg_commands_runtime(n: usize) -> Runtime<State> {
+        let mut items = vec![tg_user()];
+        for i in 1..=n {
+            items.push(tg_bash(&format!("c{i}"), Some(true)));
+        }
+        tg_runtime(items, "idle")
+    }
+
+    fn tg_digit(r: &Runtime<State>, key: &str) -> Option<rune::ElementInfo> {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+    }
+
+    #[test]
+    fn tool_group_count_animation_only_changed_digits_move() {
+        let mut r = tg_commands_runtime(66);
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 66 commands")
+        );
+        assert!(
+            !r.elements()
+                .iter()
+                .any(|e| e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("tool-group-line/tool/c1/p-commands/n/")
+                        && (k.contains("/out-") || k.contains("/in-"))
+                })),
+            "first render mounts static digits"
+        );
+        tg_push_delta(
+            &r,
+            6001,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c67", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 120.0);
+        // Accessible label is already the full final sentence.
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 67 commands")
+        );
+        let ones = "tool-group-line/tool/c1/p-commands/n/d0";
+        let tens = "tool-group-line/tool/c1/p-commands/n/d1";
+        assert!(
+            tg_digit(&r, &format!("{ones}/in-1-7")).is_some(),
+            "new ones digit rises from below"
+        );
+        let out = tg_digit(&r, &format!("{ones}/out-1-6"));
+        assert!(out.is_some(), "old ones digit slides up and out");
+        assert!(
+            tg_digit(&r, &format!("{tens}/v-6")).is_some(),
+            "unchanged tens digit stays put"
+        );
+        assert!(
+            !r.elements()
+                .iter()
+                .any(|e| e.key.as_deref().is_some_and(|k| {
+                    k.starts_with(&format!("{tens}/"))
+                        && (k.contains("/out-") || k.contains("/in-"))
+                })),
+            "unchanged digit gets no roll"
+        );
+        // Settle: outgoing digit ends above its line, everything at rest.
+        for _ in 0..120 {
+            r.frame(1.0 / 120.0);
+        }
+        let in_el = tg_digit(&r, &format!("{ones}/in-1-7")).expect("new digit settled");
+        let slot = tg_digit(&r, ones).expect("ones slot");
+        assert!(
+            (in_el.rect[1] - slot.rect[1]).abs() < 1.5,
+            "new digit landed on the line"
+        );
+        let out_el = tg_digit(&r, &format!("{ones}/out-1-6")).expect("old digit mounted");
+        assert!(
+            out_el.rect[1] < slot.rect[1] - 4.0,
+            "old digit left upward: {:?} vs slot {:?}",
+            out_el.rect,
+            slot.rect
+        );
+        assert!(!out_el.moving, "old digit finished its one-shot slide");
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 67 commands")
+        );
+    }
+
+    /// A fast tool finishes within a few ms of starting; the re-render that causes must
+    /// not cut the roll short.
+    #[test]
+    fn tool_group_count_roll_survives_a_tool_that_finishes_at_once() {
+        let mut r = tg_commands_runtime(2);
+        tg_push_delta(
+            &r,
+            6051,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c3", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 120.0);
+        tg_push_delta(
+            &r,
+            6052,
+            serde_json::json!({"type": "tool_call_finished", "turn": "t", "call": "c3", "ok": true, "output": "done"}),
+        );
+        let ones = "tool-group-line/tool/c1/p-commands/n/d0";
+        r.frame(1.0 / 120.0);
+        let finished = r
+            .state
+            .session("demo-launch")
+            .unwrap()
+            .items
+            .iter()
+            .any(|it| matches!(it, Item::Tool { call, ok: Some(true), .. } if call == "c3"));
+        assert!(finished, "the finish event was folded");
+        assert!(
+            tg_digit(&r, &format!("{ones}/in-1-3")).is_some_and(|d| d.moving),
+            "new digit is still rolling in"
+        );
+        assert!(tg_digit(&r, &format!("{ones}/out-1-2")).is_some());
+        // A render after the roll is over is plain again.
+        for _ in 0..120 {
+            r.frame(1.0 / 120.0);
+        }
+        let (x, y) = r.find("tool-group-summary/tool/c1").expect("summary row");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 120.0);
+        assert!(tg_digit(&r, &format!("{ones}/v-3")).is_some());
+    }
+
+    #[test]
+    fn tool_group_count_animation_nine_to_ten_glides_following_text() {
+        let mut r = tg_commands_runtime(9);
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 9 commands")
+        );
+        let unit_before = r
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("tool-group-line/tool/c1/p-commands/unit-"))
+            })
+            .expect("unit word");
+        let x0 = unit_before.rect[0];
+        tg_push_delta(
+            &r,
+            6101,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c10", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 120.0);
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 10 commands")
+        );
+        let ones = "tool-group-line/tool/c1/p-commands/n/d0";
+        let tens = "tool-group-line/tool/c1/p-commands/n/d1";
+        assert!(
+            tg_digit(&r, &format!("{tens}/in-1-1")).is_some(),
+            "new tens digit rises in from below"
+        );
+        assert!(
+            !r.elements().iter().any(|e| e
+                .key
+                .as_deref()
+                .is_some_and(|k| k.starts_with(&format!("{tens}/out-")))),
+            "a brand-new digit place has no outgoing digit"
+        );
+        assert!(
+            tg_digit(&r, &format!("{ones}/out-1-9")).is_some(),
+            "old ones digit exits up"
+        );
+        assert!(
+            tg_digit(&r, &format!("{ones}/in-1-0")).is_some(),
+            "new ones digit enters from below"
+        );
+        // Following text glides instead of jumping: sample the unit word x
+        // while the layout spring settles.
+        let mut xs = vec![x0];
+        for _ in 0..90 {
+            r.frame(1.0 / 120.0);
+            if let Some(el) = r.elements().into_iter().find(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("tool-group-line/tool/c1/p-commands/unit-"))
+            }) {
+                xs.push(el.rect[0]);
+            }
+        }
+        let final_x = *xs.last().unwrap();
+        assert!(
+            final_x > x0 + 2.0,
+            "text made room for the new digit: {x0} -> {final_x}"
+        );
+        let min_x = xs.iter().cloned().fold(f32::INFINITY, f32::min);
+        let max_x = xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_x - min_x > 0.5, "x moved: {xs:?}");
+        assert!(
+            xs.iter()
+                .skip(1)
+                .any(|&x| x > min_x + 0.05 && x < final_x - 0.05),
+            "following text passes through intermediate positions: {xs:?}"
+        );
+        assert!(
+            xs.windows(2).all(|w| w[1] >= w[0] - 0.6),
+            "following text glides monotonically: {xs:?}"
+        );
+        // Settled: only the final digits remain.
+        for _ in 0..60 {
+            r.frame(1.0 / 60.0);
+        }
+        assert!(tg_digit(&r, &format!("{tens}/in-1-1")).is_some_and(|e| !e.moving));
+        assert!(tg_digit(&r, &format!("{ones}/in-1-0")).is_some_and(|e| !e.moving));
+    }
+
+    #[test]
+    fn tool_group_count_animation_fast_updates_end_at_newest_and_new_part_fades() {
+        // Fast consecutive updates: newest number is shown immediately and
+        // the reel ends on the final value, never a queued older one.
+        let mut r = tg_commands_runtime(2);
+        for (i, call) in ["c3", "c4", "c5"].iter().enumerate() {
+            tg_push_delta(
+                &r,
+                6200 + i as u64,
+                serde_json::json!({"type": "tool_call_started", "turn": "t", "call": call, "tool": "bash", "args": {"command": "ls"}}),
+            );
+            r.frame(1.0 / 120.0);
+            assert_eq!(
+                tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+                Some(&format!("Ran {} commands", i + 3)[..])
+            );
+        }
+        let newest = tg_digit(&r, "tool-group-line/tool/c1/p-commands/n/d0/in-3-5");
+        assert!(
+            newest.is_some(),
+            "newest digit mounted immediately on the last update"
+        );
+        for _ in 0..120 {
+            r.frame(1.0 / 120.0);
+        }
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 5 commands")
+        );
+        assert!(
+            !r.elements().iter().any(|e| {
+                e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("tool-group-line/tool/c1/p-commands/n/d0/out-")
+                        && k != "tool-group-line/tool/c1/p-commands/n/d0/out-3-4"
+                })
+            }),
+            "no backlog of older outgoing digits"
+        );
+        assert!(
+            tg_digit(&r, "tool-group-line/tool/c1/p-commands/n/d0/out-3-4")
+                .is_some_and(|e| !e.moving),
+            "outgoing digit settled"
+        );
+        // New part fades in and plural word crossfades live.
+        let mut r = tg_runtime(
+            vec![
+                tg_user(),
+                tg_bash("c1", Some(true)),
+                tg_tool(
+                    "c2",
+                    format!("read {}", serde_json::json!({"path": "a.rs"})),
+                    Some(true),
+                ),
+            ],
+            "idle",
+        );
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 1 command and read 1 file")
+        );
+        // 1 command -> 2 commands: plural word swaps, following part moves.
+        let read_before = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-line/tool/c1/p-read"))
+            .expect("read part")
+            .rect[0];
+        tg_push_delta(
+            &r,
+            6301,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c3", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 120.0);
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 2 commands and read 1 file")
+        );
+        let plural_word = r.elements().into_iter().find(|e| {
+            !e.exiting
+                && e.text.as_deref() == Some(" commands")
+                && e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("tool-group-line/tool/c1/p-commands/unit-"))
+        });
+        assert!(plural_word.is_some(), "plural word replaces singular");
+        let mut read_xs = vec![read_before];
+        for _ in 0..60 {
+            r.frame(1.0 / 120.0);
+            if let Some(e) = r
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-line/tool/c1/p-read"))
+            {
+                read_xs.push(e.rect[0]);
+            }
+        }
+        assert!(
+            read_xs.last().copied().unwrap() > read_before + 1.0,
+            "following part moved over: {read_xs:?}"
+        );
+        assert!(
+            read_xs
+                .windows(2)
+                .any(|w| w[1] > w[0] + 0.01 || w[1] < w[0] - 0.01),
+            "following part glided rather than jumped: {read_xs:?}"
+        );
+        // New category part mounts with a fade-in.
+        tg_push_delta(
+            &r,
+            6302,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c4", "tool": "write", "args": {"path": "NOTES.md"}}),
+        );
+        r.frame(1.0 / 120.0);
+        let created = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("tool-group-line/tool/c1/p-created"))
+            .expect("new part mounted");
+        assert!(
+            created.opacity < 0.99,
+            "new part fades in from partial opacity: {}",
+            created.opacity
+        );
+        for _ in 0..60 {
+            r.frame(1.0 / 120.0);
+        }
+        let created = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-line/tool/c1/p-created"))
+            .expect("new part settled");
+        assert!(created.opacity > 0.99, "new part fades in to full opacity");
+    }
+
+    #[test]
+    fn tool_group_count_animation_expanded_works_with_sweep() {
+        let mut r = tg_commands_runtime(2);
+        let summary = "tool-group-summary/tool/c1";
+        let (x, y) = r.find(summary).expect("summary pressable");
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.expanded.contains("tool-group/tool/c1"));
+        assert!(
+            !r.elements()
+                .iter()
+                .any(|e| e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("tool-group-line/") && (k.contains("/out-") || k.contains("/in-"))
+                })),
+            "expanding a group does not animate the count"
+        );
+        tg_push_delta(
+            &r,
+            6501,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c3", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 120.0);
+        assert!(r.state.expanded.contains("tool-group/tool/c1"));
+        assert!(r.find("tool-step/c3").is_some(), "step list stays open");
+        assert_eq!(
+            tg_summary_label(&r, summary).as_deref(),
+            Some("Ran 3 commands")
+        );
+        let sheen = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tool-group-sheen/tool/c1"))
+            .expect("expanded running summary keeps the sweep sheen");
+        assert!(sheen.loop_phase.is_some());
+        assert!(
+            tg_digit(&r, "tool-group-line/tool/c1/p-commands/n/d0/in-1-3").is_some(),
+            "expanded summary rolls the new digit"
+        );
+        assert!(
+            tg_digit(&r, "tool-group-line/tool/c1/p-commands/n/d0/out-1-2").is_some(),
+            "expanded summary rolls the old digit"
+        );
+    }
+
+    #[test]
+    fn tool_group_count_animation_respects_reduce_motion_and_finishes() {
+        let mut items = vec![tg_user()];
+        for i in 1..=9 {
+            items.push(tg_bash(&format!("c{i}"), Some(true)));
+        }
+        let mut st = demo_state();
+        {
+            let ses = st.session_mut("demo-launch").unwrap();
+            ses.approvals.clear();
+            ses.status = "idle".into();
+            ses.items = items;
+            ses.rebuild_item_index();
+        }
+        let mut r = Runtime::new(
+            st,
+            view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        r.poll = Some(poll);
+        r.set_system_reduced_motion(true);
+        r.frame(0.0);
+        tg_push_delta(
+            &r,
+            6401,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c10", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        r.frame(1.0 / 120.0);
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 10 commands")
+        );
+        let ones = "tool-group-line/tool/c1/p-commands/n/d0";
+        assert!(tg_digit(&r, &format!("{ones}/v-0")).is_some());
+        assert!(
+            !r.elements().iter().any(|e| {
+                e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("tool-group-line/tool/c1/p-commands/n/")
+                        && (k.contains("/out-") || k.contains("/in-"))
+                })
+            }),
+            "Reduce Motion swaps digits without a roll"
+        );
+        assert!(
+            r.find("tool-group-sheen/tool/c1").is_none(),
+            "Reduce Motion pauses the sweep"
+        );
+        // Unfocused / reduced motion also keeps the sweep off; a finished
+        // count animation settles without an ongoing loop.
+        let mut r = tg_runtime(
+            vec![
+                tg_user(),
+                tg_bash("c1", Some(true)),
+                tg_bash("c2", Some(true)),
+            ],
+            "idle",
+        );
+        tg_push_delta(
+            &r,
+            6402,
+            serde_json::json!({"type": "tool_call_started", "turn": "t", "call": "c3", "tool": "bash", "args": {"command": "ls"}}),
+        );
+        tg_push_delta(
+            &r,
+            6403,
+            serde_json::json!({"type": "turn_completed", "turn": "t"}),
+        );
+        r.frame(1.0 / 120.0);
+        assert_eq!(
+            tg_summary_label(&r, "tool-group-summary/tool/c1").as_deref(),
+            Some("Ran 3 commands")
+        );
+        // No sweep while idle, and the digits animate to the new value.
+        let ones = "tool-group-line/tool/c1/p-commands/n/d0";
+        assert!(
+            tg_digit(&r, "tool-group-line/tool/c1/p-commands/n/d0/out-1-2").is_some()
+                && tg_digit(&r, "tool-group-line/tool/c1/p-commands/n/d0/in-1-3").is_some(),
+            "live increase rolled while idle"
+        );
+        for _ in 0..120 {
+            r.frame(1.0 / 120.0);
+        }
+        assert!(
+            !r.elements().iter().any(|e| {
+                e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("tool-group-line/tool/c1/p-commands/n/d0/")
+                        && (k.contains("/in-") || k.contains("/out-"))
+                }) && e.moving
+            }),
+            "count animation settled"
+        );
+        assert!(
+            !r.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("tool-group-sheen/tool/c1")),
+            "no sweep loop after the run finished"
+        );
+        let _ = ones;
+    }
+
+    fn help_of(r: &Runtime<State>, key: &str) -> Option<String> {
+        r.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("element {key} present"))
+            .help
+    }
+
+    fn label_of(r: &Runtime<State>, key: &str) -> Option<String> {
+        r.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("element {key} present"))
+            .label
+    }
+
+    /// Icon-only controls carry a tooltip matching their accessible label; a
+    /// disabled Send says why it is disabled.
+    #[test]
+    fn icon_only_controls_have_help_text() {
+        let mut r = rt();
+        r.frame(0.0);
+        settle_frames(&mut r, 10);
+        for key in [
+            "panel-toggle",
+            "rail/chats",
+            "rail/wots",
+            "settings-btn",
+            "filter-btn",
+            "search-btn",
+            "panel-add-btn",
+            "overflow-btn",
+            "jobs-rail-toggle",
+            "composer-attach",
+            "composer-slot-stop",
+        ] {
+            let help = help_of(&r, key).unwrap_or_else(|| panic!("{key} has help text"));
+            assert!(!help.is_empty(), "{key}: help text is non-empty");
+            assert_eq!(
+                Some(help),
+                label_of(&r, key),
+                "{key}: tooltip matches its accessible label"
+            );
+        }
+        // Idle with a draft shows the Send arrow; empty starts disabled.
+        r.update(|s, _| {
+            if let Some(ses) = s.session_mut("demo-launch") {
+                ses.status = "idle".into();
+                ses.approvals.clear();
+            }
+            s.sel = Sel::Session("demo-chat-1".into());
+            s.selected_bot = "launch-bot".into();
+            s.draft = TextEdit::new("hello");
+        });
+        settle_frames(&mut r, 10);
+        // Message actions (copy, like, dislike) are icon-only.
+        for prefix in ["act-copy/", "act-like/", "act-dislike/"] {
+            let e = r
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with(prefix)))
+                .unwrap_or_else(|| panic!("{prefix} control present"));
+            assert!(e.help.is_some(), "{prefix} has help text");
+            assert_eq!(e.help, e.label, "{prefix}: tooltip matches its label");
+        }
+        assert_eq!(
+            help_of(&r, "composer-slot-send").as_deref(),
+            Some("Send message")
+        );
+        assert_eq!(
+            label_of(&r, "composer-slot-send").as_deref(),
+            Some("Send message")
+        );
+        r.update(|s, _| s.draft = TextEdit::new(""));
+        settle_frames(&mut r, 10);
+        assert_eq!(
+            help_of(&r, "composer-slot-send").as_deref(),
+            Some("Type a message or attach a file"),
+            "disabled Send explains why"
+        );
+        // Docked routines rail gear, and the close Xs.
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert_eq!(
+            help_of(&r, "jobs-rail-gear"),
+            label_of(&r, "jobs-rail-gear")
+        );
+        // A plain close X explains itself: labelled, but no tooltip.
+        assert!(label_of(&r, "jobs-rail-close").is_some());
+        assert_eq!(help_of(&r, "jobs-rail-close"), None);
+        jobs_click(&mut r, "jobs-rail-toggle");
+        r.update(|s, _| settings_page::open_at(s, settings_page::RailDest::Basics));
+        settle_frames(&mut r, 10);
+        assert!(label_of(&r, "settings-close").is_some());
+        assert_eq!(help_of(&r, "settings-close"), None);
+    }
+
+    /// Toggle buttons name the action they will take now; a menu button has
+    /// no tooltip while the menu it opened is open.
+    #[test]
+    fn toggle_tooltips_say_the_current_action() {
+        let mut r = rt();
+        r.frame(0.0);
+        settle_frames(&mut r, 10);
+        assert_eq!(help_of(&r, "panel-toggle").as_deref(), Some("Hide sidebar"));
+        assert_eq!(
+            label_of(&r, "panel-toggle").as_deref(),
+            Some("Hide sidebar")
+        );
+        jobs_click(&mut r, "panel-toggle");
+        assert_eq!(help_of(&r, "panel-toggle").as_deref(), Some("Show sidebar"));
+        assert_eq!(
+            label_of(&r, "panel-toggle").as_deref(),
+            Some("Show sidebar")
+        );
+        jobs_click(&mut r, "panel-toggle");
+        assert_eq!(help_of(&r, "panel-toggle").as_deref(), Some("Hide sidebar"));
+
+        // Filter button: the open menu suppresses its tooltip; closing restores it.
+        assert_eq!(help_of(&r, "filter-btn").as_deref(), Some("Filter chats"));
+        jobs_click(&mut r, "filter-btn");
+        assert_eq!(
+            label_of(&r, "filter-btn").as_deref(),
+            Some("Close filter menu")
+        );
+        assert_eq!(
+            help_of(&r, "filter-btn"),
+            None,
+            "no tooltip while its menu is open"
+        );
+        jobs_click(&mut r, "filter-btn");
+        assert_eq!(help_of(&r, "filter-btn").as_deref(), Some("Filter chats"));
+
+        // Search button toggles open/closed too.
+        assert_eq!(help_of(&r, "search-btn").as_deref(), Some("Search chats"));
+        jobs_click(&mut r, "search-btn");
+        assert_eq!(help_of(&r, "search-btn").as_deref(), Some("Close search"));
+        assert_eq!(label_of(&r, "search-btn").as_deref(), Some("Close search"));
+        jobs_click(&mut r, "search-btn");
+        assert_eq!(help_of(&r, "search-btn").as_deref(), Some("Search chats"));
+
+        // Routines header toggle.
+        assert_eq!(
+            help_of(&r, "jobs-rail-toggle").as_deref(),
+            Some("Show routines")
+        );
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert_eq!(
+            help_of(&r, "jobs-rail-toggle").as_deref(),
+            Some("Hide routines")
+        );
+        assert_eq!(
+            label_of(&r, "jobs-rail-toggle").as_deref(),
+            Some("Hide routines")
+        );
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert_eq!(
+            help_of(&r, "jobs-rail-toggle").as_deref(),
+            Some("Show routines")
+        );
+
+        // Overflow menu toggle: label says close while open, no tooltip then.
+        assert_eq!(
+            help_of(&r, "overflow-btn").as_deref(),
+            Some("More actions for this wot")
+        );
+        jobs_click(&mut r, "overflow-btn");
+        assert_eq!(label_of(&r, "overflow-btn").as_deref(), Some("Close menu"));
+        assert_eq!(help_of(&r, "overflow-btn"), None);
+        jobs_click(&mut r, "overflow-btn");
+        assert_eq!(
+            help_of(&r, "overflow-btn").as_deref(),
+            Some("More actions for this wot")
+        );
+    }
+
+    /// Controls with a visible text label get no tooltip.
+    #[test]
+    fn labelled_buttons_have_no_help_tooltip() {
+        let mut r = rt();
+        r.frame(0.0);
+        settle_frames(&mut r, 10);
+        // The model picker shows its current value (and chevron) in words.
+        assert!(label_of(&r, "composer-model-label").is_some());
+        assert_eq!(help_of(&r, "composer-model-label"), None);
+        // "New routine" is a labelled pill in the routines rail footer.
+        jobs_click(&mut r, "jobs-rail-toggle");
+        assert_eq!(
+            label_of(&r, "jobs-rail-new").as_deref(),
+            Some("New routine")
+        );
+        assert_eq!(help_of(&r, "jobs-rail-new"), None);
+    }
+
+    // ---------------------------------------------------------------- chat row three-dot menu
+
+    fn wire_state() -> (State, ipc::Stream) {
+        let mut s = demo_state();
+        s.demo = false;
+        let (writer, reader) = ipc::stream_pair();
+        *s.writer.lock().unwrap() = Some(writer);
+        (s, reader)
+    }
+
+    fn pending_req_for(s: &State, kind: &str) -> Option<String> {
+        s.pending
+            .iter()
+            .find(|(_, (k, _))| k == kind)
+            .map(|(req, _)| req.clone())
+    }
+
+    fn key_event(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        }
+    }
+
+    fn chat_session(id: &str, updated: i64, pinned: bool, status: &str, bot: &str) -> Session {
+        let mut ses = Session::default();
+        ses.id = id.into();
+        ses.bot = bot.into();
+        ses.kind = Some("chat".into());
+        ses.title = Some(format!("Chat {id}"));
+        ses.status = status.into();
+        ses.updated_at_ms = updated;
+        ses.pinned = pinned;
+        ses
+    }
+
+    #[test]
+    fn chat_row_menu_opens_on_hover_button_right_click_and_works_by_keyboard() {
+        let mut r = rt();
+        r.frame(0.0);
+        let row_rect = keyed_rect(&r, "chat/demo-chat-1").expect("chat row mounted");
+        let cx = row_rect[0] + 50.0;
+        let cy = row_rect[1] + row_rect[3] / 2.0;
+        let btn_key = "chat-menu-btn/demo-chat-1";
+        let opacity = |r: &Runtime<State>| {
+            r.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(btn_key))
+                .map(|e| e.opacity)
+                .unwrap_or(-1.0)
+        };
+        // Rest: the trailing slot holds the tag/dot; the button is invisible.
+        assert!(opacity(&r) < 0.05, "button hidden at rest");
+        // Hover reveals the three-dot button on that row.
+        r.pointer_move(cx, cy);
+        settle_frames(&mut r, 8);
+        assert!(opacity(&r) > 0.95, "hover shows the three-dot button");
+        r.pointer_move(700.0, 700.0);
+        settle_frames(&mut r, 8);
+        assert!(opacity(&r) < 0.05, "pointer leave hides it again");
+        // Selecting the row keeps the button visible.
+        r.pointer_down(cx, cy);
+        r.pointer_up(cx, cy);
+        settle_frames(&mut r, 4);
+        assert_eq!(r.state.sel, Sel::Session("demo-chat-1".into()));
+        assert!(opacity(&r) > 0.95, "selected row shows the button");
+        // Clicking the three-dot button opens the menu with the four labelled items.
+        let (bx, by) = r.find(btn_key).expect("menu button pressable");
+        r.pointer_down(bx, by);
+        r.pointer_up(bx, by);
+        settle_frames(&mut r, 6);
+        assert!(r.state.chat_menu.is_some(), "menu opens");
+        assert!(has_key(&r, "chat-menu"), "menu card mounted at root");
+        for key in [
+            "chat-menu-pin",
+            "chat-menu-unread",
+            "chat-menu-rename",
+            "chat-menu-delete",
+        ] {
+            assert!(has_key(&r, key), "{key} mounted");
+        }
+        let pin_y = keyed_rect(&r, "chat-menu-pin").unwrap()[1];
+        let del_y = keyed_rect(&r, "chat-menu-delete").unwrap()[1];
+        assert!(pin_y < del_y, "Delete is last");
+        let delete_text = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.text.as_deref() == Some("Delete"))
+            .expect("Delete label");
+        assert_eq!(delete_text.text_color, Some(c(RED)), "Delete is red");
+        let pin_label = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("chat-menu-pin"))
+            .and_then(|e| e.label);
+        assert_eq!(pin_label.as_deref(), Some("Pin"));
+        // Keyboard: arrows move the highlight/focus, Enter activates.
+        r.key(key_event(Key::Down));
+        settle_frames(&mut r, 2);
+        assert_eq!(r.state.chat_menu.as_ref().unwrap().index, 1);
+        let focused = r
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("chat-menu-unread"))
+            .map(|e| e.focused)
+            .unwrap_or(false);
+        assert!(focused, "arrow moves focus to the next menu item");
+        r.key(key_event(Key::Up));
+        settle_frames(&mut r, 2);
+        assert_eq!(r.state.chat_menu.as_ref().unwrap().index, 0);
+        r.key(key_event(Key::Enter));
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_menu.is_none(), "Enter closes the menu");
+        assert!(
+            r.state.session("demo-chat-1").unwrap().pinned,
+            "Pin action ran"
+        );
+        // Esc closes, outside press closes.
+        let (bx, by) = r.find(btn_key).expect("menu button pressable");
+        r.pointer_down(bx, by);
+        r.pointer_up(bx, by);
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_menu.is_some());
+        r.key(key_event(Key::Escape));
+        settle_frames(&mut r, 2);
+        assert!(r.state.chat_menu.is_none(), "Esc closes the menu");
+        // Right-click opens the same menu (row moved to the Pinned group, so re-read its rect).
+        let row_rect = keyed_rect(&r, "chat/demo-chat-1").expect("chat row mounted");
+        let cx = row_rect[0] + 50.0;
+        let cy = row_rect[1] + row_rect[3] / 2.0;
+        r.button_down(cx, cy, rune::PointerButton::Secondary);
+        r.button_up(cx, cy, rune::PointerButton::Secondary);
+        settle_frames(&mut r, 4);
+        assert!(
+            r.state
+                .chat_menu
+                .as_ref()
+                .is_some_and(|m| m.session == "demo-chat-1"),
+            "right-click opens the row menu"
+        );
+        // Outside click closes it again.
+        let (mx, my) = r.find("composer").expect("composer");
+        r.pointer_down(mx, my);
+        r.pointer_up(mx, my);
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_menu.is_none(), "outside press closes the menu");
+        // Menu button while open closes it (its own press, not close-then-reopen).
+        let (bx, by) = r.find(btn_key).expect("menu button pressable");
+        r.pointer_down(bx, by);
+        r.pointer_up(bx, by);
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_menu.is_some(), "button opens");
+        let (bx, by) = r.find(btn_key).expect("menu button pressable");
+        r.pointer_down(bx, by);
+        r.pointer_up(bx, by);
+        settle_frames(&mut r, 4);
+        assert!(
+            r.state.chat_menu.is_none(),
+            "pressing the button while its menu is open closes it"
+        );
+    }
+
+    #[test]
+    fn chat_menu_closes_on_scroll() {
+        let mut r = rt();
+        seed_chats(&mut r, 120);
+        settle_frames(&mut r, 40);
+        let row = keyed_rect(&r, "chat/seed-chat-00000").expect("top row mounted");
+        let cx = row[0] + 50.0;
+        let cy = row[1] + row[3] / 2.0;
+        r.button_down(cx, cy, rune::PointerButton::Secondary);
+        r.button_up(cx, cy, rune::PointerButton::Secondary);
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_menu.is_some(), "menu opened");
+        r.update(|_, tx| tx.scroll_to_instant("panel-scroll/chats", 0.0, 200.0));
+        settle_frames(&mut r, 8);
+        assert!(r.state.chat_menu.is_none(), "scrolling closes the menu");
+    }
+
+    #[test]
+    fn chat_menu_pin_and_unread_roll_back_on_daemon_error() {
+        let (mut s, _reader) = wire_state();
+        s.clock_t = 1.0;
+        assert!(!s.session("demo-chat-1").unwrap().pinned);
+        toggle_chat_pin(&mut s, "demo-chat-1");
+        assert!(s.session("demo-chat-1").unwrap().pinned, "optimistic pin");
+        let req = pending_req_for(&s, "chat_pin").expect("pin op pending");
+        // An older daemon refuses the unknown op with a parse error.
+        apply_message(
+            &mut s,
+            &serde_json::json!({
+                "type": "error", "req_id": req, "code": "bad_request",
+                "message": "invalid message: unknown variant `set_chat_pinned`"
+            }),
+        );
+        assert!(
+            !s.session("demo-chat-1").unwrap().pinned,
+            "error rolls back pin"
+        );
+        assert!(s.pending.is_empty() && s.chat_meta_rollback.is_empty());
+        assert!(
+            s.error_note
+                .contains("daemon doesn't support this chat action"),
+            "honest older-daemon message: {}",
+            s.error_note
+        );
+        // Successful pin ack keeps the optimistic state and clears rollback data.
+        toggle_chat_pin(&mut s, "demo-chat-1");
+        let req = pending_req_for(&s, "chat_pin").expect("pin op pending");
+        apply_message(&mut s, &serde_json::json!({ "type": "ack", "req_id": req }));
+        assert!(s.session("demo-chat-1").unwrap().pinned);
+        assert!(s.pending.is_empty() && s.chat_meta_rollback.is_empty());
+
+        // Unread toggles optimistically and rolls back when the daemon refuses.
+        toggle_chat_unread(&mut s, "demo-chat-1");
+        assert!(s.session("demo-chat-1").unwrap().unread);
+        let req = pending_req_for(&s, "chat_unread").expect("unread op pending");
+        apply_message(
+            &mut s,
+            &serde_json::json!({
+                "type": "error", "req_id": req, "code": "bad_request",
+                "message": "only quick chats can be marked read or unread"
+            }),
+        );
+        assert!(!s.session("demo-chat-1").unwrap().unread, "rollback unread");
+        assert_eq!(
+            s.error_note,
+            "only quick chats can be marked read or unread"
+        );
+        // An older daemon rejects the whole op JSON with a request-less invalid-message error.
+        toggle_chat_unread(&mut s, "demo-chat-1");
+        assert!(s.session("demo-chat-1").unwrap().unread);
+        apply_message(
+            &mut s,
+            &serde_json::json!({
+                "type": "error", "req_id": null, "code": "bad_request",
+                "message": "invalid message: unknown variant `set_chat_unread`"
+            }),
+        );
+        assert!(
+            !s.session("demo-chat-1").unwrap().unread,
+            "request-less old-daemon error still rolls back"
+        );
+        assert!(s.pending.is_empty() && s.chat_meta_rollback.is_empty());
+        assert!(s.error_note.contains("daemon doesn't support"));
+    }
+
+    #[test]
+    fn pinned_chats_group_above_today_once_respect_search_and_filters_and_stay_virtual() {
+        let mut s = demo_state();
+        let now = now_ms();
+        const DAY: i64 = 86_400_000;
+        s.sessions = vec![
+            chat_session("p-old", now - 3 * DAY, true, "idle", "launch-bot"),
+            chat_session("p-new", now - 1000, true, "running", "data-bot"),
+            chat_session("u-new", now - 500, false, "idle", "launch-bot"),
+            chat_session("u-old", now - 30 * DAY, false, "idle", "data-bot"),
+        ];
+        s.sessions[0].title = Some("Pinned needle".into());
+        s.sessions[2].title = Some("Today needle".into());
+        s.sel = Sel::Draft;
+        s.shell.chat_rows.clear();
+        s.chat_order.clear();
+        s.chat_order_seen = false;
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["p-new", "p-old", "u-new", "u-old"]);
+        assert_eq!(
+            s.shell.chat_rows,
+            vec![
+                ChatRow::Group("Pinned"),
+                ChatRow::Chat(0),
+                ChatRow::Chat(1),
+                ChatRow::Group("Today"),
+                ChatRow::Chat(2),
+                ChatRow::Group("Older"),
+                ChatRow::Chat(3),
+            ]
+        );
+        // Search keeps only matches and keeps the Pinned group only when a pinned chat matches.
+        s.search = TextEdit::new("needle");
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["p-old", "u-new"]);
+        assert_eq!(
+            s.shell.chat_rows,
+            vec![
+                ChatRow::Group("Pinned"),
+                ChatRow::Chat(0),
+                ChatRow::Group("Today"),
+                ChatRow::Chat(1),
+            ]
+        );
+        s.search = TextEdit::new("no-such-chat");
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, Vec::<String>::new());
+        assert!(s.shell.chat_rows.is_empty());
+        // Filters apply inside Pinned too.
+        s.search = TextEdit::new("");
+        s.shell.chat_status = StatusFilter::Running;
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["p-new"]);
+        s.shell.chat_status = StatusFilter::All;
+        s.shell.chat_bot = Some("launch-bot".into());
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["p-old", "u-new"]);
+
+        // Virtualized list with many chats: pinned rows at the top, keys and selection reveal work.
+        let mut r = rt();
+        seed_chats(&mut r, 400);
+        r.update(|s, _| {
+            s.session_mut("seed-chat-00010").unwrap().pinned = true;
+            s.session_mut("seed-chat-00250").unwrap().pinned = true;
+        });
+        settle_frames(&mut r, 60);
+        assert_eq!(
+            &r.state.chat_order[..2],
+            &["seed-chat-00010".to_string(), "seed-chat-00250".to_string()],
+            "pinned newest first, each shown once"
+        );
+        let count = |id: &str| r.state.chat_order.iter().filter(|x| *x == id).count();
+        assert_eq!(count("seed-chat-00010"), 1);
+        assert_eq!(count("seed-chat-00250"), 1);
+        assert!(has_key(&r, "chat-group/Pinned"), "Pinned heading mounted");
+        assert!(
+            has_key(&r, "chat/seed-chat-00010"),
+            "top pinned row mounted"
+        );
+        assert!(mounted_chat_rows(&r) <= 150, "list stays virtualized");
+        r.update(|s, _| s.sel = Sel::Session("seed-chat-00150".into()));
+        let mut shown = false;
+        for _ in 0..300 {
+            r.frame(1.0 / 60.0);
+            if let (Some(rect), Some(sc)) = (
+                keyed_rect(&r, "chat/seed-chat-00150"),
+                keyed_rect(&r, "panel-scroll/chats"),
+            ) && rect[1] >= sc[1] - 0.5
+                && rect[1] + rect[3] <= sc[1] + sc[3] + 0.5
+            {
+                shown = true;
+                break;
+            }
+        }
+        assert!(
+            shown,
+            "selection reveal reaches a deep chat below pinned rows"
+        );
+    }
+
+    #[test]
+    fn session_meta_push_and_relist_carry_pinned_unread_and_title_without_recency() {
+        let mut s = demo_state();
+        s.demo = false;
+        apply_sessions(
+            &mut s,
+            serde_json::json!([
+                { "id": "chat-a", "bot": "launch-bot", "status": "idle", "kind": "chat",
+                  "title": "A", "pinned": true, "unread": true, "updated_at_ms": 100 },
+                { "id": "chat-b", "bot": "launch-bot", "status": "idle", "kind": "chat",
+                  "title": "B", "updated_at_ms": 200 },
+            ])
+            .as_array()
+            .unwrap(),
+        );
+        let a = s.session("chat-a").unwrap();
+        assert!(a.pinned && a.unread);
+        assert!(!s.session("chat-b").unwrap().pinned);
+        assert!(refresh_chat_order(&mut s));
+        assert_eq!(s.chat_order, ["chat-a", "chat-b"]);
+        let updated = s.session("chat-a").unwrap().updated_at_ms;
+        let status = s.session("chat-a").unwrap().status.clone();
+        s.inbox.lock().unwrap().push_back(serde_json::json!({
+            "type": "session_meta",
+            "session": "chat-a",
+            "title": "Live meta title",
+            "title_source": "user",
+            "pinned": false,
+            "unread": false
+        }));
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, 1.0, &mut tx));
+        let a = s.session("chat-a").unwrap();
+        assert_eq!(a.title.as_deref(), Some("Live meta title"));
+        assert_eq!(a.title_source.as_deref(), Some("user"));
+        assert!(!a.pinned && !a.unread);
+        assert_eq!(a.updated_at_ms, updated, "meta push never bumps recency");
+        assert_eq!(a.status, status, "meta push never changes status");
+        refresh_chat_order(&mut s);
+        assert_eq!(s.chat_order, ["chat-b", "chat-a"]);
+    }
+
+    #[test]
+    fn unread_rules_dot_precedence_open_leave_send_and_no_auto_unread() {
+        let mut r = rt();
+        r.frame(0.0);
+        r.update(|s, _| {
+            s.session_mut("demo-chat-1").unwrap().unread = true;
+        });
+        settle_frames(&mut r, 4);
+        assert!(has_key(&r, "chat-unread/demo-chat-1"), "unread dot shows");
+        // Working wins over the unread dot.
+        r.update(|s, _| {
+            let ses = s.session_mut("demo-chat-1").unwrap();
+            ses.status = "running".into();
+        });
+        settle_frames(&mut r, 4);
+        assert!(has_key(&r, "chat-activity/demo-chat-1"));
+        assert!(!has_key(&r, "chat-unread/demo-chat-1"));
+        // The amber needs-approval dot wins too.
+        r.update(|s, _| {
+            let ses = s.session_mut("demo-chat-1").unwrap();
+            ses.status = "awaiting_approval".into();
+        });
+        settle_frames(&mut r, 4);
+        assert!(has_key(&r, "chat-waiting/demo-chat-1"));
+        assert!(!has_key(&r, "chat-unread/demo-chat-1"));
+        // Back to idle: unread dot returns until opened.
+        r.update(|s, _| {
+            let ses = s.session_mut("demo-chat-1").unwrap();
+            ses.status = "idle".into();
+            ses.approvals.clear();
+        });
+        settle_frames(&mut r, 4);
+        assert!(has_key(&r, "chat-unread/demo-chat-1"));
+
+        // State rules: opening marks read; marking the open chat unread keeps it unread until
+        // leaving and coming back, or sending.
+        let mut s = demo_state();
+        let mut other = Session::default();
+        other.id = "chat-b".into();
+        other.bot = "launch-bot".into();
+        other.kind = Some("chat".into());
+        other.title = Some("Other".into());
+        other.status = "idle".into();
+        s.sessions.push(other);
+        s.sel = Sel::Session("demo-launch".into());
+        s.session_mut("demo-chat-1").unwrap().unread = true;
+        open_session_by_id(&mut s, "demo-chat-1");
+        assert!(
+            !s.session("demo-chat-1").unwrap().unread,
+            "opening a chat marks it read"
+        );
+        set_chat_unread_optimistic(&mut s, "demo-chat-1", true);
+        assert!(
+            s.session("demo-chat-1").unwrap().unread,
+            "marking the open chat unread keeps it unread"
+        );
+        open_session_by_id(&mut s, "demo-chat-1");
+        assert!(
+            s.session("demo-chat-1").unwrap().unread,
+            "staying on it does not mark it read"
+        );
+        open_session_by_id(&mut s, "chat-b");
+        open_session_by_id(&mut s, "demo-chat-1");
+        assert!(
+            !s.session("demo-chat-1").unwrap().unread,
+            "leaving and coming back marks it read"
+        );
+        // Sending marks read.
+        set_chat_unread_optimistic(&mut s, "demo-chat-1", true);
+        s.draft = TextEdit::new("hello again");
+        let mut tx = Tx::default();
+        send_current(&mut s, &mut tx);
+        assert!(
+            !s.session("demo-chat-1").unwrap().unread,
+            "sending marks the chat read"
+        );
+        // New replies never mark a chat unread automatically.
+        let mut s2 = demo_state();
+        s2.sel = Sel::Session("demo-launch".into());
+        apply_delta(
+            &mut s2,
+            &serde_json::json!({
+                "type": "delta", "seq": 1, "session": "demo-chat-1",
+                "event": { "type": "assistant_text_delta", "turn": "t", "text": "hi" }
+            }),
+        );
+        assert!(!s2.session("demo-chat-1").unwrap().unread);
+    }
+
+    #[test]
+    fn inline_rename_selects_saves_cancels_on_blur_freezes_order_and_ignores_auto_title() {
+        let mut r = rt();
+        r.frame(0.0);
+        let before_title = r.state.session("demo-chat-1").unwrap().title.clone();
+        // Start editing from the state helper (same as choosing Rename in the menu).
+        r.update(|s, tx| begin_chat_rename(s, "demo-chat-1", tx));
+        settle_frames(&mut r, 6);
+        assert!(
+            has_key(&r, "chat-rename-input/demo-chat-1"),
+            "input mounted"
+        );
+        let (anchor, focus) = {
+            let s = &r.state;
+            (s.rename_draft.anchor, s.rename_draft.focus)
+        };
+        assert_eq!(anchor, 0);
+        assert_eq!(
+            focus,
+            r.state.rename_draft.text.len(),
+            "current title fully selected"
+        );
+        // Typing replaces the selection: the selection is live.
+        r.key(key_event(Key::Text("Typed".into())));
+        settle_frames(&mut r, 2);
+        assert_eq!(r.state.rename_draft.text, "Typed");
+        // Esc cancels and leaves the stored title alone.
+        r.key(key_event(Key::Escape));
+        settle_frames(&mut r, 2);
+        assert!(r.state.chat_rename.is_none());
+        assert_eq!(r.state.session("demo-chat-1").unwrap().title, before_title);
+
+        // Enter saves.
+        r.update(|s, tx| begin_chat_rename(s, "demo-chat-1", tx));
+        settle_frames(&mut r, 4);
+        r.key(key_event(Key::Text("Saved name".into())));
+        settle_frames(&mut r, 2);
+        r.key(key_event(Key::Enter));
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_rename.is_none());
+        let ses = r.state.session("demo-chat-1").unwrap();
+        assert_eq!(ses.title.as_deref(), Some("Saved name"));
+        assert_eq!(ses.title_source.as_deref(), Some("user"));
+
+        // Clicking away (a row press while editing) saves and does not open the chat or reorder.
+        r.update(|s, tx| {
+            s.sel = Sel::Session("demo-launch".into());
+            begin_chat_rename(s, "demo-chat-1", tx);
+        });
+        settle_frames(&mut r, 4);
+        let order_before = r.state.chat_order.clone();
+        r.update(|s, _| {
+            s.rename_draft = TextEdit::new("Blurred name");
+            let len = s.rename_draft.text.len();
+            s.rename_draft.anchor = 0;
+            s.rename_draft.focus = len;
+            s.rename_draft.focused = true;
+            // A live automatic title arrives and a recency bump would normally reorder.
+            if let Some(other) = s.session_mut("demo-chat-1") {
+                other.updated_at_ms = 99_000_000;
+            }
+            s.inbox.lock().unwrap().push_back(serde_json::json!({
+                "type": "session_title", "session": "demo-chat-1",
+                "title": "Auto title", "title_source": "auto"
+            }));
+        });
+        settle_frames(&mut r, 4);
+        assert_eq!(
+            r.state.rename_draft.text, "Blurred name",
+            "live automatic title never overwrites the text being typed"
+        );
+        assert_eq!(
+            r.state.chat_order, order_before,
+            "list order is frozen while editing"
+        );
+        // Click the row's leading edge (outside the input): saves, does not open the chat.
+        let row = keyed_rect(&r, "chat/demo-chat-1").expect("row mounted");
+        let (px, py) = (row[0] + 12.0, row[1] + row[3] / 2.0);
+        r.pointer_down(px, py);
+        r.pointer_up(px, py);
+        settle_frames(&mut r, 6);
+        assert!(r.state.chat_rename.is_none(), "blur saved and closed");
+        assert_eq!(
+            r.state.sel,
+            Sel::Session("demo-launch".into()),
+            "row press while editing did not open the chat"
+        );
+        assert_eq!(
+            r.state.session("demo-chat-1").unwrap().title.as_deref(),
+            Some("Blurred name")
+        );
+    }
+
+    #[test]
+    fn inline_rename_rolls_back_and_shows_daemon_error() {
+        let (mut s, _reader) = wire_state();
+        s.sel = Sel::Session("demo-chat-1".into());
+        let old = s.session("demo-chat-1").unwrap().title.clone();
+        begin_chat_rename(&mut s, "demo-chat-1", &mut Tx::default());
+        s.rename_draft = TextEdit::new("Refused name");
+        commit_chat_rename(&mut s, &mut Tx::default());
+        assert_eq!(
+            s.session("demo-chat-1").unwrap().title.as_deref(),
+            Some("Refused name"),
+            "rename shown optimistically"
+        );
+        let req = pending_req_for(&s, "chat_rename").expect("rename op pending");
+        apply_message(
+            &mut s,
+            &serde_json::json!({
+                "type": "error", "req_id": req, "code": "bad_request",
+                "message": "a chat title cannot look like a secret"
+            }),
+        );
+        assert_eq!(
+            s.session("demo-chat-1").unwrap().title,
+            old,
+            "daemon refusal restores the old title"
+        );
+        assert_eq!(
+            s.error_note, "a chat title cannot look like a secret",
+            "refusal error shown"
+        );
+        assert!(s.pending.is_empty() && s.chat_meta_rollback.is_empty());
+    }
+
+    #[test]
+    fn delete_menu_item_defers_with_undo_and_refuses_running_chats_and_rolls_back_on_error() {
+        let mut r = rt();
+        r.frame(0.0);
+        let row = keyed_rect(&r, "chat/demo-chat-1").expect("chat row");
+        let cx = row[0] + 50.0;
+        let cy = row[1] + row[3] / 2.0;
+        r.button_down(cx, cy, rune::PointerButton::Secondary);
+        r.button_up(cx, cy, rune::PointerButton::Secondary);
+        settle_frames(&mut r, 4);
+        let (dx, dy) = r.find("chat-menu-delete").expect("Delete item");
+        r.pointer_down(dx, dy);
+        r.pointer_up(dx, dy);
+        settle_frames(&mut r, 4);
+        assert!(r.state.chat_menu.is_none(), "menu closed after action");
+        assert!(
+            r.state.pending_delete_chats.contains_key("demo-chat-1"),
+            "Delete defers straight to Undo (no extra Sure? step)"
+        );
+        assert!(
+            has_key(&r, "chat-undo-btn/demo-chat-1"),
+            "Undo strip mounted"
+        );
+        let (ux, uy) = r.find("chat-undo-btn/demo-chat-1").expect("Undo button");
+        r.pointer_down(ux, uy);
+        r.pointer_up(ux, uy);
+        settle_frames(&mut r, 4);
+        assert!(!r.state.pending_delete_chats.contains_key("demo-chat-1"));
+        assert!(has_key(&r, "chat/demo-chat-1"), "Undo restores the row");
+        // Running chat cannot be deleted; clear message, nothing parked.
+        r.update(|s, _| {
+            s.session_mut("demo-chat-1").unwrap().status = "running".into();
+        });
+        settle_frames(&mut r, 2);
+        r.button_down(cx, cy, rune::PointerButton::Secondary);
+        r.button_up(cx, cy, rune::PointerButton::Secondary);
+        settle_frames(&mut r, 4);
+        let (dx, dy) = r.find("chat-menu-delete").expect("Delete item");
+        r.pointer_down(dx, dy);
+        r.pointer_up(dx, dy);
+        settle_frames(&mut r, 4);
+        assert!(!r.state.pending_delete_chats.contains_key("demo-chat-1"));
+        assert_eq!(r.state.error_note, "Stop the chat before deleting it.");
+
+        // Daemon refusal after the deferred window restores the row.
+        let (mut s, _reader) = wire_state();
+        s.clock_t = 5.0;
+        assert!(delete_chat(&mut s, "demo-chat-1"));
+        assert!(s.session("demo-chat-1").is_none());
+        let req = pending_req_for(&s, "chat_delete").expect("delete op pending");
+        apply_message(
+            &mut s,
+            &serde_json::json!({
+                "type": "error", "req_id": req, "code": "bad_request",
+                "message": "stop the chat before deleting it"
+            }),
+        );
+        assert!(
+            s.session("demo-chat-1").is_some(),
+            "refused delete restores row"
+        );
+        assert_eq!(s.error_note, "Stop the chat before deleting it.");
+        assert!(s.pending.is_empty() && s.chat_meta_rollback.is_empty());
+    }
+
+    #[test]
+    fn deleted_elsewhere_closes_menu_and_rename_and_reconnect_resets_transients() {
+        let mut s = demo_state();
+        s.chat_menu = Some(ChatMenu {
+            session: "demo-chat-1".into(),
+            index: 0,
+        });
+        s.chat_rename = Some(ChatRename {
+            session: "demo-chat-1".into(),
+        });
+        apply_sessions(
+            &mut s,
+            serde_json::json!([{ "id": "other", "bot": "launch-bot", "status": "idle",
+                                "kind": "chat", "title": "Other", "updated_at_ms": 1 }])
+            .as_array()
+            .unwrap(),
+        );
+        assert!(
+            s.chat_menu.is_none(),
+            "menu closed when its chat disappears"
+        );
+        assert!(
+            s.chat_rename.is_none(),
+            "rename cancelled when its chat disappears"
+        );
+        assert!(s.session("demo-chat-1").is_none());
+
+        let mut s = demo_state();
+        s.chat_menu = Some(ChatMenu {
+            session: "demo-chat-1".into(),
+            index: 0,
+        });
+        s.chat_rename = Some(ChatRename {
+            session: "demo-chat-1".into(),
+        });
+        s.pending
+            .insert("r1".into(), ("chat_pin".into(), "demo-chat-1".into()));
+        s.chat_meta_rollback.insert(
+            "r1".into(),
+            ChatMetaRollback::Pinned {
+                session: "demo-chat-1".into(),
+                old: false,
+            },
+        );
+        apply_message(
+            &mut s,
+            &serde_json::json!({ "type": "_daemon", "state": "connected", "version": "1" }),
+        );
+        assert!(s.chat_menu.is_none(), "reconnect closes the menu");
+        assert!(s.chat_rename.is_none(), "reconnect cancels rename");
+        assert!(s.pending.is_empty(), "stale optimistic ops dropped");
+        assert!(s.chat_meta_rollback.is_empty());
     }
 }

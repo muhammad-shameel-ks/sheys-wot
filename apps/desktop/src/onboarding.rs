@@ -1378,6 +1378,7 @@ fn editable_avatar(bot: &Bot) -> El {
                 .border(1.0, c(BORDER3))
                 .role("button")
                 .label("Edit face".to_string())
+                .help("Edit face")
                 .focusable(true)
                 .press_on_return()
                 .focus_ring(1.5, 2.0, c(TEXT))

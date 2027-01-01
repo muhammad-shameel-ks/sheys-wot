@@ -76,8 +76,23 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connect to the socket and complete the `Hello` handshake.
+    /// Connect to the socket and complete the `Hello` handshake, advertising the default
+    /// capabilities (automatic title pushes).
     pub async fn connect(path: &Path, client_name: &str) -> Result<Self> {
+        Self::connect_with_capabilities(
+            path,
+            client_name,
+            vec![wot_protocol::CAP_SESSION_TITLE.to_owned()],
+        )
+        .await
+    }
+
+    /// Connect to the socket, advertising exactly `capabilities` in `Op::Hello`.
+    pub async fn connect_with_capabilities(
+        path: &Path,
+        client_name: &str,
+        capabilities: Vec<String>,
+    ) -> Result<Self> {
         let (conn, token) = open(path).await?;
         let (rd, writer) = tokio::io::split(conn);
         let mut client = Self {
@@ -112,6 +127,7 @@ impl Client {
                 client: client_name.to_owned(),
                 protocol_version: PROTOCOL_VERSION,
                 token,
+                capabilities,
             })
             .await?;
         Ok(client)
@@ -194,7 +210,9 @@ fn reply_req_id(msg: &ServerMessage) -> Option<&ReqId> {
     match msg {
         ServerMessage::Hello { .. }
         | ServerMessage::Snapshot { .. }
-        | ServerMessage::Delta { .. } => None,
+        | ServerMessage::Delta { .. }
+        | ServerMessage::SessionTitle { .. }
+        | ServerMessage::SessionMeta { .. } => None,
         ServerMessage::Error { req_id, .. } => req_id.as_ref(),
         ServerMessage::Ack { req_id }
         | ServerMessage::SessionCreated { req_id, .. }

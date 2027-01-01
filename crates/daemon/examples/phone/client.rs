@@ -40,6 +40,7 @@ impl Phone {
                 client: "phone".into(),
                 protocol_version: PROTOCOL_VERSION,
                 token: None,
+                capabilities: vec![wot_protocol::CAP_SESSION_TITLE.to_owned()],
             })
             .await?;
         Ok(phone)

@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::{
-    ApprovalId, BotAppearance, BotId, McpScope, McpServerSpec, ReqId, SecretValue, SessionId,
-    TurnId,
+    ApprovalId, AttachmentInput, BotAppearance, BotId, McpScope, McpServerSpec, ReqId, SecretValue,
+    SessionId, TurnId,
 };
 
 /// Everything a client sends to the daemon.
@@ -25,6 +25,11 @@ pub enum Op {
         protocol_version: u32,
         /// Per-device token (revocable). `None` on trusted local sockets.
         token: Option<String>,
+        /// Additive client features such as `"session_title"` / `"chat_meta"` (see
+        /// `CAP_SESSION_TITLE` and `CAP_CHAT_META`). Old clients omit it; the daemon only pushes
+        /// opt-in messages to clients that name them here.
+        #[serde(default)]
+        capabilities: Vec<String>,
     },
     ListBots,
     /// Ask the daemon for the provider's model list with each model's
@@ -97,15 +102,40 @@ pub enum Op {
     StartChat {
         #[serde(default)]
         bot: Option<BotId>,
+        #[serde(default)]
         text: String,
         idempotency_key: String,
         #[serde(default)]
         options: TurnOptions,
+        /// Local files to attach (absolute paths on the daemon's machine). `text` may be empty
+        /// when there are attachments. Refused from paired phones.
+        #[serde(default)]
+        attachments: Vec<AttachmentInput>,
     },
     /// Delete a quick chat (and its scratch directory). Other sessions cannot be deleted; a
     /// running chat is refused.
     DeleteChat {
         session: SessionId,
+    },
+    /// Pin or unpin a quick chat (`kind = chat`). Pinned chats sit in a Pinned group above the
+    /// recency groups. Never changes recency, status, the event log or the prompt. Replies `Ack`.
+    SetChatPinned {
+        session: SessionId,
+        pinned: bool,
+    },
+    /// Mark a quick chat unread (or read). Only `kind = chat`; never changes recency, status,
+    /// the event log or the prompt. Replies `Ack`.
+    SetChatUnread {
+        session: SessionId,
+        unread: bool,
+    },
+    /// Rename a quick chat (`kind = chat`), or with `None`/blank return to the fallback title.
+    /// The daemon trims, makes it one line, strips control characters, caps the length and
+    /// refuses text that looks like a secret. Replies `Ack`.
+    RenameChat {
+        session: SessionId,
+        #[serde(default)]
+        title: Option<String>,
     },
     /// A wot's memory: core notes, archival memories (newest/most important first, or the best
     /// matches for `query`) and, with a query, matching past conversations.
@@ -196,10 +226,14 @@ pub enum Op {
     /// is queued (see `MessageQueued`) and runs when the turn ends.
     SendMessage {
         session: SessionId,
+        #[serde(default)]
         text: String,
         idempotency_key: String,
         #[serde(default)]
         options: TurnOptions,
+        /// Local files to attach (absolute paths on the daemon's machine); see `StartChat`.
+        #[serde(default)]
+        attachments: Vec<AttachmentInput>,
     },
     /// "Send immediately": take a queued message out of the queue and run it now, stopping the
     /// running turn first. The rest of the queue follows after it.

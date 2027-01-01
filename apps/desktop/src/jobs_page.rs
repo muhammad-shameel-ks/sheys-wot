@@ -1144,6 +1144,7 @@ fn rail_gear_btn(key: &str) -> El {
     el().key(key.to_string())
         .role("button")
         .label("Open Jobs in Settings".to_string())
+        .help("Open Jobs in Settings")
         .size(32.0, 32.0)
         .center()
         .radius(16.0)
@@ -1510,11 +1511,15 @@ fn rail_l1(s: &State) -> El {
                 .size(8.0, 8.0)
                 .shrink();
             if running_job {
-                leading = status_dot("running");
+                leading = leading.child(status_dot("running")).help("Running");
             } else if job.last_status.as_deref() == Some("failed") {
-                leading = dot_for_status("failed");
+                leading = leading
+                    .child(dot_for_status("failed"))
+                    .help("Last run failed");
             } else if job.last_status.as_deref() == Some("blocked") {
-                leading = dot_for_status("blocked");
+                leading = leading
+                    .child(dot_for_status("blocked"))
+                    .help("Last run blocked");
             }
             panel_col = panel_col.child(
                 row()
@@ -2022,8 +2027,8 @@ fn rail_l3(s: &State) -> El {
     panel_col
 }
 
-/// The docked rail panel (solid SURFACE, 300px). Mounted by the shell
-/// root as an in-flow third column after the main pane (with a 1px
+/// The docked rail panel (300px), on the shell's surface. Mounted by
+/// `shell::frame` as an in-flow third column after the main pane (with a 1px
 /// divider), so Chat transcript/composer narrow into the middle column
 /// and stay usable, and the Jobs table squeezes instead of being covered.
 pub fn rail_panel(s: &State) -> El {
@@ -2151,7 +2156,6 @@ pub fn rail_panel(s: &State) -> El {
         .key("jobs-rail")
         .w(300.0)
         .h_full()
-        .fill(c(SURFACE))
         .px(16.0)
         .pt(16.0)
         .pb(12.0)
@@ -2202,19 +2206,25 @@ fn table_status_cell(s: &State, job: &JobRow, width: f32) -> El {
 /// `pane_w - 80`: at 900x600 the modal pane is ~390 (Name + Actions, hidden
 /// sides stay readable) and at 1280x800 ~770 (all columns, tight).
 fn jobs_columns(_s: &State, pane_w: f32) -> (f32, f32, f32, f32, f32) {
-    if pane_w < 520.0 {
+    // Text size and wider mono fonts need proportionally wider action pills and columns, so the
+    // action labels never get squeezed into ellipses; layout breakpoints stay in view points.
+    let k = theme::layout_factor();
+    // Compare the effective (pre-width-cushion) width so wider mono text/larger text drops
+    // columns first instead of squeezing the Name column to two characters.
+    let effective = pane_w / k;
+    if effective < 520.0 {
         // Minimal: Name + Actions only (e.g. 900px window modal pane ~390,
         // or 1280px with the docked rail narrowing the modal).
-        (8.0, 0.0, 0.0, 0.0, 200.0)
-    } else if pane_w < 640.0 {
+        (8.0, 0.0, 0.0, 0.0, 200.0 * k)
+    } else if effective < 640.0 {
         // Compact: Status + Name + Actions.
-        (8.0, 68.0, 0.0, 0.0, 200.0)
-    } else if pane_w < 860.0 {
+        (8.0, 68.0 * k, 0.0, 0.0, 200.0 * k)
+    } else if effective < 860.0 {
         // Medium (~770 at 1280x800): all columns with tight budgets.
-        (8.0, 76.0, 60.0, 112.0, 200.0)
+        (8.0, 76.0 * k, 60.0 * k, 112.0 * k, 200.0 * k)
     } else {
         // Wide (large windows): all columns with room to breathe.
-        (12.0, 88.0, 76.0, 160.0, 220.0)
+        (12.0, 88.0 * k, 76.0 * k, 160.0 * k, 220.0 * k)
     }
 }
 
@@ -2397,14 +2407,16 @@ fn jobs_table(s: &State, pane_w: f32) -> El {
             s.jobs.filtered_gen,
             s.jobs.rail_open as u64,
             pane_w.to_bits() as u64,
+            s.appearance_gen,
         );
+        let row_h = 70.0 * theme::text_scale();
         let rows = col()
             .key("jobs-table-rows")
             .w_full()
             .growth(GrowthSpec::default())
             .virtual_rows(
                 filtered_len,
-                70.0,
+                row_h,
                 |s: &State, i| {
                     s.jobs
                         .filtered_idx
@@ -2426,7 +2438,7 @@ fn jobs_table(s: &State, pane_w: f32) -> El {
                         }
                         wrap.child(job_table_row(s, job, i, pane_w))
                     }
-                    None => el().key(format!("jobs-row-missing/{i}")).h(70.0),
+                    None => el().key(format!("jobs-row-missing/{i}")).h(row_h),
                 },
             )
             .virtual_rows_version(version);
@@ -2692,7 +2704,7 @@ pub fn modal_view(s: &State) -> El {
                 .child(
                     el().key("job-create-close")
                         .role("button")
-                        .label("Close".to_string())
+                        .label("Close job form".to_string())
                         .size(30.0, 30.0)
                         .center()
                         .radius(15.0)
@@ -3656,9 +3668,9 @@ mod tests {
             .find(|j| j.name == "Data check")
             .expect("offline create added row");
         assert_eq!(created.bot, "data-bot", "created for the selected page wot");
-        // Create-from-rail still targets the rail's display wot (close
-        // Settings first so the docked rail is directly pressable).
-        jobs_press(&mut r, "settings-close");
+        // Create-from-rail still targets the rail's display wot (from
+        // the chat, beside which it stays docked).
+        jobs_press(&mut r, "settings-back");
         assert!(!r.state.settings_open);
         jobs_press(&mut r, "jobs-rail-new");
         assert!(r.find("job-create-card").is_some());
@@ -3874,89 +3886,93 @@ mod tests {
     /// still shows Name + Actions and nothing overflows the window.
     #[test]
     fn jobs_table_fits_settings_modal_at_900x600() {
-        let mut s = crate::demo_state();
-        seed_demo(&mut s.jobs);
-        crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Jobs);
-        let r = jobs_runtime_at(s, 900.0, 600.0);
-        assert!(r.find("jobs-page").is_some(), "Jobs settings pane mounted");
-        assert!(r.find("jobs-bots").is_some(), "bot chips row present");
-        let inside_window = |rect: [f32; 4], label: &str| {
+        // In the Settings modal, and as a page inside the shell surface.
+        for (modal, container) in [(true, "settings-modal-card"), (false, "surface")] {
+            let mut s = crate::demo_state();
+            s.settings_open = modal;
+            seed_demo(&mut s.jobs);
+            crate::settings_page::open_at(&mut s, crate::settings_page::RailDest::Jobs);
+            let r = jobs_runtime_at(s, 900.0, 600.0);
+            assert!(r.find("jobs-page").is_some(), "Jobs settings pane mounted");
+            assert!(r.find("jobs-bots").is_some(), "bot chips row present");
+            let inside_window = |rect: [f32; 4], label: &str| {
+                assert!(
+                    rect[0] >= -1.0
+                        && rect[1] >= -1.0
+                        && rect[0] + rect[2] <= 901.0
+                        && rect[1] + rect[3] <= 601.0,
+                    "{label} inside 900x600 window: {rect:?}"
+                );
+            };
+            let card = jobs_rect_of(&r, container).expect("modal card");
+            inside_window(card, "settings modal card");
+            // Toolbar at the 900x600 modal pane: search + Add job fit without
+            // the removed in-page Routines pill.
             assert!(
-                rect[0] >= -1.0
-                    && rect[1] >= -1.0
-                    && rect[0] + rect[2] <= 901.0
-                    && rect[1] + rect[3] <= 601.0,
-                "{label} inside 900x600 window: {rect:?}"
+                r.find("jobs-rail-toggle-btn").is_none(),
+                "Jobs toolbar has no rail toggle"
             );
-        };
-        let card = jobs_rect_of(&r, "settings-modal-card").expect("modal card");
-        inside_window(card, "settings modal card");
-        // Toolbar at the 900x600 modal pane: search + Add job fit without
-        // the removed in-page Routines pill.
-        assert!(
-            r.find("jobs-rail-toggle-btn").is_none(),
-            "Jobs toolbar has no rail toggle"
-        );
-        let toolbar = jobs_rect_of(&r, "jobs-toolbar").expect("jobs toolbar");
-        assert!(
-            toolbar[0] >= 0.0 && toolbar[0] + toolbar[2] <= 901.0,
-            "toolbar inside window: {toolbar:?}"
-        );
-        let search = jobs_rect_of(&r, "jobs-search").expect("jobs search");
-        assert!(search[2] >= 80.0, "search keeps usable width: {search:?}");
-        inside_window(search, "jobs search");
-        let add = jobs_rect_of(&r, "jobs-open-add").expect("Add job pill");
-        assert!(add[2] >= 60.0, "Add job pill visible: {add:?}");
-        inside_window(add, "Add job pill");
-        let table = jobs_rect_of(&r, "jobs-table").expect("jobs table");
-        assert!(
-            table[0] >= 0.0 && table[0] + table[2] <= 901.0,
-            "table width inside window: {table:?}"
-        );
-        let name_th = jobs_rect_of(&r, "jobs-th-name").expect("Name header");
-        assert!(
-            name_th[2] >= 24.0,
-            "Name header has real width at 900: {name_th:?}"
-        );
-        inside_window(name_th, "Name header");
-        let actions_th = jobs_rect_of(&r, "jobs-th-actions").expect("Actions header");
-        assert!(
-            actions_th[2] >= 24.0,
-            "Actions header visible: {actions_th:?}"
-        );
-        inside_window(actions_th, "Actions header");
-        let name_cell = jobs_rect_of(&r, "jobs-row-name-text/j1").expect("first row name cell");
-        assert!(
-            name_cell[2] >= 24.0,
-            "first row Name cell real width: {name_cell:?}"
-        );
-        inside_window(name_cell, "first row Name cell");
-        for key in [
-            "jobs-row/j1",
-            "jobs-row-actions/j1",
-            "jobs-row-run/j1",
-            "jobs-row-toggle/j1",
-            "jobs-row-delete/j1",
-        ] {
-            let rect = jobs_rect_of(&r, key).unwrap_or_else(|| panic!("{key} mounted"));
-            inside_window(rect, key);
-        }
-        // Nothing on the Jobs page paints past the window's horizontal edges.
-        for e in r.elements() {
-            if e.exiting
-                || !e
-                    .key
-                    .as_deref()
-                    .is_some_and(|k| k.starts_with("jobs-") || k.starts_with("job-"))
-            {
-                continue;
+            let toolbar = jobs_rect_of(&r, "jobs-toolbar").expect("jobs toolbar");
+            assert!(
+                toolbar[0] >= 0.0 && toolbar[0] + toolbar[2] <= 901.0,
+                "toolbar inside window: {toolbar:?}"
+            );
+            let search = jobs_rect_of(&r, "jobs-search").expect("jobs search");
+            assert!(search[2] >= 80.0, "search keeps usable width: {search:?}");
+            inside_window(search, "jobs search");
+            let add = jobs_rect_of(&r, "jobs-open-add").expect("Add job pill");
+            assert!(add[2] >= 60.0, "Add job pill visible: {add:?}");
+            inside_window(add, "Add job pill");
+            let table = jobs_rect_of(&r, "jobs-table").expect("jobs table");
+            assert!(
+                table[0] >= 0.0 && table[0] + table[2] <= 901.0,
+                "table width inside window: {table:?}"
+            );
+            let name_th = jobs_rect_of(&r, "jobs-th-name").expect("Name header");
+            assert!(
+                name_th[2] >= 24.0,
+                "Name header has real width at 900: {name_th:?}"
+            );
+            inside_window(name_th, "Name header");
+            let actions_th = jobs_rect_of(&r, "jobs-th-actions").expect("Actions header");
+            assert!(
+                actions_th[2] >= 24.0,
+                "Actions header visible: {actions_th:?}"
+            );
+            inside_window(actions_th, "Actions header");
+            let name_cell = jobs_rect_of(&r, "jobs-row-name-text/j1").expect("first row name cell");
+            assert!(
+                name_cell[2] >= 24.0,
+                "first row Name cell real width: {name_cell:?}"
+            );
+            inside_window(name_cell, "first row Name cell");
+            for key in [
+                "jobs-row/j1",
+                "jobs-row-actions/j1",
+                "jobs-row-run/j1",
+                "jobs-row-toggle/j1",
+                "jobs-row-delete/j1",
+            ] {
+                let rect = jobs_rect_of(&r, key).unwrap_or_else(|| panic!("{key} mounted"));
+                inside_window(rect, key);
             }
-            assert!(
-                e.rect[0] >= -1.0 && e.rect[0] + e.rect[2] <= 901.0,
-                "element past horizontal window edge: key={:?} rect={:?}",
-                e.key,
-                e.rect
-            );
+            // Nothing on the Jobs page paints past the window's horizontal edges.
+            for e in r.elements() {
+                if e.exiting
+                    || !e
+                        .key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("jobs-") || k.starts_with("job-"))
+                {
+                    continue;
+                }
+                assert!(
+                    e.rect[0] >= -1.0 && e.rect[0] + e.rect[2] <= 901.0,
+                    "element past horizontal window edge: key={:?} rect={:?}",
+                    e.key,
+                    e.rect
+                );
+            }
         }
     }
 

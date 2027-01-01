@@ -296,7 +296,10 @@ const SEC_COL_ACTIONS: (f32, f32) = (0.155, 128.0);
 const SEC_TABLE_GAP: f32 = 8.0;
 
 fn sec_cell(spec: (f32, f32)) -> El {
-    row().w_frac(spec.0).min_w(spec.1).center_y()
+    row()
+        .w_frac(spec.0)
+        .min_w(spec.1 * theme::layout_factor())
+        .center_y()
 }
 
 fn secrets_th(key: &str, label: &str) -> El {
@@ -410,7 +413,7 @@ pub fn modal_view(s: &State) -> El {
                 .child(
                     el().key("secrets-form-close")
                         .role("button")
-                        .label("Close".to_string())
+                        .label("Close secret form".to_string())
                         .size(30.0, 30.0)
                         .center()
                         .radius(15.0)
@@ -890,7 +893,7 @@ pub fn view(s: &State) -> El {
             let mut name_col = col()
                 .key(format!("{row_key}-name"))
                 .w_frac(SEC_COL_NAME.0)
-                .min_w(SEC_COL_NAME.1)
+                .min_w(SEC_COL_NAME.1 * theme::layout_factor())
                 .gap(2.0)
                 .child(
                     text(sec.name.clone())

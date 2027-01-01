@@ -166,6 +166,13 @@ impl Printer {
                 self.totals.output += spend.output_tokens;
                 self.totals.cached += spend.cached_tokens;
             }
+            SessionEvent::MediaDropped { model, kinds, .. } => {
+                eprintln!(
+                    "{} {} for {model} (the provider refused them; the files stay reachable by path)",
+                    ui::yellow("left out:"),
+                    kinds.join(", ")
+                );
+            }
             SessionEvent::TurnCompleted { .. } => return Some(ExitCode::SUCCESS),
             SessionEvent::TurnFailed { message, .. } => {
                 if message == "cancelled" {
@@ -441,6 +448,7 @@ pub async fn run(args: RunArgs) -> Result<ExitCode> {
             text: prompt,
             idempotency_key: key,
             options,
+            attachments: Vec::new(),
         })
         .await
     {

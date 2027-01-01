@@ -70,6 +70,7 @@ async fn start(
             text,
             idempotency_key: SessionId::new().0,
             options,
+            attachments: Vec::new(),
         })
         .await;
     match reply {

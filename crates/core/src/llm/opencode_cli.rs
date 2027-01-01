@@ -216,10 +216,12 @@ impl OpenCodeBackend {
             args.push("--archived".to_owned());
         }
         for (i, image) in images.iter().enumerate() {
-            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(image) else {
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(image.data.as_str())
+            else {
                 continue;
             };
-            let path = home.temp.path().join(format!("image-{i}.png"));
+            let ext = super::prompt_protocol::image_extension(&image.mime);
+            let path = home.temp.path().join(format!("image-{i}.{ext}"));
             if std::fs::write(&path, bytes).is_ok() {
                 args.push("--file".to_owned());
                 args.push(path.to_string_lossy().into_owned());
@@ -270,6 +272,10 @@ impl OpenCodeBackend {
 }
 
 impl LlmBackend for OpenCodeBackend {
+    fn media_support(&self) -> super::media::MediaSupport {
+        super::media::MediaSupport::ImagesOnly
+    }
+
     fn stream<'a>(
         &'a self,
         req: &'a ChatRequest,
@@ -480,7 +486,10 @@ mod tests {
 
     #[test]
     fn transcript_renders_tools_results_and_collects_latest_images() {
-        let images = std::sync::Arc::new(vec!["aGVsbG8=".to_string()]);
+        let images = std::sync::Arc::new(vec![crate::llm::Media::png(
+            "f.png",
+            "aGVsbG8=".to_string(),
+        )]);
         let messages = vec![
             ChatMessage::system("sys"),
             ChatMessage::user("hi"),
@@ -496,14 +505,15 @@ mod tests {
                 }],
             ),
             ChatMessage::tool_result("c1", "out"),
-            ChatMessage::user_with_images("latest", images),
+            ChatMessage::user_with_media("latest", images),
         ];
         let (text, imgs) = format_transcript(&messages);
         assert!(text.contains("USER:\nhi"));
         assert!(text.contains("<tool_call name=\"bash\">{\"command\":\"ls\"}</tool_call>"));
         assert!(text.contains("TOOL RESULT (call c1):\nout"));
         assert!(text.ends_with("USER:\nlatest\n[image attached]"));
-        assert_eq!(imgs, vec!["aGVsbG8=".to_string()]);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].data.as_str(), "aGVsbG8=");
         let prompt = agent_prompt(
             "sys",
             &[ToolSpec {

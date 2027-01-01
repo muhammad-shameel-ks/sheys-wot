@@ -3,7 +3,7 @@
 use serde_json::Value;
 use wot_protocol::SessionEvent;
 
-use crate::llm::{ChatMessage, FunctionCall, ToolCallMsg};
+use crate::llm::{ChatMessage, FunctionCall, Media, ToolCallMsg};
 
 pub(crate) const INTERRUPTED: &str = "[interrupted: no result was recorded for this call]";
 
@@ -81,8 +81,43 @@ fn compacted_message(ev: &SessionEvent) -> Option<ChatMessage> {
         // of the message (failover retries, recorded requests) is cheap.
         // Sharing the log's own `Vec<String>` would need Arc frames in the
         // protocol type, which is deliberately left alone (compat).
-        ChatMessage::user_with_images(text, std::sync::Arc::new(frames.clone()))
+        let media = frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| Media::png(format!("history-{}.png", i + 1), f.clone()))
+            .collect();
+        ChatMessage::user_with_media(text, std::sync::Arc::new(media))
     })
+}
+
+/// What a prompt build needs to attach media: the model's policy and the bytes already loaded
+/// (`attachments::load_media`, run off the executor before building).
+pub struct MediaCtx<'a> {
+    pub policy: &'a crate::attachments::MediaPolicy,
+    pub loaded: &'a std::collections::HashMap<String, std::sync::Arc<String>>,
+}
+
+/// A user message with its attachment note and inline media. Without a `MediaCtx` the note is
+/// the plain one and nothing is attached.
+fn user_message(
+    text: &str,
+    attachments: &[wot_protocol::Attachment],
+    ctx: Option<&MediaCtx>,
+    spent: &mut u64,
+) -> ChatMessage {
+    if attachments.is_empty() {
+        return ChatMessage::user(text);
+    }
+    let Some(ctx) = ctx else {
+        return ChatMessage::user(crate::attachments::with_note(text, attachments).into_owned());
+    };
+    let (text, media) =
+        crate::attachments::render(text, attachments, ctx.policy, spent, ctx.loaded);
+    if media.is_empty() {
+        ChatMessage::user(text)
+    } else {
+        ChatMessage::user_with_media(text, std::sync::Arc::new(media))
+    }
 }
 
 /// `system` first, then the conversation. Tool calls that never got a result
@@ -90,6 +125,17 @@ fn compacted_message(ev: &SessionEvent) -> Option<ChatMessage> {
 /// `events` carry their log sequence numbers: history before the last `Compacted` event's
 /// `first_kept_seq` is replaced by its summary/frames, and `Shaken` outputs become stubs.
 pub fn build_messages(system: &str, events: &[(u64, SessionEvent)]) -> Vec<ChatMessage> {
+    build_messages_with_media(system, events, None)
+}
+
+/// [`build_messages`] for a model: attachments the policy accepts go inline as media, the rest
+/// are named in the note with the reason. Still a pure function of its inputs.
+pub fn build_messages_with_media(
+    system: &str,
+    events: &[(u64, SessionEvent)],
+    media: Option<&MediaCtx>,
+) -> Vec<ChatMessage> {
+    let mut spent = 0u64;
     let active = crate::state::active_view(events);
     let events = &active;
     let mut out = vec![ChatMessage::system(system)];
@@ -134,11 +180,13 @@ pub fn build_messages(system: &str, events: &[(u64, SessionEvent)]) -> Vec<ChatM
             continue;
         }
         match ev {
-            SessionEvent::UserMessage { text, .. } => {
+            SessionEvent::UserMessage {
+                text, attachments, ..
+            } => {
                 flush(&mut pending, &mut out);
                 close_unresolved(&mut unresolved, &mut out);
                 emit_steers!();
-                out.push(ChatMessage::user(text.clone()));
+                out.push(user_message(text, attachments, media, &mut spent));
             }
             // A steer is appended at send time, so its seq usually sits
             // mid-step (between streaming deltas or between a tool call
@@ -247,6 +295,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t.clone(),
                 text: "where do I live?".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::MemoryRecalled {
                 turn: t.clone(),
@@ -279,6 +328,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t.clone(),
                 text: "go".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::AssistantTextDelta {
                 turn: t.clone(),
@@ -308,6 +358,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: TurnId::new(),
                 text: "again".into(),
+                attachments: Vec::new(),
             },
         ];
         let m = build_messages("sys", &numbered(events.clone()));
@@ -333,6 +384,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t.clone(),
                 text: "x".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::ToolCallStarted {
                 turn: t.clone(),
@@ -367,6 +419,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t1.clone(),
                 text: "keep".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::AssistantTextDelta {
                 turn: t1.clone(),
@@ -376,6 +429,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t2.clone(),
                 text: "drop".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::AssistantTextDelta {
                 turn: t2.clone(),
@@ -386,6 +440,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t3,
                 text: "edited".into(),
+                attachments: Vec::new(),
             },
         ]);
         let m = build_messages("sys", &events);
@@ -412,6 +467,7 @@ mod tests {
             SessionEvent::UserMessage {
                 turn: t.clone(),
                 text: "task".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::AssistantTextDelta {
                 turn: t.clone(),

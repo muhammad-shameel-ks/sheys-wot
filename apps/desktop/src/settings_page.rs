@@ -644,11 +644,19 @@ pub(crate) fn reload_saved_defaults(s: &mut State) {
 /// Open the Settings modal over Chat (the chat stays mounted underneath
 /// instead of being replaced).
 pub(crate) fn open(s: &mut State) {
+    if s.shell.page {
+        // From a page: Settings itself, not that page inside the modal.
+        s.shell.page = false;
+        back_to_settings(s);
+    }
     s.settings_open = true;
 }
 
-/// Open the Settings modal on a specific rail destination.
+/// Open a specific destination: as a page inside the shell when it has its
+/// own rail item there, else in the Settings modal. With the modal already
+/// open it stays the modal and only swaps its pane.
 pub(crate) fn open_at(s: &mut State, dest: RailDest) {
+    s.shell.page = crate::shell::has_page(dest) && (s.shell.page || !s.settings_open);
     select_dest(s, dest);
     s.settings_open = true;
 }
@@ -656,7 +664,7 @@ pub(crate) fn open_at(s: &mut State, dest: RailDest) {
 /// Toggle the Settings modal (sidebar gear): open when closed, close when
 /// already open.
 pub(crate) fn toggle(s: &mut State) {
-    if s.settings_open {
+    if s.settings_open && !s.shell.page {
         close(s);
     } else {
         open(s);
@@ -683,6 +691,10 @@ fn close_dropdowns(s: &mut State) -> bool {
 /// starts clean.
 pub(crate) fn close(s: &mut State) {
     s.settings_open = false;
+    if s.shell.page {
+        s.shell.page = false;
+        back_to_settings(s);
+    }
     close_dropdowns(s);
 }
 
@@ -1345,8 +1357,8 @@ fn provider_switch(key: &str, label: &str, on: bool, enabled: bool, id: &str) ->
             .absolute(if on { 23.0 } else { 3.0 }, 3.0)
             .size(20.0, 20.0)
             .radius(10.0)
-            .gradient(c(TEXT), c(TEXT2))
-            .border(1.0, c(BORDER2))
+            .gradient(tc(Role::SwitchThumbTop), tc(Role::SwitchThumbBottom))
+            .border(1.0, tc(Role::SwitchThumbBorder))
             .motion(motion::MORPH),
     )
 }
@@ -2023,6 +2035,7 @@ fn set_vision(s: &mut State, v: &str) {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RailDest {
     General,
+    Appearance,
     Wots,
     Basics,
     Learning,
@@ -2039,8 +2052,9 @@ pub(crate) enum RailDest {
 }
 
 impl RailDest {
-    const ALL: [RailDest; 14] = [
+    const ALL: [RailDest; 15] = [
         RailDest::General,
+        RailDest::Appearance,
         RailDest::Wots,
         RailDest::Basics,
         RailDest::Learning,
@@ -2059,6 +2073,7 @@ impl RailDest {
     pub(crate) fn label(self) -> &'static str {
         match self {
             RailDest::General => "General",
+            RailDest::Appearance => "Appearance",
             RailDest::Wots => "Wots",
             RailDest::Basics => "Basics",
             RailDest::Learning => "Learning",
@@ -2100,8 +2115,9 @@ impl RailDest {
     }
 }
 
-const RAIL_LABELS: [&str; 14] = [
+const RAIL_LABELS: [&str; 15] = [
     "General",
+    "Appearance",
     "Wots",
     "Basics",
     "Learning",
@@ -2118,8 +2134,9 @@ const RAIL_LABELS: [&str; 14] = [
 ];
 
 #[cfg(test)]
-const SETTINGS_RAIL_LABELS: [&str; 7] = [
+const SETTINGS_RAIL_LABELS: [&str; 8] = [
     "General",
+    "Appearance",
     "Wots",
     "Basics",
     "Learning",
@@ -2773,13 +2790,24 @@ fn switch(key: &str, label: &str, on: bool, setter: fn(&mut State, bool)) -> El 
         .w(46.0)
         .h(26.0)
         .radius(13.0)
-        .fill(c(if on { super::SWITCH_ON_TRACK } else { SURFACE2 }))
-        .border(1.0, c(if on { super::SWITCH_ON_TRACK } else { BORDER2 }))
-        .hover_fill(c(if on {
-            super::SWITCH_ON_TRACK_HOVER
+        .fill(if on {
+            tc(Role::SwitchOn)
         } else {
-            BUBBLE_BOT
-        }))
+            tc(Role::SwitchOffTrack)
+        })
+        .border(
+            1.0,
+            if on {
+                tc(Role::SwitchOn)
+            } else {
+                tc(Role::SwitchOffBorder)
+            },
+        )
+        .hover_fill(if on {
+            tc(Role::SwitchOnHover)
+        } else {
+            tc(Role::SwitchOffHover)
+        })
         .press_scale(0.97)
         .token_press_motion(motion::INSTANT, motion::SNAP)
         .motion(motion::MORPH)
@@ -2803,6 +2831,7 @@ fn rail_icon(key: &str, kind: &str, colour: &str, _bg: &str) -> El {
         "book" => icons::Icon::BookOpen,
         "shield" => icons::Icon::Shield,
         "stack" => icons::Icon::Layers,
+        "palette" => icons::Icon::Palette,
         "user" => icons::Icon::UserRound,
         _ => icons::Icon::Grid2x2,
     };
@@ -2860,6 +2889,7 @@ fn back_to_settings(s: &mut State) {
 /// Unknown destinations fall back to General, like `rail_selected`.
 fn rail_groups(sel: &str) -> &'static [&'static str] {
     match sel {
+        "Appearance" => &["appearance"],
         "Wots" => &["wots"],
         "Basics" => &["basics"],
         "Learning" => &["learning"],
@@ -3919,13 +3949,13 @@ pub(crate) fn wipe_pill(
     btn.child(
         text(label.to_string())
             .font(body(13.5, 600.0))
-            .color(c(if enabled && filled {
-                APP_BG
+            .color(if enabled && filled {
+                tc(Role::OnDanger)
             } else if enabled {
-                RED
+                c(RED)
             } else {
-                TEXT3
-            })),
+                c(TEXT3)
+            }),
     )
 }
 
@@ -4187,10 +4217,14 @@ fn page_view(s: &State, dest: RailDest, pane_w: f32) -> El {
     }
 }
 
+/// Rail and pane of the Settings modal; as a shell page (`ShellState::page`)
+/// only the pane, whose back button returns to the chat.
 pub(crate) fn view(s: &State, pane_w: f32) -> El {
+    let in_shell = s.shell.page;
     let rail_sel = rail_selected_dest(s);
-    let rail_items: [(&str, &str, RailDest); 7] = [
+    let rail_items: [(&str, &str, RailDest); 8] = [
         ("settings-rail-general", "gear", RailDest::General),
+        ("settings-rail-appearance", "palette", RailDest::Appearance),
         ("settings-rail-wots", "user", RailDest::Wots),
         ("settings-rail-basics", "sliders", RailDest::Basics),
         ("settings-rail-learning", "book", RailDest::Learning),
@@ -4203,9 +4237,14 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
         .w(200.0)
         .h_full()
         .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .fill(c(SIDEBAR_BG))
         .px(12.0)
         .pt(20.0)
+        .pb(8.0)
         .gap(2.0);
     for (key, kind, dest) in rail_items.iter() {
         rail = rail.child(rail_item(key, kind, dest.label(), *dest, *dest == rail_sel));
@@ -4239,7 +4278,19 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
         header = header.child(
             el().key("settings-back")
                 .role("button")
-                .label("Back to settings".to_string())
+                .label(
+                    if in_shell {
+                        "Back to chat"
+                    } else {
+                        "Back to settings"
+                    }
+                    .to_string(),
+                )
+                .help(if in_shell {
+                    "Back to chat"
+                } else {
+                    "Back to settings"
+                })
                 .size(30.0, 30.0)
                 .center()
                 .radius(15.0)
@@ -4250,7 +4301,13 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
                 .token_press_motion(motion::INSTANT, motion::SNAP)
                 .motion(motion::SNAP)
                 .shrink()
-                .on_press(|st: &mut State| back_to_settings(st))
+                .on_press(move |st: &mut State| {
+                    if in_shell {
+                        close(st);
+                    } else {
+                        back_to_settings(st);
+                    }
+                })
                 .child(icons::icon(
                     "settings-back-icon",
                     icons::Icon::ChevronLeft,
@@ -4259,7 +4316,7 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
                 )),
         );
     }
-    let header = header
+    let mut header = header
         .child(
             text(title.to_string())
                 .key("settings-title")
@@ -4274,8 +4331,9 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0),
-        )
-        .child(
+        );
+    if !in_shell {
+        header = header.child(
             el().key("settings-close")
                 .role("button")
                 .label("Close settings".to_string())
@@ -4296,6 +4354,7 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
                     c(TEXT2),
                 )),
         );
+    }
 
     let pane = if page_active {
         // Product pages render in the pane below the header at full usable
@@ -4339,12 +4398,16 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
             .pb(16.0)
             .child(header)
             .child(
-                text(settings_path().display().to_string())
-                    .key("settings-path")
-                    .font(body(13.0, 400.0))
-                    .color(c(TEXT3))
-                    .truncate()
-                    .mt(4.0),
+                text(if rail_sel == RailDest::Appearance {
+                    crate::desktop_config_path().display().to_string()
+                } else {
+                    settings_path().display().to_string()
+                })
+                .key("settings-path")
+                .font(body(13.0, 400.0))
+                .color(c(TEXT3))
+                .truncate()
+                .mt(4.0),
             );
         // General shows its own content (shared model/wot controls +
         // read-only effort/approval values + Global prompt); Basics holds
@@ -4352,6 +4415,7 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
         // *group* renders under two destinations.
         for gid in rail_groups(rail_sel.label()).iter() {
             inner = match *gid {
+                "appearance" => inner.child(appearance_page::view(s, pane_w).mt(16.0)),
                 "learning" => inner.child(learning_group(s).mt(16.0)),
                 "guard" => inner.child(guard_group(s).mt(16.0)),
                 "compaction" => inner.child(compaction_group(s).mt(16.0)),
@@ -4389,13 +4453,23 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
         // The Wots page saves personas with its own bar; the settings.json
         // bar only stays there while it still has unsaved changes or an
         // action status (Make default / deleted feedback) to show.
-        if rail_sel == RailDest::Wots && !dirty && s.settings.status.is_empty() {
+        if matches!(rail_sel, RailDest::Wots | RailDest::Appearance)
+            && !dirty
+            && s.settings.status.is_empty()
+        {
             pane
         } else {
             pane.child(footer(s, dirty))
         }
     };
 
+    if in_shell {
+        return pane.h_full().on_escape(|st: &mut State, _tx| {
+            if !close_dropdowns(st) {
+                close(st);
+            }
+        });
+    }
     row()
         .key("settings-page")
         .w_full()
@@ -4411,17 +4485,16 @@ pub(crate) fn view(s: &State, pane_w: f32) -> El {
         .child(pane)
 }
 
-/// Left edge of the main area (sidebar 260 + 1 px divider); the Settings
-/// modal card centres in the main area right of the sidebar so the sidebar
-/// (and its gear) stays uncovered while the scrim still covers it.
-pub(crate) const MODAL_LEFT_OFFSET: f32 = 261.0;
-/// Width of the docked routines rail + its divider when it is open.
-pub(crate) const DOCKED_RAIL_SPACE: f32 = 301.0;
-/// Below this window width the modal leaves the sidebar uncovered only at
+/// The Settings card centres right of the icon rail, so the rail (and its
+/// gear) stays uncovered while the scrim still covers it.
+pub(crate) const MODAL_LEFT_OFFSET: f32 = crate::shell::RAIL_W;
+/// Docked routines rail + its divider and the surface's margin, when open.
+pub(crate) const DOCKED_RAIL_SPACE: f32 = 301.0 + crate::shell::INSET;
+/// Below this window width the modal leaves the rail uncovered only at
 /// the cost of a crushed pane, so it uses the full window instead.
 const MODAL_SIDEBAR_MIN_W: f32 = 1200.0;
 
-/// Left offset reserved for the Settings modal: keep the sidebar uncovered
+/// Left offset reserved for the Settings modal: keep the rail uncovered
 /// at normal widths, but use the whole window below ~1200px so the modal
 /// card and its pane stay usable at the 900x600 minimum.
 pub(crate) fn modal_left_offset(win_w: f32) -> f32 {
@@ -4432,8 +4505,7 @@ pub(crate) fn modal_left_offset(win_w: f32) -> f32 {
     }
 }
 
-/// Settings as a floating modal card centred in the main area right of the
-/// sidebar; same rail, pane and pinned save bar as before.
+/// Settings as a floating modal card centred right of the icon rail; same rail, pane and pinned save bar as before.
 pub(crate) fn modal_view(s: &State, win_w: f32, win_h: f32) -> El {
     let left_offset = modal_left_offset(win_w);
     let right_reserve = if left_offset > 0.0 && s.jobs.rail_open {

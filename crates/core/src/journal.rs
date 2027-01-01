@@ -87,6 +87,7 @@ mod tests {
             &SessionEvent::UserMessage {
                 turn: wot_protocol::TurnId::new(),
                 text: "before anyone listened".into(),
+                attachments: Vec::new(),
             },
             None,
         )

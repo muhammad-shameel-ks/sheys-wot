@@ -19,6 +19,20 @@ peer: BotId | null, updated_at_ms: number,
  */
 kind: string | null, 
 /**
- * Quick chats (`kind = chat`): the opening message, shortened. Absent for other sessions.
+ * Quick chats (`kind = chat`): the chat's title — the generated or user-set title when
+ * there is one, else the opening message shortened. Absent for other sessions.
  */
-title: string | null, };
+title: string | null, 
+/**
+ * Where `title` came from: `auto` (generated) or `user` (renamed). Absent when the title
+ * is still the opening-message fallback or the session is not a quick chat.
+ */
+title_source: string | null, 
+/**
+ * Quick chats (`kind = chat`): pinned to the Pinned group at the top of the chat list.
+ */
+pinned?: boolean, 
+/**
+ * Quick chats (`kind = chat`): marked unread until opened (or a message is sent in it).
+ */
+unread?: boolean, };

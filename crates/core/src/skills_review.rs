@@ -56,8 +56,11 @@ pub fn digest(events: &[(u64, SessionEvent)]) -> TurnDigest {
     };
     for (_, e) in events {
         match e {
-            SessionEvent::UserMessage { text, .. } => {
-                out.push_str(&format!("USER: {}\n", truncate(text, 800)));
+            SessionEvent::UserMessage {
+                text, attachments, ..
+            } => {
+                let text = crate::attachments::brief(text, attachments);
+                out.push_str(&format!("USER: {}\n", truncate(&text, 800)));
             }
             SessionEvent::AssistantTextDelta { text, .. } => assistant.push_str(text),
             SessionEvent::AssistantMessageDone { .. } => flush(&mut out, &mut assistant),
@@ -303,6 +306,7 @@ mod tests {
         let mut ev = vec![SessionEvent::UserMessage {
             turn: t.clone(),
             text: "set up CI".into(),
+            attachments: Vec::new(),
         }];
         for i in 0..tool_calls {
             let c = ToolCallId(format!("c{i}"));

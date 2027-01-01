@@ -1285,6 +1285,7 @@ mod tests {
                 efforts: vec!["low".into(), "high".into(), "max".into()],
                 reasoning: true,
                 context: Some(1_000_000),
+                ..Default::default()
             },
             ModelInfo {
                 id: "toggle".into(),
@@ -1292,6 +1293,7 @@ mod tests {
                 efforts: vec![],
                 reasoning: true,
                 context: None,
+                ..Default::default()
             },
         ];
         assert_eq!(

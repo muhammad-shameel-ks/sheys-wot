@@ -16,7 +16,6 @@ use wot_core::agent::{
 };
 use wot_core::credentials::{self, CredentialStore, OPENCODE_GO, OPENCODE_KEY_ENV};
 use wot_core::journal::Journal;
-use wot_core::llm::openai::OpenAiCompat;
 use wot_core::llm::{Effort, LlmBackend, opencode};
 use wot_core::memory::blocks::{Block, Blocks};
 use wot_core::memory::{self, MemoryCtx, MemoryStore, SearchOpts};
@@ -50,6 +49,12 @@ pub trait LlmProvider: Send + Sync {
     fn close(&self) -> futures_util::future::BoxFuture<'_, ()> {
         Box::pin(async {})
     }
+    /// Where a model's accepted input types come from, when this provider has a model list.
+    /// `None` (the default, and what tests get) means the model's name decides whether images
+    /// are sent.
+    fn model_media(&self) -> Option<wot_core::attachments::MediaMetaFn> {
+        None
+    }
 }
 
 /// Picks the backend from `settings.json` on every call: the existing API flow
@@ -73,6 +78,10 @@ impl ConfiguredProvider {
 }
 
 impl LlmProvider for ConfiguredProvider {
+    fn model_media(&self) -> Option<wot_core::attachments::MediaMetaFn> {
+        Some(api_media_meta())
+    }
+
     fn close(&self) -> futures_util::future::BoxFuture<'_, ()> {
         // Claude Code keeps nothing on disk and exits with us.
         Box::pin(self.opencode.close())
@@ -102,6 +111,53 @@ impl LlmProvider for ConfiguredProvider {
     }
 }
 
+/// A model of the API provider as clients see it. `input_types` is what this client will really
+/// send inline to the model (the catalog filtered by the user's vision setting and by the APIs
+/// we speak), not the raw catalog, so a UI hint built on it is truthful.
+fn api_model_info(m: opencode::ModelInfo, vision: Option<bool>) -> wot_protocol::ModelInfo {
+    let input_types = wot_core::attachments::sendable_input_types(&m.media(), vision);
+    wot_protocol::ModelInfo {
+        id: m.id,
+        display_name: m.display_name,
+        efforts: m.efforts,
+        reasoning: m.reasoning,
+        context: m.context,
+        provider: Some("api".to_owned()),
+        input_types,
+    }
+}
+
+/// Model input types for the agent loop: from the remembered model list while it is fresh,
+/// otherwise fetched with the stored key (which also refreshes the list for the UI).
+fn api_media_meta() -> wot_core::attachments::MediaMetaFn {
+    wot_core::attachments::MediaMetaFn(Arc::new(|model: String| {
+        Box::pin(async move {
+            if let Some(m) = opencode::cached_media(&model) {
+                return Some(m);
+            }
+            let store = CredentialStore::default_location();
+            let key = credentials::resolve(&store, OPENCODE_GO, OPENCODE_KEY_ENV)
+                .ok()
+                .flatten()?;
+            opencode::model_media(&opencode::go_root(), &key.key, &model).await
+        })
+    }))
+}
+
+/// `Daemon::handle` cannot copy files (it is synchronous); connections route messages with
+/// attachments through `send_with_attachments`. Anything else that tries is a bug, not a
+/// message to be silently sent without its files.
+fn refuse_unprepared(attachments: &[wot_protocol::AttachmentInput]) -> Result<(), OpError> {
+    if attachments.is_empty() {
+        Ok(())
+    } else {
+        Err(OpError::new(
+            ErrorCode::Internal,
+            "attachments must be sent through a connection",
+        ))
+    }
+}
+
 fn agent_model_info(
     provider: Option<&str>,
     m: wot_core::llm::agents::AgentModel,
@@ -113,6 +169,7 @@ fn agent_model_info(
         reasoning: m.reasoning,
         context: m.context,
         provider: provider.map(str::to_owned),
+        input_types: Vec::new(),
     }
 }
 
@@ -120,12 +177,19 @@ fn agent_model_info(
 pub struct OpenCodeProvider;
 
 impl LlmProvider for OpenCodeProvider {
+    fn model_media(&self) -> Option<wot_core::attachments::MediaMetaFn> {
+        Some(api_media_meta())
+    }
+
     fn backend(&self) -> Result<Arc<dyn LlmBackend>, String> {
         let store = CredentialStore::default_location();
         let key = credentials::resolve(&store, OPENCODE_GO, OPENCODE_KEY_ENV)
             .map_err(|e| format!("reading credentials: {e}"))?
             .ok_or_else(|| "not signed in; run `wot login`".to_owned())?;
-        Ok(Arc::new(OpenAiCompat::new(opencode::chat_url(), key.key)))
+        Ok(Arc::new(wot_core::llm::go::GoBackend::new(
+            &opencode::go_root(),
+            &key.key,
+        )))
     }
 }
 
@@ -185,6 +249,19 @@ impl From<StoreError> for OpError {
     }
 }
 
+/// A quick-chat metadata change pushed live to clients that opted into `CAP_CHAT_META`
+/// (or the older title-only `CAP_SESSION_TITLE`).
+#[derive(Debug, Clone)]
+pub(crate) struct MetaUpdate {
+    pub session: SessionId,
+    pub title: Option<String>,
+    pub title_source: Option<String>,
+    pub pinned: bool,
+    pub unread: bool,
+    /// Whether the title changed (drives the older `SessionTitle` push).
+    pub title_changed: bool,
+}
+
 pub enum Reply {
     Ack,
     Tidied {
@@ -212,7 +289,16 @@ pub enum Reply {
 }
 
 enum Work {
-    Send { text: String, key: String },
+    Send {
+        text: String,
+        key: String,
+        /// Copies already in the workspace (see `wot_core::attachments`).
+        attachments: Vec<wot_protocol::Attachment>,
+        /// The copies were made for this very call, so if the log already has the key
+        /// (a racing retry) they are strays and go. False for a queued message: its copies
+        /// belong to the logged `MessageQueued`.
+        own_copies: bool,
+    },
     Resume,
 }
 
@@ -276,6 +362,53 @@ const DAY_MS: i64 = 86_400_000;
 fn is_run_kind(kind: Option<&str>) -> bool {
     matches!(kind, Some("sub" | "job"))
 }
+/// Clean a user-supplied quick-chat name: one line, trimmed, control characters stripped,
+/// capped like automatic titles, and refused when it looks like a secret. An empty result
+/// clears the user title (falling back to the automatic/first-line title).
+fn clean_user_chat_title(raw: &str) -> Result<Option<String>, OpError> {
+    let mut flat = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            if ch.is_whitespace() {
+                flat.push(' ');
+            }
+        } else {
+            flat.push(ch);
+        }
+    }
+    let single = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.is_empty() {
+        return Ok(None);
+    }
+    if wot_core::memory::looks_secret(&single) {
+        return Err(OpError::new(
+            ErrorCode::BadRequest,
+            "a chat title cannot look like a secret",
+        ));
+    }
+    let mut title: String = single
+        .chars()
+        .take(wot_core::title::MAX_TITLE_CHARS)
+        .collect();
+    if single.chars().count() > wot_core::title::MAX_TITLE_CHARS {
+        title = single
+            .chars()
+            .take(wot_core::title::MAX_TITLE_CHARS - 1)
+            .collect();
+        while title.ends_with(char::is_whitespace) {
+            title.pop();
+        }
+        title.push('…');
+    }
+    if wot_core::memory::looks_secret(&title) {
+        return Err(OpError::new(
+            ErrorCode::BadRequest,
+            "a chat title cannot look like a secret",
+        ));
+    }
+    Ok(Some(title))
+}
+
 /// A wot must have been quiet this long before its transcript is dreamed over.
 const IDLE_BEFORE_DREAM_MS: i64 = 20 * 60 * 1000;
 const DREAM_EVERY_MS: i64 = 6 * 60 * 60 * 1000;
@@ -368,6 +501,8 @@ pub struct Daemon {
     /// Fired whenever a run reaches a terminal status, so a waiting
     /// `delegate` wakes at once instead of polling `get_run`.
     pub(crate) run_finished: tokio::sync::Notify,
+    /// Quick-chat metadata changes, for connections that opted into chat-meta pushes.
+    meta_updates: tokio::sync::broadcast::Sender<MetaUpdate>,
 }
 
 /// `Op::GetGoUsage` payload (everything but the reply's `req_id`).
@@ -728,8 +863,10 @@ impl Daemon {
             wipe_lock: Mutex::new(()),
             snapshot_cache: Mutex::new(SnapshotCache::default()),
             run_finished: tokio::sync::Notify::new(),
+            meta_updates: tokio::sync::broadcast::channel(64).0,
         });
         daemon.sweep_empty_chats();
+        daemon.resume_pending_titles();
         daemon
     }
 
@@ -1048,15 +1185,26 @@ impl Daemon {
                 text,
                 idempotency_key,
                 options,
-            } => self.start_chat(bot, text, idempotency_key, options),
+                attachments,
+            } => {
+                refuse_unprepared(&attachments)?;
+                self.start_chat(bot, text, idempotency_key, options)
+            }
             Op::DeleteChat { session } => self.delete_chat(&session),
+            Op::SetChatPinned { session, pinned } => self.set_chat_pinned(&session, pinned),
+            Op::SetChatUnread { session, unread } => self.set_chat_unread(&session, unread),
+            Op::RenameChat { session, title } => self.rename_chat(&session, title.as_deref()),
             Op::WipeAllData => self.wipe_all_data(),
             Op::SendMessage {
                 session,
                 text,
                 idempotency_key,
                 options,
-            } => self.send_message(session, text, idempotency_key, options),
+                attachments,
+            } => {
+                refuse_unprepared(&attachments)?;
+                self.send_message(session, text, idempotency_key, options)
+            }
             Op::ListJobs { bot } => self.job_reply(bot.as_ref().map(|b| b.0.as_str())),
             Op::CreateJob {
                 bot,
@@ -1202,7 +1350,7 @@ impl Daemon {
                     .lock()
                     .expect("queue hops poisoned")
                     .remove(&(session.clone(), id.clone()));
-                if self.queued(&session)?.iter().any(|q| q.id == id) {
+                if let Some(gone) = self.queued(&session)?.into_iter().find(|q| q.id == id) {
                     self.journal
                         .append(
                             &session,
@@ -1210,6 +1358,8 @@ impl Daemon {
                             None,
                         )
                         .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
+                    // Its copies go with it.
+                    self.discard_copies(&session, gone.attachments);
                 }
                 Ok(Reply::Ack)
             }
@@ -1532,17 +1682,13 @@ impl Daemon {
         )
         .await;
         match fetched {
-            Ok(Ok(models)) => Ok(models
-                .into_iter()
-                .map(|m| wot_protocol::ModelInfo {
-                    id: m.id,
-                    display_name: m.display_name,
-                    efforts: m.efforts,
-                    reasoning: m.reasoning,
-                    context: m.context,
-                    provider: Some("api".to_owned()),
-                })
-                .collect()),
+            Ok(Ok(models)) => {
+                let vision = self.vision_setting();
+                Ok(models
+                    .into_iter()
+                    .map(|m| api_model_info(m, vision))
+                    .collect())
+            }
             Ok(Err(e)) => Err(format!("fetch failed: {e}")),
             Err(_) => Err("fetch timed out after 10s".to_owned()),
         }
@@ -1750,16 +1896,10 @@ impl Daemon {
             .await;
             match fetched {
                 Ok(Ok(models)) => {
+                    let vision = self.vision_setting();
                     let models: Vec<wot_protocol::ModelInfo> = models
                         .into_iter()
-                        .map(|m| wot_protocol::ModelInfo {
-                            id: m.id,
-                            display_name: m.display_name,
-                            efforts: m.efforts,
-                            reasoning: m.reasoning,
-                            context: m.context,
-                            provider: Some("api".to_owned()),
-                        })
+                        .map(|m| api_model_info(m, vision))
                         .collect();
                     let msg = if models.is_empty() {
                         "Key verified.".to_owned()
@@ -2100,6 +2240,149 @@ impl Daemon {
         text
     }
 
+    pub(crate) fn subscribe_meta(&self) -> tokio::sync::broadcast::Receiver<MetaUpdate> {
+        self.meta_updates.subscribe()
+    }
+
+    /// Push a session's current chat metadata to connected clients that opted in. Only
+    /// `title_changed` updates reach old `CAP_SESSION_TITLE` clients (as `SessionTitle`).
+    pub(crate) fn publish_meta(&self, session: &SessionId, title_changed: bool) {
+        let Ok(Some(meta)) = self.journal.store().session_summary(session) else {
+            return;
+        };
+        let _ = self.meta_updates.send(MetaUpdate {
+            session: session.clone(),
+            title: meta.title,
+            title_source: meta.title_source,
+            pinned: meta.pinned,
+            unread: meta.unread,
+            title_changed,
+        });
+    }
+
+    /// Start automatic title generation for the opening message of a quick chat, if this is its
+    /// first message and the chat has never had a title generation scheduled. Runs in the
+    /// background; never touches the chat's prompt, log or busy state.
+    fn maybe_start_title(
+        self: &Arc<Self>,
+        session: &SessionId,
+        text: &str,
+        attachments: &[wot_protocol::Attachment],
+        key: &str,
+        cfg: &AgentConfig,
+        backend: Arc<dyn LlmBackend>,
+    ) {
+        let store = self.journal.store();
+        if store.session_kind(session).ok().flatten().as_deref() != Some("chat") {
+            return;
+        }
+        // A retried message already in the log must not schedule another title.
+        if store.has_idempotency_key(session, key).unwrap_or(true) {
+            return;
+        }
+        // Only the opening message of a chat is titled; older chats keep their fallback.
+        if store.opening_message(session).ok().flatten().is_some() {
+            return;
+        }
+        if !store.begin_title_generation(session).unwrap_or(false) {
+            return;
+        }
+        let model = cfg
+            .compaction
+            .as_ref()
+            .map(|c| c.summary_model.clone())
+            .or_else(|| cfg.models.first().cloned())
+            .unwrap_or_else(|| (self.settings)().model_or_fallback());
+        self.spawn_title_task(
+            session.clone(),
+            text.to_owned(),
+            attachments.to_vec(),
+            model,
+            backend,
+        );
+    }
+
+    fn spawn_title_task(
+        self: &Arc<Self>,
+        session: SessionId,
+        text: String,
+        attachments: Vec<wot_protocol::Attachment>,
+        model: String,
+        backend: Arc<dyn LlmBackend>,
+    ) {
+        let me = self.clone();
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            let outcome = tokio::select! {
+                biased;
+                // Leave the durable pending state for the next daemon start to resume.
+                _ = shutdown.cancelled() => return,
+                o = wot_core::title::generate(
+                    backend.as_ref(),
+                    &model,
+                    &text,
+                    &attachments,
+                ) => o,
+            };
+            match outcome {
+                wot_core::title::TitleOutcome::Generated(title) => {
+                    match me.journal.store().finish_title_auto(&session, &title) {
+                        Ok(true) => me.publish_meta(&session, true),
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(%session, error = %e, "could not store chat title")
+                        }
+                    }
+                }
+                wot_core::title::TitleOutcome::Skipped | wot_core::title::TitleOutcome::Failed => {
+                    let _ = me.journal.store().finish_title_failed(&session);
+                }
+            }
+        });
+    }
+
+    /// Resume quick-chat title generation interrupted by a daemon stop or crash.
+    fn resume_pending_titles(self: &Arc<Self>) {
+        let store = self.journal.store();
+        let pending = match store.pending_title_chats() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not load pending chat titles");
+                return;
+            }
+        };
+        if pending.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let settings = (self.settings)();
+        let main = settings.model_or_fallback();
+        let model = settings.compaction_for(&main).summary_model;
+        let backend = match self.llm.backend_for(Some(settings.provider_kind())) {
+            Ok(b) => b,
+            Err(m) => {
+                tracing::debug!(error = %m, "cannot resume pending chat titles");
+                for session in pending {
+                    let _ = store.finish_title_failed(&session);
+                }
+                return;
+            }
+        };
+        for session in pending {
+            match store.opening_message(&session) {
+                Ok(Some((text, attachments))) => self.spawn_title_task(
+                    session,
+                    text,
+                    attachments,
+                    model.clone(),
+                    backend.clone(),
+                ),
+                _ => {
+                    let _ = store.finish_title_failed(&session);
+                }
+            }
+        }
+    }
+
     /// After a turn that did real work (or rated a skill as failing), review it in the background
     /// and let the wot's skills learn from it. Never blocks or alters the conversation.
     fn maybe_review(
@@ -2314,7 +2597,10 @@ impl Daemon {
                 Role::User => "user",
                 Role::Assistant => "assistant",
             };
-            let text: String = m.text.chars().take(8000).collect();
+            let text: String = wot_core::attachments::brief(&m.text, &m.attachments)
+                .chars()
+                .take(8000)
+                .collect();
             if let Err(e) =
                 self.memory
                     .index_message(&bot.0, &session.0, &m.turn.to_string(), role, &text, now)
@@ -2367,10 +2653,22 @@ impl Daemon {
         if text.trim().is_empty() {
             return Err(OpError::new(ErrorCode::BadRequest, "the message is empty"));
         }
+        let (id, dir) = self.new_chat(&bot)?;
+        match self.send_message(id.clone(), text, key, options) {
+            Ok(_) => Ok(Reply::SessionCreated(id)),
+            Err(e) => {
+                self.abandon_chat(&id, &dir);
+                Err(e)
+            }
+        }
+    }
+
+    /// The session row and scratch directory of a new quick chat.
+    fn new_chat(&self, bot: &BotId) -> Result<(SessionId, PathBuf), OpError> {
         let id = self
             .journal
             .store()
-            .create_chat_session(&bot, &self.chats_dir)?;
+            .create_chat_session(bot, &self.chats_dir)?;
         let dir = self.chats_dir.join(&id.0);
         if let Err(e) = std::fs::create_dir_all(&dir) {
             let _ = self.journal.store().delete_session(&id);
@@ -2379,13 +2677,138 @@ impl Daemon {
                 format!("creating {}: {e}", dir.display()),
             ));
         }
-        match self.send_message(id.clone(), text, key, options) {
-            Ok(_) => Ok(Reply::SessionCreated(id)),
-            Err(e) => {
-                let _ = self.journal.store().delete_session(&id);
-                let _ = std::fs::remove_dir_all(&dir);
-                Err(e)
+        Ok((id, dir))
+    }
+
+    fn abandon_chat(&self, id: &SessionId, dir: &std::path::Path) {
+        let _ = self.journal.store().delete_session(id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The directory a session's files live in (what its tools are confined to).
+    fn session_dir(&self, session: &SessionId) -> Result<PathBuf, OpError> {
+        let (bot, workspace) = self.journal.store().session_info(session)?;
+        Ok(workspace
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.bots.dir(&bot.0)))
+    }
+
+    /// Validate and copy attached files into `dir/attachments/`, off the executor threads.
+    async fn ingest_attachments(
+        &self,
+        inputs: Vec<wot_protocol::AttachmentInput>,
+        dir: PathBuf,
+    ) -> Result<Vec<wot_protocol::Attachment>, OpError> {
+        let forbidden = vec![self.vault.dir().to_path_buf()];
+        tokio::task::spawn_blocking(move || {
+            wot_core::attachments::ingest(&inputs, &dir, &forbidden)
+        })
+        .await
+        .map_err(|e| OpError::new(ErrorCode::Internal, format!("attaching files: {e}")))?
+        .map_err(|m| OpError::new(ErrorCode::BadRequest, m))
+    }
+
+    /// Delete the copies of attachments that will never be used (a refused or removed message),
+    /// off the executor threads. Only plain files inside the session's `attachments/`.
+    fn discard_copies(&self, session: &SessionId, attachments: Vec<wot_protocol::Attachment>) {
+        if attachments.is_empty() {
+            return;
+        }
+        let Ok(dir) = self.session_dir(session) else {
+            return;
+        };
+        let work = move || wot_core::attachments::remove_copies(&attachments, &dir);
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn_blocking(work);
             }
+            Err(_) => work(),
+        }
+    }
+
+    /// `StartChat` / `SendMessage` carrying attachments: copy the files first, then send exactly
+    /// like a plain message. Whatever fails afterwards removes the copies (and a new chat).
+    pub(crate) async fn send_with_attachments(self: &Arc<Self>, op: Op) -> Result<Reply, OpError> {
+        match op {
+            Op::SendMessage {
+                session,
+                text,
+                idempotency_key,
+                options,
+                attachments,
+            } => {
+                self.check_sendable(&session, &text, &idempotency_key, attachments.len())?;
+                // A retry of a message that was already accepted has nothing left to do, and must
+                // not copy the files again.
+                let store = self.journal.store();
+                if store.has_idempotency_key(&session, &idempotency_key)?
+                    || self
+                        .queued(&session)?
+                        .iter()
+                        .any(|q| q.id == idempotency_key)
+                {
+                    return Ok(Reply::Ack);
+                }
+                let dir = self.session_dir(&session)?;
+                let copies = self.ingest_attachments(attachments, dir).await?;
+                match self.send_message_with(
+                    session.clone(),
+                    text,
+                    idempotency_key,
+                    options,
+                    copies.clone(),
+                    true,
+                ) {
+                    Ok(reply) => Ok(reply),
+                    Err(e) => {
+                        self.discard_copies(&session, copies);
+                        Err(e)
+                    }
+                }
+            }
+            Op::StartChat {
+                bot,
+                text,
+                idempotency_key,
+                options,
+                attachments,
+            } => {
+                let bot = bot.unwrap_or_else(|| BotId(self.default_bot()));
+                self.require_bot(&bot)?;
+                if text.trim().is_empty() && attachments.is_empty() {
+                    return Err(OpError::new(ErrorCode::BadRequest, "the message is empty"));
+                }
+                if text.len() > MAX_MESSAGE_BYTES || idempotency_key.is_empty() {
+                    return Err(OpError::new(
+                        ErrorCode::BadRequest,
+                        "the message is too large or idempotency_key is missing",
+                    ));
+                }
+                let (id, dir) = self.new_chat(&bot)?;
+                let copies = match self.ingest_attachments(attachments, dir.clone()).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.abandon_chat(&id, &dir);
+                        return Err(e);
+                    }
+                };
+                match self.send_message_with(
+                    id.clone(),
+                    text,
+                    idempotency_key,
+                    options,
+                    copies,
+                    true,
+                ) {
+                    Ok(_) => Ok(Reply::SessionCreated(id)),
+                    Err(e) => {
+                        // The chat directory holds the copies; removing it removes them.
+                        self.abandon_chat(&id, &dir);
+                        Err(e)
+                    }
+                }
+            }
+            other => self.handle(other),
         }
     }
 
@@ -2480,6 +2903,63 @@ impl Daemon {
                     errors.join("; ")
                 ),
             ))
+        }
+    }
+
+    /// Require an existing quick chat (`kind = chat`) for a chat-management op.
+    fn require_chat(&self, session: &SessionId, action: &str) -> Result<(), OpError> {
+        let store = self.journal.store();
+        store.session_info(session)?; // NotFound early
+        if store.session_kind(session)?.as_deref() != Some("chat") {
+            return Err(OpError::new(
+                ErrorCode::BadRequest,
+                format!("only quick chats can be {action}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn set_chat_pinned(&self, session: &SessionId, pinned: bool) -> Result<Reply, OpError> {
+        self.require_chat(session, "pinned")?;
+        if self.journal.store().set_chat_pinned(session, pinned)? {
+            self.publish_meta(session, false);
+        }
+        Ok(Reply::Ack)
+    }
+
+    fn set_chat_unread(&self, session: &SessionId, unread: bool) -> Result<Reply, OpError> {
+        self.require_chat(session, "marked read or unread")?;
+        if self.journal.store().set_chat_unread(session, unread)? {
+            self.publish_meta(session, false);
+        }
+        Ok(Reply::Ack)
+    }
+
+    fn rename_chat(&self, session: &SessionId, title: Option<&str>) -> Result<Reply, OpError> {
+        self.require_chat(session, "renamed")?;
+        let cleaned = clean_user_chat_title(title.unwrap_or(""))?;
+        if !self
+            .journal
+            .store()
+            .set_user_title(session, cleaned.as_deref())?
+        {
+            return Err(OpError::new(
+                ErrorCode::NotFound,
+                format!("no such quick chat: {session}"),
+            ));
+        }
+        self.publish_meta(session, true);
+        Ok(Reply::Ack)
+    }
+
+    /// Mark a quick chat read when a message is sent in it; publishes the change when it was
+    /// unread so every client agrees.
+    fn mark_chat_read(&self, session: &SessionId) {
+        let store = self.journal.store();
+        if store.session_kind(session).ok().flatten().as_deref() == Some("chat")
+            && store.set_chat_unread(session, false).unwrap_or(false)
+        {
+            self.publish_meta(session, false);
         }
     }
 
@@ -2714,6 +3194,11 @@ impl Daemon {
         Ok(Reply::SessionCreated(id))
     }
 
+    /// The user's explicit image setting (`wot compaction vision on|off`).
+    fn vision_setting(&self) -> Option<bool> {
+        (self.settings)().compaction.as_ref().and_then(|c| c.vision)
+    }
+
     /// Resolve model / effort / workspace for one turn from options, then saved settings.
     pub(crate) fn turn_config(
         &self,
@@ -2748,6 +3233,11 @@ impl Daemon {
             options.models.clone()
         };
         let mut cfg = AgentConfig::new(models, workspace);
+        cfg.vision = settings.compaction.as_ref().and_then(|c| c.vision);
+        // Only the API provider has a model list with input types; the agent CLIs do not.
+        if provider_override.unwrap_or_else(|| settings.provider_kind()) == ModelProvider::Api {
+            cfg.media_meta = self.llm.model_media();
+        }
         cfg.system_prompt = self.system_prompt(&bot, session);
         cfg.memory = Some(MemoryCtx {
             store: self.memory.clone(),
@@ -2861,14 +3351,15 @@ impl Daemon {
         Ok(cfg)
     }
 
-    pub(crate) fn send_message(
-        self: &Arc<Self>,
-        session: SessionId,
-        text: String,
-        key: String,
-        options: TurnOptions,
-    ) -> Result<Reply, OpError> {
-        self.journal.store().session_info(&session)?; // NotFound early
+    /// The checks every message passes before anything is copied or logged.
+    fn check_sendable(
+        &self,
+        session: &SessionId,
+        text: &str,
+        key: &str,
+        attachments: usize,
+    ) -> Result<(), OpError> {
+        self.journal.store().session_info(session)?; // NotFound early
         // Run-kind sessions (sub/job transcripts) never take chat messages:
         // a running delegate is steered with `delegate message`, and a
         // finished run's transcript is read-only. Queuing here instead
@@ -2878,7 +3369,7 @@ impl Daemon {
         if is_run_kind(
             self.journal
                 .store()
-                .session_kind(&session)
+                .session_kind(session)
                 .ok()
                 .flatten()
                 .as_deref(),
@@ -2890,7 +3381,7 @@ impl Daemon {
                  from its parent agent, or start a new sub-agent to continue the work",
             ));
         }
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && attachments == 0 {
             return Err(OpError::new(ErrorCode::BadRequest, "the message is empty"));
         }
         if text.len() > MAX_MESSAGE_BYTES {
@@ -2905,6 +3396,33 @@ impl Daemon {
                 "idempotency_key is required",
             ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn send_message(
+        self: &Arc<Self>,
+        session: SessionId,
+        text: String,
+        key: String,
+        options: TurnOptions,
+    ) -> Result<Reply, OpError> {
+        self.send_message_with(session, text, key, options, Vec::new(), true)
+    }
+
+    /// [`Self::send_message`] with files already in the workspace. `own_copies`: the copies
+    /// were made for this call (so strays go if the key turns out to be taken); false when they
+    /// already belong to earlier history (an edited message keeps its files).
+    pub(crate) fn send_message_with(
+        self: &Arc<Self>,
+        session: SessionId,
+        text: String,
+        key: String,
+        options: TurnOptions,
+        attachments: Vec<wot_protocol::Attachment>,
+        own_copies: bool,
+    ) -> Result<Reply, OpError> {
+        self.check_sendable(&session, &text, &key, attachments.len())?;
+        self.mark_chat_read(&session);
         let provider_override = options
             .provider
             .as_deref()
@@ -2931,10 +3449,17 @@ impl Daemon {
                 self.journal
                     .append(
                         &session,
-                        &SessionEvent::MessageQueued { id: key, text },
+                        &SessionEvent::MessageQueued {
+                            id: key,
+                            text,
+                            attachments,
+                        },
                         None,
                     )
                     .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
+            } else if own_copies {
+                // Already queued by an earlier attempt: these copies are strays.
+                self.discard_copies(&session, attachments);
             }
             // The turn may have ended while we were queueing; then nothing else would start it.
             // But while a turn is running (its end drains the queue) or the session is
@@ -2951,7 +3476,18 @@ impl Daemon {
             return Ok(Reply::Ack);
         }
         self.hops.lock().expect("hops poisoned").remove(&session);
-        self.spawn_turn(session, Work::Send { text, key }, backend, cfg)?;
+        let work = Work::Send {
+            text,
+            key,
+            attachments: attachments.clone(),
+            own_copies,
+        };
+        if let Err(e) = self.spawn_turn(session.clone(), work, backend, cfg) {
+            if own_copies {
+                self.discard_copies(&session, attachments);
+            }
+            return Err(e);
+        }
         Ok(Reply::Ack)
     }
 
@@ -3165,6 +3701,8 @@ impl Daemon {
         let work = Work::Send {
             text: next.text.clone(),
             key: next.id.clone(),
+            attachments: next.attachments.clone(),
+            own_copies: false,
         };
         match self.spawn_turn(session.clone(), work, backend, cfg) {
             Ok(()) => {
@@ -3220,6 +3758,7 @@ impl Daemon {
                         &SessionEvent::MessageQueued {
                             id: next.id,
                             text: next.text,
+                            attachments: next.attachments,
                         },
                         None,
                     );
@@ -3392,7 +3931,15 @@ impl Daemon {
             .expect("queue hops poisoned")
             .insert((target.clone(), key.clone()), hop);
         self.journal
-            .append(target, &SessionEvent::MessageQueued { id: key, text }, None)
+            .append(
+                target,
+                &SessionEvent::MessageQueued {
+                    id: key,
+                    text,
+                    attachments: Vec::new(),
+                },
+                None,
+            )
             .map_err(|e| OpError::new(ErrorCode::Internal, e.to_string()))?;
         // The turn may have ended while we were queueing; then nothing else would start it.
         let running = self
@@ -3497,6 +4044,8 @@ impl Daemon {
                 Work::Send {
                     text: text.clone(),
                     key: key.clone(),
+                    attachments: Vec::new(),
+                    own_copies: false,
                 },
                 backend,
                 cfg,
@@ -3655,7 +4204,23 @@ impl Daemon {
         key: String,
         options: TurnOptions,
     ) -> Result<Reply, OpError> {
-        if text.trim().is_empty() {
+        // The edited message keeps the files of the original (their copies stay in the
+        // workspace), so an edit can be text-only over an attachments-only message.
+        let kept: Vec<wot_protocol::Attachment> = self
+            .journal
+            .store()
+            .events_since(&session, 0)?
+            .into_iter()
+            .find_map(|(_, e)| match e {
+                SessionEvent::UserMessage {
+                    turn: t,
+                    attachments,
+                    ..
+                } if t == turn => Some(attachments),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if text.trim().is_empty() && kept.is_empty() {
             return Err(OpError::new(ErrorCode::BadRequest, "the message is empty"));
         }
         if text.len() > MAX_MESSAGE_BYTES {
@@ -3675,7 +4240,7 @@ impl Daemon {
         if duplicate {
             return Ok(Reply::Ack);
         }
-        self.send_message(session, text, key, options)
+        self.send_message_with(session, text, key, options, kept, false)
     }
 
     fn resume(self: &Arc<Self>, session: SessionId) -> Result<Reply, OpError> {
@@ -3719,12 +4284,34 @@ impl Daemon {
         tokio::spawn(async move {
             let start_seq = me.journal.store().last_seq(&session).unwrap_or(0);
             let approver: Arc<dyn Approver> = me.approvals.clone();
+            if let Work::Send {
+                text,
+                key,
+                attachments,
+                ..
+            } = &work
+            {
+                me.maybe_start_title(&session, text, attachments, key, &cfg, backend.clone());
+            }
             let review_backend = backend.clone();
             let agent = Agent::new(me.journal.clone(), backend, approver, cfg)
                 .with_allow_list(me.allow.clone())
                 .with_precompact(me.precompact.clone());
             let result = match &work {
-                Work::Send { text, key } => agent.run_turn(&session, text, key, &token).await,
+                Work::Send {
+                    text,
+                    key,
+                    attachments,
+                    own_copies,
+                } => {
+                    let r = agent
+                        .run_turn_with(&session, text, attachments, key, &token)
+                        .await;
+                    if *own_copies && matches!(r, Ok(TurnOutcome::Duplicate)) {
+                        me.discard_copies(&session, attachments.clone());
+                    }
+                    r
+                }
                 Work::Resume => agent.resume(&session, &token).await,
             };
             let outcome = result.as_ref().ok().copied();
@@ -4000,6 +4587,7 @@ mod perf_tests {
                 &SessionEvent::UserMessage {
                     turn: t.clone(),
                     text: "hi".into(),
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -4061,6 +4649,7 @@ mod perf_tests {
                     &SessionEvent::UserMessage {
                         turn: t.clone(),
                         text: user.into(),
+                        attachments: Vec::new(),
                     },
                     None,
                 )
@@ -4125,6 +4714,7 @@ mod perf_tests {
                 &SessionEvent::UserMessage {
                     turn: t.clone(),
                     text: "hi".into(),
+                    attachments: Vec::new(),
                 },
                 None,
             )
@@ -4221,6 +4811,7 @@ mod perf_tests {
                     &SessionEvent::UserMessage {
                         turn: TurnId::new(),
                         text: "x".into(),
+                        attachments: Vec::new(),
                     },
                     None,
                 )
@@ -4253,6 +4844,7 @@ mod perf_tests {
                     &SessionEvent::UserMessage {
                         turn: TurnId::new(),
                         text: text.into(),
+                        attachments: Vec::new(),
                     },
                     None,
                 )

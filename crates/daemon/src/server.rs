@@ -16,7 +16,8 @@ use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use wot_core::journal::{Committed, Journal};
 use wot_protocol::{
-    ClientMessage, ErrorCode, Op, PROTOCOL_VERSION, ReqId, ServerMessage, SessionEvent, SessionId,
+    CAP_CHAT_META, CAP_SESSION_TITLE, ClientMessage, ErrorCode, Op, PROTOCOL_VERSION, ReqId,
+    ServerMessage, SessionEvent, SessionId,
 };
 
 use crate::daemon::{Daemon, Reply};
@@ -96,6 +97,11 @@ pub enum Access {
     Phone,
 }
 
+/// Whether a message op names files to attach.
+fn has_attachments(op: &Op) -> bool {
+    matches!(op, Op::StartChat { attachments, .. } | Op::SendMessage { attachments, .. } if !attachments.is_empty())
+}
+
 /// Whether a paired phone may send `op`. Things that could lock the owner out, destroy data for
 /// good or run code with no approval card stay on the computer. No wildcard on purpose: a new op
 /// does not compile until someone decides. This is not a sandbox: a phone can chat with wots and
@@ -115,8 +121,10 @@ fn allowed_remotely(op: &Op) -> bool {
         | Op::SetGlobalPrompt { .. }
         | Op::ListSessions
         | Op::SetDefaultBot { .. }
-        | Op::StartChat { .. }
         | Op::DeleteChat { .. }
+        | Op::SetChatPinned { .. }
+        | Op::SetChatUnread { .. }
+        | Op::RenameChat { .. }
         | Op::ListMemory { .. }
         | Op::ForgetMemory { .. }
         | Op::SetMemoryBlock { .. }
@@ -132,7 +140,6 @@ fn allowed_remotely(op: &Op) -> bool {
         | Op::CreateSession { .. }
         | Op::Subscribe { .. }
         | Op::Unsubscribe { .. }
-        | Op::SendMessage { .. }
         | Op::SendQueuedNow { .. }
         | Op::RemoveQueued { .. }
         | Op::ListSecrets { .. }
@@ -148,6 +155,12 @@ fn allowed_remotely(op: &Op) -> bool {
         | Op::Resume { .. }
         | Op::Undo { .. }
         | Op::EditMessage { .. } => true,
+        // A phone cannot name paths on this computer: attachments would let it copy any file the
+        // daemon can read into a workspace the wot (and so the phone) can then read. It can still
+        // chat with text.
+        Op::StartChat { attachments, .. } | Op::SendMessage { attachments, .. } => {
+            attachments.is_empty()
+        }
         // Declining is fine; handing over a value is not.
         Op::SubmitSecret { value, .. } => value.is_none(),
         // A script runs unattended as the user, with no card.
@@ -188,9 +201,13 @@ where
         subs: HashMap::new(),
         greeted: false,
         access,
+        title_push: None,
     };
     conn.run(frames).await;
 
+    if let Some(handle) = conn.title_push.take() {
+        handle.abort();
+    }
     for (_, handle) in conn.subs.drain() {
         handle.abort();
     }
@@ -205,6 +222,8 @@ struct Conn {
     subs: HashMap<SessionId, JoinHandle<()>>,
     greeted: bool,
     access: Access,
+    /// Forwards opt-in title pushes into `out`; aborted when the connection ends.
+    title_push: Option<JoinHandle<()>>,
 }
 
 impl Conn {
@@ -290,9 +309,52 @@ impl Conn {
                     false
                 }
                 Op::Hello {
-                    protocol_version, ..
+                    protocol_version,
+                    capabilities,
+                    ..
                 } if protocol_version == PROTOCOL_VERSION => {
                     self.greeted = true;
+                    let wants_meta = capabilities.iter().any(|c| c == CAP_CHAT_META);
+                    let wants_title =
+                        !wants_meta && capabilities.iter().any(|c| c == CAP_SESSION_TITLE);
+                    if wants_meta || wants_title {
+                        let mut rx = self.daemon.subscribe_meta();
+                        let out = self.out.clone();
+                        let shutdown = self.daemon.shutdown_token();
+                        self.title_push = Some(tokio::spawn(async move {
+                            loop {
+                                tokio::select! {
+                                    _ = shutdown.cancelled() => return,
+                                    update = rx.recv() => match update {
+                                        Ok(u) => {
+                                            let msg = if wants_meta {
+                                                ServerMessage::SessionMeta {
+                                                    session: u.session,
+                                                    title: u.title,
+                                                    title_source: u.title_source,
+                                                    pinned: u.pinned,
+                                                    unread: u.unread,
+                                                }
+                                            } else if u.title_changed {
+                                                ServerMessage::SessionTitle {
+                                                    session: u.session,
+                                                    title: u.title,
+                                                    title_source: u.title_source,
+                                                }
+                                            } else {
+                                                continue;
+                                            };
+                                            if out.send(msg).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                        Err(broadcast::error::RecvError::Closed) => return,
+                                    },
+                                }
+                            }
+                        }));
+                    }
                     self.send(ServerMessage::Ack { req_id }).await
                 }
                 Op::Hello {
@@ -440,6 +502,16 @@ impl Conn {
                     handle.abort();
                 }
                 self.send(ServerMessage::Ack { req_id }).await
+            }
+            op @ (Op::StartChat { .. } | Op::SendMessage { .. }) if has_attachments(&op) => {
+                match self.daemon.send_with_attachments(op).await {
+                    Ok(Reply::SessionCreated(session)) => {
+                        self.send(ServerMessage::SessionCreated { req_id, session })
+                            .await
+                    }
+                    Ok(_) => self.send(ServerMessage::Ack { req_id }).await,
+                    Err(e) => self.error(Some(req_id), e.code, e.message).await,
+                }
             }
             other => match self.daemon.handle(other) {
                 Ok(Reply::Ack) => self.send(ServerMessage::Ack { req_id }).await,

@@ -10,13 +10,14 @@ use std::time::Duration;
 
 use client::{Phone, binary};
 use futures_util::SinkExt;
+use futures_util::future::BoxFuture;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use wot_client::Client;
-use wot_core::llm::{LlmError, LlmEvent};
+use wot_core::llm::{ChatRequest, LlmBackend, LlmError, LlmEvent, LlmStream};
 use wot_core::settings::Settings;
 use wot_core::testing::{ScriptedLlm, call, say};
 use wot_core::{journal::Journal, memory::MemoryStore, store::Store};
-use wot_daemon::{Daemon, FixedProvider, remote, server, socket};
+use wot_daemon::{Daemon, LlmProvider, remote, server, socket};
 use wot_protocol::*;
 use wot_remote::{ClientHello, Initiator, KeyPair, PairingLink};
 
@@ -35,10 +36,35 @@ impl Drop for Env {
     }
 }
 
+/// Routes automatic-title requests away from the scripted chat responses, like a real provider.
+struct MainOnly(Arc<ScriptedLlm>);
+
+impl LlmBackend for MainOnly {
+    fn stream<'a>(
+        &'a self,
+        req: &'a ChatRequest,
+        session: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<LlmStream, LlmError>> {
+        if wot_core::title::is_title_request(req) {
+            Box::pin(async { Err(LlmError::Api("no title script".into())) })
+        } else {
+            Box::pin(async move { LlmBackend::stream(self.0.as_ref(), req, session).await })
+        }
+    }
+}
+
+struct MainOnlyProvider(Arc<MainOnly>);
+
+impl LlmProvider for MainOnlyProvider {
+    fn backend(&self) -> Result<Arc<dyn LlmBackend>, String> {
+        Ok(self.0.clone())
+    }
+}
+
 async fn boot(dir: &std::path::Path, llm: Arc<ScriptedLlm>) -> (Arc<Daemon>, Client) {
     let daemon = Daemon::new(
         Arc::new(Journal::new(Store::open_in_memory().unwrap())),
-        Arc::new(FixedProvider(llm)),
+        Arc::new(MainOnlyProvider(Arc::new(MainOnly(llm)))),
         Settings::default,
         dir.join("bots"),
         Arc::new(MemoryStore::open_in_memory().unwrap()),
@@ -150,6 +176,7 @@ async fn a_phone_pairs_chats_and_comes_back_without_a_code() {
             text: "ping".into(),
             idempotency_key: "k".into(),
             options: TurnOptions::default(),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -181,6 +208,50 @@ async fn a_phone_pairs_chats_and_comes_back_without_a_code() {
     drop(phone);
     Phone::connect(&url, &link.daemon, &me, None).await.unwrap();
     assert_eq!(env.remote(Op::GetRemote).await.devices.len(), 1);
+}
+
+#[tokio::test]
+async fn a_paired_phone_can_pin_mark_unread_and_rename_a_chat() {
+    let mut env = start().await;
+    let (.., mut phone) = env.paired().await;
+    let started = phone
+        .request(Op::StartChat {
+            bot: None,
+            text: "ping".into(),
+            idempotency_key: "k".into(),
+            options: TurnOptions::default(),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let ServerMessage::SessionCreated { session, .. } = started else {
+        panic!("unexpected {started:?}");
+    };
+    for op in [
+        Op::SetChatPinned {
+            session: session.clone(),
+            pinned: true,
+        },
+        Op::SetChatUnread {
+            session: session.clone(),
+            unread: true,
+        },
+        Op::RenameChat {
+            session: session.clone(),
+            title: Some("Phone title".into()),
+        },
+    ] {
+        let reply = phone.request(op).await.unwrap();
+        assert!(matches!(reply, ServerMessage::Ack { .. }), "{reply:?}");
+    }
+    let ServerMessage::Sessions { sessions, .. } =
+        env.local.request(Op::ListSessions).await.unwrap()
+    else {
+        panic!("expected sessions");
+    };
+    let chat = sessions.iter().find(|x| x.id == session).unwrap();
+    assert!(chat.pinned && chat.unread);
+    assert_eq!(chat.title.as_deref(), Some("Phone title"));
 }
 
 #[tokio::test]
@@ -343,6 +414,61 @@ async fn phones_cannot_touch_secrets_servers_pairing_or_wipe() {
 }
 
 #[tokio::test]
+async fn phones_cannot_name_local_paths_but_can_still_chat() {
+    let mut env = start().await;
+    let (.., mut phone) = env.paired().await;
+    let with_file = |text: &str| Op::StartChat {
+        bot: None,
+        text: text.into(),
+        idempotency_key: TurnId::new().0,
+        options: TurnOptions::default(),
+        attachments: vec![AttachmentInput {
+            path: "/etc/hosts".into(),
+        }],
+    };
+    let reply = phone.request(with_file("look")).await.unwrap();
+    assert!(
+        matches!(
+            &reply,
+            ServerMessage::Error {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    let send = Op::SendMessage {
+        session: SessionId("s".into()),
+        text: "x".into(),
+        idempotency_key: "k".into(),
+        options: TurnOptions::default(),
+        attachments: vec![AttachmentInput {
+            path: "/etc/hosts".into(),
+        }],
+    };
+    let reply = phone.request(send).await.unwrap();
+    assert!(
+        matches!(
+            &reply,
+            ServerMessage::Error {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    let mut plain = with_file("hi");
+    if let Op::StartChat { attachments, .. } = &mut plain {
+        attachments.clear();
+    }
+    let reply = phone.request(plain).await.unwrap();
+    assert!(
+        matches!(reply, ServerMessage::SessionCreated { .. }),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
 async fn revoking_or_turning_it_off_disconnects_at_once() {
     let mut env = start().await;
     let (url, link, me, mut phone) = env.paired().await;
@@ -420,6 +546,7 @@ async fn chat(env: &mut Env, bot: Option<BotId>) -> SessionId {
         text: "connect my phone".into(),
         idempotency_key: TurnId::new().0,
         options: TurnOptions::default(),
+        attachments: Vec::new(),
     };
     match env.local.request(start).await.unwrap() {
         ServerMessage::SessionCreated { session, .. } => session,

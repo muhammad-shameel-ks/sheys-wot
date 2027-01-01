@@ -428,7 +428,8 @@ pub fn popup_view(s: &State) -> El {
         .child(
             el().key("update-popup-close")
                 .role("button")
-                .label("Later".to_string())
+                .label("Dismiss update".to_string())
+                .help("Dismiss update")
                 .size(28.0, 28.0)
                 .center()
                 .radius(14.0)

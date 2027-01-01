@@ -530,7 +530,7 @@ fn hex_field(
             el().key(format!("{key}-swatch"))
                 .size(22.0, 22.0)
                 .radius(11.0)
-                .fill(c(hex))
+                .fill(fixed(hex))
                 .border(1.0, c(BORDER3))
                 .shrink(),
         )
@@ -604,7 +604,7 @@ fn controls(s: &State) -> El {
                 .label(format!("Colour {}", i + 1))
                 .size(24.0, 24.0)
                 .radius(12.0)
-                .gradient(c(light), c(base))
+                .gradient(fixed(light), fixed(base))
                 .border(
                     if selected { 2.0 } else { 1.0 },
                     c(if selected { "#f5f5f5" } else { BORDER3 }),
@@ -925,7 +925,7 @@ pub fn modal_view(s: &State) -> El {
                 .child(
                     el().key("face-close")
                         .role("button")
-                        .label("Close".to_string())
+                        .label("Close face editor".to_string())
                         .size(30.0, 30.0)
                         .center()
                         .radius(15.0)
@@ -946,7 +946,8 @@ pub fn modal_view(s: &State) -> El {
                 .mt(6.0)
                 .font(body(12.0, 400.0))
                 .color(c(MUTED))
-                .w_full(),
+                .w_full()
+                .wrap(),
         )
         .child(
             row()

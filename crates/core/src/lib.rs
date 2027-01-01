@@ -3,6 +3,7 @@
 //! The core is UI-agnostic. It speaks only `wot-protocol` types.
 
 pub mod agent;
+pub mod attachments;
 pub mod compact;
 pub mod credentials;
 pub mod guardian;
@@ -20,6 +21,7 @@ pub mod skills_review;
 pub mod state;
 pub mod store;
 pub mod stuck;
+pub mod title;
 pub mod tools;
 pub mod user_path;
 pub mod vault;

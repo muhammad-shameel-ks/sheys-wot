@@ -112,6 +112,75 @@ pub struct ModelInfo {
     pub efforts: Vec<String>,
     pub reasoning: bool,
     pub context: Option<u64>,
+    /// `modalities.input` verbatim (`text`, `image/png`, `video/mov`, ...); empty when the
+    /// provider lists none.
+    pub input_types: Vec<String>,
+    /// Keys of the model's `api` map (`chat-completions`, `responses`, `messages`, ...).
+    pub apis: Vec<String>,
+}
+
+impl ModelInfo {
+    /// What the prompt builder needs to decide which attachments to send inline.
+    pub fn media(&self) -> crate::attachments::ModelMedia {
+        crate::attachments::ModelMedia {
+            input_types: self.input_types.clone(),
+            apis: self.apis.clone(),
+        }
+    }
+}
+
+/// The last model list that was fetched, kept so the agent can look up one model's input types
+/// without a request per turn.
+static MODELS: std::sync::Mutex<Option<(std::time::Instant, Vec<ModelInfo>)>> =
+    std::sync::Mutex::new(None);
+/// How long a fetched list answers [`model_media`] before it is fetched again.
+const MODELS_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+fn remember_models(models: &[ModelInfo]) {
+    *MODELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((std::time::Instant::now(), models.to_vec()));
+}
+
+fn remembered(id: &str, fresh_only: bool) -> Option<ModelInfo> {
+    let memo = MODELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (at, models) = memo.as_ref()?;
+    if fresh_only && at.elapsed() > MODELS_TTL {
+        return None;
+    }
+    models.iter().find(|m| m.id == id).cloned()
+}
+
+/// One model's media metadata from the remembered list, if it is still fresh.
+pub fn cached_media(id: &str) -> Option<crate::attachments::ModelMedia> {
+    remembered(id, true).map(|m| m.media())
+}
+
+/// One model's media metadata: from the remembered list while it is fresh, else fetched (which
+/// refreshes the list). A failed fetch falls back to a stale list, then to `None` (the caller
+/// then guesses from the model's name).
+pub async fn model_media(
+    root: &str,
+    key: &str,
+    id: &str,
+) -> Option<crate::attachments::ModelMedia> {
+    if let Some(m) = remembered(id, true) {
+        return Some(m.media());
+    }
+    let fetched = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        list_models_detailed(root, key),
+    )
+    .await;
+    if let Ok(Ok(list)) = fetched
+        && let Some(m) = list.iter().find(|m| m.id == id)
+    {
+        return Some(m.media());
+    }
+    remembered(id, false).map(|m| m.media())
 }
 
 /// `GET /v1/models`, tolerant of the common response shapes.
@@ -139,7 +208,9 @@ pub async fn list_models_detailed(root: &str, key: &str) -> Result<Vec<ModelInfo
             body: body.chars().take(300).collect(),
         });
     }
-    Ok(parse_models_detailed(&body))
+    let models = parse_models_detailed(&body);
+    remember_models(&models);
+    Ok(models)
 }
 
 pub fn parse_models(body: &str) -> Vec<String> {
@@ -192,12 +263,29 @@ pub fn parse_models_detailed(body: &str) -> Vec<ModelInfo> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                let input_types: Vec<String> = other
+                    .get("modalities")
+                    .and_then(|m| m.get("input"))
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|e| e.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let apis: Vec<String> = other
+                    .get("api")
+                    .and_then(Value::as_object)
+                    .map(|o| o.keys().cloned().collect())
+                    .unwrap_or_default();
                 Some(ModelInfo {
                     id: id.to_owned(),
                     display_name,
                     efforts,
                     reasoning,
                     context,
+                    input_types,
+                    apis,
                 })
             }
         })
@@ -303,5 +391,28 @@ mod tests {
         let mut sorted = ids.clone();
         sorted.sort();
         assert_eq!(ids, sorted);
+    }
+
+    #[test]
+    fn parses_input_modalities_and_native_apis() {
+        // Shapes verified live against https://opencode.ai/inference/go/v1/models.
+        let body = r#"{"data":[
+            {"id":"muse-ember-1.1","modalities":{"input":["text","image/png","video/mp4","application/pdf"],"output":["text"]},
+             "api":{"responses":{"base_url":"x"}}},
+            {"id":"kimi-k3","modalities":{"input":["text","video/mov"]},
+             "api":{"chat-completions":{"base_url":"x"}}},
+            {"id":"no-meta"}
+        ]}"#;
+        let models = parse_models_detailed(body);
+        let by_id = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(
+            by_id("muse-ember-1.1").input_types,
+            ["text", "image/png", "video/mp4", "application/pdf"]
+        );
+        assert_eq!(by_id("muse-ember-1.1").apis, ["responses"]);
+        assert_eq!(by_id("kimi-k3").apis, ["chat-completions"]);
+        assert!(by_id("no-meta").input_types.is_empty() && by_id("no-meta").apis.is_empty());
+        let media = by_id("kimi-k3").media();
+        assert_eq!(media.input_types, ["text", "video/mov"]);
     }
 }
