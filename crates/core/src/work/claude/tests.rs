@@ -558,6 +558,78 @@ async fn resumed_usage_is_not_counted_twice_and_settings_change_live() {
 }
 
 #[tokio::test]
+async fn image_attachments_go_inline_and_others_stay_in_the_note() {
+    let fake = Fake::new(
+        "> initialize\n{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"init\"}}\n",
+    );
+    let (session, _events) = fake.open(fake.spec(ApprovalMode::Ask)).await.unwrap();
+    let png = fake.dir.path().join("pic.png");
+    let bytes = [137u8, 80, 78, 71, 13, 10, 26, 10];
+    std::fs::write(&png, bytes).unwrap();
+    let note = fake.dir.path().join("doc.txt");
+    std::fs::write(&note, "hello").unwrap();
+    let attachments = [
+        Attachment {
+            name: "pic.png".into(),
+            mime: "image/png".into(),
+            size: bytes.len() as u64,
+            path: png.to_string_lossy().into_owned(),
+        },
+        Attachment {
+            name: "doc.txt".into(),
+            mime: "text/plain".into(),
+            size: 5,
+            path: note.to_string_lossy().into_owned(),
+        },
+        Attachment {
+            name: "huge.png".into(),
+            mime: "image/png".into(),
+            size: MediaKind::Image.inline_cap() + 1,
+            path: "/not/read.png".into(),
+        },
+    ];
+    session
+        .send("look", &attachments, Delivery::Turn)
+        .await
+        .unwrap();
+
+    let frame = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(frame) = received(&fake).into_iter().find(|f| f["type"] == "user") {
+                return frame;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the message reached the CLI");
+    let blocks = frame["message"]["content"].as_array().unwrap();
+    // Only the small image is sent inline; every attachment is named in the note.
+    assert_eq!(blocks.len(), 2);
+    let text = blocks[0]["text"].as_str().unwrap();
+    assert!(text.starts_with("look\n\n[Attached files:"), "{text}");
+    for expected in [
+        "pic.png (image/png, 8 B): ",
+        "doc.txt (text/plain, 5 B): ",
+        "huge.png (image/png, 5.0 MB): ",
+    ] {
+        assert!(text.contains(expected), "{expected} in {text}");
+    }
+    assert_eq!(
+        blocks[1],
+        json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+            },
+        })
+    );
+    session.close().await;
+}
+
+#[tokio::test]
 async fn launch_keeps_secrets_out_and_closing_stops_the_cli() {
     let fake = Fake::new(
         "> initialize\n{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"init\"}}\n",
