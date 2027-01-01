@@ -1343,15 +1343,6 @@ fn provider_switch(key: &str, label: &str, on: bool, enabled: bool, id: &str) ->
             }))
             .on_press(move |st: &mut State| toggle_agent(st, &id));
     }
-    if on {
-        track = track.child(
-            el().key(format!("{key}/rim"))
-                .absolute(6.0, 1.0)
-                .size(34.0, 1.0)
-                .radius(0.5)
-                .fill(c(TEXT2)),
-        );
-    }
     track.child(
         el().key(format!("{key}/thumb"))
             .absolute(if on { 23.0 } else { 3.0 }, 3.0)

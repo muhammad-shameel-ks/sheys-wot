@@ -63,6 +63,7 @@ Changed, Deprecated, Removed, Fixed, Security). See [RELEASING.md](RELEASING.md)
 
 ### Fixed
 
+- Desktop: switches that are on no longer show a light line sticking out above them.
 - Installed agents (Claude Code, OpenCode, Oh My Pi) showed as "Not installed" when the daemon was
   started by the desktop app: it now uses the login shell's `PATH`, also for `bash` and MCP servers.
 - OpenCode turns no longer leave sessions in your own OpenCode history (when the installed version
