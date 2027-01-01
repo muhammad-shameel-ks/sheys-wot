@@ -35,7 +35,7 @@ pub fn next_status(current: SessionStatus, event: &SessionEvent) -> SessionStatu
 
 /// Whether a user-role message is an automatic report (background task, sub-agent, phone pairing),
 /// not the user.
-fn is_delivery(text: &str) -> bool {
+pub(crate) fn is_delivery(text: &str) -> bool {
     [
         "[Background task",
         "[Sub-agent",
